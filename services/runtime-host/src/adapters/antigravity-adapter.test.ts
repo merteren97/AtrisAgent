@@ -240,6 +240,53 @@ claude-opus-4-6-thinking   Claude Opus 4.6 (Thinking)
   assert(toolEv?.toolName === 'ask_question' && Array.isArray(toolEv?.args?.questions), 'handleStreamLine emits agent_tool_call with unwrapped args');
   assert(textEv?.content === 'I have a quick question.', 'planner_response text_delta is emitted as text_delta rather than swallowed as a thought');
 
+  // Multi-chunk text_delta accumulation + tool_call_completed + subagent soft-terminal guard
+  {
+    const bus2 = new LocalEventBus();
+    const events2: AgentEvent[] = [];
+    bus2.on('*', (event) => { events2.push(event); });
+    const adapter2 = new AntigravityAdapter(bus2);
+    (adapter2 as any).sessionContext.set('stream-2', { missionId: 'm-2', taskId: 't-2' });
+    const fakeChild = Object.assign(new EventEmitter(), { exitCode: null, signalCode: null }) as unknown as ChildProcess;
+    (adapter2 as any).activeProcesses.set('stream-2', fakeChild);
+
+    (adapter2 as any).handleStreamLine('stream-2', JSON.stringify({
+      event: 'step_update',
+      step_update: {
+        step_index: 1,
+        step_type: 'subagent',
+        state: 'DONE',
+        tool_name: 'invoke_subagent',
+        args: { Role: 'Researcher' },
+        output: '{"conversation_id":"11111111-1111-4111-8111-111111111111"}',
+      },
+    }));
+    const toolDoneEv = events2.find((e) => e.type === 'tool_call_completed') as any;
+    assert(toolDoneEv?.toolName === 'invoke_subagent' && toolDoneEv?.success === true, 'handleStreamLine emits tool_call_completed when step state is DONE');
+
+    // Intermediate agent_response while subagent is active must NOT arm softTerminalTimers
+    (adapter2 as any).handleStreamLine('stream-2', JSON.stringify({
+      event: 'step_update',
+      step_update: { step_index: 2, step_type: 'agent_response', state: 'DONE', text_delta: 'Tamamlandıklarında olar' },
+    }));
+    assert((adapter2 as any).softTerminalTimers.has('stream-2') === false, 'does not arm 2.5s soft-terminal timer while subagent is active');
+
+    (adapter2 as any).handleStreamLine('stream-2', JSON.stringify({
+      event: 'step_update',
+      step_update: { step_index: 3, step_type: 'agent_response', state: 'DONE', text_delta: 'ak derleyip güncelleyeceğim.' },
+    }));
+    (adapter2 as any).handleStreamLine('stream-2', JSON.stringify({
+      event: 'result',
+      result: { status: 'SUCCESS' },
+    }));
+    const pendingOutcome = (adapter2 as any).pendingTerminalBySession.get('stream-2');
+    assert(
+      pendingOutcome?.kind === 'completed' && pendingOutcome?.result === 'Tamamlandıklarında olarak derleyip güncelleyeceğim.',
+      'accumulates multi-chunk text_delta instead of overwriting with the trailing chunk',
+    );
+    (adapter2 as any).cleanupSessionState('stream-2');
+  }
+
   console.log(`\nAntigravity adapter tests: ${passed} passed, ${failed} failed`);
   if (failed > 0) process.exit(1);
 }

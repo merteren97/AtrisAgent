@@ -247,7 +247,15 @@ const update = (path: string, content: string) => `\n\`\`\`atris-plan-update\n${
     const duplicate = await post('/messages', input());
     assert.equal(duplicate.status, 202); assert.equal((await duplicate.json()).turnId, accepted.turnId);
     assert.equal(f.adapters.length, 1);
-    assert.equal((await post('/messages', input('another-client'))).status, 409);
+    const queuedResp = await post('/messages', input('another-client'));
+    assert.equal(queuedResp.status, 202);
+    const queuedBody = await queuedResp.json() as PlanningChatState & { queued?: boolean; queuedItem?: { id: string } };
+    assert.equal(queuedBody.queued, true);
+    assert.equal(queuedBody.queuedItem?.id, 'another-client');
+    assert.equal(queuedBody.queue?.length, 1);
+    const removedResp = await fetch(`${base}/queue/another-client`, { method: 'DELETE' });
+    assert.equal(removedResp.status, 200);
+    assert.equal(((await removedResp.json()) as PlanningChatState).queue, undefined);
     assert.equal((await post('/messages', { ...input(), text: 'Different input' })).status, 409);
     assert.equal((await post('/stop', { turnId: 'stale-turn' })).status, 409);
     adapter.emit('tool_call_started', { toolName: 'Read' });
@@ -1022,6 +1030,64 @@ for (const autoApprove of [false, true]) {
     await f.controller.send('w', 'p', { ...input('follow-up'), text: 'Use OAuth' });
     state = f.controller.get('w', 'p');
     assert.equal(state.questions, undefined, 'New turn start clears prior questions');
+  } finally { await f.controller.close(); }
+}
+
+// Antigravity incremental text_delta preservation, tool_call_completed re-parsing, failed tool cleanup, and queue/steer lifecycle.
+{
+  const f = fixture('antigravity');
+  try {
+    // 1. Streamed output is NOT overwritten by a shorter trailing result chunk; repeated short chunks are not sliced.
+    await f.controller.send('w', 'p', input('trunc-1'));
+    await until(() => Boolean(f.adapters[0]?.options));
+    const a0 = f.adapters[0];
+    a0.emit('text_delta', { content: 'a' });
+    a0.emit('text_delta', { content: 'a' });
+    a0.emit('text_delta', { content: ' Tamamlandıklarında olar' });
+    a0.emit('text_delta', { content: 'ak derleyip güncelleyeceğim.' });
+    a0.emit('tool_call_started', { toolCallId: 'sub-1', toolName: 'invoke_subagent', args: { Role: 'Researcher' } });
+    a0.emit('tool_call_completed', {
+      toolCallId: 'sub-1',
+      toolName: 'invoke_subagent',
+      success: true,
+      result: '{"conversation_id":"11111111-1111-4111-8111-111111111111"}',
+    });
+    let st = f.controller.get('w', 'p');
+    assert.equal(st.messages.at(-1)?.tools?.[0].subagent?.conversationId, '11111111-1111-4111-8111-111111111111');
+    a0.emit('task_completed', { result: 'ak derleyip güncelleyeceğim.' });
+    st = f.controller.get('w', 'p');
+    assert.equal(st.messages.at(-1)?.content, 'aa Tamamlandıklarında olarak derleyip güncelleyeceğim.');
+
+    // 2. Failed turn marks running tools as failed instead of leaving them stuck at running.
+    await f.controller.send('w', 'p', input('fail-tools'));
+    await until(() => Boolean(f.adapters[1]?.options));
+    const a1 = f.adapters[1];
+    a1.emit('agent_tool_call', { toolCallId: 'sub-stuck', toolName: 'invoke_subagent', args: { Role: 'Analyst' } });
+    assert.equal(f.controller.get('w', 'p').messages.at(-1)?.tools?.[0].status, 'running');
+    a1.emit('task_failed', { error: 'Timed out' });
+    assert.equal(f.controller.get('w', 'p').messages.at(-1)?.tools?.[0].status, 'failed');
+
+    // 3. Queue auto-flush on complete + Steer cancels active turn and immediately starts queued message.
+    await f.controller.send('w', 'p', input('turn-1'));
+    await until(() => Boolean(f.adapters[2]?.options));
+    const q1 = await f.controller.send('w', 'p', { ...input('q-1'), text: 'Queued first' });
+    const q2 = await f.controller.send('w', 'p', { ...input('q-2'), text: 'Steer second' });
+    assert.equal(q1.queued, true);
+    assert.equal(q2.queue?.length, 2);
+    // Steer q-2 immediately: cancels turn-1 and starts q-2
+    const steered = await f.controller.steerQueued('w', 'p', 'q-2');
+    assert.equal(steered.status, 'running');
+    assert.equal(steered.queue?.length, 1);
+    assert.equal(steered.queue?.[0].id, 'q-1');
+    await until(() => Boolean(f.adapters[3]?.options));
+    assert(f.adapters[3].options!.prompt.includes('Steer second'));
+    // Completing q-2 auto-flushes q-1
+    f.adapters[3].emit('task_completed', { result: 'Steered done' });
+    await until(() => f.adapters.length >= 5 && Boolean(f.adapters[4]?.options));
+    assert(f.adapters[4].options!.prompt.includes('Queued first'));
+    f.adapters[4].emit('task_completed', { result: 'Queued done' });
+    assert.equal(f.controller.get('w', 'p').status, 'complete');
+    assert.equal(f.controller.get('w', 'p').queue, undefined);
   } finally { await f.controller.close(); }
 }
 

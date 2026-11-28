@@ -13,6 +13,7 @@ export type AntigravityParsedEvent =
       stepIndex?: number;
       stepType: string;
       content: string;
+      contentIsDelta?: boolean;
       thinking?: string;
       toolName?: string;
       args?: Record<string, unknown>;
@@ -126,22 +127,23 @@ export function parseAntigravityStreamLine(line: string): AntigravityParsedEvent
     const nestedToolInfo = recordValue(nestedStep.tool_info);
     const stepIndex = numberValue(step.step_index, nestedStep.step_index, envelope.step_index);
     const stepType = stringValue(step.step_type, nestedStep.type) || 'progress';
-    const content = stringValue(
-      step.text_delta,
+    const deltaContent = stringValue(step.text_delta, nestedStep.text_delta);
+    const snapshotContent = stringValue(
       step.text,
       step.message,
       step.summary,
-      nestedStep.text_delta,
       nestedStep.text,
       nestedStep.summary,
     );
+    const content = deltaContent || snapshotContent;
+    const contentIsDelta = Boolean(deltaContent);
     const thinking = stringValue(
       step.thinking_delta,
       step.thought_delta,
-      step.thinking,
-      step.thought,
       nestedStep.thinking_delta,
       nestedStep.thought_delta,
+      step.thinking,
+      step.thought,
       nestedStep.thinking,
       nestedStep.thought,
     ) || undefined;
@@ -234,6 +236,7 @@ export function parseAntigravityStreamLine(line: string): AntigravityParsedEvent
       ...(stepIndex !== undefined ? { stepIndex } : {}),
       stepType,
       content,
+      ...(contentIsDelta ? { contentIsDelta: true } : {}),
       ...(thinking ? { thinking } : {}),
       toolName,
       args,

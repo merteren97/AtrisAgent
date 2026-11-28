@@ -19,6 +19,14 @@ export interface PlanningChatProposal {
   id: string; turnId: string; path: string; content: string; baseRevision: string | null;
   status: 'pending' | 'applied' | 'conflict'; revision?: string; error?: string;
 }
+export interface PlanningQueuedMessage {
+  id: string;
+  text: string;
+  attachmentCount: number;
+  createdAt: string;
+  status: 'queued' | 'steering' | 'failed';
+  error?: string | null;
+}
 export interface PlanningChatState {
   messages: PlanningChatMessage[]; proposals: PlanningChatProposal[];
   status: 'idle' | 'running' | 'complete' | 'failed' | 'cancelled' | 'interrupted';
@@ -26,6 +34,8 @@ export interface PlanningChatState {
   conversation?: PlanningConversation;
   approvals?: Array<{ id: string; turnId: string; toolName?: string; description: string; path?: string; command?: string; status?: 'pending' | 'replying' | 'failed'; error?: string }>;
   questions?: ManualQuestion[];
+  queue?: PlanningQueuedMessage[];
+  queued?: boolean;
 }
 interface PlanPreferences {
   draft: string; catalogId: string; reasoning: string;

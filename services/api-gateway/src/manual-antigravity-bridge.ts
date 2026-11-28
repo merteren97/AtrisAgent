@@ -1072,8 +1072,24 @@ export class ManualAntigravityBridge {
     if (parsed.sortedSteps.some(([, step]) => step.status === 'RUNNING' || step.status === 'PENDING' || step.status === 'WAITING')) {
       return { state: 'working', at };
     }
-    if (parsed.hasRunningSubagent) {
-      return { state: 'working', at };
+
+    // If Swarm mode is active, coordinator.wake_mode in swarm/members.json is the authoritative
+    // signal for whether the main agent is actively in a turn vs parked/waiting on the board.
+    const membersFile = this.resolveBrainSubpath(sessionId, 'swarm', 'members.json');
+    const membersRecord = membersFile
+      ? readCachedSwarmFile(membersFile, (raw) => JSON.parse(raw) as Record<string, any>)
+      : undefined;
+    const rawMembers = membersRecord?.members && typeof membersRecord.members === 'object' && !Array.isArray(membersRecord.members)
+      ? membersRecord.members as Record<string, any>
+      : undefined;
+    if (rawMembers) {
+      const coordinator = rawMembers.coordinator && typeof rawMembers.coordinator === 'object'
+        ? rawMembers.coordinator
+        : Object.values(rawMembers).find((m) => m && typeof m === 'object' && m.role === 'coordinator');
+      if (coordinator && typeof coordinator === 'object') {
+        const isWorking = coordinator.phase === 'RUNNING' && coordinator.wake_mode === 'working';
+        return { state: isWorking ? 'working' : 'completed', at };
+      }
     }
 
     if (latestStep?.type === 'PLANNER_RESPONSE' && latestStep.source === 'MODEL' && latestStep.status === 'DONE') {
@@ -1081,7 +1097,7 @@ export class ManualAntigravityBridge {
       if (toolCalls.length === 0) return { state: 'completed', at };
     }
 
-    // Check if the latest turn ended with a completed artifact requesting feedback
+    // Check if the latest turn ended with a completed artifact requesting feedback or a swarm wait/park tool
     const lastPlannerEntry = [...parsed.sortedSteps].reverse().find(([, step]) => step.type === 'PLANNER_RESPONSE' && step.source === 'MODEL');
     if (lastPlannerEntry && lastPlannerEntry[1].status === 'DONE' && Array.isArray(lastPlannerEntry[1].tool_calls) && lastPlannerEntry[1].tool_calls.length > 0) {
       const [plannerIdx, plannerStep] = lastPlannerEntry;
@@ -1096,7 +1112,8 @@ export class ManualAntigravityBridge {
         const meta = args.ArtifactMetadata && typeof args.ArtifactMetadata === 'object' ? args.ArtifactMetadata as Record<string, any> : undefined;
         return Boolean(meta?.RequestFeedback);
       });
-      if (allDone && hasFeedbackArtifact) {
+      const hasSwarmParkCall = calls.some((call) => call?.name === 'swarm_wait');
+      if (allDone && (hasFeedbackArtifact || hasSwarmParkCall)) {
         return { state: 'completed', at };
       }
     }

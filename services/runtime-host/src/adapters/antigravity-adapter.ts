@@ -186,6 +186,9 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
   private publishedTerminalSessions = new Set<string>();
   private pendingTerminalBySession = new Map<string, PendingTerminalOutcome>();
   private lastOutputBySession = new Map<string, string>();
+  private accumulatedOutputBySession = new Map<string, string>();
+  private activeToolCallsBySession = new Map<string, Set<string>>();
+  private activeSubagentsBySession = new Map<string, Set<string>>();
   private softTerminalTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private softTerminalResultsBySession = new Map<string, string>();
   private terminalReleaseTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -734,6 +737,9 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
     this.clearSoftTerminalCandidate(sessionId);
     this.clearTerminalRelease(sessionId);
     this.lastOutputBySession.delete(sessionId);
+    this.accumulatedOutputBySession.delete(sessionId);
+    this.activeToolCallsBySession.delete(sessionId);
+    this.activeSubagentsBySession.delete(sessionId);
     this.stderrBuffers.delete(sessionId);
     this.registerProcess(sessionId, child);
     this.emitEvent({
@@ -800,6 +806,9 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
       this.sessionContext.delete(sessionId);
       this.stderrBuffers.delete(sessionId);
       this.lastOutputBySession.delete(sessionId);
+      this.accumulatedOutputBySession.delete(sessionId);
+      this.activeToolCallsBySession.delete(sessionId);
+      this.activeSubagentsBySession.delete(sessionId);
       this.pendingTerminalBySession.delete(sessionId);
       this.terminalSessions.delete(sessionId);
 
@@ -902,12 +911,58 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
       }
 
       if (isToolStep) {
-        this.emitEvent({ id: crypto.randomUUID(), type: 'agent_tool_call', missionId: context.missionId, taskId: context.taskId, agentInstanceId: sessionId, toolName: parsed.toolName || parsed.stepType, args: parsed.args || {}, ...antigravityCorrelationFields(parsed.raw), timestamp });
+        const correlation = antigravityCorrelationFields(parsed.raw);
+        const toolName = parsed.toolName || parsed.stepType;
+        const callKey = correlation.toolCallId || (parsed.stepIndex !== undefined ? String(parsed.stepIndex) : toolName);
+        const stepState = (parsed.state || '').trim();
+        const isToolError = /^(?:error|failed|failure|cancelled|canceled)$/i.test(stepState) || Boolean(parsed.error);
+        const isToolDone = isToolError || /^(?:done|completed|success|succeeded)$/i.test(stepState) || Boolean(parsed.output);
+        const isToolRunning = /^(?:running|pending|waiting|in[_-]?progress|started)$/i.test(stepState);
+
+        let pendingTools = this.activeToolCallsBySession.get(sessionId);
+        if (!pendingTools) {
+          pendingTools = new Set();
+          this.activeToolCallsBySession.set(sessionId, pendingTools);
+        }
+        if (isToolDone) pendingTools.delete(callKey);
+        else if (isToolRunning) pendingTools.add(callKey);
+
+        const isSwarmAdd = toolName === 'swarm' && String(parsed.args?.action || '').trim().toLowerCase() === 'add';
+        const isSwarmKill = toolName === 'swarm' && String(parsed.args?.action || '').trim().toLowerCase() === 'kill';
+        if (toolName === 'invoke_subagent' || isSwarmAdd || parsed.subagent) {
+          let activeSubs = this.activeSubagentsBySession.get(sessionId);
+          if (!activeSubs) {
+            activeSubs = new Set();
+            this.activeSubagentsBySession.set(sessionId, activeSubs);
+          }
+          const subKey = parsed.subagent?.conversationId || parsed.subagent?.role || callKey;
+          const subState = (parsed.subagent?.state || '').trim();
+          const subTerminal = isToolError || /^(?:done|completed|stopped|killed|failed|error|cancelled|canceled)$/i.test(subState);
+          if (subTerminal) activeSubs.delete(subKey);
+          else activeSubs.add(subKey);
+        } else if (isSwarmKill && typeof parsed.args?.name === 'string' && !isToolError) {
+          this.activeSubagentsBySession.get(sessionId)?.delete(parsed.args.name.trim());
+        }
+
+        this.emitEvent({ id: crypto.randomUUID(), type: 'agent_tool_call', missionId: context.missionId, taskId: context.taskId, agentInstanceId: sessionId, toolName, args: parsed.args || {}, ...correlation, timestamp });
+        if (isToolDone) {
+          this.emitEvent({
+            id: crypto.randomUUID(),
+            type: 'tool_call_completed',
+            missionId: context.missionId,
+            agentInstanceId: sessionId,
+            toolName,
+            result: parsed.error || parsed.output || '',
+            success: !isToolError,
+            ...correlation,
+            timestamp,
+          });
+        }
         emitted = true;
       }
 
       if (parsed.content && !isPureThoughtStep) {
-        this.lastOutputBySession.set(sessionId, parsed.content);
+        this.recordSessionOutput(sessionId, parsed.content, Boolean(parsed.contentIsDelta));
         this.emitEvent({ id: crypto.randomUUID(), type: 'text_delta', missionId: context.missionId, agentInstanceId: sessionId, content: parsed.content, timestamp });
         emitted = true;
       }
@@ -917,8 +972,12 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
       }
 
       if (isFinalResponseCandidate) {
-        const candidateResult = parsed.content || this.lastOutputBySession.get(sessionId) || 'Antigravity task completed';
-        this.scheduleSoftTerminalCandidate(sessionId, candidateResult);
+        const hasPendingTools = (this.activeToolCallsBySession.get(sessionId)?.size ?? 0) > 0;
+        const hasActiveSubagents = (this.activeSubagentsBySession.get(sessionId)?.size ?? 0) > 0;
+        if (!hasPendingTools && !hasActiveSubagents) {
+          const candidateResult = this.accumulatedOutputBySession.get(sessionId) || parsed.content || this.lastOutputBySession.get(sessionId) || 'Antigravity task completed';
+          this.scheduleSoftTerminalCandidate(sessionId, candidateResult);
+        }
       }
       return;
     }
@@ -932,15 +991,41 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
         });
         return;
       }
-      if (parsed.content && parsed.content !== this.lastOutputBySession.get(sessionId)) {
-        this.lastOutputBySession.set(sessionId, parsed.content);
-        this.emitEvent({ id: crypto.randomUUID(), type: 'text_delta', missionId: context.missionId, agentInstanceId: sessionId, content: parsed.content, timestamp });
+      const accumulated = this.accumulatedOutputBySession.get(sessionId) || '';
+      if (parsed.content && parsed.content !== accumulated && !accumulated.endsWith(parsed.content)) {
+        const delta = accumulated && parsed.content.startsWith(accumulated)
+          ? parsed.content.slice(accumulated.length)
+          : parsed.content;
+        this.recordSessionOutput(sessionId, parsed.content, false);
+        if (delta) {
+          this.emitEvent({ id: crypto.randomUUID(), type: 'text_delta', missionId: context.missionId, agentInstanceId: sessionId, content: delta, timestamp });
+        }
       }
+      const finalAccumulated = this.accumulatedOutputBySession.get(sessionId) || '';
+      const finalResult = (parsed.content && parsed.content.length >= finalAccumulated.length
+        ? parsed.content
+        : finalAccumulated) || this.lastOutputBySession.get(sessionId) || 'Antigravity task completed';
       this.recordTerminalOutcome(sessionId, {
         kind: 'completed',
-        result: parsed.content || this.lastOutputBySession.get(sessionId) || 'Antigravity task completed',
+        result: finalResult,
       });
     }
+  }
+
+  private recordSessionOutput(sessionId: string, content: string, isDelta: boolean): void {
+    const prev = this.accumulatedOutputBySession.get(sessionId) || '';
+    let next: string;
+    if (isDelta) {
+      next = prev + content;
+    } else if (!prev || content.startsWith(prev)) {
+      next = content;
+    } else if (prev.endsWith(content)) {
+      next = prev;
+    } else {
+      next = prev + content;
+    }
+    this.accumulatedOutputBySession.set(sessionId, next);
+    this.lastOutputBySession.set(sessionId, content);
   }
 
   private clearSoftTerminalCandidate(sessionId: string): void {
@@ -966,6 +1051,9 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
     this.publishedTerminalSessions.delete(sessionId);
     this.pendingTerminalBySession.delete(sessionId);
     this.lastOutputBySession.delete(sessionId);
+    this.accumulatedOutputBySession.delete(sessionId);
+    this.activeToolCallsBySession.delete(sessionId);
+    this.activeSubagentsBySession.delete(sessionId);
     this.stdoutBuffers.delete(sessionId);
     this.stderrBuffers.delete(sessionId);
     const overlayCleanup = this.sessionOverlays.get(sessionId);
@@ -985,6 +1073,9 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
     this.publishedTerminalSessions.clear();
     this.pendingTerminalBySession.clear();
     this.lastOutputBySession.clear();
+    this.accumulatedOutputBySession.clear();
+    this.activeToolCallsBySession.clear();
+    this.activeSubagentsBySession.clear();
     this.softTerminalTimers.clear();
     this.softTerminalResultsBySession.clear();
     this.terminalReleaseTimers.clear();
@@ -1012,7 +1103,7 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
 
     this.recordTerminalOutcome(sessionId, {
       kind: 'completed',
-      result: result.trim() || this.lastOutputBySession.get(sessionId)?.trim() || 'Antigravity task completed',
+      result: this.accumulatedOutputBySession.get(sessionId)?.trim() || result.trim() || this.lastOutputBySession.get(sessionId)?.trim() || 'Antigravity task completed',
     });
   }
 
@@ -1026,7 +1117,7 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
     const stderr = this.stderrBuffers.get(sessionId)?.trim();
     const detail = stderr ? `\n${stderr}` : '';
     if (code === 0) {
-      const result = this.lastOutputBySession.get(sessionId)?.trim() || 'Antigravity task completed';
+      const result = this.accumulatedOutputBySession.get(sessionId)?.trim() || this.lastOutputBySession.get(sessionId)?.trim() || 'Antigravity task completed';
       this.recordTerminalOutcome(sessionId, { kind: 'completed', result }, false);
       return;
     }

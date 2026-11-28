@@ -26,7 +26,23 @@ assert.equal(step.kind, 'step');
 if (step.kind === 'step') {
   assert.equal(step.stepType, 'agent_response');
   assert.equal(step.content, 'ATRIS_SUBAGENT_OK\n');
+  assert.equal(step.contentIsDelta, true);
   assert.equal(step.state, 'DONE');
+}
+
+const snapshotStep = parseAntigravityStreamLine(JSON.stringify({
+  event: 'step_update',
+  step_update: {
+    step_index: 3,
+    state: 'DONE',
+    step_type: 'agent_response',
+    text: 'Full snapshot text',
+  },
+}));
+assert.equal(snapshotStep.kind, 'step');
+if (snapshotStep.kind === 'step') {
+  assert.equal(snapshotStep.content, 'Full snapshot text');
+  assert.equal(snapshotStep.contentIsDelta, undefined);
 }
 
 const result = parseAntigravityStreamLine(JSON.stringify({

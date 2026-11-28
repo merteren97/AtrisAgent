@@ -343,5 +343,48 @@ try {
   assert.ok(minimalSwarm);
   assert.equal(minimalSwarm.members.length, 2);
 
+  // Main-agent activity in Swarm mode: coordinator wake_mode governs working vs completed,
+  // even while background workers are still running.
+  const swarmParkRows = [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'Run swarm' }),
+    JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      source: 'MODEL',
+      status: 'DONE',
+      tool_calls: [
+        { name: 'swarm', args: { action: '"add"', name: '"worker-1"', brief: '"Work"' } },
+        { name: 'swarm_wait', args: { since: 1 } },
+      ],
+    }),
+    JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', content: `{"status":"added","name":"worker-1","conversation_id":"${workerId}"}` }),
+    JSON.stringify({ step_index: 3, type: 'GENERIC', status: 'DONE', content: '{"status":"waiting"}' }),
+  ].join('\n');
+  fs.writeFileSync(fullTranscript, swarmParkRows);
+  assert.equal(bridge.activity(third).state, 'working', 'Coordinator wake_mode=working reports working');
+
+  fs.writeFileSync(path.join(swarmRoot, 'members.json'), JSON.stringify({
+    title: 'Audit Swarm',
+    members: {
+      coordinator: {
+        conversation_id: thirdSession,
+        role: 'coordinator',
+        phase: 'RUNNING',
+        wake_mode: 'mentions',
+      },
+      'worker-1': {
+        conversation_id: workerId,
+        role: 'worker',
+        phase: 'RUNNING',
+        wake_mode: 'working',
+      },
+    },
+  }));
+  assert.equal(bridge.activity(third).state, 'completed', 'Idle coordinator waiting on mentions must not report working while worker runs');
+
+  // Even without members.json, a completed swarm_wait park turn must not fall through to working
+  fs.rmSync(path.join(swarmRoot, 'members.json'));
+  assert.equal(bridge.activity(third).state, 'completed', 'Completed swarm_wait turn must not report working');
+
   console.log('Antigravity transcript parsing, isolated log binding, resume and ambiguity tests passed.');
 } finally { fs.rmSync(root,{recursive:true,force:true}); }

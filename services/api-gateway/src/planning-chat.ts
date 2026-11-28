@@ -52,6 +52,14 @@ export interface PlanningChatProposal {
   id: string; turnId: string; path: string; content: string; baseRevision: string | null;
   status: 'pending' | 'applied' | 'conflict'; revision?: string; error?: string;
 }
+export interface PlanningQueuedMessage {
+  id: string;
+  text: string;
+  attachmentCount: number;
+  createdAt: string;
+  status: 'queued' | 'steering' | 'failed';
+  error?: string | null;
+}
 export interface PlanningChatState {
   messages: PlanningChatMessage[]; status: PlanningChatStatus; turnId: string | null;
   revision: number; proposals: PlanningChatProposal[]; error?: string; activity?: string;
@@ -59,6 +67,7 @@ export interface PlanningChatState {
   conversation?: PlanningConversation;
   approvals?: PlanningChatApproval[];
   questions?: ManualQuestion[];
+  queue?: PlanningQueuedMessage[];
 }
 export interface PlanningChatApproval { id: string; turnId: string; toolName?: string; description: string; path?: string; command?: string; status?: 'pending' | 'replying' | 'failed'; error?: string }
 export interface PlanningChatInput { id: string; text: string; catalogId: string; reasoning?: string; attachmentPaths?: string[] }
@@ -130,6 +139,7 @@ interface ActiveTurn {
   pendingTools?: Map<string, ManualToolItem>;
   pendingActivity?: string;
   tools?: Map<string, ManualToolItem>;
+  toolArgs?: Map<string, Record<string, unknown>>;
   questions?: ManualQuestion[];
   deadlineTimer?: ReturnType<typeof setTimeout>;
   lastActivity?: string;
@@ -239,6 +249,8 @@ export class PlanningChatController {
   private closed = false;
   private closing?: Promise<void>;
   private conversations = new Map<string, PlanningChatController>();
+  private queues = new Map<string, Array<{ item: PlanningQueuedMessage; input: PlanningChatInput }>>();
+  private queueTimers = new Set<ReturnType<typeof setTimeout>>();
   constructor(private options: PlanningChatOptions) {}
   private registry(w: string, p: string): PlanningConversation[] {
     this.options.store.get(w, p);
@@ -434,11 +446,14 @@ export class PlanningChatController {
 
   private read(w: string, p: string): PlanningChatState {
     this.options.store.get(w, p);
-    return this.foldState(
+    const state = this.foldState(
       this.records(w, p),
       this.config(w, p),
       this.active.get(this.key(w, p)),
     );
+    const queued = this.queues.get(this.key(w, p));
+    if (queued?.length) state.queue = queued.map(entry => ({ ...entry.item }));
+    return state;
   }
 
   private foldState(
@@ -624,7 +639,7 @@ export class PlanningChatController {
     try { return await next; } finally { if (this.locks.get(key) === next) this.locks.delete(key); }
   }
 
-  async send(w: string, p: string, input: PlanningChatInput, enforceConfig = Boolean(this.options.conversationId)): Promise<PlanningChatState> {
+  async send(w: string, p: string, input: PlanningChatInput, enforceConfig = Boolean(this.options.conversationId)): Promise<PlanningChatState & { queued?: boolean; queuedItem?: PlanningQueuedMessage }> {
     if (this.closed) return fail('Planning chat is shutting down.', 503);
     const id = required(input?.id, 'client message ID', 128);
     const text = required(input?.text, 'message', 32_000);
@@ -640,11 +655,32 @@ export class PlanningChatController {
         const start = this.records(w, p).find(record => (record.planningChat as Journal | undefined)?.clientMessageId === id);
         const meta = start?.planningChat as Journal;
         if (duplicate.content !== text || meta.catalogId !== catalogId || meta.requestedReasoning !== reasoning || JSON.stringify(meta.attachmentPaths || []) !== JSON.stringify(attachmentPaths)) return fail('This client message ID was already used with different input.', 409);
-        return state;
+        return { ...state, queued: false };
       }
-      if (this.active.has(this.key(w, p))) return fail('A planning turn is already running for this plan.', 409);
+      const key = this.key(w, p);
+      const queuedList = this.queues.get(key) || [];
+      const queuedDuplicate = queuedList.find(entry => entry.item.id === id);
+      if (queuedDuplicate) {
+        if (queuedDuplicate.input.text !== text || queuedDuplicate.input.catalogId !== catalogId || queuedDuplicate.input.reasoning !== reasoning || JSON.stringify(queuedDuplicate.input.attachmentPaths || []) !== JSON.stringify(attachmentPaths)) {
+          return fail('This client message ID was already used with different input.', 409);
+        }
+        return { ...this.read(w, p), queued: true, queuedItem: { ...queuedDuplicate.item } };
+      }
       const conversation = this.config(w, p);
       if (conversation?.closedAt) return fail('Reopen this conversation before sending a message.', 409);
+      if (this.active.has(key)) {
+        if (enforceConfig && conversation && (conversation.catalogId !== catalogId || (reasoning !== undefined && conversation.reasoning !== reasoning))) return fail('Conversation settings changed. Refresh and save the desired model/reasoning before sending.', 409);
+        const queuedItem: PlanningQueuedMessage = {
+          id,
+          text,
+          attachmentCount: attachmentPaths.length,
+          createdAt: new Date().toISOString(),
+          status: 'queued',
+        };
+        queuedList.push({ item: queuedItem, input: { id, text, catalogId, ...(reasoning !== undefined ? { reasoning } : {}), ...(attachmentPaths.length ? { attachmentPaths: [...attachmentPaths] } : {}) } });
+        this.queues.set(key, queuedList);
+        return { ...this.read(w, p), queued: true, queuedItem: { ...queuedItem } };
+      }
       if (enforceConfig && conversation && (conversation.catalogId !== catalogId || (reasoning !== undefined && conversation.reasoning !== reasoning))) return fail('Conversation settings changed. Refresh and save the desired model/reasoning before sending.', 409);
       const { descriptor, profile, resolvedReasoning } = await this.resolveModel(catalogId, reasoning ?? (enforceConfig ? conversation?.reasoning : undefined));
       if (enforceConfig && conversation && (conversation.runtimeType !== profile.runtimeType || conversation.accountProfileId !== profile.id)) return fail('An independent session is required for a different provider or account.', 409);
@@ -704,8 +740,67 @@ export class PlanningChatController {
         active.launchTimer = undefined;
         active.run = this.track(this.runs, this.run(w, p, active, descriptor, profile, resolvedReasoning, cwd, prompt, context.revisions));
       }, 0);
-      return this.read(w, p);
+      return { ...this.read(w, p), queued: false };
     });
+  }
+
+  removeQueued(w: string, p: string, itemId: string): PlanningChatState {
+    if (this.closed) return fail('Planning chat is shutting down.', 503);
+    const id = required(itemId, 'queued item ID', 128);
+    const key = this.key(w, p);
+    const list = this.queues.get(key) || [];
+    const next = list.filter(entry => entry.item.id !== id);
+    if (next.length === list.length) return fail('Queued planning message not found.', 404);
+    if (next.length) this.queues.set(key, next);
+    else this.queues.delete(key);
+    return this.read(w, p);
+  }
+
+  async steerQueued(w: string, p: string, itemId: string): Promise<PlanningChatState> {
+    if (this.closed) return fail('Planning chat is shutting down.', 503);
+    const id = required(itemId, 'queued item ID', 128);
+    const key = this.key(w, p);
+    const list = this.queues.get(key) || [];
+    const index = list.findIndex(entry => entry.item.id === id);
+    if (index < 0) return fail('Queued planning message not found.', 404);
+    const [entry] = list.splice(index, 1);
+    if (list.length) this.queues.set(key, list);
+    else this.queues.delete(key);
+    entry.item.status = 'steering';
+    const active = this.active.get(key);
+    if (active) this.finish(w, p, active, 'cancelled');
+    return await this.send(w, p, entry.input, Boolean(this.options.conversationId));
+  }
+
+  private scheduleQueueFlush(w: string, p: string): void {
+    const key = this.key(w, p);
+    if (this.closed || !this.queues.get(key)?.some(entry => entry.item.status === 'queued')) return;
+    const timer = setTimeout(() => {
+      this.queueTimers.delete(timer);
+      if (this.closed) return;
+      void this.track(this.runs, this.flushNextQueued(w, p));
+    }, 0);
+    timer.unref?.();
+    this.queueTimers.add(timer);
+  }
+
+  private async flushNextQueued(w: string, p: string): Promise<void> {
+    const key = this.key(w, p);
+    if (this.closed || this.active.has(key)) return;
+    const list = this.queues.get(key);
+    if (!list?.length) return;
+    const index = list.findIndex(entry => entry.item.status === 'queued');
+    if (index < 0) return;
+    const [entry] = list.splice(index, 1);
+    if (!list.length) this.queues.delete(key);
+    try {
+      await this.send(w, p, entry.input, Boolean(this.options.conversationId));
+    } catch (error) {
+      entry.item.status = 'failed';
+      entry.item.error = diagnostic(error);
+      const current = this.queues.get(key) || [];
+      this.queues.set(key, [entry, ...current]);
+    }
   }
 
   private async resolveModel(catalogId: string, reasoning?: string) {
@@ -786,19 +881,27 @@ export class PlanningChatController {
     if (active.launchTimer) clearTimeout(active.launchTimer);
     this.active.delete(this.key(w, p));
     try {
-      if (status === 'complete' && active.tools) {
+      if (active.tools) {
         for (const item of active.tools.values()) {
           if (item.status === 'running') {
-            const completedItem: ManualToolItem = { ...item, status: 'completed' };
-            active.tools.set(item.id, completedItem);
+            const nextStatus: ManualToolItem['status'] = status === 'complete' ? 'completed' : 'failed';
+            const updatedItem: ManualToolItem = {
+              ...item,
+              status: nextStatus,
+              ...(nextStatus === 'failed' && !item.output ? { output: error || 'Turn ended before tool completed.' } : {}),
+            };
+            active.tools.set(item.id, updatedItem);
             if (!active.pendingTools) active.pendingTools = new Map();
-            active.pendingTools.set(item.id, completedItem);
+            active.pendingTools.set(item.id, updatedItem);
           }
         }
       }
       this.flushStream(w, p, active);
       this.append(w, p, { kind: 'state', turnId: active.turnId, status, error, activity: status === 'complete' ? 'Complete' : status });
     } finally {
+      if (status === 'complete' && !this.closed && !(active.questions?.length)) {
+        this.scheduleQueueFlush(w, p);
+      }
       const runTelemetryAndCleanup = async () => {
         try {
           if (this.options.onTurnTelemetry) {
@@ -945,6 +1048,7 @@ export class PlanningChatController {
     let previousThinking = '';
     let toolSeq = 0;
     active.tools = new Map();
+    active.toolArgs = new Map();
     const current = () => !active.closed && this.active.get(this.key(w, p)) === active;
     try {
       const bus = new LocalEventBus();
@@ -954,9 +1058,13 @@ export class PlanningChatController {
       const touch = (activity?: string) => {
         if (activity) active.lastActivity = activity;
         if (active.timer) clearTimeout(active.timer);
+        const hasRunningSubagent = [...(active.tools?.values() || [])].some(
+          item => item.status === 'running' && (item.name === 'invoke_subagent' || item.name === 'swarm' || Boolean(item.subagent)),
+        );
+        const effectiveIdleMs = hasRunningSubagent ? Math.max(idleMs, 1_200_000) : idleMs;
         active.timer = setTimeout(() => {
-          if (current()) this.finish(w, p, active, 'failed', `The planner timed out after ${Math.round(idleMs / 1000)} seconds without activity. Last activity: ${active.lastActivity || 'starting provider'}. Partial replies are kept; unfinished updates were not applied. Retry the last message to continue.`);
-        }, idleMs);
+          if (current()) this.finish(w, p, active, 'failed', `The planner timed out after ${Math.round(effectiveIdleMs / 1000)} seconds without activity. Last activity: ${active.lastActivity || 'starting provider'}. Partial replies are kept; unfinished updates were not applied. Retry the last message to continue.`);
+        }, effectiveIdleMs);
       };
       touch('Starting provider');
       active.deadlineTimer = setTimeout(() => {
@@ -976,9 +1084,17 @@ export class PlanningChatController {
         try {
           if (event.type === 'text_delta') {
             if (event.content) touch('Writing response');
-            // Codex item.updated, OpenCode part.updated, and Antigravity step_update can contain growing
-            // snapshots, not just deltas. Strip the repeated prefix on those adapters.
-            const snapshot = ['opencode', 'codex', 'antigravity'].includes(profile.runtimeType) && previousProviderText && event.content.startsWith(previousProviderText);
+            // Codex item.updated and OpenCode part.updated emit growing snapshots.
+            // Antigravity normally emits incremental text_delta chunks, so only strip
+            // a repeated prefix when it is a genuine longer cumulative snapshot.
+            const snapshot = (
+              ['opencode', 'codex'].includes(profile.runtimeType)
+                ? Boolean(previousProviderText && event.content.startsWith(previousProviderText))
+                : profile.runtimeType === 'antigravity'
+                  && Boolean(previousProviderText)
+                  && event.content.length > previousProviderText.length
+                  && event.content.startsWith(previousProviderText)
+            );
             const delta = snapshot ? event.content.slice(previousProviderText.length) : event.content;
             previousProviderText = event.content;
             if (output.length + delta.length > MAX_OUTPUT) return this.finish(w, p, active, 'failed', 'The planner response exceeded the supported size. Request a smaller update.');
@@ -987,7 +1103,14 @@ export class PlanningChatController {
             const rawThought = typeof event.thought === 'string' ? event.thought : '';
             if (rawThought) {
               touch('Thinking');
-              const snapshot = ['opencode', 'codex', 'antigravity'].includes(profile.runtimeType) && previousThinking && rawThought.startsWith(previousThinking);
+              const snapshot = (
+                ['opencode', 'codex'].includes(profile.runtimeType)
+                  ? Boolean(previousThinking && rawThought.startsWith(previousThinking))
+                  : profile.runtimeType === 'antigravity'
+                    && Boolean(previousThinking)
+                    && rawThought.length > previousThinking.length
+                    && rawThought.startsWith(previousThinking)
+              );
               const delta = snapshot ? rawThought.slice(previousThinking.length) : rawThought;
               previousThinking = rawThought;
               if (delta && thinkingOutput.length + delta.length <= MAX_OUTPUT) {
@@ -1000,9 +1123,14 @@ export class PlanningChatController {
           } else if (event.type === 'task_completed') {
             // OpenCode's task_completed result is a lifecycle marker, not the
             // assistant answer. Other adapters also supply fallback marker strings.
+            // Never overwrite a fuller streamed `output` with a shorter trailing chunk.
             const result = String(event.result || '');
             const marker = /^(?:OpenCode session|Codex turn|Claude task|Antigravity task) completed$/.test(result);
-            let answer = (marker ? output : result || output).trim();
+            const useResult = !marker && Boolean(result) && (
+              !output
+              || (result.length >= output.length && !output.endsWith(result))
+            );
+            let answer = (marker ? output : (useResult ? result : output)).trim();
             if (!answer && active.questions?.length) {
               answer = formatQuestionsMarkdown(active.questions);
             }
@@ -1039,12 +1167,21 @@ export class PlanningChatController {
                 });
               }
             }
-          } else if (event.type === 'approval_requested' || event.type === 'question_asked') {
-            const description = event.type === 'question_asked'
-              ? 'The provider requested a native question. Ask the planner to put its question directly in chat.'
-              : 'The provider requested native approval. Review the provider configuration in Accounts.';
-            const details = event.type === 'question_asked' ? JSON.stringify(event.questions)
-              : [event.toolName, event.description, event.path, event.command].filter(Boolean).join(': ');
+          } else if (event.type === 'question_asked') {
+            const parsed = parseAntigravityQuestions(event.questions, `planning-question:${active.turnId}`);
+            if (parsed) {
+              active.questions = [parsed];
+              touch('Waiting for your answer');
+              this.append(w, p, { kind: 'state', turnId: active.turnId, questions: active.questions, activity: 'Waiting for your answer' });
+              return;
+            }
+            const description = 'The provider requested a native question. Ask the planner to put its question directly in chat.';
+            const details = JSON.stringify(event.questions);
+            this.append(w, p, { kind: 'notice', turnId: active.turnId }, `${description}\n${diagnostic(details)}`);
+            this.finish(w, p, active, 'failed', description);
+          } else if (event.type === 'approval_requested') {
+            const description = 'The provider requested native approval. Review the provider configuration in Accounts.';
+            const details = [event.toolName, event.description, event.path, event.command].filter(Boolean).join(': ');
             this.append(w, p, { kind: 'notice', turnId: active.turnId }, `${description}\n${diagnostic(details)}`);
             this.finish(w, p, active, 'failed', description);
           } else if (event.type === 'tool_call_started' || event.type === 'tool_call_completed' || event.type === 'agent_tool_call') {
@@ -1065,15 +1202,27 @@ export class PlanningChatController {
               existing = [...active.tools.values()].reverse().find(item => item.name === toolName && item.status === 'running');
             }
             const id = existing?.id || callId || `${active.turnId}:tool:${++toolSeq}`;
+            if (event.type !== 'tool_call_completed' && Object.keys(args).length) {
+              active.toolArgs?.set(id, args);
+            }
             const status: ManualToolItem['status'] = event.type === 'tool_call_completed'
               ? (event.success ? 'completed' : 'failed')
               : 'running';
             const outputText = event.type === 'tool_call_completed' && typeof event.result === 'string' && event.result.trim()
               ? event.result.trim().slice(0, 4000)
               : existing?.output;
-            const built = event.type === 'tool_call_completed' && existing
-              ? { ...existing, status, ...(outputText ? { output: outputText } : {}) }
-              : buildAntigravityToolItem(toolName, args, { id, status, output: outputText });
+            const mergedArgs = Object.keys(args).length ? args : (active.toolArgs?.get(id) || {});
+            const rebuilt = buildAntigravityToolItem(toolName, mergedArgs, { id, status, output: outputText });
+            const built: ManualToolItem = event.type === 'tool_call_completed' && existing
+              ? {
+                  ...existing,
+                  ...rebuilt,
+                  status,
+                  ...(outputText ? { output: outputText } : existing.output ? { output: existing.output } : {}),
+                  subagent: rebuilt.subagent ? { ...existing.subagent, ...rebuilt.subagent } : existing.subagent,
+                  artifact: rebuilt.artifact ?? existing.artifact,
+                }
+              : rebuilt;
             active.tools?.set(id, built);
             const activity = describePlanningToolActivity(event.type, toolName, built);
             touch(activity);
@@ -1169,6 +1318,8 @@ export class PlanningChatController {
   }
 
   private async drain(): Promise<void> {
+    for (const timer of this.queueTimers) clearTimeout(timer);
+    this.queueTimers.clear();
     const errors: unknown[] = [];
     for (const result of await Promise.allSettled([...this.conversations.values()].map(engine => engine.close()))) {
       if (result.status === 'rejected') errors.push(result.reason);
@@ -1201,10 +1352,14 @@ export function installPlanningChatRoutes(app: Application, options: PlanningCha
   app.get(thread, route((req, res, w, p) => res.json(conversation(req, w, p).get(w, p))));
   app.patch(thread, route(async (req, res, w, p) => res.json(await controller.updateConversation(w, p, required(req.params.conversationId, 'conversation ID'), req.body))));
   app.post(`${thread}/messages`, route(async (req, res, w, p) => res.status(202).json(await conversation(req, w, p).send(w, p, req.body, true))));
+  app.delete(`${thread}/queue/:itemId`, route((req, res, w, p) => res.json(conversation(req, w, p).removeQueued(w, p, required(req.params.itemId, 'queued item ID', 128)))));
+  app.post(`${thread}/queue/:itemId/steer`, route(async (req, res, w, p) => res.status(202).json(await conversation(req, w, p).steerQueued(w, p, required(req.params.itemId, 'queued item ID', 128)))));
   app.post(`${thread}/stop`, route((req, res, w, p) => res.json(conversation(req, w, p).stop(w, p, req.body?.turnId === undefined ? undefined : required(req.body.turnId, 'turn ID')))));
   app.post(`${thread}/updates/:proposalId/apply`, route((req, res, w, p) => res.json(conversation(req, w, p).apply(w, p, required(req.params.proposalId, 'proposal ID'), req.body?.expectedRevision))));
   app.post(`${thread}/approvals/:approvalId/reply`, route(async (req, res, w, p) => res.json(await conversation(req, w, p).replyApproval(w, p, required(req.params.approvalId, 'approval ID'), req.body))));
   app.post(`${ROOT}/messages`, route(async (req, res, w, p) => res.status(202).json(await controller.send(w, p, req.body))));
+  app.delete(`${ROOT}/queue/:itemId`, route((req, res, w, p) => res.json(controller.removeQueued(w, p, required(req.params.itemId, 'queued item ID', 128)))));
+  app.post(`${ROOT}/queue/:itemId/steer`, route(async (req, res, w, p) => res.status(202).json(await controller.steerQueued(w, p, required(req.params.itemId, 'queued item ID', 128)))));
   app.post(`${ROOT}/stop`, route((req, res, w, p) => res.json(controller.stop(w, p, req.body?.turnId === undefined ? undefined : required(req.body.turnId, 'turn ID')))));
   app.post(`${ROOT}/updates/:proposalId/apply`, route((req, res, w, p) => res.json(controller.apply(w, p, required(req.params.proposalId, 'proposal ID'), req.body?.expectedRevision))));
   return controller;

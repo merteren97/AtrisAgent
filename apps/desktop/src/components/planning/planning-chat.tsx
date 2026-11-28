@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, FileText, History, Loader2, Maximize2, Minimize2, MoreHorizontal, Plus, RefreshCw, RotateCcw, Sparkles, Square, X } from 'lucide-react';
+import { Check, FileText, History, ImagePlus, Loader2, Maximize2, Minimize2, MoreHorizontal, Plus, RefreshCw, RotateCcw, Sparkles, Square, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { MarkdownContent } from '@/components/chat/markdown-content';
@@ -9,6 +9,7 @@ import { ManualComposer, addManualFiles } from '@/components/manual/manual-compo
 import { ArtifactPreviewDialog, AssistantTurnProcess, findMatchingArtifact } from '@/components/manual/manual-chat-content';
 import { ManualQuestionCard } from '@/components/manual/manual-question';
 import { CodexPermissions } from '@/components/manual/codex-permissions';
+import { ChatQueuePanel } from '@/components/shared/ChatQueuePanel';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
 import { ApiError, apiRequest, getApiBaseUrl, runtimeHeaders } from '@/lib/api-client';
@@ -18,7 +19,7 @@ import { useWorkspaceStore } from '@/stores/workspace-store';
 import type { ManualToolArtifact } from '@/stores/manual-store';
 import { PlanningCliSetup, planningCliName } from './planning-cli-setup';
 import { PlanningMedia } from './planning-media';
-import { extractChatImages, ChatImageGallery } from '@/components/chat/chat-image-preview';
+import { extractChatImages, ChatImageGallery, normalizeImagePath } from '@/components/chat/chat-image-preview';
 import type { CodexPermissionMode } from '@atris-agent-code/domain';
 import {
   EMPTY_PLANNING_CHAT, planningChatDisplayText, planningChatKey, usePlanningChatStore,
@@ -316,10 +317,13 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
   const [review, setReview] = useState<Review>();
   const [attachmentPreview, setAttachmentPreview] = useState<string>();
   const [openArtifact, setOpenArtifact] = useState<ManualToolArtifact | null>(null);
+  const [draggingFiles, setDraggingFiles] = useState(false);
+  const dragDepth = useRef(0);
+  const artifactLookup = useRef(0);
   const workspacePath = useWorkspaceStore(state => state.workspaces.find(w => w.id === workspaceId)?.path || '');
   const [historyAnchor, setHistoryAnchor] = useState<string>();
   const root = useRef<HTMLElement>(null);
-  const scroll = useChatHistoryScroll();
+  const scroll = useChatHistoryScroll(key);
   const alive = useRef(true);
   const actionBusy = useRef(false);
   const reviewLoad = useRef(0);
@@ -329,7 +333,7 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
   onChange.current = onDocumentChange;
   const base = `/planning/${encodeURIComponent(workspaceId)}/plans/${encodeURIComponent(planId)}/chat/conversations/${encodeURIComponent(conversation.id)}`;
   const running = chat?.status === 'running';
-  const canSend = Boolean(chat && model && (preferences.draft.trim() || files.length) && !running && !busy);
+  const canSend = Boolean(chat && model && (preferences.draft.trim() || files.length) && !busy);
 
   useEffect(() => {
     update(key, { catalogId: conversation.catalogId, reasoning: conversation.reasoning || '' });
@@ -363,12 +367,13 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
     }
   }, [key]);
 
-  const request = useCallback(async <T,>(path: string, body?: unknown) => {
+  const request = useCallback(async <T,>(path: string, body?: unknown, method?: string) => {
     const controller = new AbortController();
     controllers.current.add(controller);
     try {
       return await apiRequest<T>(path, { signal: controller.signal, cache: 'no-store',
-        ...(body !== undefined ? { method: 'POST', body: JSON.stringify(body) } : {}),
+        ...(method ? { method } : {}),
+        ...(body !== undefined ? { method: method || 'POST', body: JSON.stringify(body) } : {}),
       });
     } finally { controllers.current.delete(controller); }
   }, []);
@@ -410,7 +415,7 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
 
    const send = async (retry?: PlanningChatMessage, overrideText?: string) => {
     const trimmedOverride = overrideText?.trim();
-    if ((!retry && !trimmedOverride && !canSend) || !chat || running || !model || actionBusy.current) return;
+    if ((!retry && !trimmedOverride && !canSend) || !chat || !model || actionBusy.current) return;
     actionBusy.current = true; setBusy(true); setActionError(undefined);
     const sentFiles = retry || trimmedOverride ? [] : [...files];
     const text = trimmedOverride || retry?.content || preferences.draft.trim() || 'Review the attached files in the context of this plan.';
@@ -435,9 +440,34 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
       // This is deliberately keyed even if the user switched plans during send.
       usePlanningChatStore.getState().acknowledge(key, input);
       usePlanningChatStore.getState().clearSentFiles(key, sentFiles);
-      if (alive.current) { accept(state); scroll.jumpToLatest(); }
+      if (alive.current) {
+        accept(state);
+        if (!state.queued) scroll.jumpToLatest();
+      }
     } catch (error) {
       if (alive.current) setActionError(`${errorText(error)} Your draft is kept. Retry with the same text and model to safely check this send.`);
+    } finally { actionBusy.current = false; if (alive.current) setBusy(false); }
+  };
+
+  const steerQueued = async (itemId: string) => {
+    if (actionBusy.current) return;
+    actionBusy.current = true; setBusy(true); setActionError(undefined);
+    try {
+      const state = await request<PlanningChatState>(`${base}/queue/${encodeURIComponent(itemId)}/steer`, {});
+      if (alive.current) { accept(state); scroll.jumpToLatest(); }
+    } catch (error) {
+      if (alive.current) setActionError(errorText(error));
+    } finally { actionBusy.current = false; if (alive.current) setBusy(false); }
+  };
+
+  const cancelQueued = async (itemId: string) => {
+    if (actionBusy.current) return;
+    actionBusy.current = true; setBusy(true); setActionError(undefined);
+    try {
+      const state = await request<PlanningChatState>(`${base}/queue/${encodeURIComponent(itemId)}`, undefined, 'DELETE');
+      if (alive.current) accept(state);
+    } catch (error) {
+      if (alive.current) setActionError(errorText(error));
     } finally { actionBusy.current = false; if (alive.current) setBusy(false); }
   };
 
@@ -516,8 +546,38 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
   const anchorIndex = historyAnchor ? chat?.messages.findIndex(message => message.id === historyAnchor) ?? -1 : -1;
   const historyStart = anchorIndex < 0 ? tailStart : Math.min(anchorIndex, tailStart);
   const allTools = useMemo(() => chat?.messages.flatMap(item => item.tools || []), [chat?.messages]);
-  return <section ref={root} role="tabpanel" id={`planning-chat-${conversation.id}`} aria-labelledby={`planning-tab-${conversation.id}`} className="flex min-h-0 w-full min-w-0 flex-1 flex-col bg-background text-foreground">
+  const visibleMessages = chat?.messages.slice(historyStart) || [];
+  const addIncomingFiles = (incoming: File[]) => {
+    if (!incoming.length) return;
+    try {
+      usePlanningChatStore.getState().updateFiles(key, current => addManualFiles(current, incoming));
+      setActionError(undefined);
+    } catch (cause) {
+      setActionError(errorText(cause));
+    }
+  };
+  return <section
+    ref={root}
+    role="tabpanel"
+    id={`planning-chat-${conversation.id}`}
+    aria-labelledby={`planning-tab-${conversation.id}`}
+    className="relative flex min-h-0 w-full min-w-0 flex-1 flex-col bg-background text-foreground"
+    onDragEnter={event => { if (!event.dataTransfer.types.includes('Files')) return; event.preventDefault(); dragDepth.current++; setDraggingFiles(true); }}
+    onDragOver={event => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; } }}
+    onDragLeave={event => { if (!event.dataTransfer.types.includes('Files')) return; dragDepth.current = Math.max(0, dragDepth.current - 1); if (!dragDepth.current) setDraggingFiles(false); }}
+    onDrop={event => { if (!event.dataTransfer.files.length) return; event.preventDefault(); dragDepth.current = 0; setDraggingFiles(false); addIncomingFiles(Array.from(event.dataTransfer.files)); }}
+  >
+    {draggingFiles && (
+      <div role="status" className="pointer-events-none absolute inset-2 z-30 flex items-center justify-center rounded-2xl border-2 border-dashed border-primary bg-background/90 backdrop-blur-sm">
+        <div className="flex flex-col items-center gap-2 rounded-2xl bg-primary/10 px-10 py-8 text-center text-primary shadow-lg">
+          <ImagePlus className="h-9 w-9" />
+          <span className="text-base font-semibold">Drop files into this chat</span>
+          <span className="text-xs text-muted-foreground">Images and documents · preview before sending</span>
+        </div>
+      </div>
+    )}
     <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-4 text-[11px]"><span className="flex min-w-0 items-center gap-2 text-muted-foreground"><span className={`h-1.5 w-1.5 shrink-0 rounded-full ${running ? 'animate-pulse bg-primary' : failed ? 'bg-amber-500' : chat ? 'bg-emerald-500' : 'bg-muted-foreground/50'}`} /><span className="truncate">{planningCliName(conversation.runtimeType)} · Independent context</span></span>{running ? <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-[10px]" disabled={busy} aria-label="Stop response" onClick={() => void stop()}><Square className="mr-1 h-2.5 w-2.5" />Interrupt</Button> : <span className="shrink-0 text-[10px] text-muted-foreground">Plan + board</span>}</div>
+    <div className="relative flex min-h-0 flex-1 flex-col">
     <div ref={scroll.viewport} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain" onScroll={() => {
       scroll.onScroll();
       if (!scroll.following.current && !historyAnchor) setHistoryAnchor(chat?.messages[historyStart]?.id);
@@ -533,23 +593,32 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
           scroll.preservePosition();
           setHistoryAnchor(chat.messages[Math.max(0, historyStart - CHAT_HISTORY_PAGE_SIZE)].id);
         }} />}
-        {chat?.messages.slice(historyStart).map(message => {
+        {visibleMessages.map((message, index) => {
+          const showAuthor = index === 0 || visibleMessages[index - 1].role !== message.role;
           const text = message.role === 'assistant' ? planningChatDisplayText(message.content) : message.content;
           const images = message.role === 'assistant' ? extractChatImages(text) : [];
-          const proposals = chat.proposals.filter(proposal => proposal.turnId === message.turnId);
+          const proposals = chat!.proposals.filter(proposal => proposal.turnId === message.turnId);
           const hasProcess = message.role === 'assistant' && Boolean(message.thinking?.trim() || message.tools?.length);
           const handleFileLink = (path: string) => {
+            const lookup = ++artifactLookup.current;
             const matched = findMatchingArtifact(message.tools, path) ?? findMatchingArtifact(allTools, path);
-            if (matched) setOpenArtifact(matched);
+            if (matched && artifactLookup.current === lookup) setOpenArtifact(matched);
           };
-          return <article key={message.id} data-chat-message className="min-w-0 space-y-2">
-            <p className="text-[11px] font-medium text-muted-foreground">{message.role === 'user' ? 'You' : message.role === 'assistant' ? 'Assistant' : 'Activity'}{message.partial && running && message.turnId === chat.turnId ? ' · Writing' : ''}</p>
+          const handleImageLink = (path: string) => {
+            const clean = normalizeImagePath(path);
+            const target = images.find(image => image.path === path || image.path === clean || normalizeImagePath(image.path) === clean);
+            if (target && /^assets[/\\]/i.test(target.path)) {
+              setAttachmentPreview(target.path.replace(/\\/g, '/'));
+            }
+          };
+          return <article key={message.id} data-chat-message className={message.role === 'user' ? 'ml-auto max-w-[90%] rounded-xl bg-secondary px-4 py-3' : `min-w-0 space-y-2${showAuthor ? '' : ' !mt-3'}`}>
+            {showAuthor && <p className={`text-[11px] font-medium text-muted-foreground ${message.role === 'user' ? 'mb-2' : ''}`}>{message.role === 'user' ? 'You' : message.role === 'assistant' ? 'Assistant' : 'Activity'}{message.partial && running && message.turnId === chat!.turnId ? ' · Writing' : ''}</p>}
             {hasProcess && <AssistantTurnProcess thinking={message.thinking} thinkingTokens={message.thinkingTokens} tools={message.tools} cwd={workspacePath} openArtifact={openArtifact} onOpenArtifact={setOpenArtifact} />}
             {text && (message.role === 'assistant' ? <div className="min-w-0 text-sm leading-relaxed [overflow-wrap:anywhere] [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_table]:block [&_table]:max-w-full [&_table]:overflow-x-auto">
-              <MarkdownContent content={text} cwd={workspacePath} workspaceId={workspaceId} planId={planId} onLocalFileLink={handleFileLink} />
+              <MarkdownContent content={text} cwd={workspacePath} workspaceId={workspaceId} planId={planId} onLocalImageLink={images.length ? handleImageLink : undefined} onLocalFileLink={handleFileLink} />
               {images.length > 0 && <ChatImageGallery images={images} workspaceId={workspaceId} planId={planId} />}
-            </div> : <p className={`whitespace-pre-wrap [overflow-wrap:anywhere] ${message.role === 'user' ? 'rounded-xl bg-muted/60 px-3 py-2 text-sm leading-relaxed' : 'text-xs leading-relaxed text-muted-foreground'}`}>{text}</p>)}
-            {!!message.attachmentPaths?.length && <div aria-label="Sent attachments" className="flex flex-wrap gap-2">{message.attachmentPaths.map(path => <button type="button" key={path} onClick={() => setAttachmentPreview(path)} className="flex max-w-full items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-1.5 text-xs text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"><FileText className="h-3 w-3 shrink-0" /><span className="truncate">{path.split('/').pop()}</span></button>)}</div>}
+            </div> : <p className={`whitespace-pre-wrap [overflow-wrap:anywhere] ${message.role === 'user' ? 'text-sm leading-relaxed' : 'text-xs leading-relaxed text-muted-foreground'}`}>{text}</p>)}
+            {!!message.attachmentPaths?.length && <div aria-label="Sent attachments" className={`flex flex-wrap gap-2 ${message.role === 'user' ? 'mt-2' : ''}`}>{message.attachmentPaths.map(path => <button type="button" key={path} onClick={() => setAttachmentPreview(path)} className="flex max-w-full items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-1.5 text-xs text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"><FileText className="h-3 w-3 shrink-0" /><span className="truncate">{path.split('/').pop()}</span></button>)}</div>}
             {message.role === 'assistant' && !text && !hasProcess && message.partial && running && <p className="text-xs text-muted-foreground">Preparing document update…</p>}
             {message.role === 'assistant' && proposals.map(proposal => <div key={proposal.id} className="min-w-0 rounded-lg border border-border bg-card p-3">
               <div className="flex items-center gap-2"><FileText className="size-4 shrink-0 text-muted-foreground" /><span className="min-w-0 flex-1 break-all text-xs font-medium">{proposal.path}</span>{proposal.status === 'applied' && <Check className="size-3.5 shrink-0 text-primary" />}</div>
@@ -560,12 +629,19 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
         })}
       </div>
     </div>
+    {scroll.detached && (
+      <div className="pointer-events-none absolute inset-x-0 bottom-3 z-10 flex justify-center">
+        <div className="pointer-events-auto">
+          <LatestMessagesButton onClick={() => {
+            setHistoryAnchor(undefined);
+            scroll.jumpToLatest();
+          }} />
+        </div>
+      </div>
+    )}
+    </div>
     <div className="shrink-0 border-t border-border/70 px-4 pt-2">
       <div className="mx-auto w-full max-w-4xl">
-        {scroll.detached && <div className="mb-2 flex justify-end"><LatestMessagesButton onClick={() => {
-          setHistoryAnchor(undefined);
-          scroll.jumpToLatest();
-        }} /></div>}
         <div role="status" className="mb-2 flex min-h-4 items-center gap-2 text-[11px] text-muted-foreground">{running ? <><Loader2 className="size-3 shrink-0 animate-spin" /><span className="min-w-0 break-words">{chat?.activity || 'Working on your plan'}</span></> : chat?.status === 'cancelled' ? 'Stopped · partial response kept' : chat?.status === 'complete' ? 'Ready for your next thought' : failed ? 'Response stopped · partial reply kept' : 'Plan, board and research in context'}</div>
         {retryMessage && <div className="mb-2 flex flex-wrap items-center gap-2"><Button size="sm" variant="outline" className="h-7 text-xs" disabled={busy || !model || Boolean(loadError)} onClick={() => void send(retryMessage)}><RotateCcw className="mr-1.5 size-3" />Retry last message</Button><span className="text-[11px] text-muted-foreground">Uses the current model and saved context.</span></div>}
         {(loadError || actionError || chat?.error) && <div role="alert" className="mb-2 max-h-28 overflow-y-auto rounded-lg border border-destructive/30 bg-destructive/5 p-2 text-xs leading-relaxed text-destructive [overflow-wrap:anywhere]">{[loadError, actionError, chat?.error].filter(Boolean).join('\n')}</div>}
@@ -576,14 +652,27 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
             <ManualQuestionCard
               draftScope={`planning:${key}`}
               request={question}
-              onReply={!running && !busy && Boolean(model) ? async answers => {
+              onReply={!busy && Boolean(model) ? async answers => {
                 const formatted = question.questions.map((q, idx) => `${idx + 1}. ${q.question}\n${(answers[idx] || []).join(', ')}`).join('\n\n');
                 await send(undefined, formatted);
               } : undefined}
             />
           </div>
         ))}
-        <ManualComposer key={conversation.id} surface="planning" agent={controlAgent} agents={conversations} native live={Boolean(chat) && !loadError} pending={busy} sendDisabled={running || !model} draft={preferences.draft} files={files} onDraft={value => update(key, { draft: value })} onAddFiles={incoming => { try { usePlanningChatStore.getState().updateFiles(key, current => addManualFiles(current, incoming)); setActionError(undefined); } catch (cause) { setActionError(errorText(cause)); } }} onRemoveFile={file => usePlanningChatStore.getState().updateFiles(key, current => current.filter(item => item !== file))} onSend={() => void send()} onApply={applyModel} autoApprove={conversation.runtimeType === 'opencode' ? { available: Boolean(chat), enabled: conversation.openCodeAutoApprove } : undefined} onAutoApprove={async enabled => { await onPatch({ openCodeAutoApprove: enabled }); }} permissionControl={conversation.runtimeType === 'codex' ? <CodexPermissions agent={controlAgent} live={false} disabled={busy} onApply={applyPermissions} /> : undefined} statusText={running ? 'Working · settings apply next reply' : busy ? 'Saving…' : 'Ready · @ for integrations'} />
+        <ChatQueuePanel
+          items={(chat?.queue || []).map(item => ({
+            id: item.id,
+            text: item.text,
+            attachmentCount: item.attachmentCount,
+            status: item.status,
+            error: item.error,
+            canSteer: true,
+          }))}
+          busy={busy}
+          onSteer={itemId => void steerQueued(itemId)}
+          onCancel={itemId => void cancelQueued(itemId)}
+        />
+        <ManualComposer key={conversation.id} surface="planning" agent={controlAgent} agents={conversations} native live={Boolean(chat) && !loadError} pending={busy} sendDisabled={!model} draft={preferences.draft} files={files} onDraft={value => update(key, { draft: value })} onAddFiles={addIncomingFiles} onRemoveFile={file => usePlanningChatStore.getState().updateFiles(key, current => current.filter(item => item !== file))} onSend={() => void send()} onApply={applyModel} autoApprove={conversation.runtimeType === 'opencode' ? { available: Boolean(chat), enabled: conversation.openCodeAutoApprove } : undefined} onAutoApprove={async enabled => { await onPatch({ openCodeAutoApprove: enabled }); }} permissionControl={conversation.runtimeType === 'codex' ? <CodexPermissions agent={controlAgent} live={false} disabled={busy} onApply={applyPermissions} /> : undefined} statusText={running ? 'Working · settings apply next reply' : busy ? 'Saving…' : 'Ready · @ for integrations'} />
       </div>
     </div>
     <Dialog open={!!review} onOpenChange={open => { if (!open && !busy) setReview(undefined); }}>
@@ -598,10 +687,11 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
     <ArtifactPreviewDialog
       artifact={openArtifact}
       cwd={workspacePath}
-      onClose={() => setOpenArtifact(null)}
+      onClose={() => { artifactLookup.current++; setOpenArtifact(null); }}
       onLocalFileLink={path => {
-        const matched = findMatchingArtifact(chat?.messages.flatMap(item => item.tools || []), path);
-        if (matched) setOpenArtifact(matched);
+        const lookup = ++artifactLookup.current;
+        const matched = findMatchingArtifact(allTools, path);
+        if (matched && artifactLookup.current === lookup) setOpenArtifact(matched);
       }}
     />
   </section>;

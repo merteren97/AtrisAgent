@@ -261,7 +261,7 @@ export function ManualWorkspace() {
   useEffect(() => {
     if (!agentId) return;
     const obs = observations[agentId];
-    if (obs?.state === 'completed' && obs.at) {
+    if ((obs?.state === 'completed' || obs?.state === 'ready') && obs.at) {
       const atMs = Date.parse(obs.at);
       if (Number.isFinite(atMs) && atMs >= (lastDirectSendAt.current[agentId] || 0)) {
         delete optimisticBusyUntil.current[agentId];
@@ -400,7 +400,6 @@ export function ManualWorkspace() {
   const canUrgentSteer = steerMode === 'opencode_v2_inbox' || steerMode === 'antigravity_alt_m';
   const observation = agent ? observations[agent.id] : undefined;
   const attention = Boolean(live && (observation?.state === 'attention' || questions.length > 0 || Boolean(unresolvedQuestion)));
-  const isBusy = Boolean(live && (observation?.state === 'working' || (agent ? (optimisticBusyUntil.current[agent.id] || 0) > Date.now() : false)));
 
   const stageAttachment = useCallback(
     async (id: string, file: File) => invoke<string>('manual_stage_attachment', { id, name: file.name, data: Array.from(new Uint8Array(await file.arrayBuffer())) }),
@@ -454,7 +453,7 @@ export function ManualWorkspace() {
             write: async (id, prompt) => {
               await apiRequest(`/manual/agents/${id}/prompt`, {
                 method: 'POST',
-                body: JSON.stringify({ text: prompt, delivery: 'queue' }),
+                body: JSON.stringify({ text: prompt, delivery: 'auto' }),
               });
             },
           });
@@ -468,10 +467,11 @@ export function ManualWorkspace() {
     const targetAgent = agent;
     void (async () => {
       try {
-        let busy = observations[targetAgent.id]?.state === 'working' || (optimisticBusyUntil.current[targetAgent.id] || 0) > Date.now();
+        const fresh = await apiRequest<{ state?: string }>(`/manual/agents/${targetAgent.id}/activity`).catch(() => ({ state: undefined }));
+        const busy = fresh.state === 'working'
+          || (fresh.state === undefined && (observations[targetAgent.id]?.state === 'working' || (optimisticBusyUntil.current[targetAgent.id] || 0) > Date.now()));
         if (!busy) {
-          const fresh = await apiRequest<{ state?: string }>(`/manual/agents/${targetAgent.id}/activity`).catch(() => ({ state: undefined }));
-          if (fresh.state === 'working') busy = true;
+          delete optimisticBusyUntil.current[targetAgent.id];
         }
         const latest = useManualStore.getState();
         const stillExists = Object.values(latest.conversations).some(items =>
@@ -514,44 +514,6 @@ export function ManualWorkspace() {
         sendCheckInFlight.current.delete(targetAgent.id);
       }
     })();
-  };
-
-  const urgentSteer = () => {
-    if (!agent || !live || !native || !canUrgentSteer || attention) return;
-    setError(null);
-    void apiRequest(`/manual/agents/${agent.id}/turn-started`, { method: 'POST' }).catch(() => {});
-    if (steerMode === 'opencode_v2_inbox') {
-      void serializeDelivery(agent.id, async () => {
-        try {
-          await sendManualDraft(agent, {
-            stage: stageAttachment,
-            write: async (id, prompt) => {
-              await apiRequest(`/manual/agents/${id}/prompt`, {
-                method: 'POST',
-                body: JSON.stringify({ text: prompt, delivery: 'steer' }),
-              });
-            },
-          });
-        } catch (e) { setError(errorText(e)); }
-      });
-      return;
-    }
-    const submitMode = agent.runtimeType === 'antigravity' && isBusy && snapshot?.steerCapabilities?.queuedMessagesSetting !== 'send-immediately'
-      ? 'alt_m'
-      : 'enter';
-    markOptimisticBusy(agent.id);
-    void serializeDelivery(agent.id, async () => {
-      try {
-        await sendManualDraft(agent, {
-          stage: stageAttachment,
-          write: (id, prompt) => invoke('manual_terminal_write', { id, data: prompt, paste: true, submitMode }),
-        });
-      } catch (e) {
-        delete optimisticBusyUntil.current[agent.id];
-        setBusyTick(v => v + 1);
-        setError(errorText(e));
-      }
-    });
   };
 
   const steerInboxItem = (inboxId: string) => {
@@ -805,7 +767,7 @@ export function ManualWorkspace() {
                  onCancelQueued={itemId => useManualStore.getState().removeQueuedPrompt(agent.id, itemId)}
                />
              )}
-             {supportsChat(agent.runtimeType) && <ManualComposer key={agent.id} agent={agent} agents={conversation.agents} live={Boolean(live)} native={native} pending={Boolean(pending)} draft={draft} files={files} autoApprove={autoApprove} routeStatus={routeStatus} setupPending={Boolean(live) && agent.runtimeType === 'codex' && inputReady[agent.id] === false} onOpenCode={() => setSurface(conversation.id, 'code')} permissionControl={agent.runtimeType === 'codex' ? <CodexPermissions key={agent.id} agent={agent} live={Boolean(live)} disabled={!native || Boolean(pending)} onApply={applyPermissions} /> : undefined} onAutoApprove={async enabled => { await apiRequest(`/manual/agents/${agent.id}/auto-approve`, {method:'POST',body:JSON.stringify({enabled})}); }} onDraft={value => setDraft(agent.id, value)} onAddFiles={addFiles} onSend={send} busy={isBusy} canUrgentSteer={canUrgentSteer && !attention} onUrgentSteer={urgentSteer} onMemory={() => setMemory({})} onApply={applyModel} onRemoveFile={file => updateAttachments(agent.id, current => current.filter(item => item !== file))} />}
+             {supportsChat(agent.runtimeType) && <ManualComposer key={agent.id} agent={agent} agents={conversation.agents} live={Boolean(live)} native={native} pending={Boolean(pending)} draft={draft} files={files} autoApprove={autoApprove} routeStatus={routeStatus} setupPending={Boolean(live) && agent.runtimeType === 'codex' && inputReady[agent.id] === false} onOpenCode={() => setSurface(conversation.id, 'code')} permissionControl={agent.runtimeType === 'codex' ? <CodexPermissions key={agent.id} agent={agent} live={Boolean(live)} disabled={!native || Boolean(pending)} onApply={applyPermissions} /> : undefined} onAutoApprove={async enabled => { await apiRequest(`/manual/agents/${agent.id}/auto-approve`, {method:'POST',body:JSON.stringify({enabled})}); }} onDraft={value => setDraft(agent.id, value)} onAddFiles={addFiles} onSend={send} onMemory={() => setMemory({})} onApply={applyModel} onRemoveFile={file => updateAttachments(agent.id, current => current.filter(item => item !== file))} />}
              {Boolean(live) && agent.runtimeType === 'antigravity' && inputReady[agent.id] === false && !questions.length && !unresolvedQuestion && <p role="status" className="mx-auto mb-2 max-w-3xl px-6 text-xs text-muted-foreground">Antigravity is starting or waiting for input in Code. Your draft is kept until the CLI is ready. <button type="button" className="font-medium text-foreground underline underline-offset-4" onClick={() => setSurface(conversation.id, 'code')}>View CLI setup</button></p>}
           </div>
         </div>
