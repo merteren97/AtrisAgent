@@ -154,7 +154,7 @@ try {
 }
 
 const composerAgent = { id: 'comp-1', name: 'Antigravity', runtimeType: 'antigravity' as const, catalogId: 'm', model: 'Gemini', accountProfileId: 'a' };
-const busyHtml = renderToStaticMarkup(
+const manualHtml = renderToStaticMarkup(
   createElement(ManualComposer, {
     agent: composerAgent,
     agents: [composerAgent],
@@ -163,9 +163,6 @@ const busyHtml = renderToStaticMarkup(
     pending: false,
     draft: 'Urgent correction',
     files: [],
-    busy: true,
-    canUrgentSteer: true,
-    onUrgentSteer: () => {},
     onDraft: () => {},
     onAddFiles: () => {},
     onRemoveFile: () => {},
@@ -173,10 +170,11 @@ const busyHtml = renderToStaticMarkup(
     onApply: async () => true,
   }),
 );
-assert.match(busyHtml, />Steer</);
-assert.match(busyHtml, />Queue</);
+assert.doesNotMatch(manualHtml, />Steer</);
+assert.doesNotMatch(manualHtml, />Queue</);
+assert.match(manualHtml, />Send</);
 
-const planningBusyHtml = renderToStaticMarkup(
+const planningHtml = renderToStaticMarkup(
   createElement(ManualComposer, {
     agent: composerAgent,
     agents: [composerAgent],
@@ -186,9 +184,6 @@ const planningBusyHtml = renderToStaticMarkup(
     draft: 'Plan',
     files: [],
     surface: 'planning',
-    busy: true,
-    canUrgentSteer: true,
-    onUrgentSteer: () => {},
     onDraft: () => {},
     onAddFiles: () => {},
     onRemoveFile: () => {},
@@ -196,8 +191,8 @@ const planningBusyHtml = renderToStaticMarkup(
     onApply: async () => true,
   }),
 );
-assert.doesNotMatch(planningBusyHtml, />Steer</);
-assert.match(planningBusyHtml, />Send</);
+assert.doesNotMatch(planningHtml, />Steer</);
+assert.match(planningHtml, />Send</);
 
 console.log('Manual composer attachment validation passed.');
 console.log('Manual attachment send navigation, identity, failure and deletion regressions passed.');

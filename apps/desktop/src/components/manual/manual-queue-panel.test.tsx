@@ -39,8 +39,10 @@ assert.match(html, /Retry build/);
 assert.match(html, /Terminal busy/);
 assert.match(html, /Failed/);
 assert.match(html, /Sending…/);
-assert.match(html, /aria-label="Send queued message immediately"/);
-assert.match(html, /aria-label="Cancel queued message"/);
+assert.match(html, /aria-label="Steer"/);
+assert.match(html, /aria-label="Remove"/);
+assert.doesNotMatch(html, /Send now/, 'button must be minimalist icon-only without Send now text');
+assert.doesNotMatch(html, /\btitle=/, 'native title attributes must not be used alongside Radix Tooltip');
 
 const attentionHtml = renderToStaticMarkup(
   <ManualQueuePanel
@@ -51,8 +53,7 @@ const attentionHtml = renderToStaticMarkup(
     onCancelQueued={() => {}}
   />,
 );
-assert.match(attentionHtml, /Waiting for response/);
-assert.match(attentionHtml, /disabled=""[^>]*aria-label="Send queued message immediately"|aria-label="Send queued message immediately"[^>]*disabled=""/);
+assert.match(attentionHtml, /disabled=""[^>]*aria-label="Steer"|aria-label="Steer"[^>]*disabled=""/);
 
 const noSteerHtml = renderToStaticMarkup(
   <ManualQueuePanel
@@ -65,8 +66,8 @@ const noSteerHtml = renderToStaticMarkup(
     onCancelQueued={() => {}}
   />,
 );
-assert.doesNotMatch(noSteerHtml, /Send queued message immediately/);
-assert.match(noSteerHtml, /aria-label="Retry queued message"/);
-assert.match(noSteerHtml, /Cancel queued message/);
+assert.doesNotMatch(noSteerHtml, /aria-label="Steer"/);
+assert.match(noSteerHtml, /aria-label="Retry"/);
+assert.match(noSteerHtml, /aria-label="Remove"/);
 
 console.log('ManualQueuePanel render tests passed.');

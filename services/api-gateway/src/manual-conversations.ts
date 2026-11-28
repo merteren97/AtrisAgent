@@ -1030,15 +1030,20 @@ export function installManualConversations(app: Application, sqlite: Database.Da
     const agent = store.agent(idParam(req, 'id'));
     const text = required(req.body?.text, 'prompt text', 200_000);
     const rawDelivery = req.body?.delivery;
-    if (rawDelivery !== undefined && rawDelivery !== 'queue' && rawDelivery !== 'steer') {
+    if (rawDelivery !== undefined && rawDelivery !== 'auto' && rawDelivery !== 'queue' && rawDelivery !== 'steer') {
       return fail('Invalid prompt delivery mode.');
     }
-    const delivery = rawDelivery as 'queue' | 'steer' | undefined;
+    const delivery = rawDelivery as 'auto' | 'queue' | 'steer' | undefined;
     const openCodeSession = store.openCodeSessions.get(agent.id);
     if (!openCodeSession) return fail('Open this OpenCode agent before sending prompts.', 409);
     store.markTurnStarted(agent.id);
-    await openCodeSession.sendPrompt(text, delivery);
-    res.status(202).json({ accepted: true, delivery: delivery ?? 'queue' });
+    const result = await openCodeSession.sendPrompt(text, delivery ?? 'auto');
+    res.status(202).json({
+      accepted: true,
+      queued: result.queued,
+      delivery: delivery ?? 'auto',
+      ...(result.item ? { item: result.item } : {}),
+    });
   }));
   app.post('/api/manual/agents/:id/inbox/:inboxId/steer', route(async (req, res) => {
     const agent = store.agent(idParam(req, 'id'));

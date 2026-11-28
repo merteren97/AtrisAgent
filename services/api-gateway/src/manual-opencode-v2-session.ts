@@ -889,17 +889,29 @@ export class ManualOpenCodeV2Session {
     }
   }
 
-  async sendPrompt(text: string, delivery?: 'queue' | 'steer'): Promise<void> {
+  async sendPrompt(
+    text: string,
+    delivery: 'auto' | 'queue' | 'steer' = 'auto',
+  ): Promise<{ queued: boolean; item?: OpenCodeV2InboxItem }> {
     if (this.closed || !this.sessionId) {
       throw httpError('Open this OpenCode agent before sending prompts.', 409);
     }
+    const isBusy =
+      this.working
+      || this.pendingForms.size > 0
+      || (this.pendingPermissions.size > 0 && !this.autoApproveEnabled);
+    const resolvedDelivery = delivery === 'auto' ? (isBusy ? 'queue' : undefined) : delivery;
     const res = await this.apiFetch(`/api/session/${encodeURIComponent(this.sessionId)}/prompt`, {
       method: 'POST',
-      body: JSON.stringify({ text, ...(delivery ? { delivery } : {}) }),
+      body: JSON.stringify({ text, ...(resolvedDelivery ? { delivery: resolvedDelivery } : {}) }),
     });
     if (!res.ok) {
       throw httpError(`OpenCode rejected the prompt (${res.status}).`, res.status >= 400 && res.status < 500 ? res.status : 502);
     }
+    const payload = (await res.json().catch(() => undefined)) as any;
+    const item = normalizeInboxItem(payload?.data?.item ?? payload?.data ?? payload?.item);
+    const queued = resolvedDelivery === 'queue' || Boolean(item && item.delivery === 'queue');
+    return { queued, ...(item ? { item } : {}) };
   }
 
   async steerInbox(inboxId: string): Promise<void> {

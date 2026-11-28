@@ -317,8 +317,13 @@ try {
   assert.equal(session.pendingQuestions().length, 0);
   assert.ok(fs.readFileSync(stateLogFile, 'utf8').includes('"env":"prod"'));
 
-  // Native inbox list, steer, cancel
-  await session.sendPrompt('Queued follow-up', 'queue');
+  // Native inbox list, steer, cancel, and try-send-first (auto)
+  const autoIdleRes = await session.sendPrompt('__trigger_sse_flow__');
+  assert.equal(autoIdleRes.queued, false, 'auto delivery when idle does not queue');
+  await waitFor(() => session.activity().state === 'completed', 'auto idle turn completed');
+
+  const explicitQueueRes = await session.sendPrompt('Queued follow-up', 'queue');
+  assert.equal(explicitQueueRes.queued, true, 'explicit queue delivery reports queued=true');
   await waitFor(() => session.inbox().length === 1, 'inbox item enqueued');
   assert.equal(session.inbox()[0].delivery, 'queue');
   await session.steerInbox('inb_1');

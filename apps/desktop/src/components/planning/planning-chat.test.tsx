@@ -281,4 +281,57 @@ assert.deepEqual(
   [' ', '\u001b[B\u001b[B ', '\u001b[B\r', 'Extra note\r', '\r']
 );
 
-console.log('Planning chat assertions passed: per-tab state/attachments, durable request identity, shared Manual composer/mentions/CLI controls and provider parity.');
+const { ChatQueuePanel } = await import('@/components/shared/ChatQueuePanel');
+const queueHtml = renderToStaticMarkup(
+  <ChatQueuePanel
+    items={[
+      {
+        id: 'pq-1',
+        text: 'Follow up on architecture',
+        attachmentCount: 2,
+        status: 'queued',
+        canSteer: true,
+      },
+      {
+        id: 'pq-2',
+        text: 'Failed follow up',
+        attachmentCount: 0,
+        status: 'failed',
+        error: 'Interrupted',
+      },
+    ]}
+    onSteer={() => {}}
+    onCancel={() => {}}
+  />
+);
+assert.match(queueHtml, /Follow up on architecture/);
+assert.match(queueHtml, /2 files/);
+assert.match(queueHtml, /aria-label="Steer"/);
+assert.match(queueHtml, /aria-label="Remove"/);
+assert.doesNotMatch(queueHtml, />Send now</);
+
+// Planning composer remains enabled for try-send-first / queue while a turn is running.
+const runningComposerHtml = renderToStaticMarkup(
+  <ManualComposer
+    {...props}
+    surface="planning"
+    sendDisabled={false}
+    statusText="Working · settings apply next reply"
+  />
+);
+assert.match(runningComposerHtml, /type="submit"[^>]*>.*Send/);
+assert.doesNotMatch(runningComposerHtml, /type="submit"[^>]*disabled=""/);
+
+// Centered LatestMessagesButton wrapper matches Manual Chat layout.
+const { LatestMessagesButton } = await import('@/components/chat/chat-history');
+const centeredLatestHtml = renderToStaticMarkup(
+  <div className="pointer-events-none absolute inset-x-0 bottom-3 z-10 flex justify-center">
+    <div className="pointer-events-auto">
+      <LatestMessagesButton onClick={() => {}} />
+    </div>
+  </div>
+);
+assert.match(centeredLatestHtml, /justify-center/);
+assert.match(centeredLatestHtml, /Latest messages/);
+
+console.log('Planning chat assertions passed: per-tab state/attachments, durable request identity, shared Manual composer/mentions/CLI controls, queue/steer UI, and provider parity.');
