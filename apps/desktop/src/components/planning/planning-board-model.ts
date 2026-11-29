@@ -41,8 +41,11 @@ export function boardProgress(entries: BoardEntry[]) {
 export function boardChanges(saved: PlanningBoard | null, draft: PlanningBoard): string[] {
   const index = (board: PlanningBoard | null) => new Map(flattenBoard(board?.sections || []).map(entry => [entry.item?.id || entry.section.id, entry]));
   const before = index(saved), after = index(draft); const changes: string[] = [];
+  if (saved?.title !== draft.title) changes.push('Updated plan title');
   if (saved?.summary !== draft.summary) changes.push('Updated project overview');
   if (saved?.cover !== draft.cover) changes.push('Updated project cover');
+  if (saved?.coverFit !== draft.coverFit) changes.push('Updated cover display mode');
+  if (saved?.navLabel !== draft.navLabel) changes.push('Updated sidebar heading');
   if (JSON.stringify(saved?.appearance) !== JSON.stringify(draft.appearance)) changes.push('Updated typography, accent or spacing');
   for (const [id, entry] of after) {
     const node = entry.item || entry.section, old = before.get(id), previous = old && (old.item || old.section);

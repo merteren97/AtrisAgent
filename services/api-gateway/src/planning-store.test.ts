@@ -466,3 +466,78 @@ test('Markdown outline derivation is read-only and explicit conversion preserves
   assert.equal(fs.readFileSync(path.join(planRoot, manifest.sections[0].children[0].bodyPath), 'utf8'), 'Five interviews.\n\n```md\n## not a heading\n```');
   assert.throws(() => store.convertBoard('one', 'plan-one'), status(409, 'PLANNING_EXISTS'));
 });
+
+test('board title, coverFit, navLabel, nav typography and bidirectional title sync', (t) => {
+  const { store, planRoot } = fixture(t);
+  const original = store.readBoard('one', 'plan-one')!;
+  const originalPlanTitle = store.get('one', 'plan-one').title;
+
+  // 1. Omitted board.title never overwrites plan.json.title; invalid coverFit is omitted cleanly.
+  const withoutTitle = store.writeBoard('one', 'plan-one', {
+    expectedRevision: original.revision,
+    board: {
+      ...original.board,
+      title: '   \x00\n  ',
+      cover: 'assets/logo.png',
+      coverFit: 'invalid-fit' as any,
+      navLabel: '  \x07Roadmap\x1f  ',
+      appearance: { font: 'sans', accent: 'blue', density: 'compact', navFont: 'display', navSize: 'lg', navWeight: 'semibold' },
+    },
+  });
+  assert.equal(withoutTitle.board.title, undefined);
+  assert.equal(withoutTitle.board.coverFit, undefined);
+  assert.equal(withoutTitle.board.navLabel, 'Roadmap');
+  assert.deepEqual(withoutTitle.board.appearance, {
+    font: 'sans', accent: 'blue', density: 'compact', navFont: 'display', navSize: 'lg', navWeight: 'semibold',
+  });
+  assert.equal(store.get('one', 'plan-one').title, originalPlanTitle);
+
+  // 2. Updating plan.json.title when board.json has no title does not add title to board.json or bump board revision.
+  store.update('one', 'plan-one', { title: 'Renamed via plan.json' });
+  const afterPlanUpdate = store.readBoard('one', 'plan-one')!;
+  assert.equal(afterPlanUpdate.revision, withoutTitle.revision);
+  assert.equal(afterPlanUpdate.board.title, undefined);
+
+  // 3. Writing board.title syncs to plan.json.title; valid coverFit survives reload.
+  const withBoardTitle = store.writeBoard('one', 'plan-one', {
+    expectedRevision: afterPlanUpdate.revision,
+    board: {
+      ...afterPlanUpdate.board,
+      title: '  \x01Board Driven Title\x7f  ',
+      coverFit: 'logo',
+    },
+  });
+  assert.equal(withBoardTitle.board.title, 'Board Driven Title');
+  assert.equal(withBoardTitle.board.coverFit, 'logo');
+  assert.equal(store.get('one', 'plan-one').title, 'Board Driven Title');
+
+  // 4. Updating plan.json.title when board.json already has a title syncs back to board.json atomically.
+  store.update('one', 'plan-one', { title: 'Synced Back Title' });
+  const syncedBoard = store.readBoard('one', 'plan-one')!;
+  assert.equal(syncedBoard.board.title, 'Synced Back Title');
+  const rawManifest = JSON.parse(fs.readFileSync(path.join(planRoot, 'board', 'board.json'), 'utf8'));
+  assert.equal(rawManifest.title, 'Synced Back Title');
+
+  // 4b. 150-char title (>120, <=200) is accepted and synced cleanly with plan.json.
+  const longTitle = 'A'.repeat(150);
+  const withLongTitle = store.writeBoard('one', 'plan-one', {
+    expectedRevision: syncedBoard.revision,
+    board: { ...syncedBoard.board, title: longTitle },
+  });
+  assert.equal(withLongTitle.board.title, longTitle);
+  assert.equal(store.get('one', 'plan-one').title, longTitle);
+
+  // 5. Validation rejects out-of-range title / navLabel / navFont / navSize / navWeight.
+  for (const bad of [
+    { title: 'x'.repeat(201) },
+    { navLabel: 'n'.repeat(41) },
+    { appearance: { font: 'sans', accent: 'default', density: 'comfortable', navFont: 'comic' } },
+    { appearance: { font: 'sans', accent: 'default', density: 'comfortable', navSize: 'xxl' } },
+    { appearance: { font: 'sans', accent: 'default', density: 'comfortable', navWeight: 'black' } },
+  ]) {
+    assert.throws(() => store.writeBoard('one', 'plan-one', {
+      expectedRevision: withLongTitle.revision,
+      board: { ...withLongTitle.board, ...bad },
+    }), status(400));
+  }
+});

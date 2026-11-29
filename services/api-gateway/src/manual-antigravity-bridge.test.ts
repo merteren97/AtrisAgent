@@ -386,5 +386,60 @@ try {
   fs.rmSync(path.join(swarmRoot, 'members.json'));
   assert.equal(bridge.activity(third).state, 'completed', 'Completed swarm_wait turn must not report working');
 
+  // Even when coordinator.wake_mode=working in members.json, terminal user-reply completions take precedence:
+  fs.writeFileSync(path.join(swarmRoot, 'members.json'), JSON.stringify({
+    title: 'Audit Swarm',
+    members: {
+      coordinator: { conversation_id: thirdSession, role: 'coordinator', phase: 'RUNNING', wake_mode: 'working' },
+    },
+  }));
+
+  // 1. Terminal PLANNER_RESPONSE (DONE, no tool_calls) -> completed
+  fs.writeFileSync(fullTranscript, [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'Finish up' }),
+    JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', content: 'All finished.' }),
+  ].join('\n'));
+  assert.equal(bridge.activity(third).state, 'completed', 'Terminal PLANNER_RESPONSE without tool_calls completes even if members.json says working');
+
+  // 2. Terminal write_file with RequestFeedback -> completed
+  fs.writeFileSync(fullTranscript, [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'Write plan' }),
+    JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      source: 'MODEL',
+      status: 'DONE',
+      tool_calls: [{ name: 'write_file', args: { Path: '"plan.md"', ArtifactMetadata: JSON.stringify({ RequestFeedback: true }) } }],
+    }),
+    JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', content: 'Wrote plan.md' }),
+  ].join('\n'));
+  assert.equal(bridge.activity(third).state, 'completed', 'Terminal RequestFeedback artifact completes even if members.json says working');
+
+  // 3. Multi-turn USER_INPUT after RequestFeedback -> working (not falsely completed by stale turn)
+  fs.writeFileSync(fullTranscript, [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'Write plan' }),
+    JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      source: 'MODEL',
+      status: 'DONE',
+      tool_calls: [{ name: 'write_file', args: { Path: '"plan.md"', ArtifactMetadata: JSON.stringify({ RequestFeedback: true }) } }],
+    }),
+    JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', content: 'Wrote plan.md' }),
+    JSON.stringify({ step_index: 3, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'Now revise section 2' }),
+  ].join('\n'));
+  assert.equal(bridge.activity(third).state, 'working', 'New USER_INPUT after RequestFeedback reports working');
+
+  // 4. Multi-turn USER_INPUT after swarm_wait (without members.json) -> working (not falsely completed)
+  fs.rmSync(path.join(swarmRoot, 'members.json'));
+  fs.writeFileSync(fullTranscript, swarmParkRows + '\n' + JSON.stringify({
+    step_index: 4,
+    type: 'USER_INPUT',
+    source: 'USER_EXPLICIT',
+    status: 'DONE',
+    content: 'Wake up and summarize',
+  }));
+  assert.equal(bridge.activity(third).state, 'working', 'New USER_INPUT after swarm_wait reports working');
+
   console.log('Antigravity transcript parsing, isolated log binding, resume and ambiguity tests passed.');
 } finally { fs.rmSync(root,{recursive:true,force:true}); }

@@ -1073,6 +1073,40 @@ export class ManualAntigravityBridge {
       return { state: 'working', at };
     }
 
+    if (latestStep?.type === 'PLANNER_RESPONSE' && latestStep.source === 'MODEL' && latestStep.status === 'DONE') {
+      const toolCalls = Array.isArray(latestStep.tool_calls) ? latestStep.tool_calls : [];
+      if (toolCalls.length === 0) return { state: 'completed', at };
+    }
+
+    // Check if the latest turn ended with a completed artifact requesting feedback or a swarm wait/park tool
+    const lastPlannerEntry = [...parsed.sortedSteps].reverse().find(([, step]) => step.type === 'PLANNER_RESPONSE' && step.source === 'MODEL');
+    let lastPlannerIsLatestTurn = false;
+    let lastPlannerAllDone = false;
+    let hasSwarmParkCall = false;
+    if (lastPlannerEntry && lastPlannerEntry[1].status === 'DONE' && Array.isArray(lastPlannerEntry[1].tool_calls) && lastPlannerEntry[1].tool_calls.length > 0) {
+      const [plannerIdx, plannerStep] = lastPlannerEntry;
+      const calls = plannerStep.tool_calls as any[];
+      lastPlannerIsLatestTurn = plannerIdx + calls.length === maxStepIndex;
+      lastPlannerAllDone = calls.every((_, callIdx) => {
+        const res = parsed.steps.get(plannerIdx + 1 + callIdx);
+        return res?.type === 'GENERIC' && (res.status === 'DONE' || res.status === 'ERROR');
+      });
+      const hasFeedbackArtifact = calls.some((call) => {
+        if (call?.name !== 'write_file') return false;
+        const args = unwrapAntigravityArgsRecord(call.args && typeof call.args === 'object' ? call.args : {});
+        const meta = args.ArtifactMetadata && typeof args.ArtifactMetadata === 'object' ? args.ArtifactMetadata as Record<string, any> : undefined;
+        return Boolean(meta?.RequestFeedback);
+      });
+      hasSwarmParkCall = calls.some((call) => call?.name === 'swarm_wait');
+      if (lastPlannerIsLatestTurn && lastPlannerAllDone && hasFeedbackArtifact) {
+        return { state: 'completed', at };
+      }
+    }
+
+    if (latestStep?.status === 'ERROR' || latestStep?.status === 'CANCELLED' || latestStep?.status === 'CANCELED') {
+      return { state: 'completed', at };
+    }
+
     // If Swarm mode is active, coordinator.wake_mode in swarm/members.json is the authoritative
     // signal for whether the main agent is actively in a turn vs parked/waiting on the board.
     const membersFile = this.resolveBrainSubpath(sessionId, 'swarm', 'members.json');
@@ -1092,33 +1126,7 @@ export class ManualAntigravityBridge {
       }
     }
 
-    if (latestStep?.type === 'PLANNER_RESPONSE' && latestStep.source === 'MODEL' && latestStep.status === 'DONE') {
-      const toolCalls = Array.isArray(latestStep.tool_calls) ? latestStep.tool_calls : [];
-      if (toolCalls.length === 0) return { state: 'completed', at };
-    }
-
-    // Check if the latest turn ended with a completed artifact requesting feedback or a swarm wait/park tool
-    const lastPlannerEntry = [...parsed.sortedSteps].reverse().find(([, step]) => step.type === 'PLANNER_RESPONSE' && step.source === 'MODEL');
-    if (lastPlannerEntry && lastPlannerEntry[1].status === 'DONE' && Array.isArray(lastPlannerEntry[1].tool_calls) && lastPlannerEntry[1].tool_calls.length > 0) {
-      const [plannerIdx, plannerStep] = lastPlannerEntry;
-      const calls = plannerStep.tool_calls as any[];
-      const allDone = calls.every((_, callIdx) => {
-        const res = parsed.steps.get(plannerIdx + 1 + callIdx);
-        return res?.type === 'GENERIC' && (res.status === 'DONE' || res.status === 'ERROR');
-      });
-      const hasFeedbackArtifact = calls.some((call) => {
-        if (call?.name !== 'write_file') return false;
-        const args = unwrapAntigravityArgsRecord(call.args && typeof call.args === 'object' ? call.args : {});
-        const meta = args.ArtifactMetadata && typeof args.ArtifactMetadata === 'object' ? args.ArtifactMetadata as Record<string, any> : undefined;
-        return Boolean(meta?.RequestFeedback);
-      });
-      const hasSwarmParkCall = calls.some((call) => call?.name === 'swarm_wait');
-      if (allDone && (hasFeedbackArtifact || hasSwarmParkCall)) {
-        return { state: 'completed', at };
-      }
-    }
-
-    if (latestStep?.status === 'ERROR' || latestStep?.status === 'CANCELLED' || latestStep?.status === 'CANCELED') {
+    if (lastPlannerIsLatestTurn && lastPlannerAllDone && hasSwarmParkCall) {
       return { state: 'completed', at };
     }
 

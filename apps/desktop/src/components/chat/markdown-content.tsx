@@ -20,7 +20,7 @@ import { browserUrl, useBrowserStore } from '@/stores/browser-store';
 import { useWorkspaceStore } from '@/stores/workspace-store';
 import { apiRequest, getApiOrigin } from '@/lib/api-client';
 import { planApi } from '@/stores/planning-store';
-import { loadLocalImagePreviewBlob, normalizeImagePath } from './chat-image-preview';
+import { extractPlanningAssetPath, loadLocalImagePreviewBlob, normalizeImagePath } from './chat-image-preview';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
 import { MermaidBlock } from './mermaid-block';
@@ -335,66 +335,106 @@ function LocalMarkdownImage({
   const [url, setUrl] = useState<string>();
   const [error, setError] = useState(false);
   const [open, setOpen] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const activeWorkspace = useWorkspaceStore(s => s.workspaces.find(w => w.id === s.activeWorkspaceId));
   const effectiveCwd = cwd || activeWorkspace?.path || '';
   const normalizedPath = useMemo(() => normalizeImagePath(rawPath), [rawPath]);
   const displayName = alt || normalizedPath.split(/[\\/]/).pop() || 'Image';
 
   useEffect(() => {
+    if (!error) return;
+    const onFocus = () => setAttempt(n => n + 1);
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [error]);
+
+  useEffect(() => {
     let active = true;
     let objectUrl: string | undefined;
+    let refreshTimer: ReturnType<typeof setTimeout> | undefined;
     setUrl(undefined);
     setError(false);
 
-    const planningAssetMatch = /(?:^|[/\\])\.atris-plans[/\\][^/\\]+[/\\](assets[/\\][^\s?#]+)$/.exec(normalizedPath);
-    const planningPath = planningAssetMatch
-      ? planningAssetMatch[1].replace(/\\/g, '/')
-      : (/^assets[/\\]/i.test(normalizedPath) ? normalizedPath.replace(/\\/g, '/') : undefined);
-
-    if (workspaceId && planId && planningPath) {
-      void apiRequest<{ url: string }>(`${planApi(workspaceId, planId)}/media-grant`, {
-        method: 'POST',
-        body: JSON.stringify({ path: planningPath }),
+    const loadBlobFallback = () => {
+      if (!effectiveCwd) {
+        if (active) setError(true);
+        return;
+      }
+      void loadLocalImagePreviewBlob({
+        cwd: effectiveCwd,
+        path: normalizedPath,
       })
-        .then(grant => {
+        .then(blob => {
           if (!active) return;
-          setUrl(new URL(grant.url, getApiOrigin()).href);
+          if (objectUrl) URL.revokeObjectURL(objectUrl);
+          objectUrl = URL.createObjectURL(blob);
+          setUrl(objectUrl);
           setError(false);
         })
         .catch(() => {
           if (active) setError(true);
         });
+    };
+
+    const planningPath = extractPlanningAssetPath(normalizedPath);
+
+    if (workspaceId && planId && planningPath) {
+      const fetchGrant = () => {
+        void apiRequest<{ url: string; expiresAt?: string }>(`${planApi(workspaceId, planId)}/media-grant`, {
+          method: 'POST',
+          body: JSON.stringify({ path: planningPath }),
+        })
+          .then(grant => {
+            if (!active) return;
+            setUrl(new URL(grant.url, getApiOrigin()).href);
+            setError(false);
+            const expiresMs = grant.expiresAt ? Date.parse(grant.expiresAt) : NaN;
+            const delay = Number.isFinite(expiresMs)
+              ? Math.max(5_000, expiresMs - Date.now() - 20_000)
+              : 210_000;
+            refreshTimer = setTimeout(fetchGrant, delay);
+          })
+          .catch(() => {
+            if (!active) return;
+            loadBlobFallback();
+          });
+      };
+      fetchGrant();
       return () => {
         active = false;
+        if (refreshTimer) clearTimeout(refreshTimer);
+        if (objectUrl) URL.revokeObjectURL(objectUrl);
       };
     }
 
-    void loadLocalImagePreviewBlob({
-      cwd: effectiveCwd,
-      path: normalizedPath,
-    })
-      .then(blob => {
-        if (!active) return;
-        objectUrl = URL.createObjectURL(blob);
-        setUrl(objectUrl);
-        setError(false);
-      })
-      .catch(() => {
-        if (active) setError(true);
-      });
+    loadBlobFallback();
 
     return () => {
       active = false;
+      if (refreshTimer) clearTimeout(refreshTimer);
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [effectiveCwd, normalizedPath, workspaceId, planId]);
+  }, [effectiveCwd, normalizedPath, workspaceId, planId, attempt]);
 
   const handleClick = () => {
+    if (error && !url) {
+      if (onLocalImageLink) {
+        onLocalImageLink(normalizedPath);
+        return;
+      }
+      setAttempt(n => n + 1);
+      return;
+    }
     if (onLocalImageLink && !url) {
       onLocalImageLink(normalizedPath);
       return;
     }
     setOpen(true);
+  };
+
+  const handleImgError = () => {
+    setUrl(undefined);
+    setError(true);
   };
 
   if (inline) {
@@ -409,7 +449,7 @@ function LocalMarkdownImage({
         >
           <span className="relative flex max-h-64 min-h-20 w-full items-center justify-center overflow-hidden bg-muted/30">
             {url ? (
-              <img src={url} alt={displayName} loading="lazy" className="max-h-60 max-w-full object-contain" />
+              <img src={url} alt={displayName} loading="lazy" onError={handleImgError} className="max-h-60 max-w-full object-contain" />
             ) : error ? (
               <span className="flex items-center gap-1.5 px-3 py-2 text-xs text-muted-foreground">
                 <ImageIcon className="h-4 w-4 shrink-0 text-primary" />
@@ -457,6 +497,7 @@ function LocalMarkdownImage({
                   src={url}
                   alt={displayName}
                   loading="lazy"
+                  onError={handleImgError}
                   className="max-h-[400px] max-w-full rounded-lg object-contain transition-transform group-hover:scale-[1.01]"
                 />
                 <span className="absolute bottom-2.5 right-2.5 rounded-md bg-background/85 p-1.5 opacity-0 shadow-sm backdrop-blur-sm transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100">
