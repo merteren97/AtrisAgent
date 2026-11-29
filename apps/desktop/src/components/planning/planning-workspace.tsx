@@ -22,6 +22,8 @@ import { PlanningBoardView } from './planning-board';
 import { BoardThumbnail } from './planning-board-content';
 import { PlanningChat } from './planning-chat';
 import { PlanningMedia } from './planning-media';
+import { PlanningSharingButton } from './planning-sharing';
+import { LinkedPlanningEditor, LinkedPlanningLibrary } from './linked-planning-editor';
 
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 const fileSize = (bytes: number) => bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
@@ -32,11 +34,15 @@ const mimeFor = (file: File) => ({ md: 'text/markdown', txt: 'text/plain', csv: 
 export function PlanningWorkspace() {
   const workspaceId = useWorkspaceStore(state => state.activeWorkspaceId);
   const planId = usePlanningStore(state => workspaceId ? state.activeByWorkspace[workspaceId] : null);
-  if (!workspaceId) return <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">Open a project to start planning.</div>;
+  if (!workspaceId) return <div className="flex flex-1 flex-col items-center justify-center gap-3 text-sm text-muted-foreground">
+    Open a project to start planning.
+    <PlanningSharingButton />
+  </div>;
   return <PlanningWorkspaceContent key={`${workspaceId}:${planId || 'library'}`} workspaceId={workspaceId} />;
 }
 
 function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
+  const [linkedPlanId, setLinkedPlanId] = useState<string | null>(null);
   const store = usePlanningStore();
   const workspace = useWorkspaceStore(state => state.workspaces.find(item => item.id === workspaceId));
   const plans = store.plans[workspaceId] || [];
@@ -220,7 +226,13 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
   const research = files.filter(file => file.path.startsWith('research/') && /\.md$/i.test(file.path));
   const assets = files.filter(file => file.path.startsWith('assets/'));
   const runs = Object.entries(store.sources).filter(([, source]) => source.workspaceId === workspaceId && source.planId === planId);
+  if (linkedPlanId) return <LinkedPlanningEditor workspaceId={workspaceId} planId={linkedPlanId} onBack={() => setLinkedPlanId(null)} />;
   return <section ref={host} aria-label="Planning workspace" className={`relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${plan ? 'bg-transparent' : 'bg-background'}`}>
+    <div className="flex shrink-0 justify-end gap-2 px-4 py-2">
+      <PlanningSharingButton workspaceId={workspaceId} onOpenLinked={setLinkedPlanId} />
+      {plan && <PlanningSharingButton source={{ workspaceId, id: plan.id, title: plan.title, status: plan.status }} workspaceId={workspaceId} onOpenLinked={setLinkedPlanId} />}
+    </div>
+    {!plan && <LinkedPlanningLibrary workspaceId={workspaceId} onOpen={setLinkedPlanId} />}
     <input ref={importInput} type="file" accept=".md,text/markdown" className="hidden" aria-label="Import Markdown plan" onChange={event => { importPlan(event.target.files?.[0]); event.target.value = ''; }} />
     <input ref={uploadInput} type="file" multiple className="hidden" aria-label="Import plan files" accept=".md,.png,.jpg,.jpeg,.webp,.gif,.mp4,.webm,.mov,.mp3,.wav,.ogg,.pdf,.txt,.csv,.json" onChange={event => { importFiles(Array.from(event.target.files || [])); event.target.value = ''; }} />
     {!plan ? <div className="min-h-0 flex-1 overflow-y-auto"><div className="mx-auto max-w-6xl px-6 py-8 lg:px-10 lg:py-10">

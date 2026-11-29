@@ -16,9 +16,11 @@ import { ApiError, apiRequest, getApiBaseUrl, runtimeHeaders } from '@/lib/api-c
 import { getAuthToken } from '@/lib/token-provider';
 import { useAccountStore, type DiscoveredModel } from '@/stores/account-store';
 import { useWorkspaceStore } from '@/stores/workspace-store';
+import type { PlanningBoardVersion } from '@/stores/planning-store';
 import type { ManualToolArtifact } from '@/stores/manual-store';
 import { PlanningCliSetup, planningCliName } from './planning-cli-setup';
 import { PlanningMedia } from './planning-media';
+import { flattenBoard } from './planning-board-model';
 import { extractChatImages, ChatImageGallery, normalizeImagePath } from '@/components/chat/chat-image-preview';
 import type { CodexPermissionMode } from '@atris-agent-code/domain';
 import {
@@ -34,6 +36,20 @@ type Review = { proposal: PlanningChatProposal; document?: { content: string; re
 const suggestions = ['Create a plan and organize its board from the project context', 'Update the board from this plan and research', 'Find risks and open questions'];
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 const EMPTY_FILES: File[] = [];
+
+function boardEditReview(version: PlanningBoardVersion, content: string): string {
+  const nodes = new Map(flattenBoard(version.board.sections).map(({ section, item }) => [
+    item ? 'item:' + item.id : 'section:' + section.id, item ?? section,
+  ]));
+  const edits = JSON.parse(content) as Array<{ target: 'board' | 'section' | 'item'; id?: string; changes: Record<string, unknown> }>;
+  return JSON.stringify(edits.map(({ target, id, changes }) => {
+    const node = target === 'board' ? version.board : nodes.get(target + ':' + id);
+    const values = node as unknown as Record<string, unknown> | undefined;
+    return { target, id, ...(values
+      ? { fields: Object.fromEntries(Object.keys(changes).map(field => [field, values[field] ?? null])) }
+      : { missing: true }) };
+  }), null, 2);
+}
 const fileMime = (file: File) => ({ md: 'text/markdown', txt: 'text/plain', csv: 'text/csv', json: 'application/json', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', pdf: 'application/pdf' }[file.name.split('.').pop()?.toLowerCase() || ''] || file.type);
 
 /** Keying the session isolates in-flight responses, scroll position, and review dialogs. */
@@ -506,8 +522,9 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
       let document;
       try {
         if (proposal.path === 'board.json') {
-          const version = await request<{ board: unknown; revision: string } | null>(`/workspaces/${encodeURIComponent(workspaceId)}/plans/${encodeURIComponent(planId)}/board`);
-          document = { content: version ? JSON.stringify(version.board, null, 2) : '', revision: version?.revision ?? null };
+          const version = await request<PlanningBoardVersion | null>(`/workspaces/${encodeURIComponent(workspaceId)}/plans/${encodeURIComponent(planId)}/board`);
+          document = { content: version ? proposal.mode === 'edits'
+            ? boardEditReview(version, proposal.content) : JSON.stringify(version.board, null, 2) : '', revision: version?.revision ?? null };
         } else document = await request<{ content: string; revision: string }>(`/workspaces/${encodeURIComponent(workspaceId)}/plans/${encodeURIComponent(planId)}/document?path=${encodeURIComponent(proposal.path)}`);
       } catch (error) {
         if (!(error instanceof ApiError && error.status === 404)) throw error;
@@ -677,9 +694,12 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
     </div>
     <Dialog open={!!review} onOpenChange={open => { if (!open && !busy) setReview(undefined); }}>
       <DialogContent className="min-w-0 sm:max-w-3xl">
-        <DialogHeader><DialogTitle>Review document update</DialogTitle><DialogDescription className="break-all">{review?.proposal.path} · Compare the latest saved document with the proposed replacement. Unsaved editor drafts stay in the editor.</DialogDescription></DialogHeader>
+        <DialogHeader><DialogTitle>{review?.proposal.mode === 'edits' ? 'Review board edits' : 'Review document update'}</DialogTitle><DialogDescription className="break-all">{review?.proposal.path} · {review?.proposal.mode === 'edits' ? 'Compare the affected fields with the proposed changes.' : 'Compare the latest saved document with the proposed replacement.'} Unsaved editor drafts stay in the editor.</DialogDescription></DialogHeader>
         {review?.error && <p role="alert" className="text-xs text-destructive [overflow-wrap:anywhere]">{review.error}</p>}
-        {review?.document ? <div className="grid min-w-0 gap-3 sm:grid-cols-2">{[{ title: review.document.revision === null ? 'Latest document · not created' : 'Latest saved document', text: review.document.content }, { title: 'Proposed replacement', text: review.proposal.content }].map(item => <section key={item.title} className="min-w-0"><h3 className="mb-2 text-xs font-medium">{item.title}</h3><pre tabIndex={0} className="max-h-[45vh] min-h-24 overflow-auto whitespace-pre-wrap rounded-lg border border-border bg-muted/30 p-3 text-xs leading-relaxed [overflow-wrap:anywhere]">{item.text || '(empty document)'}</pre></section>)}</div> : !review?.error && <p role="status" className="text-sm text-muted-foreground">Loading the latest document…</p>}
+        {review?.document ? <div className="grid min-w-0 gap-3 sm:grid-cols-2">{[
+          { title: review.document.revision === null ? 'Latest document · not created' : review.proposal.mode === 'edits' ? 'Latest saved fields' : 'Latest saved document', text: review.document.content },
+          { title: review.proposal.mode === 'edits' ? 'Proposed field changes' : 'Proposed replacement', text: review.proposal.content },
+        ].map(item => <section key={item.title} className="min-w-0"><h3 className="mb-2 text-xs font-medium">{item.title}</h3><pre tabIndex={0} className="max-h-[45vh] min-h-24 overflow-auto whitespace-pre-wrap rounded-lg border border-border bg-muted/30 p-3 text-xs leading-relaxed [overflow-wrap:anywhere]">{item.text || '(empty document)'}</pre></section>)}</div> : !review?.error && <p role="status" className="text-sm text-muted-foreground">Loading the latest document…</p>}
         <DialogFooter><Button variant="outline" disabled={busy} onClick={() => setReview(undefined)}>Cancel</Button>{review?.error && <Button variant="secondary" disabled={busy} onClick={() => void loadReview(review.proposal)}><RefreshCw />Reload comparison</Button>}<Button disabled={!review?.document || busy || running} onClick={() => void apply()}>{busy && <Loader2 className="animate-spin" />}Apply replacement</Button></DialogFooter>
       </DialogContent>
     </Dialog>

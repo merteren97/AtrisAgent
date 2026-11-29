@@ -528,6 +528,20 @@ export const checkpoints = sqliteTable('checkpoints', {
   isRollbackTarget: integer('is_rollback_target', { mode: 'boolean' }).notNull().default(false),
 });
 
+export const planningWorkspaceLinks = sqliteTable('planning_workspace_links', {
+  userId: text('user_id').notNull(),
+  workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+  sharedPlanId: text('shared_plan_id').notNull(),
+}, (table) => [primaryKey({ columns: [table.userId, table.workspaceId, table.sharedPlanId] })]);
+
+export const planningShareOutbox = sqliteTable('planning_share_outbox', {
+  userId: text('user_id').notNull(),
+  planId: text('plan_id').notNull(),
+  operationId: text('operation_id').notNull(),
+  baseRevision: integer('base_revision').notNull(),
+  payload: text('payload').notNull(),
+}, (table) => [primaryKey({ columns: [table.userId, table.planId] })]);
+
 export const orchestratorSettings = sqliteTable('orchestrator_settings', {
   key: text('key').primaryKey(),
   valueJson: text('value_json').notNull(),

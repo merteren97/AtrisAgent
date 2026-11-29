@@ -5,7 +5,27 @@ export interface SQLiteMigrationDatabase {
   transaction<T extends (...args: any[]) => any>(fn: T): T;
 }
 
-export const DATABASE_SCHEMA_VERSION = 25;
+export const DATABASE_SCHEMA_VERSION = 27;
+
+const createPlanningWorkspaceLinks = `
+  CREATE TABLE IF NOT EXISTS planning_workspace_links (
+    user_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    shared_plan_id TEXT NOT NULL,
+    PRIMARY KEY (user_id, workspace_id, shared_plan_id)
+  );
+`;
+
+const createPlanningShareOutbox = `
+  CREATE TABLE IF NOT EXISTS planning_share_outbox (
+    user_id TEXT NOT NULL,
+    plan_id TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    base_revision INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY (user_id, plan_id)
+  );
+`;
 
 function hasColumn(sqlite: SQLiteMigrationDatabase, table: string, column: string): boolean {
   return sqlite.prepare(`PRAGMA table_info(${table})`).all()
@@ -21,6 +41,8 @@ function hasTable(sqlite: SQLiteMigrationDatabase, table: string): boolean {
  * versioned migrations run. Safe and idempotent on both fresh and legacy DBs.
  */
 function ensureBaseSchema(sqlite: SQLiteMigrationDatabase): void {
+  sqlite.exec(createPlanningShareOutbox);
+  sqlite.exec(createPlanningWorkspaceLinks);
   sqlite.exec(`
     CREATE TABLE IF NOT EXISTS workspaces (
       id TEXT PRIMARY KEY,
@@ -887,5 +909,15 @@ export function migrateDatabase(sqlite: SQLiteMigrationDatabase): void {
       );
       PRAGMA user_version = 25;
     `);
+  })();
+  current = Number(sqlite.pragma('user_version', { simple: true }) || 0);
+  if (current < 26) sqlite.transaction(() => {
+    sqlite.exec(createPlanningShareOutbox);
+    sqlite.exec('PRAGMA user_version = 26');
+  })();
+  current = Number(sqlite.pragma('user_version', { simple: true }) || 0);
+  if (current < 27) sqlite.transaction(() => {
+    sqlite.exec(createPlanningWorkspaceLinks);
+    sqlite.exec('PRAGMA user_version = 27');
   })();
 }

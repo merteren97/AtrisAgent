@@ -17,6 +17,7 @@ export interface PlanningChatMessage {
 }
 export interface PlanningChatProposal {
   id: string; turnId: string; path: string; content: string; baseRevision: string | null;
+  mode?: 'edits';
   status: 'pending' | 'applied' | 'conflict'; revision?: string; error?: string;
 }
 export interface PlanningQueuedMessage {

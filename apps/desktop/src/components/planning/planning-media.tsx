@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { Download, FileText, ImageIcon, Loader2, Maximize2, RotateCcw } from 'lucide-react';
 import { apiRequest, getApiOrigin } from '@/lib/api-client';
-import { planApi } from '@/stores/planning-store';
+import { isSharedPlanningWorkspace, planApi } from '@/stores/planning-store';
+import { sharedPlanningMedia } from '@/lib/planning-share-media';
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 
@@ -10,10 +11,17 @@ export function usePlanningMediaUrl(workspaceId: string, planId: string, path: s
   const [retry, setRetry] = useState(0);
   const refreshCallback = useRef(onRefresh); refreshCallback.current = onRefresh;
   useEffect(() => {
-    let disposed = false; let timer: ReturnType<typeof setTimeout>;
+    let disposed = false; let timer: ReturnType<typeof setTimeout>; let objectUrl: string | undefined;
     setUrl(''); setError('');
     const refresh = async () => {
       try {
+        if (isSharedPlanningWorkspace(workspaceId)) {
+          const file = await sharedPlanningMedia(planId, path);
+          if (disposed) return;
+          objectUrl = URL.createObjectURL(file);
+          setUrl(objectUrl);
+          return;
+        }
         const grant = await apiRequest<{ url: string; expiresAt: string }>(`${planApi(workspaceId, planId)}/media-grant`, { method: 'POST', body: JSON.stringify({ path }) });
         if (disposed) return;
         refreshCallback.current?.();
@@ -22,7 +30,7 @@ export function usePlanningMediaUrl(workspaceId: string, planId: string, path: s
       } catch (cause) { if (!disposed) setError(cause instanceof Error ? cause.message : 'File unavailable.'); }
     };
     void refresh();
-    return () => { disposed = true; clearTimeout(timer); };
+    return () => { disposed = true; clearTimeout(timer); if (objectUrl) URL.revokeObjectURL(objectUrl); };
   }, [workspaceId, planId, path, retry]);
   return { url, error, setError, retry: () => setRetry(value => value + 1) };
 }

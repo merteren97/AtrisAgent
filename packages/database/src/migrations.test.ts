@@ -125,6 +125,15 @@ sqliteWithoutApprovals.close();
 // Single-DDL parity: migrating a completely empty database creates all base + migrated tables.
 const emptyDb = new Database(':memory:');
 assert.doesNotThrow(() => migrateDatabase(emptyDb as any));
+assert.equal((emptyDb.prepare("SELECT count(*) AS count FROM pragma_table_info('planning_share_outbox')").get() as { count: number }).count, 5);
+emptyDb.exec('DROP TABLE planning_share_outbox; PRAGMA user_version = 25');
+assert.doesNotThrow(() => migrateDatabase(emptyDb as any));
+assert.equal(emptyDb.pragma('user_version', { simple: true }), 27);
+emptyDb.exec('DROP TABLE planning_workspace_links; PRAGMA user_version = 26');
+migrateDatabase(emptyDb as any);
+assert.equal(emptyDb.pragma('user_version', { simple: true }), 27);
+assert.equal((emptyDb.prepare("SELECT count(*) AS count FROM pragma_table_info('planning_workspace_links') WHERE pk > 0").get() as { count: number }).count, 3);
+assert.equal((emptyDb.prepare("SELECT count(*) AS count FROM pragma_table_info('planning_share_outbox') WHERE pk > 0").get() as { count: number }).count, 2);
 assert.equal(emptyDb.pragma('user_version', { simple: true }), DATABASE_SCHEMA_VERSION);
 const expectedTables = [
   'workspaces', 'missions', 'tasks', 'account_profiles', 'team_templates', 'team_roles',
