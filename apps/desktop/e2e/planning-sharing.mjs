@@ -117,22 +117,21 @@ try {
   const owner = await browserPage(ownerEmail, ownerWorkspace);
   await owner.getByRole('button', { name: /Launch readiness/ }).filter({ hasText: 'A work in progress' }).click();
   await owner.getByRole('button', { name: 'Share plan', exact: true }).click();
+  await owner.getByText(/Included files/).click();
   await expect(owner.getByLabel('Include Board')).toBeChecked();
   await expect(owner.getByLabel('assets/launch-cover.png')).toBeChecked();
   await owner.getByLabel('research/handoff.md').click();
   await expect(owner.getByLabel('research/handoff.md')).toBeChecked();
-  await screenshot(owner, '01-publish-board.png');
-  await owner.getByRole('button', { name: 'Publish plan', exact: true }).click();
-  await owner.getByRole('textbox', { name: 'AtrisHub email' }).fill(guestEmail);
+  await screenshot(owner, '01-share-dialog.png');
+  await owner.getByRole('combobox', { name: 'Search by name or email' }).fill(guestEmail);
   await owner.getByRole('button', { name: 'Invite', exact: true }).click();
-  await expect(owner.getByLabel('Permission for ' + guestEmail)).toHaveValue('viewer');
+  await expect(owner.getByLabel('Permission for ' + guestEmail)).toHaveValue('viewer', { timeout: 20_000 });
 
   const guest = await browserPage(guestEmail, guestWorkspace);
-  await guest.getByRole('button', { name: 'Shared plans', exact: true }).click();
+  await guest.getByRole('tab', { name: /Shared with me/ }).click();
   await guest.getByRole('button', { name: 'Accept', exact: true }).click();
-  await guest.getByRole('button', { name: 'Open in workspace' }).click();
   const guestEditor = guest.getByRole('region', { name: 'Linked planning workspace' });
-  await expect(guestEditor.getByText(/AtrisHub · Can view/)).toBeVisible();
+  await expect(guestEditor.getByText(/Can view/)).toBeVisible({ timeout: 20_000 });
   await visibleImage(guest, 3);
   await screenshot(guest, '02-viewer-board.png');
   await guestEditor.getByRole('button', { name: 'Open Design handoff' }).click();
@@ -147,7 +146,7 @@ try {
   await request(linked, ownerToken, {}, 404);
 
   await owner.getByLabel('Permission for ' + guestEmail).selectOption('editor');
-  await expect(guestEditor.getByText(/AtrisHub · Can edit/)).toBeVisible({ timeout: 20_000 });
+  await expect(guestEditor.getByText(/Can edit/)).toBeVisible({ timeout: 20_000 });
   await expect(checklist).toBeEnabled();
   let failedOnce = false;
   await guest.route('**/api/planning-share-workspaces/**/board', route => {
@@ -155,15 +154,15 @@ try {
     return route.continue();
   });
   await checklist.check();
-  await expect(guestEditor.getByText(/Waiting to sync/)).toBeVisible();
+  await expect(guestEditor.getByText(/Offline — will sync/)).toBeVisible();
   await expect.poll(async () => {
     const data = await (await request('/planning-shares?id=' + shared.id, ownerToken)).json();
     return data.board.sections[0].items[0].status;
   }, { timeout: 12_000 }).toBe('done');
   await request(linked + '/board', guestToken, json({ board: viewerBoard.board, expectedRevision: viewerBoard.revision }, 'PUT'), 409);
-  await expect(guestEditor.getByText(/Revision 3 · Synced with AtrisHub/)).toBeVisible();
+  await expect(guestEditor.getByText(/Synced/)).toBeVisible();
   await screenshot(guest, '03-editor-synced.png');
-  await guestEditor.getByRole('navigation', { name: 'Shared plan views' }).getByRole('button', { name: 'Files & research' }).click();
+  await guestEditor.getByRole('navigation', { name: 'Shared plan views' }).getByRole('button', { name: 'Files' }).click();
   await guestEditor.getByRole('button', { name: 'assets/launch-cover.png', exact: true }).click();
   await visibleImage(guest);
   await screenshot(guest, '04-shared-attachment.png');
@@ -179,20 +178,18 @@ try {
   await guestEditor.getByRole('button', { name: 'assets/qa-review.png' }).waitFor();
   assert.deepEqual(Buffer.from(await (await request('/planning-shares/asset/' + shared.id + '?path=assets%2Fqa-review.png', ownerToken)).arrayBuffer()), image);
 
-  await guestEditor.getByRole('button', { name: 'Back to local plans' }).click();
-  const library = guest.getByRole('region', { name: 'Plans linked to this workspace' });
-  await library.getByRole('button', { name: /Launch readiness/ }).click();
+  await guestEditor.getByRole('button', { name: 'All plans' }).click();
+  await guest.getByRole('tab', { name: /Shared with me/ }).click();
+  await guest.getByRole('button', { name: /Launch readiness/ }).click();
   await expect(guestEditor.getByText(/Can edit/)).toBeVisible();
 
-  await owner.getByRole('button', { name: 'Open in workspace' }).click();
+  await owner.getByRole('button', { name: 'Done', exact: true }).click();
   const ownerEditor = owner.getByRole('region', { name: 'Linked planning workspace' });
-  await expect(ownerEditor.getByText(/AtrisHub · Owner/)).toBeVisible();
+  await expect(ownerEditor.getByText(/Owner/)).toBeVisible();
   await ownerEditor.getByRole('button', { name: 'Open Design handoff' }).click();
   await expect(ownerEditor.getByRole('checkbox', { name: 'Mark Validate launch artwork done' })).toBeChecked();
-  await ownerEditor.getByRole('button', { name: 'Back to local plans' }).click();
-  await owner.getByRole('button', { name: 'Shared plans', exact: true }).click();
-  await owner.getByRole('button', { name: 'Open', exact: true }).click();
-  await owner.getByRole('button', { name: 'Remove', exact: true }).click();
+  await ownerEditor.getByRole('button', { name: 'Share plan', exact: true }).click();
+  await owner.getByRole('button', { name: 'Remove ' + guestEmail, exact: true }).click();
   await expect(guestEditor.getByRole('alert')).toContainText('unavailable', { timeout: 20_000 });
   await request('/planning-shares/asset/' + shared.id + '?path=assets%2Flaunch-cover.png', guestToken, {}, 404);
   console.log('Playwright Planning sharing passed. Screenshots: ' + output);

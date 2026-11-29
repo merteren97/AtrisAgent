@@ -1,19 +1,48 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type Database from 'better-sqlite3';
 import express, { type Express, type Request, type Response } from 'express';
 import { extractBearerToken, type AtrisAuthService, type AuthenticatedRequest } from './auth';
-import { PlanningError, validatePlanningBoard, validatePlanningPath, type PlanningBoard, type PlanningFile } from './planning-store';
+import {
+  executeSharedPlanHandoff,
+  parsePlanningHandoffInput,
+  type PlanningHandoffOptions,
+} from './planning-handoff';
+import {
+  PlanningError,
+  readExecutionSummariesFromDir,
+  validatePlanningBoard,
+  validatePlanningPath,
+  type PlanningBoard,
+  type PlanningExecution,
+  type PlanningFile,
+} from './planning-store';
 
 const root = '/api/planning-share-workspaces/:workspaceId/plans';
 const assetRoot = '/api/planning-shares/asset/:planId';
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const localIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
 const maxMedia = 8 * 1024 * 1024;
+const MAX_PAGINATION_PAGES = 100;
 type Research = { path: string; markdown: string };
 type PortableBoard = Omit<PlanningBoard, 'planId' | 'updatedAt'>;
+type MemberPreview = { name?: string | null; email?: string; avatarUrl?: string | null; role?: string };
+type CloudPlanSummary = {
+  id: string;
+  title: string;
+  status?: 'draft' | 'ready';
+  role: 'owner' | 'editor' | 'viewer';
+  revision?: number;
+  updatedAt?: string;
+  memberCount?: number;
+  memberPreview?: MemberPreview[];
+};
 type CloudPlan = {
   id: string; title: string; status: 'draft' | 'ready'; role: 'owner' | 'editor' | 'viewer';
   revision: number; updatedAt: string; markdown: string; research: Research[];
   board?: PortableBoard | null; assets?: PlanningFile[];
+  memberCount?: number; memberPreview?: MemberPreview[];
 };
 
 function problem(status: number, message: string, code?: string): never {
@@ -73,27 +102,218 @@ function hydrateBoard(plan: CloudPlan): PlanningBoard {
   return { ...(plan.board || { schemaVersion: 1, sections: [] }), planId: plan.id, updatedAt: plan.updatedAt };
 }
 
-export function installPlanningShareWorkspaceRoutes(app: Express, sqlite: Database.Database, auth: AtrisAuthService, fenced?: (id: string) => boolean) {
-  const workspace = sqlite.prepare('SELECT 1 FROM workspaces WHERE id = ?');
-  const links = sqlite.prepare<[string, string], { id: string }>(
-    'SELECT shared_plan_id AS id FROM planning_workspace_links WHERE user_id = ? AND workspace_id = ?',
+function sha256(bytes: Buffer): string {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+const SAFE_PATH_SEGMENT = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/;
+
+function assertContained(baseDir: string, candidate: string): string {
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(candidate);
+  if (resolvedTarget !== resolvedBase && !resolvedTarget.startsWith(resolvedBase + path.sep)) {
+    throw new PlanningError('Invalid snapshot path.', 400);
+  }
+  return resolvedTarget;
+}
+
+function assertSafeSegment(value: string, label: string): string {
+  if (typeof value !== 'string' || !SAFE_PATH_SEGMENT.test(value)) {
+    throw new PlanningError(`Invalid ${label}.`, 400);
+  }
+  return value;
+}
+
+function writeReadOnlyFile(baseDir: string, relativePath: string, content: string | Buffer): { byteSize: number; sha256: string } {
+  const resolvedBase = path.resolve(baseDir);
+  const target = path.resolve(resolvedBase, relativePath);
+  if (!target.startsWith(resolvedBase + path.sep)) {
+    throw new PlanningError('Invalid snapshot path.', 400);
+  }
+  const parentDir = path.dirname(target);
+  if (parentDir !== resolvedBase && !parentDir.startsWith(resolvedBase + path.sep)) {
+    throw new PlanningError('Invalid snapshot directory.', 400);
+  }
+  fs.mkdirSync(parentDir, { recursive: true });
+  const bytes = typeof content === 'string' ? Buffer.from(content, 'utf8') : content;
+  const fd = fs.openSync(target, 'wx', 0o400);
+  try {
+    fs.writeFileSync(fd, bytes);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  return { byteSize: bytes.length, sha256: sha256(bytes) };
+}
+
+function materializeSharedSnapshot(
+  workspaceId: string,
+  workspacePath: string,
+  plan: CloudPlan,
+  executionId: string,
+  target: 'manual' | 'orchestrator',
+): PlanningExecution & { snapshotPath: string } {
+  const safePlanId = assertSafeSegment(plan.id, 'planId');
+  const safeExecutionId = assertSafeSegment(executionId, 'executionId');
+  const sharedRunsBase = path.resolve(fs.realpathSync(workspacePath), '.atris', 'plans', '.shared-runs');
+  const runsRoot = path.resolve(sharedRunsBase, safePlanId);
+  if (!runsRoot.startsWith(sharedRunsBase + path.sep)) {
+    throw new PlanningError('Invalid shared runs root.', 400);
+  }
+  fs.mkdirSync(runsRoot, { recursive: true });
+  const destination = path.resolve(runsRoot, safeExecutionId);
+  if (!destination.startsWith(runsRoot + path.sep)) {
+    throw new PlanningError('Invalid execution snapshot path.', 400);
+  }
+  if (fs.existsSync(destination)) {
+    const receiptPath = path.resolve(destination, 'request.json');
+    if (!receiptPath.startsWith(destination + path.sep)) {
+      throw new PlanningError('Invalid execution receipt path.', 400);
+    }
+    if (fs.existsSync(receiptPath)) {
+      const existing = JSON.parse(fs.readFileSync(receiptPath, 'utf8')) as PlanningExecution;
+      if (existing.target !== target) problem(409, 'Execution ID already has a different request.', 'EXECUTION_CONFLICT');
+      return { ...existing, snapshotPath: destination };
+    }
+  }
+  const staging = path.resolve(runsRoot, `.prepare-${safeExecutionId}-${randomUUID()}`);
+  if (!staging.startsWith(runsRoot + path.sep)) {
+    throw new PlanningError('Invalid staging snapshot path.', 400);
+  }
+  fs.mkdirSync(staging, { recursive: true });
+  const files: PlanningExecution['files'] = [];
+  const planDigest = writeReadOnlyFile(staging, 'plan.md', plan.markdown);
+  files.push({ path: 'plan.md', mimeType: 'text/markdown', ...planDigest });
+  for (const note of plan.research) {
+    const safePath = validatePlanningPath(note.path, true);
+    if (!safePath.startsWith('research/')) continue;
+    const noteDigest = writeReadOnlyFile(staging, safePath, note.markdown);
+    files.push({ path: safePath, mimeType: 'text/markdown', ...noteDigest });
+  }
+  let boardRevision: string | undefined;
+  if (plan.board && Array.isArray(plan.board.sections) && plan.board.sections.length > 0) {
+    const boardJson = `${JSON.stringify(hydrateBoard(plan), null, 2)}\n`;
+    const boardDigest = writeReadOnlyFile(staging, 'board/board.json', boardJson);
+    files.push({ path: 'board/board.json', mimeType: 'application/json', ...boardDigest });
+    boardRevision = boardDigest.sha256;
+  }
+  const receipt: PlanningExecution & { sharedRevision?: number } = {
+    schemaVersion: 1,
+    id: safeExecutionId,
+    workspaceId,
+    planId: safePlanId,
+    target,
+    createdAt: new Date().toISOString(),
+    status: 'prepared',
+    files,
+    sharedRevision: plan.revision,
+    ...(boardRevision ? { boardRevision } : {}),
+  };
+  const stagingReceiptPath = path.resolve(staging, 'request.json');
+  if (!stagingReceiptPath.startsWith(staging + path.sep)) {
+    throw new PlanningError('Invalid receipt path.', 400);
+  }
+  fs.writeFileSync(stagingReceiptPath, `${JSON.stringify(receipt, null, 2)}\n`, 'utf8');
+  fs.renameSync(staging, destination);
+  return { ...receipt, snapshotPath: destination };
+}
+
+function recordSharedSnapshotTarget(
+  workspacePath: string,
+  sharedPlanId: string,
+  executionId: string,
+  targetId: string,
+): PlanningExecution & { snapshotPath: string } {
+  const safePlanId = assertSafeSegment(sharedPlanId, 'planId');
+  const safeExecutionId = assertSafeSegment(executionId, 'executionId');
+  const sharedRunsBase = path.resolve(fs.realpathSync(workspacePath), '.atris', 'plans', '.shared-runs');
+  const snapshotPath = path.resolve(sharedRunsBase, safePlanId, safeExecutionId);
+  if (!snapshotPath.startsWith(sharedRunsBase + path.sep)) {
+    throw new PlanningError('Invalid snapshot path.', 400);
+  }
+  const receiptPath = path.resolve(snapshotPath, 'request.json');
+  if (!receiptPath.startsWith(snapshotPath + path.sep)) {
+    throw new PlanningError('Invalid receipt path.', 400);
+  }
+  if (!fs.existsSync(receiptPath)) problem(404, 'Shared execution snapshot not found.', 'EXECUTION_NOT_FOUND');
+  const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8')) as PlanningExecution;
+  if (receipt.targetId && receipt.targetId !== targetId) {
+    problem(409, 'Execution is already linked to another target.', 'EXECUTION_CONFLICT');
+  }
+  receipt.targetId = targetId;
+  receipt.status = 'linked';
+  const tempPath = assertContained(snapshotPath, path.resolve(snapshotPath, `.request-${randomUUID()}.tmp`));
+  if (!tempPath.startsWith(snapshotPath + path.sep)) {
+    throw new PlanningError('Invalid temp receipt path.', 400);
+  }
+  fs.writeFileSync(tempPath, `${JSON.stringify(receipt, null, 2)}\n`, 'utf8');
+  fs.renameSync(tempPath, receiptPath);
+  return { ...receipt, snapshotPath };
+}
+
+async function fetchAllRemotePlans(auth: AtrisAuthService, token: string): Promise<Map<string, CloudPlanSummary>> {
+  const remotePlans = new Map<string, CloudPlanSummary>();
+  let cursor: string | null = null;
+  for (let page = 0; page < MAX_PAGINATION_PAGES; page++) {
+    const query = new URLSearchParams();
+    if (cursor) query.set('after', cursor);
+    const response = await auth.planningShare(token, 'GET', query);
+    if (response.status !== 200) {
+      return problem(response.status, 'Could not list shared plans from AtrisHub.');
+    }
+    const body = response.body as { plans?: CloudPlanSummary[]; next?: string | null } | null;
+    if (!body || !Array.isArray(body.plans)) {
+      return problem(502, 'AtrisHub returned an invalid plan list.');
+    }
+    for (const plan of body.plans) {
+      if (plan && typeof plan.id === 'string') {
+        remotePlans.set(plan.id, plan);
+      }
+    }
+    if (!body.next) {
+      return remotePlans;
+    }
+    if (typeof body.next !== 'string' || body.next === cursor) {
+      return problem(502, 'AtrisHub returned an invalid pagination cursor.');
+    }
+    cursor = body.next;
+  }
+  return problem(502, 'AtrisHub plan pagination exceeded limit.');
+}
+
+export function installPlanningShareWorkspaceRoutes(
+  app: Express,
+  sqlite: Database.Database,
+  auth: AtrisAuthService,
+  fenced?: (id: string) => boolean,
+  handoffOptions?: PlanningHandoffOptions,
+) {
+  const workspace = sqlite.prepare<[string], { id: string; path: string }>('SELECT id, path FROM workspaces WHERE id = ?');
+  const links = sqlite.prepare<[string, string], { id: string; localPlanId: string | null }>(
+    'SELECT shared_plan_id AS id, local_plan_id AS localPlanId FROM planning_workspace_links WHERE user_id = ? AND workspace_id = ?',
   );
   const linked = sqlite.prepare('SELECT 1 FROM planning_workspace_links WHERE user_id = ? AND workspace_id = ? AND shared_plan_id = ?');
-  const insert = sqlite.prepare('INSERT OR IGNORE INTO planning_workspace_links (user_id, workspace_id, shared_plan_id) VALUES (?, ?, ?)');
+  const upsertLink = sqlite.prepare(`
+    INSERT INTO planning_workspace_links (user_id, workspace_id, shared_plan_id, local_plan_id)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(user_id, workspace_id, shared_plan_id) DO UPDATE SET
+      local_plan_id = COALESCE(excluded.local_plan_id, planning_workspace_links.local_plan_id)
+  `);
   const remove = sqlite.prepare('DELETE FROM planning_workspace_links WHERE user_id = ? AND workspace_id = ? AND shared_plan_id = ?');
   const raw = express.raw({ type: 'application/octet-stream', limit: maxMedia });
   const scope = (req: Request) => {
     const identity = session(req);
     const workspaceId = String(req.params.workspaceId);
     if (fenced?.(workspaceId)) return problem(409, 'Workspace deletion is in progress.');
-    if (!workspace.get(workspaceId)) return problem(404, 'Workspace not found.');
-    return { ...identity, workspaceId };
+    const ws = workspace.get(workspaceId);
+    if (!ws) return problem(404, 'Workspace not found.');
+    return { ...identity, workspaceId, workspacePath: ws.path };
   };
   const readLinked = async (req: Request) => {
-    const { userId, workspaceId, token } = scope(req);
+    const { userId, workspaceId, workspacePath, token } = scope(req);
     const id = planId(req);
     if (!linked.get(userId, workspaceId, id)) return problem(404, 'Link this shared plan to the workspace first.');
-    return { token, plan: await fetchPlan(auth, token, id) };
+    return { token, workspaceId, workspacePath, plan: await fetchPlan(auth, token, id) };
   };
   const save = async (token: string, plan: CloudPlan, patch: Partial<CloudPlan>, expectedRevision: unknown) => {
     if (plan.role === 'viewer') return problem(403, 'This plan is shared with view permission.');
@@ -113,28 +333,87 @@ export function installPlanningShareWorkspaceRoutes(app: Express, sqlite: Databa
 
   app.get(root, route(async (req, res) => {
     const { userId, workspaceId, token } = scope(req);
-    const plans = await Promise.all(links.all(userId, workspaceId).map(async ({ id }) => {
-      try {
-        const { title, role } = await fetchPlan(auth, token, id);
-        return { id, title, role };
-      } catch (error) {
-        if (error instanceof PlanningError && [403, 404].includes(error.statusCode)) return null;
-        throw error;
+    const localLinks = links.all(userId, workspaceId);
+    if (localLinks.length === 0) return res.json([]);
+    // Paginate full remote list until next === null; if any page fails, throws before pruning.
+    const remotePlans = await fetchAllRemotePlans(auth, token);
+    const results: Array<{
+      id: string;
+      title: string;
+      role: 'owner' | 'editor' | 'viewer';
+      localPlanId: string | null;
+      memberCount?: number;
+      memberPreview?: MemberPreview[];
+      status?: 'draft' | 'ready';
+      revision?: number;
+      updatedAt?: string;
+    }> = [];
+    for (const link of localLinks) {
+      const remote = remotePlans.get(link.id);
+      if (!remote) {
+        remove.run(userId, workspaceId, link.id);
+        continue;
       }
-    }));
-    return res.json(plans.filter(Boolean));
+      results.push({
+        id: remote.id,
+        title: remote.title,
+        role: remote.role,
+        localPlanId: link.localPlanId ?? null,
+        ...(remote.memberCount !== undefined ? { memberCount: remote.memberCount } : {}),
+        ...(remote.memberPreview !== undefined ? { memberPreview: remote.memberPreview } : {}),
+        ...(remote.status !== undefined ? { status: remote.status } : {}),
+        ...(remote.revision !== undefined ? { revision: remote.revision } : {}),
+        ...(remote.updatedAt !== undefined ? { updatedAt: remote.updatedAt } : {}),
+      });
+    }
+    return res.json(results);
   }));
   app.post(root + '/:planId/link', route(async (req, res) => {
     const { userId, workspaceId, token } = scope(req);
     const id = planId(req);
+    const rawLocalPlanId = req.body?.localPlanId;
+    let localPlanId: string | null = null;
+    if (rawLocalPlanId !== undefined && rawLocalPlanId !== null) {
+      if (typeof rawLocalPlanId !== 'string' || !localIdPattern.test(rawLocalPlanId)) {
+        return problem(400, 'Invalid localPlanId.');
+      }
+      localPlanId = rawLocalPlanId;
+    }
     const plan = await fetchPlan(auth, token, id);
-    insert.run(userId, workspaceId, id);
+    upsertLink.run(userId, workspaceId, id, localPlanId);
     return res.json(plan);
   }));
   app.delete(root + '/:planId/link', route((req, res) => {
     const { userId, workspaceId } = scope(req);
     remove.run(userId, workspaceId, planId(req));
     return res.json({ unlinked: true });
+  }));
+  app.get(root + '/:planId/executions', route((req, res) => {
+    const { userId, workspaceId, workspacePath } = scope(req);
+    const id = assertSafeSegment(planId(req), 'planId');
+    if (!linked.get(userId, workspaceId, id)) return problem(404, 'Link this shared plan to the workspace first.');
+    const sharedRunsBase = path.resolve(fs.realpathSync(workspacePath), '.atris', 'plans', '.shared-runs');
+    const runsDir = path.resolve(sharedRunsBase, id);
+    if (!runsDir.startsWith(sharedRunsBase + path.sep)) {
+      throw new PlanningError('Invalid shared runs path.', 400);
+    }
+    return res.json({ executions: readExecutionSummariesFromDir(runsDir) });
+  }));
+  app.post(root + '/:planId/handoff', route(async (req, res) => {
+    if (!handoffOptions) return problem(503, 'Planning handoff is not configured.');
+    const { workspaceId, workspacePath, plan } = await readLinked(req);
+    const { input, payload } = parsePlanningHandoffInput(req.body);
+    const result = await executeSharedPlanHandoff(handoffOptions, {
+      workspaceId,
+      workspacePath,
+      sharedPlanId: plan.id,
+      title: plan.title,
+      input,
+      payload,
+      createSnapshot: () => materializeSharedSnapshot(workspaceId, workspacePath, plan, input.id, input.target),
+      recordSnapshotTarget: (executionId, targetId) => recordSharedSnapshotTarget(workspacePath, plan.id, executionId, targetId),
+    });
+    return res.status(result.duplicate ? 200 : input.target === 'manual' ? 201 : 202).json(result);
   }));
   app.get(root + '/:planId', route(async (req, res) => res.json((await readLinked(req)).plan)));
   app.get(root + '/:planId/board', route(async (req, res) => {

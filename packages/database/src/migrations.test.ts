@@ -125,16 +125,53 @@ sqliteWithoutApprovals.close();
 // Single-DDL parity: migrating a completely empty database creates all base + migrated tables.
 const emptyDb = new Database(':memory:');
 assert.doesNotThrow(() => migrateDatabase(emptyDb as any));
-assert.equal((emptyDb.prepare("SELECT count(*) AS count FROM pragma_table_info('planning_share_outbox')").get() as { count: number }).count, 5);
+assert.equal((emptyDb.prepare("SELECT count(*) AS count FROM pragma_table_info('planning_share_outbox')").get() as { count: number }).count, 6);
+assert.equal((emptyDb.prepare("SELECT count(*) AS count FROM pragma_table_info('planning_workspace_links') WHERE name = 'local_plan_id'").get() as { count: number }).count, 1);
+assert.equal((emptyDb.prepare("SELECT count(*) AS count FROM sqlite_master WHERE type = 'index' AND name = 'idx_planning_workspace_links_local_plan'").get() as { count: number }).count, 1);
 emptyDb.exec('DROP TABLE planning_share_outbox; PRAGMA user_version = 25');
 assert.doesNotThrow(() => migrateDatabase(emptyDb as any));
-assert.equal(emptyDb.pragma('user_version', { simple: true }), 27);
+assert.equal(emptyDb.pragma('user_version', { simple: true }), 28);
 emptyDb.exec('DROP TABLE planning_workspace_links; PRAGMA user_version = 26');
 migrateDatabase(emptyDb as any);
-assert.equal(emptyDb.pragma('user_version', { simple: true }), 27);
+assert.equal(emptyDb.pragma('user_version', { simple: true }), 28);
 assert.equal((emptyDb.prepare("SELECT count(*) AS count FROM pragma_table_info('planning_workspace_links') WHERE pk > 0").get() as { count: number }).count, 3);
 assert.equal((emptyDb.prepare("SELECT count(*) AS count FROM pragma_table_info('planning_share_outbox') WHERE pk > 0").get() as { count: number }).count, 2);
 assert.equal(emptyDb.pragma('user_version', { simple: true }), DATABASE_SCHEMA_VERSION);
+
+// v27 -> v28 upgrade path: adds local_plan_id, partial unique index, and dispatched column.
+const v27Db = new Database(':memory:');
+migrateDatabase(v27Db as any);
+v27Db.exec(`
+  DROP TABLE planning_workspace_links;
+  DROP TABLE planning_share_outbox;
+  CREATE TABLE planning_workspace_links (
+    user_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    shared_plan_id TEXT NOT NULL,
+    PRIMARY KEY (user_id, workspace_id, shared_plan_id)
+  );
+  CREATE TABLE planning_share_outbox (
+    user_id TEXT NOT NULL,
+    plan_id TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    base_revision INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY (user_id, plan_id)
+  );
+  INSERT INTO workspaces (id, name, path, git_initialized, created_at, updated_at) VALUES ('ws-27', 'WS', '/tmp/ws', 0, 'now', 'now');
+  INSERT INTO planning_workspace_links (user_id, workspace_id, shared_plan_id) VALUES ('u1', 'ws-27', 'shared-1');
+  INSERT INTO planning_share_outbox (user_id, plan_id, operation_id, base_revision, payload) VALUES ('u1', 'shared-1', 'op-1', 1, '{}');
+  PRAGMA user_version = 27;
+`);
+migrateDatabase(v27Db as any);
+assert.equal(v27Db.pragma('user_version', { simple: true }), 28);
+assert.equal((v27Db.prepare("SELECT count(*) AS count FROM pragma_table_info('planning_workspace_links') WHERE name = 'local_plan_id'").get() as { count: number }).count, 1);
+assert.equal((v27Db.prepare("SELECT count(*) AS count FROM pragma_table_info('planning_share_outbox') WHERE name = 'dispatched'").get() as { count: number }).count, 1);
+assert.equal((v27Db.prepare("SELECT dispatched FROM planning_share_outbox WHERE user_id = 'u1' AND plan_id = 'shared-1'").get() as { dispatched: number }).dispatched, 0);
+assert.equal((v27Db.prepare("SELECT count(*) AS count FROM sqlite_master WHERE type = 'index' AND name = 'idx_planning_workspace_links_local_plan'").get() as { count: number }).count, 1);
+v27Db.prepare("INSERT INTO planning_workspace_links (user_id, workspace_id, shared_plan_id, local_plan_id) VALUES ('u1', 'ws-27', 'shared-2', 'local-1')").run();
+assert.throws(() => v27Db.prepare("INSERT INTO planning_workspace_links (user_id, workspace_id, shared_plan_id, local_plan_id) VALUES ('u1', 'ws-27', 'shared-3', 'local-1')").run());
+v27Db.close();
 const expectedTables = [
   'workspaces', 'missions', 'tasks', 'account_profiles', 'team_templates', 'team_roles',
   'execution_policies', 'approvals', 'approval_operations', 'mission_completions',

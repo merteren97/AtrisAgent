@@ -419,7 +419,6 @@ const shutdownCoordinator = createRuntimeShutdownCoordinator({
 installRuntimeShutdownRoute(app, RUNTIME_TOKEN, shutdownCoordinator);
 installAuthRoutes(app, authService, RUNTIME_TOKEN);
 installPlanningShareRoutes(app, sqlite, authService);
-installPlanningShareWorkspaceRoutes(app, sqlite, authService, planningFence);
 installIntegrationConnectionRoutes(app, sqlite);
 installEditorMcpRoutes(app, sqlite);
 installUnityCliRoutes(app, sqlite);
@@ -467,9 +466,11 @@ installInsightsRoutes(app, {
   localCliScanner: new LocalCliInsightsScanner(),
 });
 installUsageLimitsRoutes(app);
-installPlanningHandoffRoutes(app, {
+const planningHandoffOptions = {
   store: planningStore, manualStore: manualConversationStore, runtimeHost, sqlite, fenced: planningFence,
-  startOrchestrator: async ({ workspaceId, request, options, idempotencyKey }) => {
+  startOrchestrator: async ({ workspaceId, request, options, idempotencyKey }: {
+    workspaceId: string; request: string; options: Record<string, unknown>; idempotencyKey: string;
+  }) => {
     const automationPolicy = normalizeAutomationPolicy(options);
     const startOptions: Record<string, any> = { ...resolveTurnAttachments(normalizeMissionStartOptions(options, automationPolicy), workspaceId),
       executionMode: executionModeForNewMission(options, automationPolicy), workspaceId };
@@ -479,7 +480,9 @@ installPlanningHandoffRoutes(app, {
       options: startOptions, idempotencyKey: missionStartIdempotencyKey(idempotencyKey) });
     return result as { missionId: string; [key: string]: unknown };
   },
-});
+};
+installPlanningHandoffRoutes(app, planningHandoffOptions);
+installPlanningShareWorkspaceRoutes(app, sqlite, authService, planningFence, planningHandoffOptions);
 app.get('/api/planning-source/:target/:targetId', (req, res) => {
   const target = String(req.params.target);
   if (target !== 'manual' && target !== 'orchestrator') return void res.status(400).json({ error: 'Invalid execution target.' });

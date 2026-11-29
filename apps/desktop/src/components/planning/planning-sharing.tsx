@@ -1,54 +1,138 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { Share2 } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronRight, Loader2, Lock, Mail, Share2, Trash2, UserPlus } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
-import { ApiError, apiRequest } from '@/lib/api-client';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { apiRequest } from '@/lib/api-client';
 import { useAuthSession } from '@/lib/auth-session';
 import { getAuthToken } from '@/lib/token-provider';
-import { boardApi, planApi, sharedPlanningWorkspace, type DocumentVersion, type PlanningBoard, type PlanningBoardVersion, type PlanningFile } from '@/stores/planning-store';
 import { publishPlanningMedia } from '@/lib/planning-share-media';
+import {
+  boardApi,
+  planApi,
+  sharedPlanningWorkspace,
+  type DocumentVersion,
+  type PlanningBoard,
+  type PlanningBoardVersion,
+  type PlanningFile,
+} from '@/stores/planning-store';
 import { flattenBoard } from './planning-board-model';
 
-type Access = 'viewer' | 'editor';
-type Role = Access | 'owner';
-type Status = 'draft' | 'ready';
+export type ShareAccess = 'viewer' | 'editor';
+export type ShareRole = ShareAccess | 'owner';
+type PlanStatus = 'draft' | 'ready';
 type ResearchNote = { path: string; markdown: string };
-type Doc = { title: string; status: Status; markdown: string; research: ResearchNote[] };
-type Summary = Pick<Doc, 'title' | 'status'> & { id: string; role: Role; revision: number; pending: boolean };
-type SharedDoc = Doc & Omit<Summary, 'pending'> & {
-  board?: Omit<PlanningBoard, 'planId' | 'updatedAt'> | null; assets?: PlanningFile[]; publicationPending?: boolean;
-};
-type Draft = Doc & { baseRevision: number; operationId: string; queued: boolean; base?: Doc; conflict?: boolean; lastError?: string };
-type Member = { email: string; role: Access; acceptedAt: string | null };
-type Source = { workspaceId: string; id: string; title: string; status: Status };
 
-const accessLabel: Record<Role, string> = { owner: 'Owner', viewer: 'Can view', editor: 'Can edit' };
-const message = (error: unknown) => error instanceof Error ? error.message : 'Shared planning is unavailable.';
-const field = 'w-full rounded-md border border-input bg-background p-2 text-sm';
-const draftPrefix = 'atris-shared-plan-draft:';
-const attempts = new Map<string, Promise<void>>();
-const maxTextBytes = 1024 * 1024;
+export interface AtrisHubUser {
+  id: string;
+  email: string;
+  name: string | null;
+  username: string | null;
+  avatarUrl: string | null;
+}
 
-function boardAttachments(board: PlanningBoard | null) {
+export interface SharedPlanMember {
+  email: string;
+  role: ShareAccess;
+  acceptedAt: string | null;
+  status?: 'active' | 'pending';
+  name?: string | null;
+  username?: string | null;
+  avatarUrl?: string | null;
+}
+
+export interface SharedPlanSummary {
+  id: string;
+  title: string;
+  status: PlanStatus;
+  role: ShareRole;
+  revision: number;
+  pending: boolean;
+  localPlanId?: string | null;
+  memberCount?: number;
+  memberPreview?: Array<{ email: string; name?: string | null; avatarUrl?: string | null }>;
+}
+
+interface SharedDoc {
+  id: string;
+  title: string;
+  status: PlanStatus;
+  role: ShareRole;
+  revision: number;
+  markdown: string;
+  research: ResearchNote[];
+  board?: Omit<PlanningBoard, 'planId' | 'updatedAt'> | null;
+  assets?: PlanningFile[];
+  publicationPending?: boolean;
+}
+
+export interface LocalPlanSource {
+  workspaceId: string;
+  id: string;
+  title: string;
+  status: PlanStatus;
+}
+
+const MAX_TEXT_BYTES = 1024 * 1024;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+const errorMessage = (error: unknown) =>
+  error instanceof Error ? error.message : 'Shared planning is unavailable.';
+
+function unwrapMembers(res: unknown): SharedPlanMember[] {
+  if (Array.isArray(res)) return res as SharedPlanMember[];
+  if (res && typeof res === 'object' && Array.isArray((res as { members?: unknown }).members)) {
+    return (res as { members: SharedPlanMember[] }).members;
+  }
+  return [];
+}
+
+function shareRequest<T>(query: Record<string, string> = {}, method = 'GET', body?: unknown) {
+  return apiRequest<T>('/planning-shares?' + new URLSearchParams(query), {
+    method,
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+}
+
+function boardAttachments(board: PlanningBoard | null): string[] {
   if (!board) return [];
   const refs = new Set<string>();
   if (board.cover) refs.add(board.cover);
   for (const { section, item } of flattenBoard(board.sections)) {
     if (section.cover) refs.add(section.cover);
     for (const media of item?.media ?? []) refs.add(media.path);
-    if (item?.compare) { refs.add(item.compare.before); refs.add(item.compare.after); }
+    if (item?.compare) {
+      refs.add(item.compare.before);
+      refs.add(item.compare.after);
+    }
   }
   return [...refs];
 }
 
 function portableBoard(board: PlanningBoard) {
   const { schemaVersion, title, summary, cover, coverFit, navLabel, appearance } = board;
-  const sections = (entries: PlanningBoard['sections']): PlanningBoard['sections'] => entries.map(section => ({
-    id: section.id, kind: section.kind, title: section.title, status: section.status, summary: section.summary, cover: section.cover, body: section.body,
-    children: section.children && sections(section.children),
-    items: section.items?.map(({ id, title, status, body, media, compare, prompt, source }) => ({ id, title, status, body, media, compare, prompt, source })),
-  }));
+  const sections = (entries: PlanningBoard['sections']): PlanningBoard['sections'] =>
+    entries.map((section) => ({
+      id: section.id,
+      kind: section.kind,
+      title: section.title,
+      status: section.status,
+      summary: section.summary,
+      cover: section.cover,
+      body: section.body,
+      children: section.children && sections(section.children),
+      items: section.items?.map(({ id, title, status, body, media, compare, prompt, source }) => ({
+        id,
+        title,
+        status,
+        body,
+        media,
+        compare,
+        prompt,
+        source,
+      })),
+    }));
   return { schemaVersion, title, summary, cover, coverFit, navLabel, appearance, sections: sections(board.sections) };
 }
 
@@ -57,514 +141,1001 @@ function textBytes(markdown: string, research: ResearchNote[]) {
   return research.reduce((size, note) => size + encoder.encode(note.markdown).length, encoder.encode(markdown).length);
 }
 
-function copyContent({ title, status, markdown, research }: Doc): Doc {
-  return { title, status, markdown, research };
+function initialsFor(name?: string | null, email?: string | null): string {
+  const source = (name || email || '?').trim();
+  const parts = source.split(/[\s@._-]+/).filter(Boolean);
+  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+  return source.slice(0, 2).toUpperCase();
 }
 
-function request<T>(query: Record<string, string> = {}, method = 'GET', body?: unknown) {
-  return apiRequest<T>('/planning-shares?' + new URLSearchParams(query), {
-    method,
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-  });
-}
-
-function draftKey(userId: string, planId: string) {
-  return draftPrefix + JSON.stringify([userId, planId]);
-}
-
-function readDraft(key: string): Draft | null {
-  try {
-    const value = JSON.parse(localStorage.getItem(key) || 'null');
-    if (value && typeof value.markdown === 'string' && typeof value.title === 'string' &&
-        (value.status === 'draft' || value.status === 'ready') && typeof value.operationId === 'string' &&
-        Number.isSafeInteger(value.baseRevision) && value.baseRevision > 0) {
-      return { ...value, research: Array.isArray(value.research) ? value.research : [] };
-    }
-  } catch {
-    // An unreadable draft must not be submitted.
-  }
-  return null;
-}
-
-function sendDraft(userId: string, id: string, queued: Draft, token: string | null) {
-  if (!token || getAuthToken() !== token) return Promise.reject(new Error('The AtrisHub session changed.'));
-  const key = draftKey(userId, id);
-  const currentAttempt = attempts.get(key);
-  if (currentAttempt) return currentAttempt;
-  const operation = { ...copyContent(queued), baseRevision: queued.baseRevision, operationId: queued.operationId };
-  const attempt = request<{ revision: number }>({ id }, 'PUT', operation)
-    .then(result => {
-      if (!Number.isSafeInteger(result?.revision)) throw new Error('AtrisHub did not confirm the saved revision.');
-      if (readDraft(key)?.operationId === queued.operationId) localStorage.removeItem(key);
-    })
-    .catch(async cause => {
-      if (cause instanceof ApiError && cause.status === 409 && (cause.details as { code?: string } | null)?.code === 'PLAN_WRITE_PENDING') {
-        if (getAuthToken() !== token) throw cause;
-        await request({ id, action: 'pending' }, 'POST');
-        throw new Error('An earlier edit was synced. Your current draft will retry.');
-      }
-      if (!(cause instanceof ApiError) || ![400, 403, 404, 412, 413].includes(cause.status)) throw cause;
-      if (readDraft(key)?.operationId !== queued.operationId) return;
-      const conflict = cause.status === 412;
-      localStorage.setItem(key, JSON.stringify({ ...queued, queued: false, conflict,
-        lastError: conflict ? 'Another edit was saved first. Your draft is preserved.' : message(cause) }));
-    })
-    .finally(() => attempts.delete(key));
-  attempts.set(key, attempt);
-  return attempt;
-}
-
-export function usePendingPlanningSync(userId: string | undefined, token: string | null) {
+export function UserAvatar({
+  name,
+  email,
+  avatarUrl,
+  size = 'md',
+  className = '',
+}: {
+  name?: string | null;
+  email?: string | null;
+  avatarUrl?: string | null;
+  size?: 'xs' | 'sm' | 'md';
+  className?: string;
+}) {
+  const [failed, setFailed] = useState(false);
   useEffect(() => {
-    if (!userId || !token) return;
-    let stopped = false;
-    let running = false;
-    const resume = async () => {
-      if (running || stopped || getAuthToken() !== token || document.visibilityState !== 'visible') return;
-      running = true;
-      try {
-        const ownPrefix = draftPrefix + JSON.stringify([userId]).slice(0, -1) + ',';
-        const keys = Array.from({ length: localStorage.length }, (_, index) => localStorage.key(index) || '');
-        for (const key of keys.filter(value => value.startsWith(ownPrefix))) {
-          if (stopped || getAuthToken() !== token) break;
-          const draft = readDraft(key);
-          if (!draft?.queued) continue;
-          const [, id] = JSON.parse(key.slice(draftPrefix.length)) as [string, string];
-          await sendDraft(userId, id, draft, token).catch(() => undefined);
-        }
-      } catch {
-        // The next attempt uses the same operation ID after a connection failure.
-      } finally {
-        running = false;
-      }
-    };
-    void resume();
-    const timer = setInterval(() => void resume(), 10_000);
-    window.addEventListener('online', resume);
-    window.addEventListener('focus', resume);
-    return () => {
-      stopped = true;
-      clearInterval(timer);
-      window.removeEventListener('online', resume);
-      window.removeEventListener('focus', resume);
-    };
-  }, [token, userId]);
+    setFailed(false);
+  }, [avatarUrl]);
+  const dim = size === 'xs' ? 'h-5 w-5 text-[9px]' : size === 'sm' ? 'h-6 w-6 text-[10px]' : 'h-7 w-7 text-[11px]';
+  if (avatarUrl && !failed) {
+    return (
+      <img
+        src={avatarUrl}
+        alt={name || email || 'User'}
+        referrerPolicy="no-referrer"
+        onError={() => setFailed(true)}
+        className={`${dim} shrink-0 rounded-full object-cover ring-1 ring-border/60 ${className}`}
+      />
+    );
+  }
+  return (
+    <span
+      aria-hidden="true"
+      className={`${dim} inline-flex shrink-0 items-center justify-center rounded-full bg-muted font-medium text-muted-foreground ring-1 ring-border/60 ${className}`}
+    >
+      {initialsFor(name, email)}
+    </span>
+  );
 }
 
-export function PlanningSharingButton({ source, workspaceId, onOpenLinked }: {
-  source?: Source; workspaceId?: string; onOpenLinked?: (id: string) => void;
+export function ShareTriggerButton({
+  workspaceId,
+  source,
+  sharedPlanId,
+  role = 'owner',
+  memberPreview,
+  memberCount,
+  onShared,
+  onClosedAfterShare,
+  onStoppedSharing,
+  onLeftPlan,
+}: {
+  workspaceId: string;
+  source?: LocalPlanSource;
+  sharedPlanId?: string | null;
+  role?: ShareRole;
+  memberPreview?: Array<{ email: string; name?: string | null; avatarUrl?: string | null }>;
+  memberCount?: number;
+  onShared?: (sharedPlanId: string) => void;
+  onClosedAfterShare?: (sharedPlanId: string) => void;
+  onStoppedSharing?: () => void;
+  onLeftPlan?: () => void;
 }) {
   const { session } = useAuthSession();
   const [open, setOpen] = useState(false);
+  const [liveMembers, setLiveMembers] = useState<SharedPlanMember[] | null>(null);
+  const newlySharedIdRef = useRef<string | null>(null);
   const userId = session.user?.id;
+
+  useEffect(() => {
+    if (!userId || !sharedPlanId || role !== 'owner') {
+      setLiveMembers(null);
+      return;
+    }
+    let cancelled = false;
+    void shareRequest<SharedPlanMember[] | { members: SharedPlanMember[] }>({ id: sharedPlanId, action: 'members' })
+      .then((res) => {
+        if (!cancelled) setLiveMembers(unwrapMembers(res));
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [userId, sharedPlanId, role, open]);
+
   if (!userId) return null;
-  return <>
-    <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
-      <Share2 className="mr-1.5 h-3.5 w-3.5" />{source ? 'Share plan' : 'Shared plans'}
-    </Button>
-    <Dialog open={open} onOpenChange={setOpen}>
-      <DialogContent className="max-h-[90vh] max-w-3xl overflow-y-auto">
-        <DialogHeader>
-          <DialogTitle>{source ? 'Share a plan' : 'Shared plans'}</DialogTitle>
-          <DialogDescription>{source
-            ? 'Choose the Board, research and attachments to publish with plan.md.'
-            : 'Open a plan, accept a pending invitation, or manage access to a plan you own.'}</DialogDescription>
-        </DialogHeader>
-        {open && <SharingPanel key={userId} userId={userId} source={source} workspaceId={workspaceId}
-          onOpenLinked={onOpenLinked ? id => { setOpen(false); onOpenLinked(id); } : undefined} />}
-      </DialogContent>
-    </Dialog>
-  </>;
+
+  const avatars = liveMembers
+    ? liveMembers.map((m) => ({ email: m.email, name: m.name, avatarUrl: m.avatarUrl }))
+    : memberPreview ?? [];
+  const totalCount = liveMembers ? liveMembers.length : memberCount ?? avatars.length;
+  const visibleAvatars = avatars.slice(0, 3);
+  const overflow = Math.max(0, totalCount - visibleAvatars.length);
+  const tooltipText = sharedPlanId
+    ? totalCount > 0
+      ? `Private · Shared with ${totalCount} ${totalCount === 1 ? 'person' : 'people'}`
+      : 'Private · Shared plan'
+    : 'Share plan';
+
+  return (
+    <>
+      <Tooltip delayDuration={300}>
+        <TooltipTrigger asChild>
+          {sharedPlanId && visibleAvatars.length > 0 ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-label="Share plan"
+              onClick={() => setOpen(true)}
+              className="h-7 gap-1 rounded-full px-1.5 hover:bg-accent/70"
+            >
+              <span className="flex items-center -space-x-1.5">
+                {visibleAvatars.map((person) => (
+                  <UserAvatar
+                    key={person.email}
+                    name={person.name}
+                    email={person.email}
+                    avatarUrl={person.avatarUrl}
+                    size="xs"
+                    className="ring-2 ring-background"
+                  />
+                ))}
+              </span>
+              {overflow > 0 && (
+                <span className="text-[10px] font-medium tabular-nums text-muted-foreground">+{overflow}</span>
+              )}
+            </Button>
+          ) : (
+            <Button
+              size="icon"
+              variant="ghost"
+              aria-label="Share plan"
+              onClick={() => setOpen(true)}
+              className="h-7 w-7"
+            >
+              <Share2 className="h-3.5 w-3.5" />
+            </Button>
+          )}
+        </TooltipTrigger>
+        <TooltipContent side="bottom">{tooltipText}</TooltipContent>
+      </Tooltip>
+
+      <PlanShareDialog
+        open={open}
+        onOpenChange={(nextOpen) => {
+          setOpen(nextOpen);
+          if (!nextOpen && newlySharedIdRef.current) {
+            const id = newlySharedIdRef.current;
+            newlySharedIdRef.current = null;
+            onClosedAfterShare?.(id);
+          }
+        }}
+        workspaceId={workspaceId}
+        source={source}
+        sharedPlanId={sharedPlanId ?? null}
+        role={role}
+        onShared={(id) => {
+          newlySharedIdRef.current = id;
+          onShared?.(id);
+        }}
+        onStoppedSharing={() => {
+          newlySharedIdRef.current = null;
+          setOpen(false);
+          onStoppedSharing?.();
+        }}
+        onLeftPlan={() => {
+          newlySharedIdRef.current = null;
+          setOpen(false);
+          onLeftPlan?.();
+        }}
+      />
+    </>
+  );
 }
 
-function SharingPanel({ userId, source, workspaceId, onOpenLinked }: { userId: string; source?: Source; workspaceId?: string; onOpenLinked?: (id: string) => void }) {
-  const token = useAuthSession().session.token;
-  const [list, setList] = useState<Summary[] | null>(null);
-  const [cursor, setCursor] = useState<string | null>(null);
-  const [selected, setSelected] = useState<string | null>(null);
-  const [preview, setPreview] = useState<string | null>(null);
-  const [research, setResearch] = useState<PlanningFile[]>([]);
-  const [board, setBoard] = useState<PlanningBoard | null>(null);
-  const [assets, setAssets] = useState<PlanningFile[]>([]);
-  const [includeBoard, setIncludeBoard] = useState(false);
+export function PlanShareDialog({
+  open,
+  onOpenChange,
+  workspaceId,
+  source,
+  sharedPlanId: initialSharedPlanId,
+  role = 'owner',
+  onShared,
+  onStoppedSharing,
+  onLeftPlan,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  workspaceId: string;
+  source?: LocalPlanSource;
+  sharedPlanId: string | null;
+  role?: ShareRole;
+  onShared?: (sharedPlanId: string) => void;
+  onStoppedSharing?: () => void;
+  onLeftPlan?: () => void;
+}) {
+  const { session } = useAuthSession();
+  const userId = session.user?.id;
+  const userEmail = session.user?.email?.toLowerCase() ?? '';
+  const token = session.token;
+
+  const [sharedPlanId, setSharedPlanId] = useState<string | null>(initialSharedPlanId);
+  const [members, setMembers] = useState<SharedPlanMember[]>([]);
+  const [loadingMembers, setLoadingMembers] = useState(false);
+
+  // Local plan assets/board/notes for implicit sync on first invite
+  const [localMarkdown, setLocalMarkdown] = useState<string | null>(null);
+  const [localBoard, setLocalBoard] = useState<PlanningBoard | null>(null);
+  const [localAssets, setLocalAssets] = useState<PlanningFile[]>([]);
+  const [localResearch, setLocalResearch] = useState<PlanningFile[]>([]);
+  const [includeBoard, setIncludeBoard] = useState(true);
   const [selectedAssets, setSelectedAssets] = useState<string[]>([]);
-  const [selectedNotes, setSelectedNotes] = useState<ResearchNote[]>([]);
+  const [selectedNotePaths, setSelectedNotePaths] = useState<string[]>([]);
+
+  // People-picker combobox state
+  const [query, setQuery] = useState('');
+  const [inviteRole, setInviteRole] = useState<ShareAccess>('viewer');
+  const [results, setResults] = useState<AtrisHubUser[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [dropdownOpen, setDropdownOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(0);
+
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const locked = useRef(false);
+  const [confirmStop, setConfirmStop] = useState(false);
+  const [confirmLeave, setConfirmLeave] = useState(false);
 
-  const load = useCallback(async (after?: string) => {
-    const page = await request<{ plans: Summary[]; next: string | null }>(after ? { after } : {});
-    if (!Array.isArray(page?.plans)) throw new Error('Shared Planning is not available on this AtrisHub server.');
-    setList(current => after ? [...(current || []), ...page.plans] : page.plans);
-    setCursor(page.next);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const comboRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setSharedPlanId(initialSharedPlanId);
+  }, [initialSharedPlanId]);
+
+  useEffect(() => {
+    if (!open) {
+      setQuery('');
+      setResults([]);
+      setDropdownOpen(false);
+      setError('');
+      setConfirmStop(false);
+      setConfirmLeave(false);
+    }
+  }, [open]);
+
+  const loadMembers = useCallback(async (planId: string) => {
+    setLoadingMembers(true);
+    try {
+      const res = await shareRequest<SharedPlanMember[] | { members: SharedPlanMember[] }>({
+        id: planId,
+        action: 'members',
+      });
+      setMembers(unwrapMembers(res));
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setLoadingMembers(false);
+    }
   }, []);
 
-  const sourceWorkspace = source?.workspaceId;
-  const sourceId = source?.id;
-  useEffect(() => { if (!sourceId) void load().catch(cause => setError(message(cause))); }, [load, sourceId]);
   useEffect(() => {
-    if (!sourceWorkspace || !sourceId) return;
+    if (!open || !sharedPlanId || role !== 'owner') {
+      if (!sharedPlanId) setMembers([]);
+      return;
+    }
+    void loadMembers(sharedPlanId);
+  }, [open, sharedPlanId, role, loadMembers]);
+
+  // Load local plan files if not yet shared
+  useEffect(() => {
+    if (!open || sharedPlanId || !source) return;
     let cancelled = false;
-    const endpoint = planApi(sourceWorkspace, sourceId);
+    const endpoint = planApi(source.workspaceId, source.id);
     void Promise.all([
       apiRequest<DocumentVersion>(endpoint + '/document?path=plan.md'),
       apiRequest<PlanningFile[]>(endpoint + '/files'),
-      apiRequest<PlanningBoardVersion | null>(boardApi(sourceWorkspace, sourceId)),
-    ]).then(([doc, files, version]) => {
-      if (!cancelled) {
-        setPreview(doc.content);
-        setResearch(files.filter(file => file.path.startsWith('research/') && /\.md$/i.test(file.path)));
-        setBoard(version?.board ?? null);
-        setIncludeBoard(Boolean(version));
-        setAssets(files.filter(file => file.path.startsWith('assets/')));
-        setSelectedAssets(boardAttachments(version?.board ?? null));
-      }
-    })
-      .catch(cause => { if (!cancelled) setError(message(cause)); });
-    return () => { cancelled = true; };
-  }, [sourceWorkspace, sourceId]);
-
-  const run = async (task: () => Promise<void>) => {
-    if (locked.current) return;
-    locked.current = true;
-    setBusy(true);
-    setError('');
-    try { await task(); }
-    catch (cause) { setError(message(cause)); }
-    finally { locked.current = false; setBusy(false); }
-  };
-
-  const publicationKey = source ? 'atris-plan-publication:' + JSON.stringify([userId, source.workspaceId, source.id]) : null;
-  const publish = () => void run(async () => {
-    if (!source || preview === null || !publicationKey) return;
-    if (textBytes(preview, selectedNotes) > maxTextBytes) throw new Error('Shared Markdown is limited to 1 MiB per plan.');
-    if (includeBoard && boardAttachments(board).some(path => !selectedAssets.includes(path) || !assets.some(file => file.path === path))) {
-      throw new Error('Select all files referenced by the Board before publishing.');
-    }
-    if (assets.some(file => selectedAssets.includes(file.path) && file.byteSize > 8 * 1024 * 1024)) {
-      throw new Error('Each shared attachment can be up to 8 MiB.');
-    }
-    if (selectedAssets.length > 64 || assets.filter(file => selectedAssets.includes(file.path)).reduce((total, file) => total + file.byteSize, 0) > 32 * 1024 * 1024) {
-      throw new Error('A shared plan can have up to 64 attachments and 32 MiB of files.');
-    }
-    const operationId = localStorage.getItem(publicationKey) || crypto.randomUUID();
-    localStorage.setItem(publicationKey, operationId);
-    try {
-      let plan = await request<SharedDoc>({}, 'POST', {
-        operationId, title: source.title, status: source.status, markdown: preview, research: selectedNotes,
-        prepare: includeBoard || selectedAssets.length > 0,
+      apiRequest<PlanningBoardVersion | null>(boardApi(source.workspaceId, source.id)),
+    ])
+      .then(([doc, files, boardVersion]) => {
+        if (cancelled) return;
+        setLocalMarkdown(doc.content);
+        const board = boardVersion?.board ?? null;
+        setLocalBoard(board);
+        setIncludeBoard(Boolean(board));
+        const assets = files.filter((f) => f.path.startsWith('assets/'));
+        const notes = files.filter((f) => f.path.startsWith('research/') && /\.md$/i.test(f.path));
+        setLocalAssets(assets);
+        setLocalResearch(notes);
+        setSelectedAssets(boardAttachments(board));
+        setSelectedNotePaths([]);
+      })
+      .catch((cause) => {
+        if (!cancelled) setError(errorMessage(cause));
       });
-      if (!plan?.id) throw new Error('AtrisHub did not return a shared plan.');
-      for (const path of selectedAssets.filter(path => assets.some(file => file.path === path))) {
-        if (!plan.assets?.some(asset => asset.path === path)) await publishPlanningMedia(plan.id, path, planApi(source.workspaceId, source.id), token);
-      }
-      if (plan.publicationPending || (includeBoard && board && !plan.board)) {
-        if (getAuthToken() !== token) throw new Error('Your AtrisHub session changed.');
-        const pending = await request<{ operationId: string } | null>({ id: plan.id, action: 'pending' });
-        if (pending) {
-          await request({ id: plan.id, action: 'pending' }, 'POST');
-          plan = await request<SharedDoc>({ id: plan.id });
-        }
-        if (plan.publicationPending || (includeBoard && board && !plan.board)) {
-          await request({ id: plan.id }, 'PUT', {
-            ...copyContent(plan), ...(includeBoard && !plan.board && board ? { board: portableBoard(board) } : {}),
-            finalize: true, baseRevision: plan.revision, operationId: crypto.randomUUID(),
-          });
-        }
-      }
-      setSelected(plan.id);
-    } catch (cause) {
-      if (cause instanceof ApiError && cause.status === 404 && (cause.details as { code?: string } | null)?.code === 'PLAN_UNAVAILABLE') {
-        localStorage.removeItem(publicationKey);
-      }
-      throw cause;
-    }
-  });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, sharedPlanId, source]);
 
-  const toggleNote = (path: string, checked: boolean) => void run(async () => {
-    if (!sourceWorkspace || !sourceId) return;
-    if (!checked) {
-      setSelectedNotes(current => current.filter(note => note.path !== path));
+  // Debounced user search (250ms)
+  useEffect(() => {
+    if (!open || role !== 'owner') return;
+    const trimmed = query.trim().toLowerCase();
+    if (trimmed.length < 2) {
+      setResults([]);
+      setSearching(false);
       return;
     }
-    if (selectedNotes.length >= 32) throw new Error('Select up to 32 research notes.');
-    const note = await apiRequest<DocumentVersion>(planApi(sourceWorkspace, sourceId) + '/document?' + new URLSearchParams({ path }));
-    setSelectedNotes(current => [...current, { path, markdown: note.content }]);
-  });
-
-  if (selected) return <SharedPlan key={selected} id={selected} userId={userId} workspaceId={workspaceId} onOpenLinked={onOpenLinked} onBack={() => {
-    setSelected(null);
-    if (!source) void run(() => load());
-  }} onEnded={() => {
-    if (publicationKey) localStorage.removeItem(publicationKey);
-    setSelected(null);
-    if (!source) void run(() => load());
-  }} />;
-
-  return <div className="space-y-3">
-    {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-    {source ? <>
-      <p className="font-medium">{source.title}</p>
-      {preview === null ? !error && <p role="status" className="text-sm text-muted-foreground">Loading plan.md…</p> :
-        <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-md border p-3 text-sm">{preview || 'Empty document'}</pre>}
-      {board && <label className="flex items-center gap-2 text-sm">
-        <input type="checkbox" checked={includeBoard} disabled={busy} onChange={event => {
-          setIncludeBoard(event.target.checked);
-          if (event.target.checked) setSelectedAssets(current => [...new Set([...current, ...boardAttachments(board)])]);
-        }} />Include Board
-      </label>}
-      {assets.length > 0 && <fieldset className="max-h-40 space-y-2 overflow-y-auto rounded-md border p-3 text-sm">
-        <legend className="px-1 font-medium">Attachments</legend>
-        {assets.map(file => <label key={file.path} className="flex gap-2 break-all">
-          <input type="checkbox" checked={selectedAssets.includes(file.path)} disabled={busy}
-            onChange={event => setSelectedAssets(current => event.target.checked ? [...current, file.path] : current.filter(path => path !== file.path))} />
-          {file.path}
-        </label>)}
-      </fieldset>}
-      {research.length > 0 && <fieldset className="max-h-48 space-y-2 overflow-y-auto rounded-md border p-3 text-sm">
-        <legend className="px-1 font-medium">Research notes</legend>
-        {research.map(file => {
-          const note = selectedNotes.find(item => item.path === file.path);
-          return <div key={file.path}>
-            <label className="flex items-start gap-2 break-all">
-              <input type="checkbox" disabled={busy} checked={Boolean(note)} onChange={event => toggleNote(file.path, event.target.checked)} />
-              {file.path}
-            </label>
-            {note && <details className="ml-5 text-xs">
-              <summary>Preview</summary>
-              <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words">{note.markdown}</pre>
-            </details>}
-          </div>;
-        })}
-      </fieldset>}
-      <Button disabled={preview === null || busy} onClick={publish}>{busy ? 'Publishing…' : 'Publish plan'}</Button>
-    </> : <>
-      <Button size="sm" variant="outline" disabled={busy} onClick={() => void run(() => load())}>Refresh</Button>
-      {list === null && !error && <p role="status" className="text-sm text-muted-foreground">Loading shared plans…</p>}
-      {list?.length === 0 && <p className="text-sm text-muted-foreground">You have no plans or invitations in AtrisHub.</p>}
-      <ul className="divide-y rounded-md border">
-        {list?.map(plan => <li key={plan.id} className="flex items-center justify-between gap-3 p-3">
-          <span className="min-w-0"><span className="block truncate text-sm font-medium">{plan.title}</span>
-            <span className="text-xs text-muted-foreground">{plan.pending ? 'Invitation · ' : ''}{accessLabel[plan.role]}</span></span>
-          <Button size="sm" variant="outline" disabled={busy} onClick={() => {
-            if (!plan.pending) setSelected(plan.id);
-            else void run(async () => { await request({ id: plan.id, action: 'accept' }, 'POST'); setSelected(plan.id); });
-          }}>{plan.pending ? 'Accept' : 'Open'}</Button>
-        </li>)}
-      </ul>
-      {cursor && <Button size="sm" variant="outline" disabled={busy} onClick={() => void run(() => load(cursor))}>Load more</Button>}
-    </>}
-  </div>;
-}
-
-function SharedPlan({ id, userId, workspaceId, onOpenLinked, onBack, onEnded }: {
-  id: string; userId: string; workspaceId?: string; onOpenLinked?: (id: string) => void; onBack: () => void; onEnded: () => void;
-}) {
-  const token = useAuthSession().session.token;
-  const key = draftKey(userId, id);
-  const [remote, setRemote] = useState<SharedDoc | null>(null);
-  const [draft, setDraft] = useState(() => readDraft(key));
-  const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
-  const [checking, setChecking] = useState(true);
-  const [sending, setSending] = useState(false);
-  const [path, setPath] = useState('plan.md');
-  const active = useRef(false);
-  const recovered = useRef(false);
-  const draftRef = useRef(draft);
-
-  const persist = useCallback((next: Draft | null) => {
-    if (next) localStorage.setItem(key, JSON.stringify(next));
-    else localStorage.removeItem(key);
-    draftRef.current = next;
-    setDraft(next);
-  }, [key]);
-
-  const synchronize = useCallback(async () => {
-    if (active.current || !token || getAuthToken() !== token) return;
-    active.current = true;
-    try {
-      draftRef.current = readDraft(key);
-      setDraft(draftRef.current);
-      if (!recovered.current && !draftRef.current) {
-        const pending = await request<Omit<Draft, 'queued'> | null>({ id, action: 'pending' });
-        if (pending && !draftRef.current) persist({ ...pending, research: pending.research ?? [], queued: true });
-      }
-      recovered.current = true;
-      const queued = draftRef.current;
-      if (queued?.queued) {
-        setSending(true);
-        await sendDraft(userId, id, queued, token);
-        draftRef.current = readDraft(key);
-        setDraft(draftRef.current);
-        setNotice(draftRef.current?.lastError || 'Synced with AtrisHub.');
-      }
-      if (getAuthToken() !== token) return;
-      const latest = await request<SharedDoc>({ id });
-      if (latest?.id !== id || typeof latest.markdown !== 'string') throw new Error('Shared plan is temporarily unavailable.');
-      setRemote({ ...latest, research: Array.isArray(latest.research) ? latest.research : [] });
-      setError('');
-    } catch (cause) {
-      if (cause instanceof ApiError && [401, 403, 404].includes(cause.status)) setRemote(null);
-      setError(message(cause));
-    } finally {
-      active.current = false;
-      setChecking(false);
-      setSending(false);
-    }
-  }, [id, key, persist, token, userId]);
-
-  useEffect(() => {
-    void synchronize();
-    const tick = () => { if (document.visibilityState === 'visible') void synchronize(); };
-    const timer = setInterval(tick, 10_000);
-    window.addEventListener('focus', tick);
-    window.addEventListener('online', tick);
+    let cancelled = false;
+    setSearching(true);
+    const timer = setTimeout(() => {
+      void shareRequest<{ users: AtrisHubUser[] }>({ action: 'users', q: trimmed })
+        .then((res) => {
+          if (!cancelled) {
+            setResults(Array.isArray(res?.users) ? res.users : []);
+            setActiveIndex(0);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setResults([]);
+        })
+        .finally(() => {
+          if (!cancelled) setSearching(false);
+        });
+    }, 250);
     return () => {
-      clearInterval(timer);
-      window.removeEventListener('focus', tick);
-      window.removeEventListener('online', tick);
+      cancelled = true;
+      clearTimeout(timer);
     };
-  }, [synchronize]);
+  }, [open, query, role]);
 
-  const editable = remote !== null && remote.role !== 'viewer';
-  const changedRemotely = Boolean(draft && remote && (draft.conflict || draft.baseRevision !== remote.revision));
-  const working = draft || remote;
-  const shown = editable ? working : remote;
-  const activeNote = shown?.research.find(note => note.path === path);
-  const markdown = activeNote?.markdown ?? shown?.markdown ?? '';
+  // Close dropdown on outside click
+  useEffect(() => {
+    if (!dropdownOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (comboRef.current && !comboRef.current.contains(event.target as Node)) {
+        setDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    return () => document.removeEventListener('mousedown', onPointerDown);
+  }, [dropdownOpen]);
 
-  const edit = (patch: Partial<Doc>) => {
-    if (!editable || !working || draft?.queued) return;
-    try {
-      persist({ ...copyContent(working), base: draft ? draft.base : copyContent(remote),
-        baseRevision: draft?.baseRevision ?? remote.revision, operationId: crypto.randomUUID(), queued: false,
-        conflict: draft?.conflict, ...patch });
-      setNotice('Draft saved on this device.');
-    } catch (cause) { setError(message(cause)); }
+  const memberEmails = useMemo(() => new Set(members.map((m) => m.email.toLowerCase())), [members]);
+  const trimmedQuery = query.trim();
+  const normalizedQuery = trimmedQuery.toLowerCase();
+  const isValidEmail = EMAIL_RE.test(normalizedQuery);
+  const exactMatchInResults = results.some((u) => u.email.toLowerCase() === normalizedQuery);
+  const showFallbackInvite =
+    isValidEmail &&
+    !exactMatchInResults &&
+    normalizedQuery !== userEmail &&
+    !memberEmails.has(normalizedQuery);
+
+  type ComboOption =
+    | { kind: 'user'; user: AtrisHubUser; disabled: boolean; badge?: string }
+    | { kind: 'email'; email: string; disabled: false };
+
+  const comboOptions: ComboOption[] = useMemo(() => {
+    const opts: ComboOption[] = results.map((user) => {
+      const lower = user.email.toLowerCase();
+      const isOwner = lower === userEmail;
+      const already = memberEmails.has(lower);
+      return {
+        kind: 'user',
+        user,
+        disabled: isOwner || already,
+        badge: isOwner ? 'Owner' : already ? 'Already invited' : undefined,
+      };
+    });
+    if (showFallbackInvite) {
+      opts.push({ kind: 'email', email: normalizedQuery, disabled: false });
+    }
+    return opts;
+  }, [results, userEmail, memberEmails, showFallbackInvite, normalizedQuery]);
+
+  const ensureSharedPlan = async (): Promise<string> => {
+    if (sharedPlanId) return sharedPlanId;
+    if (!source || !userId) throw new Error('Select a local plan to share.');
+    const markdown = localMarkdown ?? '';
+    const notes: ResearchNote[] = [];
+    for (const notePath of selectedNotePaths.slice(0, 32)) {
+      const doc = await apiRequest<DocumentVersion>(
+        planApi(source.workspaceId, source.id) + '/document?' + new URLSearchParams({ path: notePath }),
+      );
+      notes.push({ path: notePath, markdown: doc.content });
+    }
+    if (textBytes(markdown, notes) > MAX_TEXT_BYTES) {
+      throw new Error('Shared Markdown is limited to 1 MiB per plan.');
+    }
+    const assetsToUpload = selectedAssets.filter((p) => localAssets.some((f) => f.path === p));
+    if (localAssets.some((f) => assetsToUpload.includes(f.path) && f.byteSize > 8 * 1024 * 1024)) {
+      throw new Error('Each shared attachment can be up to 8 MiB.');
+    }
+    if (
+      assetsToUpload.length > 64 ||
+      localAssets.filter((f) => assetsToUpload.includes(f.path)).reduce((t, f) => t + f.byteSize, 0) >
+        32 * 1024 * 1024
+    ) {
+      throw new Error('A shared plan can have up to 64 attachments and 32 MiB of files.');
+    }
+
+    let plan = await shareRequest<SharedDoc>({}, 'POST', {
+      operationId: crypto.randomUUID(),
+      title: source.title,
+      status: source.status,
+      markdown,
+      research: notes,
+      prepare: Boolean((includeBoard && localBoard) || assetsToUpload.length > 0),
+    });
+    if (!plan?.id) throw new Error('AtrisHub did not return a shared plan.');
+
+    for (const assetPath of assetsToUpload) {
+      if (!plan.assets?.some((a) => a.path === assetPath)) {
+        await publishPlanningMedia(plan.id, assetPath, planApi(source.workspaceId, source.id), token);
+      }
+    }
+
+    if (plan.publicationPending || (includeBoard && localBoard && !plan.board)) {
+      if (getAuthToken() !== token) throw new Error('Your AtrisHub session changed.');
+      const pending = await shareRequest<{ operationId: string } | null>({ id: plan.id, action: 'pending' });
+      if (pending) {
+        await shareRequest({ id: plan.id, action: 'pending' }, 'POST');
+        plan = await shareRequest<SharedDoc>({ id: plan.id });
+      }
+      if (plan.publicationPending || (includeBoard && localBoard && !plan.board)) {
+        await shareRequest({ id: plan.id }, 'PUT', {
+          title: plan.title,
+          status: plan.status,
+          markdown: plan.markdown,
+          research: plan.research,
+          ...(includeBoard && !plan.board && localBoard ? { board: portableBoard(localBoard) } : {}),
+          finalize: true,
+          baseRevision: plan.revision,
+          operationId: crypto.randomUUID(),
+        });
+      }
+    }
+
+    // Persist localPlanId <-> sharedPlanId link in SQLite
+    await apiRequest(planApi(sharedPlanningWorkspace(userId, workspaceId), plan.id) + '/link', {
+      method: 'POST',
+      body: JSON.stringify({ localPlanId: source.id }),
+    });
+
+    setSharedPlanId(plan.id);
+    onShared?.(plan.id);
+    return plan.id;
   };
 
-  const save = () => {
-    if (!draft || draft.queued || !editable) return;
-    try {
-      if (textBytes(draft.markdown, draft.research) > maxTextBytes) throw new Error('Shared Markdown is limited to 1 MiB per plan.');
-      persist({ ...draft, base: copyContent(remote), baseRevision: remote.revision, operationId: crypto.randomUUID(),
-        queued: true, conflict: false, lastError: undefined });
-      setNotice('Waiting to sync with AtrisHub.');
-      void synchronize();
-    } catch (cause) { setError(message(cause)); }
-  };
-
-  return <div className="space-y-4">
-    <div className="flex items-center justify-between gap-3">
-      <Button size="sm" variant="outline" onClick={onBack}>Back</Button>
-      {remote && workspaceId && onOpenLinked && <Button size="sm" onClick={() => {
-        void apiRequest(planApi(sharedPlanningWorkspace(userId, workspaceId), id) + '/link',
-          { method: 'POST' }).then(() => onOpenLinked(id)).catch(cause => setError(message(cause)));
-      }}>Open in workspace</Button>}
-      {remote && <span className="text-xs text-muted-foreground">{accessLabel[remote.role]} · Revision {remote.revision}</span>}
-    </div>
-    {checking && <p role="status" className="text-sm text-muted-foreground">Opening shared plan…</p>}
-    {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-    {(draft?.lastError || notice) && <p role="status" className="text-sm text-muted-foreground">{draft?.lastError || notice}</p>}
-    {shown && shown.research.length > 0 && <select className={field} aria-label="Shared document" value={activeNote?.path || 'plan.md'}
-      onChange={event => setPath(event.target.value)}>
-      <option value="plan.md">plan.md</option>
-      {shown.research.map(note => <option key={note.path} value={note.path}>{note.path}</option>)}
-    </select>}
-    {editable && working ? <div className="space-y-2">
-      <Input aria-label="Plan title" maxLength={200} value={working.title} disabled={draft?.queued} onChange={event => edit({ title: event.target.value })} />
-      <select aria-label="Plan status" className={field} value={working.status} disabled={draft?.queued}
-        onChange={event => edit({ status: event.target.value as Status })}><option value="draft">Draft</option><option value="ready">Ready</option></select>
-      <textarea aria-label={activeNote?.path || 'Plan Markdown'} className={field + ' min-h-48 font-mono'} value={markdown} readOnly={draft?.queued}
-        onChange={event => {
-          const text = event.target.value;
-          edit(activeNote ? { research: working.research.map(note => note.path === activeNote.path ? { ...note, markdown: text } : note) } : { markdown: text });
-        }} />
-      {changedRemotely && <details className="rounded-md border p-2 text-sm" open>
-        <summary>Current AtrisHub version · {remote.title}</summary>
-        <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words">
-          {activeNote ? remote.research.find(note => note.path === activeNote.path)?.markdown ?? 'This note is absent in the current revision.' : remote.markdown}
-        </pre>
-      </details>}
-      {changedRemotely && draft?.base && <details className="rounded-md border p-2 text-sm">
-        <summary>Last common version · Revision {draft.baseRevision}</summary>
-        <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words">
-          {activeNote ? draft.base.research.find(note => note.path === activeNote.path)?.markdown ?? 'This note was absent in the common revision.' : draft.base.markdown}
-        </pre>
-      </details>}
-    </div> : remote && <article>
-      <h3 className="mb-2 font-medium">{remote.title}</h3>
-      <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-md border p-3 text-sm">{markdown}</pre>
-    </article>}
-    {!editable && draft && <details className="rounded-md border p-2 text-sm" open>
-      <summary>Your local draft · {draft.title}</summary>
-      <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words">{draft.markdown}</pre>
-      {draft.research.map(note => <div key={note.path} className="mt-2 border-t pt-2">
-        <p className="font-medium">{note.path}</p>
-        <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words">{note.markdown}</pre>
-      </div>)}
-    </details>}
-    {draft && <div className="flex flex-wrap gap-2">
-      {draft.queued ? <Button size="sm" disabled={sending} onClick={() => void synchronize()}>{sending ? 'Syncing…' : 'Retry sync'}</Button> :
-        editable && <Button size="sm" disabled={!draft.title.trim()} onClick={save}>
-          {changedRemotely ? 'Apply my draft to revision ' + remote.revision : 'Save shared changes'}
-        </Button>}
-      <Button size="sm" variant="outline" disabled={draft.queued} onClick={() => {
-        try { persist(null); setNotice('Local draft discarded.'); } catch (cause) { setError(message(cause)); }
-      }}>Discard local draft</Button>
-    </div>}
-    {remote?.role === 'owner' && <ShareAccess id={id} onEnded={onEnded} />}
-  </div>;
-}
-
-function ShareAccess({ id, onEnded }: { id: string; onEnded: () => void }) {
-  const [members, setMembers] = useState<Member[]>([]);
-  const [email, setEmail] = useState('');
-  const [role, setRole] = useState<Access>('viewer');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  const [confirmEnd, setConfirmEnd] = useState(false);
-  const load = useCallback(() => request<Member[]>({ id, action: 'members' }).then(setMembers), [id]);
-  useEffect(() => { void load().catch(cause => setError(message(cause))); }, [load]);
-
-  const change = async (method: 'PUT' | 'DELETE', address: string, role?: Access) => {
+  const inviteEmail = async (email: string) => {
+    const normalized = email.trim().toLowerCase();
+    if (!EMAIL_RE.test(normalized)) {
+      setError('Enter a valid email address.');
+      return;
+    }
+    if (normalized === userEmail) {
+      setError('You already own this plan.');
+      return;
+    }
     setBusy(true);
     setError('');
-    try { await request({ id, action: 'members' }, method, { email: address, role }); await load(); setEmail(''); }
-    catch (cause) { setError(message(cause)); }
-    finally { setBusy(false); }
+    try {
+      const targetPlanId = await ensureSharedPlan();
+      await shareRequest({ id: targetPlanId, action: 'members' }, 'PUT', {
+        email: normalized,
+        role: inviteRole,
+      });
+      await loadMembers(targetPlanId);
+      setQuery('');
+      setResults([]);
+      setDropdownOpen(false);
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setBusy(false);
+    }
   };
 
-  return <section aria-label="Plan access" className="space-y-3 border-t pt-3">
-    <h3 className="text-sm font-semibold">Plan access</h3>
-    {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-    <form className="flex flex-wrap gap-2" onSubmit={event => { event.preventDefault(); void change('PUT', email, role); }}>
-      <Input className="min-w-48 flex-1" type="email" aria-label="AtrisHub email" placeholder="AtrisHub email" value={email} required maxLength={254}
-        onChange={event => setEmail(event.target.value)} />
-      <select className="rounded-md border bg-background px-2 text-sm" aria-label="Invitation permission" value={role}
-        onChange={event => setRole(event.target.value as Access)}><option value="viewer">Can view</option><option value="editor">Can edit</option></select>
-      <Button size="sm" type="submit" disabled={busy}>Invite</Button>
-    </form>
-    {members.map(member => <div key={member.email} className="flex flex-wrap items-center justify-between gap-2 text-sm">
-      <span className="break-all">{member.email}{!member.acceptedAt && <span className="ml-2 text-xs text-muted-foreground">Pending</span>}</span>
-      <div className="flex gap-2">
-        <select className="rounded-md border bg-background px-2 text-sm" aria-label={'Permission for ' + member.email} value={member.role}
-          disabled={busy} onChange={event => void change('PUT', member.email, event.target.value as Access)}>
-          <option value="viewer">Can view</option><option value="editor">Can edit</option>
-        </select>
-        <Button size="sm" variant="outline" disabled={busy} onClick={() => void change('DELETE', member.email)}>Remove</Button>
-      </div>
-    </div>)}
-    {confirmEnd ? <div className="flex flex-wrap gap-2">
-      <span className="w-full text-sm">End sharing and remove this plan from AtrisHub?</span>
-      <Button size="sm" variant="destructive" disabled={busy} onClick={() => {
-        setBusy(true);
-        setError('');
-        void request({ id }, 'DELETE').then(onEnded).catch(cause => setError(message(cause))).finally(() => setBusy(false));
-      }}>End sharing</Button>
-      <Button size="sm" variant="outline" disabled={busy} onClick={() => setConfirmEnd(false)}>Cancel</Button>
-    </div> : <Button size="sm" variant="outline" disabled={busy} onClick={() => setConfirmEnd(true)}>End sharing</Button>}
-  </section>;
+  const changeMemberRole = async (email: string, nextRole: ShareAccess) => {
+    if (!sharedPlanId) return;
+    setBusy(true);
+    setError('');
+    try {
+      await shareRequest({ id: sharedPlanId, action: 'members' }, 'PUT', { email, role: nextRole });
+      await loadMembers(sharedPlanId);
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const removeMember = async (email: string) => {
+    if (!sharedPlanId) return;
+    setBusy(true);
+    setError('');
+    try {
+      await shareRequest({ id: sharedPlanId, action: 'members' }, 'DELETE', { email });
+      await loadMembers(sharedPlanId);
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const stopSharing = async () => {
+    if (!sharedPlanId) return;
+    setBusy(true);
+    setError('');
+    try {
+      // Sync final content back to local plan if linked
+      if (source) {
+        try {
+          const latest = await shareRequest<SharedDoc>({ id: sharedPlanId });
+          if (latest?.markdown !== undefined) {
+            const localBase = planApi(source.workspaceId, source.id);
+            const localDoc = await apiRequest<DocumentVersion>(localBase + '/document?path=plan.md').catch(() => null);
+            await apiRequest(localBase + '/document?path=plan.md', {
+              method: 'PUT',
+              body: JSON.stringify({ content: latest.markdown, expectedRevision: localDoc?.revision ?? null }),
+            });
+            if (latest.board) {
+              const localBoardVer = await apiRequest<PlanningBoardVersion | null>(
+                boardApi(source.workspaceId, source.id),
+              ).catch(() => null);
+              await apiRequest(boardApi(source.workspaceId, source.id), {
+                method: 'PUT',
+                body: JSON.stringify({
+                  board: {
+                    ...latest.board,
+                    planId: source.id,
+                    updatedAt: new Date().toISOString(),
+                  },
+                  expectedRevision: localBoardVer?.revision ?? null,
+                }),
+              });
+            }
+          }
+        } catch {
+          // Best-effort sync back before ending share
+        }
+      }
+      await shareRequest({ id: sharedPlanId }, 'DELETE');
+      if (userId) {
+        await apiRequest(planApi(sharedPlanningWorkspace(userId, workspaceId), sharedPlanId) + '/link', {
+          method: 'DELETE',
+        }).catch(() => undefined);
+      }
+      setSharedPlanId(null);
+      setMembers([]);
+      onStoppedSharing?.();
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const leavePlan = async () => {
+    if (!sharedPlanId) return;
+    setBusy(true);
+    setError('');
+    try {
+      await shareRequest({ id: sharedPlanId, action: 'leave' }, 'POST');
+      if (userId) {
+        await apiRequest(planApi(sharedPlanningWorkspace(userId, workspaceId), sharedPlanId) + '/link', {
+          method: 'DELETE',
+        }).catch(() => undefined);
+      }
+      onLeftPlan?.();
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (!dropdownOpen || !comboOptions.length) {
+      if (event.key === 'Enter' && isValidEmail) {
+        event.preventDefault();
+        void inviteEmail(normalizedQuery);
+      }
+      return;
+    }
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      setActiveIndex((idx) => (idx + 1) % comboOptions.length);
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      setActiveIndex((idx) => (idx - 1 + comboOptions.length) % comboOptions.length);
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      setDropdownOpen(false);
+    } else if (event.key === 'Enter') {
+      event.preventDefault();
+      const option = comboOptions[activeIndex];
+      if (!option || option.disabled) return;
+      if (option.kind === 'user') {
+        void inviteEmail(option.user.email);
+      } else {
+        void inviteEmail(option.email);
+      }
+    }
+  };
+
+  const isOwner = role === 'owner';
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>Share plan</DialogTitle>
+          <DialogDescription className="sr-only">
+            Manage private email invitations for this plan.
+          </DialogDescription>
+        </DialogHeader>
+
+        {/* Privacy banner */}
+        <div className="flex items-center gap-2 rounded-lg border border-border/70 bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+          <Lock className="h-3.5 w-3.5 shrink-0 text-primary" />
+          <span>
+            <strong className="font-medium text-foreground">Private</strong> — Only people you invite by email can
+            access this plan.
+          </span>
+        </div>
+
+        {error && (
+          <p role="alert" className="text-xs text-destructive">
+            {error}
+          </p>
+        )}
+
+        {/* People-picker combobox for owners */}
+        {isOwner && (
+          <div className="space-y-3">
+            <form
+              className="flex items-center gap-2"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (isValidEmail) void inviteEmail(normalizedQuery);
+              }}
+            >
+              <div ref={comboRef} className="relative min-w-0 flex-1">
+                <Input
+                  ref={inputRef}
+                  role="combobox"
+                  aria-label="Search by name or email"
+                  aria-expanded={dropdownOpen && comboOptions.length > 0}
+                  aria-autocomplete="list"
+                  placeholder="Search by name or email…"
+                  value={query}
+                  disabled={busy}
+                  onFocus={() => setDropdownOpen(true)}
+                  onChange={(event) => {
+                    setQuery(event.target.value);
+                    setDropdownOpen(true);
+                    setError('');
+                  }}
+                  onKeyDown={handleKeyDown}
+                  className="h-9 text-xs"
+                />
+                {searching && (
+                  <Loader2 className="pointer-events-none absolute right-2.5 top-2.5 h-4 w-4 animate-spin text-muted-foreground" />
+                )}
+                {dropdownOpen && comboOptions.length > 0 && (
+                  <div
+                    role="listbox"
+                    className="absolute left-0 right-0 top-full z-50 mt-1 max-h-56 overflow-y-auto rounded-lg border border-border bg-popover p-1 shadow-lg"
+                  >
+                    {comboOptions.map((option, idx) => {
+                      const highlighted = idx === activeIndex;
+                      if (option.kind === 'user') {
+                        return (
+                          <button
+                            key={option.user.id}
+                            type="button"
+                            role="option"
+                            aria-selected={highlighted}
+                            disabled={option.disabled || busy}
+                            onMouseEnter={() => setActiveIndex(idx)}
+                            onClick={() => !option.disabled && void inviteEmail(option.user.email)}
+                            className={`flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-xs transition-colors ${
+                              option.disabled
+                                ? 'cursor-not-allowed opacity-55'
+                                : highlighted
+                                  ? 'bg-accent text-accent-foreground'
+                                  : 'hover:bg-accent/60'
+                            }`}
+                          >
+                            <UserAvatar
+                              name={option.user.name}
+                              email={option.user.email}
+                              avatarUrl={option.user.avatarUrl}
+                              size="md"
+                            />
+                            <span className="min-w-0 flex-1">
+                              <span className="block truncate font-medium text-foreground">
+                                {option.user.name || option.user.username || option.user.email}
+                              </span>
+                              <span className="block truncate text-[11px] text-muted-foreground">
+                                {option.user.email}
+                              </span>
+                            </span>
+                            {option.badge && (
+                              <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
+                                {option.badge}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      }
+                      return (
+                        <button
+                          key={option.email}
+                          type="button"
+                          role="option"
+                          aria-selected={highlighted}
+                          disabled={busy}
+                          onMouseEnter={() => setActiveIndex(idx)}
+                          onClick={() => void inviteEmail(option.email)}
+                          className={`flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-xs transition-colors ${
+                            highlighted ? 'bg-accent text-accent-foreground' : 'hover:bg-accent/60'
+                          }`}
+                        >
+                          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary">
+                            <Mail className="h-3.5 w-3.5" />
+                          </span>
+                          <span className="min-w-0 flex-1 truncate">
+                            Invite <strong className="font-medium">&ldquo;{option.email}&rdquo;</strong> by email
+                          </span>
+                          <span className="shrink-0 text-[10px] text-muted-foreground">Pending</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <select
+                aria-label="Invitation permission"
+                value={inviteRole}
+                disabled={busy}
+                onChange={(event) => setInviteRole(event.target.value as ShareAccess)}
+                className="h-9 rounded-md border border-input bg-background px-2 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <option value="viewer">Can view</option>
+                <option value="editor">Can edit</option>
+              </select>
+
+              <Button size="sm" type="submit" disabled={busy || !isValidEmail} className="h-9 px-3 text-xs">
+                {busy ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <UserPlus className="mr-1.5 h-3.5 w-3.5" />}
+                Invite
+              </Button>
+            </form>
+
+            {/* Optional collapsed disclosure for included files before first share */}
+            {!sharedPlanId && source && (localBoard || localAssets.length > 0 || localResearch.length > 0) && (
+              <details className="rounded-lg border border-border/60 px-3 py-2 text-xs text-muted-foreground">
+                <summary className="flex cursor-pointer list-none items-center gap-1.5 font-medium text-foreground">
+                  <ChevronRight className="h-3.5 w-3.5 transition-transform [[open]>&]:rotate-90" />
+                  Included files ({[
+                    includeBoard && localBoard ? 'Board' : null,
+                    selectedAssets.length > 0
+                      ? `${selectedAssets.length} ${selectedAssets.length === 1 ? 'file' : 'files'}`
+                      : null,
+                    selectedNotePaths.length > 0
+                      ? `${selectedNotePaths.length} ${selectedNotePaths.length === 1 ? 'note' : 'notes'}`
+                      : null,
+                  ]
+                    .filter(Boolean)
+                    .join(', ') || 'plan.md only'})
+                </summary>
+                <div className="mt-2.5 space-y-2 border-t border-border/50 pt-2.5">
+                  {localBoard && (
+                    <label className="flex items-center gap-2 text-foreground">
+                      <input
+                        type="checkbox"
+                        checked={includeBoard}
+                        disabled={busy}
+                        onChange={(event) => {
+                          setIncludeBoard(event.target.checked);
+                          if (event.target.checked) {
+                            setSelectedAssets((cur) => [...new Set([...cur, ...boardAttachments(localBoard)])]);
+                          }
+                        }}
+                      />
+                      Include Board
+                    </label>
+                  )}
+                  {localAssets.length > 0 && (
+                    <div className="space-y-1">
+                      <p className="text-[11px] font-medium text-muted-foreground">Attachments</p>
+                      <div className="max-h-28 space-y-1 overflow-y-auto">
+                        {localAssets.map((file) => (
+                          <label key={file.path} className="flex items-center gap-2 break-all text-foreground">
+                            <input
+                              type="checkbox"
+                              checked={selectedAssets.includes(file.path)}
+                              disabled={busy}
+                              onChange={(event) =>
+                                setSelectedAssets((cur) =>
+                                  event.target.checked ? [...cur, file.path] : cur.filter((p) => p !== file.path),
+                                )
+                              }
+                            />
+                            {file.path}
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {localResearch.length > 0 && (
+                    <div className="space-y-1">
+                      <p className="text-[11px] font-medium text-muted-foreground">Research notes</p>
+                      <div className="max-h-28 space-y-1 overflow-y-auto">
+                        {localResearch.map((file) => (
+                          <label key={file.path} className="flex items-center gap-2 break-all text-foreground">
+                            <input
+                              type="checkbox"
+                              checked={selectedNotePaths.includes(file.path)}
+                              disabled={busy}
+                              onChange={(event) =>
+                                setSelectedNotePaths((cur) =>
+                                  event.target.checked ? [...cur, file.path] : cur.filter((p) => p !== file.path),
+                                )
+                              }
+                            />
+                            {file.path}
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </details>
+            )}
+          </div>
+        )}
+
+        {/* People with access */}
+        <section aria-label="People with access" className="space-y-2">
+          <h3 className="text-xs font-medium text-muted-foreground">People with access</h3>
+          <div className="max-h-60 divide-y divide-border/50 overflow-y-auto rounded-lg border border-border/70">
+            {/* Owner row */}
+            {isOwner && session.user && (
+              <div className="flex items-center justify-between gap-3 px-3 py-2 text-xs">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <UserAvatar
+                    name={session.user.name}
+                    email={session.user.email}
+                    avatarUrl={session.user.avatarUrl}
+                    size="md"
+                  />
+                  <div className="min-w-0">
+                    <p className="truncate font-medium text-foreground">
+                      {session.user.name || session.user.email} <span className="text-muted-foreground">(you)</span>
+                    </p>
+                    {session.user.name && (
+                      <p className="truncate text-[11px] text-muted-foreground">{session.user.email}</p>
+                    )}
+                  </div>
+                </div>
+                <span className="shrink-0 text-[11px] text-muted-foreground">Owner</span>
+              </div>
+            )}
+
+            {loadingMembers && !members.length && (
+              <p className="flex items-center gap-2 px-3 py-3 text-xs text-muted-foreground">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                Loading people…
+              </p>
+            )}
+
+            {members.map((member) => (
+              <div key={member.email} className="flex items-center justify-between gap-3 px-3 py-2 text-xs">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <UserAvatar
+                    name={member.name}
+                    email={member.email}
+                    avatarUrl={member.avatarUrl}
+                    size="md"
+                  />
+                  <div className="min-w-0">
+                    <p className="flex items-center gap-1.5 truncate font-medium text-foreground">
+                      <span className="truncate">{member.name || member.email}</span>
+                      {!member.acceptedAt && (
+                        <span className="shrink-0 rounded-full bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
+                          Pending
+                        </span>
+                      )}
+                    </p>
+                    {member.name && <p className="truncate text-[11px] text-muted-foreground">{member.email}</p>}
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {isOwner ? (
+                    <>
+                      <select
+                        aria-label={'Permission for ' + member.email}
+                        value={member.role}
+                        disabled={busy}
+                        onChange={(event) => void changeMemberRole(member.email, event.target.value as ShareAccess)}
+                        className="h-7 rounded-md border border-input bg-background px-2 text-[11px] outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      >
+                        <option value="viewer">Can view</option>
+                        <option value="editor">Can edit</option>
+                      </select>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={busy}
+                        aria-label={`Remove ${member.email}`}
+                        onClick={() => void removeMember(member.email)}
+                        className="h-7 px-2 text-[11px] text-muted-foreground hover:text-destructive"
+                      >
+                        Remove
+                      </Button>
+                    </>
+                  ) : (
+                    <span className="text-[11px] text-muted-foreground">
+                      {member.role === 'editor' ? 'Can edit' : 'Can view'}
+                    </span>
+                  )}
+                </div>
+              </div>
+            ))}
+
+            {!loadingMembers && !members.length && !isOwner && (
+              <p className="px-3 py-3 text-xs text-muted-foreground">Only invited people can access this plan.</p>
+            )}
+          </div>
+        </section>
+
+        <DialogFooter className="flex-row items-center justify-between gap-2 sm:justify-between">
+          <div>
+            {isOwner && sharedPlanId && (
+              confirmStop ? (
+                <div className="flex items-center gap-1.5">
+                  <Button size="sm" variant="destructive" disabled={busy} onClick={() => void stopSharing()} className="h-8 text-xs">
+                    Confirm stop sharing
+                  </Button>
+                  <Button size="sm" variant="ghost" disabled={busy} onClick={() => setConfirmStop(false)} className="h-8 text-xs">
+                    Cancel
+                  </Button>
+                </div>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={busy}
+                  onClick={() => setConfirmStop(true)}
+                  className="h-8 gap-1.5 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Stop sharing
+                </Button>
+              )
+            )}
+            {!isOwner && sharedPlanId && (
+              confirmLeave ? (
+                <div className="flex items-center gap-1.5">
+                  <Button size="sm" variant="destructive" disabled={busy} onClick={() => void leavePlan()} className="h-8 text-xs">
+                    Confirm leave
+                  </Button>
+                  <Button size="sm" variant="ghost" disabled={busy} onClick={() => setConfirmLeave(false)} className="h-8 text-xs">
+                    Cancel
+                  </Button>
+                </div>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={busy}
+                  onClick={() => setConfirmLeave(true)}
+                  className="h-8 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
+                >
+                  Leave plan
+                </Button>
+              )
+            )}
+          </div>
+          <Button size="sm" onClick={() => onOpenChange(false)} className="h-8 text-xs">
+            Done
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
 }

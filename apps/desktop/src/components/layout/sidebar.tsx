@@ -965,23 +965,6 @@ export function Sidebar() {
                   {!sidebarCollapsed && <span className="min-w-0 flex-1 truncate text-left">{workspace.name}</span>}
                 </button>
 
-                {!sidebarCollapsed && isPinned && (
-                  <button
-                    type="button"
-                    data-no-drag="true"
-                    title="Unpin workspace"
-                    aria-label={`Unpin ${workspace.name}`}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      captureWorkspaceRects();
-                      togglePinWorkspace(workspace.id);
-                    }}
-                    className="mr-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-primary/80 transition-colors hover:bg-sidebar-accent hover:text-primary"
-                  >
-                    <Pin className="h-3 w-3" />
-                  </button>
-                )}
-
                 {!sidebarCollapsed && (
                   <NavigationRowActions
                     name={workspace.name}
@@ -1003,6 +986,23 @@ export function Sidebar() {
                     canMoveUp={groupIndex > 0}
                     canMoveDown={groupIndex < group.length - 1}
                   />
+                )}
+
+                {!sidebarCollapsed && isPinned && (
+                  <button
+                    type="button"
+                    data-no-drag="true"
+                    title="Unpin workspace"
+                    aria-label={`Unpin ${workspace.name}`}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      captureWorkspaceRects();
+                      togglePinWorkspace(workspace.id);
+                    }}
+                    className="mr-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-primary/80 transition-colors hover:bg-sidebar-accent hover:text-primary"
+                  >
+                    <Pin className="h-3 w-3" />
+                  </button>
                 )}
                 {!sidebarCollapsed && (
                   <Tooltip delayDuration={0}>

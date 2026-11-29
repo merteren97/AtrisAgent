@@ -2,6 +2,51 @@ import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { apiRequest } from '@/lib/api-client';
 
+export type PlanSyncState = 'saved' | 'saving' | 'synced' | 'syncing' | 'offline' | 'error' | 'no_board';
+
+export function planSyncLabel(state: PlanSyncState): string {
+  switch (state) {
+    case 'saved':
+    case 'no_board':
+      return 'Saved';
+    case 'saving':
+      return 'Saving…';
+    case 'synced':
+      return 'Synced';
+    case 'syncing':
+      return 'Syncing…';
+    case 'offline':
+      return 'Offline — will sync';
+    case 'error':
+      return 'Sync issue';
+  }
+}
+
+export function planSyncDotClass(state: PlanSyncState): string {
+  switch (state) {
+    case 'saved':
+    case 'synced':
+    case 'no_board':
+      return 'bg-emerald-500';
+    case 'saving':
+    case 'syncing':
+    case 'offline':
+      return 'bg-amber-500';
+    case 'error':
+      return 'bg-destructive';
+  }
+}
+
+export interface PlanExecutionRecord {
+  executionId: string;
+  target: 'manual' | 'orchestrator';
+  targetId: string | null;
+  createdAt: string;
+  boardRevision: string | null;
+  planRevision: string | null;
+  sharedRevision?: number | null;
+}
+
 export interface PlanningDocument {
   id: string; workspaceId: string; title: string; status: 'draft' | 'ready';
   createdAt: string; updatedAt: string; pinned: boolean; archivedAt: string | null;
@@ -71,6 +116,7 @@ export const documentKey = (workspaceId: string, planId: string, path: string) =
 interface PlanningState {
   plans: Record<string, PlanningDocument[]>;
   activeByWorkspace: Record<string, string | null>;
+  linkedPlanByWorkspace: Record<string, string | null>;
   groups: Record<string, boolean>;
   widths: Record<string, number>;
   navWidths: Record<string, number>;
@@ -84,6 +130,7 @@ interface PlanningState {
   creating: boolean;
   setCreating(value: boolean): void;
   select(workspaceId: string, planId: string | null): void;
+  selectLinkedPlan(workspaceId: string, sharedPlanId: string | null): void;
   toggleGroup(workspaceId: string, group: string): void;
   setWidth(workspaceId: string, width: number): void;
   setNavWidth(key: string, width: number): void;
@@ -91,6 +138,7 @@ interface PlanningState {
   setLocation(key: string, patch: Partial<PlanningLocation>): void;
   setDraft(key: string, draft: PlanningDraft): void;
   clearDraft(key: string, expectedContent?: string): void;
+  clearWorkspaceDrafts(workspaceId: string, planId?: string): void;
   rememberSource(target: string, id: string, source: PlanningSource): void;
   prepareHandoff(fingerprint: string): string;
   acknowledgeHandoff(fingerprint: string, id: string): void;
@@ -100,9 +148,15 @@ interface PlanningState {
 }
 const generations = new Map<string, number>();
 export const usePlanningStore = create<PlanningState>()(persist((set, get) => ({
-  plans: {}, activeByWorkspace: {}, groups: {}, widths: {}, navWidths: {}, chatHidden: {}, drafts: {}, sources: {}, handoffIds: {}, locations: {}, errors: {}, loading: {}, creating: false,
+  plans: {}, activeByWorkspace: {}, linkedPlanByWorkspace: {}, groups: {}, widths: {}, navWidths: {}, chatHidden: {}, drafts: {}, sources: {}, handoffIds: {}, locations: {}, errors: {}, loading: {}, creating: false,
   setCreating: creating => set({ creating }),
-  select: (workspaceId, planId) => set(state => ({ activeByWorkspace: { ...state.activeByWorkspace, [workspaceId]: planId } })),
+  select: (workspaceId, planId) => set(state => ({
+    activeByWorkspace: { ...state.activeByWorkspace, [workspaceId]: planId },
+    linkedPlanByWorkspace: { ...state.linkedPlanByWorkspace, [workspaceId]: null },
+  })),
+  selectLinkedPlan: (workspaceId, sharedPlanId) => set(state => ({
+    linkedPlanByWorkspace: { ...state.linkedPlanByWorkspace, [workspaceId]: sharedPlanId },
+  })),
   toggleGroup: (workspaceId, group) => set(state => { const key = `${workspaceId}:${group}`; return { groups: { ...state.groups, [key]: !state.groups[key] } }; }),
   setWidth: (workspaceId, width) => set(state => ({ widths: { ...state.widths, [workspaceId]: Math.max(320, Math.min(640, width)) } })),
   setNavWidth: (key, width) => set(state => ({ navWidths: { ...state.navWidths, [key]: Math.max(176, Math.min(380, Math.round(width))) } })),
@@ -113,6 +167,18 @@ export const usePlanningStore = create<PlanningState>()(persist((set, get) => ({
     if (expectedContent !== undefined && state.drafts[key]?.content !== expectedContent) return state;
     return { drafts: Object.fromEntries(Object.entries(state.drafts).filter(([id]) => id !== key)) };
   }),
+  clearWorkspaceDrafts: (workspaceId, planId) => set(state => ({
+    drafts: Object.fromEntries(Object.entries(state.drafts).filter(([key]) => {
+      try {
+        const parsed = JSON.parse(key) as [string, string, string];
+        if (parsed[0] !== workspaceId) return true;
+        if (planId !== undefined && parsed[1] !== planId) return true;
+        return false;
+      } catch {
+        return true;
+      }
+    })),
+  })),
   rememberSource: (target, id, source) => set(state => ({ sources: { ...state.sources, [`${target}:${id}`]: source } })),
   prepareHandoff: fingerprint => {
     const previous = get().handoffIds[fingerprint]; if (previous) return previous;
@@ -143,5 +209,5 @@ export const usePlanningStore = create<PlanningState>()(persist((set, get) => ({
   },
 }), {
   name: 'atris-planning-workspace', version: 1,
-  partialize: ({ activeByWorkspace, groups, widths, navWidths, chatHidden, drafts, sources, handoffIds, locations }) => ({ activeByWorkspace, groups, widths, navWidths, chatHidden, drafts, sources, handoffIds, locations }),
+  partialize: ({ activeByWorkspace, linkedPlanByWorkspace, groups, widths, navWidths, chatHidden, drafts, sources, handoffIds, locations }) => ({ activeByWorkspace, linkedPlanByWorkspace, groups, widths, navWidths, chatHidden, drafts, sources, handoffIds, locations }),
 }));

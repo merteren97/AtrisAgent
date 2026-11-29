@@ -174,7 +174,41 @@ export function normalizeAvatarUrl(value: unknown, hubBaseUrl: string): string |
   }
 }
 
-function normalizePayloadAvatar(payload: unknown, hubBaseUrl: string): unknown {
+function normalizeAvatarList(items: unknown, hubBaseUrl: string): unknown {
+  if (!Array.isArray(items)) return items;
+  return items.map((item) => {
+    if (!isRecord(item) || !Object.prototype.hasOwnProperty.call(item, 'avatarUrl')) return item;
+    return { ...item, avatarUrl: normalizeAvatarUrl(item.avatarUrl, hubBaseUrl) };
+  });
+}
+
+function normalizePlanMemberPreview(plan: unknown, hubBaseUrl: string): unknown {
+  if (!isRecord(plan) || !Array.isArray(plan.memberPreview)) return plan;
+  return { ...plan, memberPreview: normalizeAvatarList(plan.memberPreview, hubBaseUrl) };
+}
+
+function normalizePlanningSharePayload(payload: unknown, hubBaseUrl: string): unknown {
+  if (!isRecord(payload)) return payload;
+  let next: Record<string, unknown> = payload;
+  if (Array.isArray(next.users)) {
+    next = { ...next, users: normalizeAvatarList(next.users, hubBaseUrl) };
+  }
+  if (Array.isArray(next.members)) {
+    next = { ...next, members: normalizeAvatarList(next.members, hubBaseUrl) };
+  }
+  if (Array.isArray(next.plans)) {
+    next = { ...next, plans: next.plans.map((p) => normalizePlanMemberPreview(p, hubBaseUrl)) };
+  }
+  if (isRecord(next.plan) && Array.isArray(next.plan.memberPreview)) {
+    next = { ...next, plan: normalizePlanMemberPreview(next.plan, hubBaseUrl) };
+  }
+  if (Array.isArray(next.memberPreview)) {
+    next = { ...next, memberPreview: normalizeAvatarList(next.memberPreview, hubBaseUrl) };
+  }
+  return next;
+}
+
+export function normalizePayloadAvatar(payload: unknown, hubBaseUrl: string): unknown {
   if (!isRecord(payload) || !isRecord(payload.user) || !Object.prototype.hasOwnProperty.call(payload.user, 'avatarUrl')) {
     return payload;
   }
@@ -441,7 +475,7 @@ export class AtrisAuthService {
     const { response, payload: body } = await this.requestHub(`/api/agent/planning?${query}`, {
       method, headers, body: payload, redirect: 'error',
     });
-    return { status: response.status, body };
+    return { status: response.status, body: normalizePlanningSharePayload(body, this.baseUrl) };
   }
 
   async planningShareAsset(token: string, id: string, path: string, bytes?: Buffer) {

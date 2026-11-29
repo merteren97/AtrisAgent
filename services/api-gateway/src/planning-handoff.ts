@@ -5,7 +5,7 @@ import type Database from 'better-sqlite3';
 import type { Application } from 'express';
 import type { RuntimeHost } from '@atris-agent-code/runtime-host';
 import type { ManualAgent, ManualConversation, ManualConversationStore } from './manual-conversations';
-import { PlanningError, type PlanningStore } from './planning-store';
+import { PlanningError, type PlanningExecution, type PlanningStore } from './planning-store';
 
 const BASE = '/api/workspaces/:workspaceId/plans/:planId/handoff';
 const MAX_OPTIONS_BYTES = 32_000;
@@ -167,6 +167,123 @@ async function manualAgent(options: PlanningHandoffOptions, input: PlanningHando
     catalogId: descriptor.catalogId, runtimeType: profile.runtimeType, model: descriptor.runtimeModelId,
     accountProfileId: profile.id, configDir: profile.configDir, sharedProfile: profile.profileMode === 'shared_cli',
     cwd, createdAt: new Date().toISOString(), ...(reasoning ? { reasoning } : {}) };
+}
+
+export function parsePlanningHandoffInput(value: PlanningHandoffInput): { input: PlanningHandoffInput; payload: string } {
+  return inputPayload(value);
+}
+
+function ensurePlanningHandoffTable(sqlite: Database.Database): void {
+  sqlite.exec(`CREATE TABLE IF NOT EXISTS planning_handoff_receipts (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    plan_id TEXT NOT NULL, operation_id TEXT NOT NULL, target TEXT NOT NULL,
+    payload TEXT NOT NULL, prepared TEXT NOT NULL, result TEXT, target_id TEXT,
+    PRIMARY KEY (workspace_id, plan_id, operation_id));
+    CREATE INDEX IF NOT EXISTS planning_handoff_target ON planning_handoff_receipts(target, target_id);`);
+}
+
+export async function executeSharedPlanHandoff(
+  options: PlanningHandoffOptions,
+  params: {
+    workspaceId: string;
+    workspacePath: string;
+    sharedPlanId: string;
+    title: string;
+    input: PlanningHandoffInput;
+    payload: string;
+    createSnapshot: () => PlanningExecution & { snapshotPath: string };
+    recordSnapshotTarget: (executionId: string, targetId: string) => PlanningExecution & { snapshotPath: string };
+  },
+) {
+  const { sqlite } = options;
+  ensurePlanningHandoffTable(sqlite);
+  const { workspaceId, workspacePath, sharedPlanId, title, input, payload } = params;
+  if (options.fenced?.(workspaceId)) fail('Workspace deletion is in progress.', 409, 'DELETION_IN_PROGRESS');
+  const receiptPlanKey = `shared:${sharedPlanId}`;
+  const readReceipt = () => sqlite.prepare(
+    'SELECT payload, prepared, result, target_id FROM planning_handoff_receipts WHERE workspace_id = ? AND plan_id = ? AND operation_id = ?',
+  ).get(workspaceId, receiptPlanKey, input.id) as Receipt | undefined;
+
+  let receipt = readReceipt();
+  if (receipt && receipt.payload !== payload) conflict();
+  const duplicate = Boolean(receipt?.result);
+  if (!receipt) {
+    const scope = JSON.stringify([workspaceId, receiptPlanKey, input.id]);
+    const agent = input.target === 'manual' ? await manualAgent(options, input, scope, fs.realpathSync(workspacePath)) : undefined;
+    if (options.fenced?.(workspaceId)) fail('Workspace deletion is in progress.', 409, 'DELETION_IN_PROGRESS');
+    const execution = params.createSnapshot();
+    if (execution.target !== input.target || execution.targetId) conflict();
+    const source: PlanningHandoffSource = {
+      workspaceId,
+      planId: sharedPlanId,
+      executionId: execution.id,
+      snapshotPath: execution.snapshotPath,
+      href: `/api/planning-share-workspaces/${encodeURIComponent(workspaceId)}/plans/${encodeURIComponent(sharedPlanId)}/executions/${encodeURIComponent(execution.id)}`,
+    };
+    const prepared: Prepared = {
+      prompt: buildPrompt(execution, source),
+      source,
+      title,
+      ...(agent ? { agent } : {}),
+      options: {
+        ...input.options,
+        ...(input.catalogId ? { modelCatalogId: input.catalogId } : {}),
+        ...(input.reasoning ? { reasoningLevel: input.reasoning } : {}),
+      },
+      idempotencyKey: `planning-handoff:${createHash('sha256').update(scope).digest('hex')}`,
+    };
+    sqlite.prepare('INSERT OR IGNORE INTO planning_handoff_receipts (workspace_id, plan_id, operation_id, target, payload, prepared) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(workspaceId, receiptPlanKey, input.id, input.target, payload, JSON.stringify(prepared));
+    receipt = readReceipt()!;
+    if (receipt.payload !== payload) conflict();
+  }
+  const prepared = JSON.parse(receipt.prepared) as Prepared;
+  let result = receipt.result ? JSON.parse(receipt.result) as TargetResult : undefined;
+  if (!result) {
+    if (options.fenced?.(workspaceId)) fail('Workspace deletion is in progress.', 409, 'DELETION_IN_PROGRESS');
+    if (input.target === 'manual') {
+      result = sqlite.transaction(() => {
+        const conversation = options.manualStore.create(workspaceId, prepared.title, prepared.agent!.conversationId);
+        const [agent] = options.manualStore.saveBatch([prepared.agent!]);
+        if (agent.catalogId !== prepared.agent!.catalogId || agent.model !== prepared.agent!.model || agent.accountProfileId !== prepared.agent!.accountProfileId
+          || agent.cwd !== prepared.agent!.cwd || agent.reasoning !== prepared.agent!.reasoning || agent.runtimeType !== prepared.agent!.runtimeType
+          || agent.configDir !== prepared.agent!.configDir || agent.sharedProfile !== prepared.agent!.sharedProfile
+          || agent.providerSessionId !== prepared.agent!.providerSessionId) conflict();
+        return { conversation: { ...conversation, agents: [agent] }, agent };
+      })();
+    } else {
+      const orchestrator = await options.startOrchestrator({
+        workspaceId,
+        request: prepared.prompt,
+        options: JSON.parse(JSON.stringify(prepared.options)),
+        idempotencyKey: prepared.idempotencyKey,
+      });
+      if (!orchestrator || typeof orchestrator.missionId !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/.test(orchestrator.missionId)) {
+        fail('Mission start did not return a valid missionId.', 502, 'INVALID_HANDOFF_TARGET');
+      }
+      result = { missionId: orchestrator.missionId, orchestrator };
+    }
+    const serialized = JSON.stringify(result);
+    if (Buffer.byteLength(serialized) > 256_000) fail('Handoff target receipt exceeds the size limit.', 502);
+    sqlite.prepare('UPDATE planning_handoff_receipts SET result = ?, target_id = ? WHERE workspace_id = ? AND plan_id = ? AND operation_id = ? AND result IS NULL')
+      .run(serialized, result.agent?.conversationId ?? result.missionId, workspaceId, receiptPlanKey, input.id);
+    receipt = readReceipt()!;
+    result = JSON.parse(receipt.result!) as TargetResult;
+  }
+  if (options.fenced?.(workspaceId)) fail('Workspace deletion is in progress.', 409, 'DELETION_IN_PROGRESS');
+  const execution = params.recordSnapshotTarget(input.id, receipt.target_id!);
+  return {
+    id: input.id,
+    executionId: input.id,
+    target: input.target,
+    status: input.target === 'manual' ? 'ready' : 'queued',
+    duplicate,
+    execution,
+    source: prepared.source,
+    prompt: prepared.prompt,
+    ...(result.conversation ? { conversationId: result.conversation.id } : {}),
+    ...result,
+  };
 }
 
 /** Query a durable target backlink after installation, including recovery before the file receipt is linked. */
