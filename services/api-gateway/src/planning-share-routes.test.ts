@@ -29,8 +29,10 @@ test('shared edit retries the exact operation and keeps pending content scoped t
     return upstreamAvailable ? Response.json({ revision: 2 }) : Response.json({ error: 'unavailable' }, { status: 503 });
   } });
   const app = express();
-  app.use(createRuntimeTokenMiddleware('transport-token'));
-  app.use('/api', rateLimit({ windowMs: 60_000, limit: 2_000, standardHeaders: false, legacyHeaders: false }));
+  app.use(
+    rateLimit({ windowMs: 60_000, limit: 2_000, standardHeaders: false, legacyHeaders: false }),
+    createRuntimeTokenMiddleware('transport-token'),
+  );
   app.use(express.json());
   installAuthRoutes(app, auth, 'transport-token');
   installPlanningShareRoutes(app, sql, auth);
