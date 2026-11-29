@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
 import express from 'express';
+import rateLimit from 'express-rate-limit';
 import Database from 'better-sqlite3';
 import { migrateDatabase } from '@atris-agent-code/database';
 import { AtrisAuthService, installAuthRoutes } from './auth';
@@ -29,6 +30,7 @@ test('shared edit retries the exact operation and keeps pending content scoped t
   } });
   const app = express();
   app.use(createRuntimeTokenMiddleware('transport-token'));
+  app.use('/api', rateLimit({ windowMs: 60_000, limit: 2_000, standardHeaders: false, legacyHeaders: false }));
   app.use(express.json());
   installAuthRoutes(app, auth, 'transport-token');
   installPlanningShareRoutes(app, sql, auth);
