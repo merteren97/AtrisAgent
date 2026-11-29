@@ -19,7 +19,8 @@ import { cn } from '@/lib/utils';
 import { browserUrl, useBrowserStore } from '@/stores/browser-store';
 import { useWorkspaceStore } from '@/stores/workspace-store';
 import { apiRequest, getApiOrigin } from '@/lib/api-client';
-import { planApi } from '@/stores/planning-store';
+import { isSharedPlanningWorkspace, planApi } from '@/stores/planning-store';
+import { sharedPlanningMedia } from '@/lib/planning-share-media';
 import { extractPlanningAssetPath, loadLocalImagePreviewBlob, normalizeImagePath } from './chat-image-preview';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
@@ -377,6 +378,16 @@ function LocalMarkdownImage({
     };
 
     const planningPath = extractPlanningAssetPath(normalizedPath);
+    if (isSharedPlanningWorkspace(workspaceId)) {
+      if (planId && planningPath && /^(?:\.\/)?assets\//i.test(normalizedPath)) {
+        void sharedPlanningMedia(planId, planningPath).then(blob => {
+          if (!active) return;
+          objectUrl = URL.createObjectURL(blob);
+          setUrl(objectUrl);
+        }).catch(() => { if (active) setError(true); });
+      } else setError(true);
+      return () => { active = false; if (objectUrl) URL.revokeObjectURL(objectUrl); };
+    }
 
     if (workspaceId && planId && planningPath) {
       const fetchGrant = () => {
@@ -562,6 +573,7 @@ function inlineNodes(text: string, keyPrefix: string, options: InlineOptions): R
         const alt = imgMatch[1].trim();
         const target = imgMatch[2].trim();
         if (isSafeLink(target)) {
+          if (isSharedPlanningWorkspace(options.workspaceId)) return <span key={key}>{alt || 'External image'}</span>;
           return (
             <img
               key={key}
@@ -815,10 +827,10 @@ function renderBlocks(blocks: Block[], prefix: string, options: InlineOptions): 
       );
     }
     if (block.type === 'code') {
-      if ((block.language || '').toLowerCase() === 'carousel') {
+      if ((block.language || '').toLowerCase() === 'carousel' && !isSharedPlanningWorkspace(options.workspaceId)) {
         return <CarouselBlock key={key} content={block.text || ''} options={options} />;
       }
-      if (isMermaidLanguage(block.language)) {
+      if (isMermaidLanguage(block.language) && !isSharedPlanningWorkspace(options.workspaceId)) {
         return <MermaidBlock key={key} code={block.text || ''} isComplete={block.closed !== false} />;
       }
       return <CodeBlock key={key} language={block.language || 'text'} code={block.text || ''} />;
@@ -827,6 +839,7 @@ function renderBlocks(blocks: Block[], prefix: string, options: InlineOptions): 
       const src = block.src || '';
       const alt = block.alt || '';
       if (isSafeLink(src)) {
+        if (isSharedPlanningWorkspace(options.workspaceId)) return <p key={key}>{alt || 'External image'}</p>;
         return (
           <div key={key} className="my-2 overflow-hidden rounded-xl border border-border bg-card/80 p-2">
             <img src={src} alt={alt || 'Image'} loading="lazy" className="mx-auto max-h-[400px] max-w-full rounded-lg object-contain" />

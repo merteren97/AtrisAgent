@@ -638,6 +638,76 @@ for (const end of ['stop', 'complete', 'close'] as const) {
   } finally { await controller.close(); fs.rmSync(temporary, { recursive: true, force: true }); }
 }
 
+// Large boards accept bounded field edits and preserve unrelated nodes and concurrent changes.
+{
+  const temporary = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'atris-large-ai-board-')));
+  const store = new PlanningStore(id => id === 'w' ? { id, path: temporary } : undefined);
+  store.create('w', { id: 'p', title: 'Large board' });
+  const f = fixture('antigravity');
+  const controller = new PlanningChatController({ ...f.options, store });
+  const items = Array.from({ length: 109 }, (_, index) => ({
+    id: 'item-' + index, title: 'Card ' + index, status: 'idea',
+    body: index === 108 ? 'FOCUSED BODY' : ('UNRELATED BODY ' + index + ' ').repeat(46),
+  }));
+  const board = { schemaVersion: 1, planId: 'p', updatedAt: '', sections: [{ id: 'work', kind: 'section', title: 'Work', items }] };
+  const fence = '\u0060'.repeat(3);
+  const edit = (changes: Record<string, unknown>, id = 'item-108') => '\n' + fence + 'atris-plan-update\n' + JSON.stringify({
+    path: 'board.json', mode: 'edits', content: JSON.stringify([{ target: 'item', id, changes }]),
+  }) + '\n' + fence + '\n';
+  const send = async (index: number) => {
+    await controller.send('w', 'p', { ...input('large-' + index), text: 'Edit “Card 108” (item ID: item-108; section path: work). Preserve other sections.\n\nUpdate its body.' });
+    await until(() => Boolean(f.adapters[index]?.options));
+  };
+  try {
+    store.writeBoard('w', 'p', { board, expectedRevision: store.readBoard('w', 'p')!.revision });
+    const original = store.readBoard('w', 'p')!;
+    assert(Buffer.byteLength(JSON.stringify(original.board)) > 90_000);
+    await send(0);
+    const filename = JSON.parse(f.adapters[0].options!.prompt.split('\n')[0].split('JSON quoted): ')[1]);
+    const task = fs.readFileSync(filename, 'utf8');
+    assert.match(task, /"path":"board.json","revision":"[^"]+","mode":"edits"/);
+    assert.match(task, /FOCUSED BODY/);
+    assert.doesNotMatch(task, /UNRELATED BODY 81/);
+    assert(Buffer.byteLength(task) < 48_000);
+    f.adapters[0].emit('task_completed', { result: edit({ body: 'Updated body' }) });
+    let saved = store.readBoard('w', 'p')!;
+    assert.deepEqual(saved.board.sections[0].items!.slice(0, -1), original.board.sections[0].items!.slice(0, -1));
+    assert.equal(saved.board.sections[0].items!.at(-1)!.body, 'Updated body');
+    assert.equal(controller.get('w', 'p').proposals.at(-1)?.status, 'applied');
+
+    await send(1);
+    saved.board.sections[0].items![0].title = 'Concurrent user change';
+    const concurrent = store.writeBoard('w', 'p', { board: saved.board, expectedRevision: saved.revision });
+    f.adapters[1].emit('task_completed', { result: edit({ status: 'done' }) });
+    const proposal = controller.get('w', 'p').proposals.at(-1)!;
+    assert.equal(proposal.status, 'conflict');
+    assert.equal(proposal.mode, 'edits');
+    assert.deepEqual(store.readBoard('w', 'p'), concurrent);
+    await controller.close();
+    const reopened = new PlanningChatController({ ...f.options, store });
+    try {
+      assert.equal(reopened.apply('w', 'p', proposal.id, concurrent.revision).proposals.at(-1)?.status, 'applied');
+      saved = store.readBoard('w', 'p')!;
+      assert.equal(saved.board.sections[0].items![0].title, 'Concurrent user change');
+      assert.equal(saved.board.sections[0].items!.at(-1)!.status, 'done');
+
+      for (const [index, unsafe] of [
+        update('board.json', JSON.stringify(board)),
+        edit({ body: 'Unseen content replacement' }, 'item-81'),
+        edit({ children: [] }),
+      ].entries()) {
+        await reopened.send('w', 'p', { ...input('unsafe-' + index), text: 'Edit (item ID: item-108; section path: work). Preserve other sections.' });
+        await until(() => Boolean(f.adapters[index + 2]?.options));
+        const document = store.readDocument('w', 'p', 'plan.md');
+        f.adapters[index + 2].emit('task_completed', { result: update('plan.md', 'Must remain unchanged') + unsafe });
+        assert.equal(reopened.get('w', 'p').status, 'failed');
+        assert.deepEqual(store.readBoard('w', 'p'), saved);
+        assert.deepEqual(store.readDocument('w', 'p', 'plan.md'), document);
+      }
+    } finally { await reopened.close(); }
+  } finally { await controller.close(); fs.rmSync(temporary, { recursive: true, force: true }); }
+}
+
 // Native approvals/questions are visibly rejected by cancelling the turn; no hidden waiting or auto-approval.
 {
   for (const type of ['approval_requested', 'question_asked']) {

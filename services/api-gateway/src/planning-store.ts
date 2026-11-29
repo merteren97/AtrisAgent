@@ -458,17 +458,18 @@ function hydrateBoard(raw: unknown, root: string, planId: string): PlanningBoard
       if (!entry || typeof entry !== 'object' || Array.isArray(entry)) fail('Invalid planning board.', 409, 'INVALID_PLANNING_DATA');
       const section = entry as Record<string, unknown>;
       if (typeof section.id !== 'string') fail('Invalid planning board.', 409, 'INVALID_PLANNING_DATA');
+      const { bodyPath, ...sectionFields } = section;
       const children = section.children === undefined ? undefined : walk(section.children, depth + 1);
       const items = section.items === undefined ? undefined : (section.items as unknown[]);
       if (items !== undefined && !Array.isArray(items)) fail('Invalid planning board.', 409, 'INVALID_PLANNING_DATA');
       return {
-        ...section,
-        body: readBody(section.id, section.bodyPath),
+        ...sectionFields,
+        body: readBody(section.id, bodyPath),
         ...(children === undefined ? {} : { children }),
         ...(items === undefined ? {} : { items: items.map((item) => {
           if (!item || typeof item !== 'object' || Array.isArray(item) || typeof (item as Record<string, unknown>).id !== 'string') fail('Invalid planning board.', 409, 'INVALID_PLANNING_DATA');
-          const node = item as Record<string, unknown>;
-          return { ...node, body: readBody(node.id as string, node.bodyPath) } as unknown as PlanningBoardItem;
+          const { bodyPath: itemBodyPath, ...node } = item as Record<string, unknown>;
+          return { ...node, body: readBody(node.id as string, itemBodyPath) } as unknown as PlanningBoardItem;
         }) }),
       } as unknown as PlanningBoardSection;
     });

@@ -59,7 +59,14 @@ export interface PlanningLocation {
 }
 export const emptyPlanningLocation = (): PlanningLocation => ({ path: [], itemId: null, query: '', status: '', view: 'board', documentPath: 'plan.md', scroll: {} });
 export const boardApi = (workspaceId: string, planId: string) => `${planApi(workspaceId, planId)}/board`;
-export const planApi = (workspaceId: string, planId?: string) => `/workspaces/${encodeURIComponent(workspaceId)}/plans${planId ? `/${encodeURIComponent(planId)}` : ''}`;
+export const isSharedPlanningWorkspace = (workspaceId?: string) => Boolean(workspaceId?.startsWith('shared:'));
+export const sharedPlanningWorkspace = (userId: string, workspaceId: string) => 'shared:' + userId + ':' + workspaceId;
+export function planApi(workspaceId: string, planId?: string) {
+  const shared = isSharedPlanningWorkspace(workspaceId);
+  const id = shared ? workspaceId.slice(workspaceId.indexOf(':', 7) + 1) : workspaceId;
+  return (shared ? '/planning-share-workspaces/' : '/workspaces/') + encodeURIComponent(id) + '/plans' +
+    (planId ? '/' + encodeURIComponent(planId) : '');
+}
 export const documentKey = (workspaceId: string, planId: string, path: string) => JSON.stringify([workspaceId, planId, path]);
 interface PlanningState {
   plans: Record<string, PlanningDocument[]>;

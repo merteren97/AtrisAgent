@@ -34,7 +34,7 @@ export function OnboardingModal() {
             <div className="space-y-1">
               <h4 className="font-semibold text-sm">Local-First & Secure</h4>
               <p className="text-sm text-muted-foreground">
-                AtrisAgent runs entirely local on your machine. Your codebase, prompts, and context are never uploaded to any centralized servers without your explicit AI model requests.
+                AtrisAgent stores workspace data on your machine. AI requests and plans you choose to share may send selected content to the corresponding service.
               </p>
             </div>
           </div>

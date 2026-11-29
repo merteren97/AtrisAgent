@@ -60,6 +60,8 @@ import { LiveProjectChanges, liveGitBase, liveUndoSelection } from './live-proje
 import { StagedChanges } from './staged-changes';
 import { PlanningStore } from './planning-store';
 import { createPlanningMediaAccess, installPlanningRoutes } from './planning-routes';
+import { installPlanningShareRoutes } from './planning-share-routes';
+import { installPlanningShareWorkspaceRoutes } from './planning-share-workspaces';
 import { installPlanningChatRoutes } from './planning-chat';
 import { findPlanningHandoffSource, installPlanningHandoffRoutes } from './planning-handoff';
 import { AttachmentStore, installAttachmentRoutes } from './attachments';
@@ -367,6 +369,8 @@ const localApiRateLimiter = rateLimit({
 app.use('/api', localApiRateLimiter);
 app.use('/api/attachments', express.json({ limit: '14mb' }));
 app.use('/api/workspaces/:workspaceId/plans', express.json({ limit: '6mb' }));
+app.use('/api/planning-shares', express.json({ limit: '4mb' }));
+app.use('/api/planning-share-workspaces/:workspaceId/plans', express.json({ limit: '4mb' }));
 app.use(express.json({ limit: '2mb' }));
 
 // AtrisHub remains the authoritative identity and Premium entitlement service.
@@ -414,6 +418,8 @@ const shutdownCoordinator = createRuntimeShutdownCoordinator({
 // boundary for every request.
 installRuntimeShutdownRoute(app, RUNTIME_TOKEN, shutdownCoordinator);
 installAuthRoutes(app, authService, RUNTIME_TOKEN);
+installPlanningShareRoutes(app, sqlite, authService);
+installPlanningShareWorkspaceRoutes(app, sqlite, authService, planningFence);
 installIntegrationConnectionRoutes(app, sqlite);
 installEditorMcpRoutes(app, sqlite);
 installUnityCliRoutes(app, sqlite);

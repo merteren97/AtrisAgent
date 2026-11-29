@@ -6,7 +6,7 @@
   "main": "src/index.ts",
   "types": "src/index.ts",
   "scripts": {
-    "test:planning": "tsx src/planning-store.test.ts && tsx src/planning-routes.test.ts && tsx src/planning-chat.test.ts && tsx src/planning-handoff.test.ts && tsx src/planning-integration.test.ts",
+    "test:planning": "tsx src/planning-store.test.ts && tsx src/planning-routes.test.ts && tsx src/planning-chat.test.ts && tsx src/planning-handoff.test.ts && tsx src/planning-share-routes.test.ts && tsx src/planning-integration.test.ts",
     "start": "tsx src/entry.ts",
     "dev": "tsx src/entry.ts",
     "pretest": "npm run test:planning && npm run test:manual && npm run test:orchestrator && npx tsx src/integration-auto-setup.test.ts && npx tsx src/integration-connections.test.ts && npx tsx src/integration-broker.test.ts && npx tsx src/manual-integration-gateway.test.ts && npx tsx src/github-connection.test.ts && npx tsx src/editor-mcp-connections.test.ts && npx tsx src/unity-cli-connection.test.ts && npx tsx src/live-workspace-coordination.test.ts && npx tsx src/manual-coordination.test.ts && npx tsx src/manual-coordination-config.test.ts && npx tsx src/manual-coordination-mcp.test.ts && npx tsx src/control-plane-integration.test.ts && npx tsx src/watchdog-orchestration.test.ts && npx tsx src/auto-apply.test.ts && npx tsx src/retry-unapplied-sibling.test.ts",

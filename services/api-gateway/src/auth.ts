@@ -433,6 +433,26 @@ export class AtrisAuthService {
     const result = await this.requestHub('/api/apps/agent/activity', { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
     return { status: result.response.status, body: sanitizePayload(result.payload) };
   }
+
+  async planningShare(token: string, method: string, query: URLSearchParams, payload?: string, baseRevision?: number): Promise<ProxyResponse> {
+    const headers = new Headers({ Authorization: `Bearer ${token}` });
+    if (payload !== undefined) headers.set('Content-Type', 'application/json');
+    if (baseRevision !== undefined) headers.set('If-Match', `"${baseRevision}"`);
+    const { response, payload: body } = await this.requestHub(`/api/agent/planning?${query}`, {
+      method, headers, body: payload, redirect: 'error',
+    });
+    return { status: response.status, body };
+  }
+
+  async planningShareAsset(token: string, id: string, path: string, bytes?: Buffer) {
+    const query = new URLSearchParams({ id, action: 'asset', path });
+    const headers = new Headers({ Authorization: 'Bearer ' + token });
+    if (bytes) headers.set('Content-Type', 'application/octet-stream');
+    return this.fetchImpl(this.url('/api/agent/planning?' + query), {
+      headers, method: bytes ? 'PUT' : 'GET', ...(bytes ? { body: new Uint8Array(bytes) } : {}),
+      signal: AbortSignal.timeout(Math.max(this.timeoutMs, 60_000)), redirect: 'error',
+    });
+  }
 }
 
 export function installAuthRoutes(app: Application, service: AtrisAuthService, runtimeToken?: string): void {

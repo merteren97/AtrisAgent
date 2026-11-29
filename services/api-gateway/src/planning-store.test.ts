@@ -347,6 +347,8 @@ test('board writes per-section Markdown, enforces revision and validates the tre
   assert.equal(saved.board.sections[0].body, 'Main direction');
   assert.equal(saved.board.sections[0].children![0].body, 'Readable at gameplay size.');
   assert.equal(saved.board.sections[0].items![0].body, 'Reduce belt noise.');
+  assert.equal('bodyPath' in saved.board.sections[0], false);
+  assert.equal('bodyPath' in saved.board.sections[0].items![0], false);
   assert.equal(fs.readFileSync(path.join(planRoot, manifest.sections[0].bodyPath), 'utf8'), 'Main direction');
   assert.equal(fs.readFileSync(path.join(planRoot, manifest.sections[0].items[0].bodyPath), 'utf8'), 'Reduce belt noise.');
   assert.notEqual(saved.revision, empty.revision);
