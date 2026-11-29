@@ -5,13 +5,14 @@ export interface SQLiteMigrationDatabase {
   transaction<T extends (...args: any[]) => any>(fn: T): T;
 }
 
-export const DATABASE_SCHEMA_VERSION = 27;
+export const DATABASE_SCHEMA_VERSION = 28;
 
 const createPlanningWorkspaceLinks = `
   CREATE TABLE IF NOT EXISTS planning_workspace_links (
     user_id TEXT NOT NULL,
     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
     shared_plan_id TEXT NOT NULL,
+    local_plan_id TEXT,
     PRIMARY KEY (user_id, workspace_id, shared_plan_id)
   );
 `;
@@ -23,6 +24,7 @@ const createPlanningShareOutbox = `
     operation_id TEXT NOT NULL,
     base_revision INTEGER NOT NULL,
     payload TEXT NOT NULL,
+    dispatched INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (user_id, plan_id)
   );
 `;
@@ -919,5 +921,24 @@ export function migrateDatabase(sqlite: SQLiteMigrationDatabase): void {
   if (current < 27) sqlite.transaction(() => {
     sqlite.exec(createPlanningWorkspaceLinks);
     sqlite.exec('PRAGMA user_version = 27');
+  })();
+  current = Number(sqlite.pragma('user_version', { simple: true }) || 0);
+  if (current < 28) sqlite.transaction(() => {
+    if (hasTable(sqlite, 'planning_workspace_links')) {
+      if (!hasColumn(sqlite, 'planning_workspace_links', 'local_plan_id')) {
+        sqlite.exec('ALTER TABLE planning_workspace_links ADD COLUMN local_plan_id TEXT');
+      }
+      sqlite.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_planning_workspace_links_local_plan
+          ON planning_workspace_links(user_id, workspace_id, local_plan_id)
+          WHERE local_plan_id IS NOT NULL
+      `);
+    }
+    if (hasTable(sqlite, 'planning_share_outbox')) {
+      if (!hasColumn(sqlite, 'planning_share_outbox', 'dispatched')) {
+        sqlite.exec('ALTER TABLE planning_share_outbox ADD COLUMN dispatched INTEGER NOT NULL DEFAULT 0');
+      }
+    }
+    sqlite.exec('PRAGMA user_version = 28');
   })();
 }

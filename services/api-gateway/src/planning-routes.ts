@@ -149,6 +149,7 @@ export function installPlanningRoutes(app: Express, store: PlanningStore, option
     res.set('Cache-Control', 'no-store').json(media.issue(workspaceId, planId, req.body.path));
   }));
   app.get(`${BASE}/:planId/content`, route((req, res, workspaceId, planId) => sendContent(store, req, res, workspaceId, planId, queryPath(req))));
+  app.get(`${BASE}/:planId/executions`, route((_req, res, workspaceId, planId) => res.set('Cache-Control', 'no-store').json(store.listExecutions(workspaceId, planId))));
   app.post(`${BASE}/:planId/executions`, route((req, res, workspaceId, planId) => res.status(201).json(store.createExecution(workspaceId, planId, req.body || {}))));
   app.get(`${BASE}/:planId/executions/:executionId`, route((req, res, workspaceId, planId) => res.set('Cache-Control', 'no-store').json(store.getExecution(workspaceId, planId, String(req.params.executionId)))));
   app.patch(`${BASE}/:planId/executions/:executionId`, route((req, res, workspaceId, planId) => res.json(store.recordExecutionTarget(workspaceId, planId, String(req.params.executionId), req.body?.targetId))));

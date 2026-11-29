@@ -1038,4 +1038,58 @@ export class PlanningStore {
     writeJson(snapshotPath, 'request.json', receipt);
     return { ...receipt, snapshotPath };
   }
+  listExecutions(workspaceId: string, planId: string): {
+    executions: Array<{
+      executionId: string;
+      target: 'manual' | 'orchestrator';
+      targetId: string | null;
+      createdAt: string;
+      boardRevision: string | null;
+      planRevision: string | null;
+    }>;
+  } {
+    const { root } = this.plan(workspaceId, planId);
+    const runs = contained(root, 'runs');
+    return { executions: readExecutionSummariesFromDir(runs) };
+  }
+}
+
+export interface PlanningExecutionSummary {
+  executionId: string;
+  target: 'manual' | 'orchestrator';
+  targetId: string | null;
+  createdAt: string;
+  boardRevision: string | null;
+  planRevision: string | null;
+  sharedRevision: number | null;
+}
+
+export function readExecutionSummariesFromDir(runsDir: string): PlanningExecutionSummary[] {
+  if (!fs.existsSync(runsDir)) return [];
+  const entries = fs.readdirSync(runsDir, { withFileTypes: true });
+  const results: PlanningExecutionSummary[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+    const requestPath = path.join(runsDir, entry.name, 'request.json');
+    if (!fs.existsSync(requestPath)) continue;
+    try {
+      const raw = JSON.parse(fs.readFileSync(requestPath, 'utf8')) as Partial<PlanningExecution> & { sharedRevision?: unknown };
+      if (raw.schemaVersion !== 1 || typeof raw.id !== 'string' || !['manual', 'orchestrator'].includes(String(raw.target))
+        || typeof raw.createdAt !== 'string' || !Array.isArray(raw.files)) continue;
+      const planFile = raw.files.find((file) => file && file.path === 'plan.md');
+      results.push({
+        executionId: raw.id,
+        target: raw.target as 'manual' | 'orchestrator',
+        targetId: typeof raw.targetId === 'string' ? raw.targetId : null,
+        createdAt: raw.createdAt,
+        boardRevision: typeof raw.boardRevision === 'string' ? raw.boardRevision : null,
+        planRevision: typeof planFile?.sha256 === 'string' ? planFile.sha256 : null,
+        sharedRevision: typeof raw.sharedRevision === 'number' && Number.isSafeInteger(raw.sharedRevision) ? raw.sharedRevision : null,
+      });
+    } catch {
+      // Skip malformed or partially-written receipts.
+    }
+  }
+  results.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.executionId.localeCompare(a.executionId));
+  return results;
 }

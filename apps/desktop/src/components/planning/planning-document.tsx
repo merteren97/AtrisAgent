@@ -4,7 +4,7 @@ import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
 import { MarkdownContent } from '@/components/chat/markdown-content';
 import { ApiError, apiRequest } from '@/lib/api-client';
-import { documentKey, isSharedPlanningWorkspace, planApi, usePlanningStore, type DocumentVersion } from '@/stores/planning-store';
+import { documentKey, isSharedPlanningWorkspace, planApi, usePlanningStore, type DocumentVersion, type PlanSyncState } from '@/stores/planning-store';
 import { PlanningMedia } from './planning-media';
 
 function normalizeAssetsPath(raw: string): string | null {
@@ -56,7 +56,7 @@ export function PlanningMarkdown({ content, workspaceId, planId, path, cwd, onTa
 
 export function PlanningDocumentEditor({ workspaceId, workspacePath, planId, path, refreshKey, onStatus, onOpen, readOnly = false, onSaved }: {
   workspaceId: string; workspacePath?: string; planId: string; path: string; refreshKey: number;
-  onStatus: (status: string) => void; onOpen: (path: string) => void; readOnly?: boolean; onSaved?: () => void;
+  onStatus: (status: PlanSyncState) => void; onOpen: (path: string) => void; readOnly?: boolean; onSaved?: () => void;
 }) {
   const key = documentKey(workspaceId, planId, path);
   const draft = usePlanningStore(state => readOnly ? undefined : state.drafts[key]);
@@ -121,7 +121,17 @@ export function PlanningDocumentEditor({ workspaceId, workspacePath, planId, pat
     if (!draft || conflict || error || saving || !version) return;
     const timer = setTimeout(() => void save(), waiting ? 3_000 : 1_100); return () => clearTimeout(timer);
   }, [draft, conflict, error, saving, version, save, waiting]);
-  useEffect(() => { onStatus(saving ? 'Saving…' : conflict ? 'External changes' : error ? 'Save needs attention' : waiting ? 'Waiting to sync' : draft ? 'Unsaved draft' : version ? isSharedPlanningWorkspace(workspaceId) ? 'Synced with AtrisHub' : 'Saved locally' : 'Loading…'); }, [saving, conflict, error, waiting, draft, version, onStatus, workspaceId]);
+  useEffect(() => {
+    const shared = isSharedPlanningWorkspace(workspaceId);
+    onStatus(
+      saving ? (shared ? 'syncing' : 'saving')
+        : conflict || error ? 'error'
+          : waiting ? 'offline'
+            : draft ? (shared ? 'syncing' : 'saving')
+              : version ? (shared ? 'synced' : 'saved')
+                : (shared ? 'syncing' : 'saving')
+    );
+  }, [saving, conflict, error, waiting, draft, version, onStatus, workspaceId]);
   useEffect(() => {
     const shortcut = (event: KeyboardEvent) => { if (!readOnly && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') { event.preventDefault(); if (conflict) setReview(true); else void save(); } };
     window.addEventListener('keydown', shortcut); return () => window.removeEventListener('keydown', shortcut);

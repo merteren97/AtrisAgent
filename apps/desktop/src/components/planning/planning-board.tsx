@@ -8,7 +8,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { MarkdownContent } from '@/components/chat/markdown-content';
 import { ApiError, apiRequest, getApiBaseUrl, runtimeHeaders } from '@/lib/api-client';
 import { getAuthToken } from '@/lib/token-provider';
-import { boardApi, isSharedPlanningWorkspace, documentKey, emptyPlanningLocation, planApi, usePlanningStore, type PlanningBoard, type PlanningBoardItem, type PlanningBoardSection, type PlanningBoardStatus, type PlanningBoardVersion, type PlanningCoverFit, type PlanningFile, type PlanningLocation, type PlanningNavFont, type PlanningNavSize, type PlanningNavWeight } from '@/stores/planning-store';
+import { boardApi, isSharedPlanningWorkspace, documentKey, emptyPlanningLocation, planApi, usePlanningStore, type PlanSyncState, type PlanningBoard, type PlanningBoardItem, type PlanningBoardSection, type PlanningBoardStatus, type PlanningBoardVersion, type PlanningCoverFit, type PlanningFile, type PlanningLocation, type PlanningNavFont, type PlanningNavSize, type PlanningNavWeight } from '@/stores/planning-store';
 import { boardChanges, boardStatuses, flattenBoard, searchBoard, sectionAt, validBoardPath, type BoardEntry } from './planning-board-model';
 import { BoardActions, BoardNavigation, BoardOverview, BoardSearchResults, BoardStatus, BoardThumbnail, ItemReading, NAV_FONT_STACKS, NAV_SIZE_CLASSES, NAV_WEIGHT_CLASSES, SectionCard, SectionItems } from './planning-board-content';
 import { ItemEditor, SectionEditor } from './planning-board-editor';
@@ -24,11 +24,11 @@ function reorder<T>(entries: T[], from: number, to: number) {
 
 export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitle = 'Your plan', visible = true, readOnly = false, files, refreshKey, onOpenFiles, onOpenDocument = () => {}, onStatus, onAskAI, onRenamePlan, onBoardTitleSync, onFilesChanged, onSaved }: {
   workspaceId: string; planId: string; workspacePath?: string; planTitle?: string; files: PlanningFile[]; refreshKey: number; onOpenFiles: () => void; onOpenDocument?: () => void;
-  onStatus: (status: string) => void; onAskAI?: (instruction?: string) => void; visible?: boolean; readOnly?: boolean;
+  onStatus: (status: PlanSyncState) => void; onAskAI?: (instruction?: string) => void; visible?: boolean; readOnly?: boolean;
   onRenamePlan?: (title: string) => Promise<void>; onBoardTitleSync?: () => void; onFilesChanged?: () => void; onSaved?: () => void;
 }) {
   const shared = isSharedPlanningWorkspace(workspaceId);
-  const savedLabel = shared ? 'Synced with AtrisHub' : 'Saved locally';
+  const savedState: PlanSyncState = shared ? 'synced' : 'saved';
   const locationKey = documentKey(workspaceId, planId, 'location');
   const initial = useRef(usePlanningStore.getState().locations[locationKey] || emptyPlanningLocation()).current;
   const [version, setVersion] = useState<PlanningBoardVersion | null>(null), [loading, setLoading] = useState(true);
@@ -106,10 +106,10 @@ export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitl
         setVersion(current => current?.revision === result?.revision ? current : result); setError('');
         if (result?.board.title?.trim() && result.board.title !== planTitleRef.current) onBoardTitleSyncRef.current?.();
       }
-      setConflict(blocked.current); onStatus(draft ? 'Unsaved changes' : result ? savedLabel : 'No board yet');
-    } catch (cause) { if (request === generation.current) { setError(cause instanceof Error ? cause.message : 'Could not load the board.'); onStatus('Save needs attention'); } }
+      setConflict(blocked.current); onStatus(draft ? (shared ? 'syncing' : 'saving') : result ? savedState : 'no_board');
+    } catch (cause) { if (request === generation.current) { setError(cause instanceof Error ? cause.message : 'Could not load the board.'); onStatus('error'); } }
     finally { if (request === generation.current) setLoading(false); }
-  }, [workspaceId, planId, onStatus, draftKey, readOnly, savedLabel, shared]);
+  }, [workspaceId, planId, onStatus, draftKey, readOnly, savedState, shared]);
   useEffect(() => { void load(); }, [load, refreshKey]);
   useEffect(() => { const id = setInterval(() => { if (document.visibilityState === 'visible') void load(); }, 8_000); return () => { clearInterval(id); generation.current++; }; }, [load]);
   useEffect(() => {
@@ -120,7 +120,7 @@ export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitl
   const flush = useCallback(async () => {
     timer.current = null;
     if (!mounted.current || readOnly || saving.current || !pending.current || blocked.current) return;
-    const board = pending.current; pending.current = null; saving.current = true; onStatus('Saving...');
+    const board = pending.current; pending.current = null; saving.current = true; onStatus(shared ? 'syncing' : 'saving');
     let nextDelay = 300;
     try {
       const saved = await apiRequest<PlanningBoardVersion>(boardApi(workspaceId, planId), { method: 'PUT', body: JSON.stringify({ board, expectedRevision: revision.current }) });
@@ -128,23 +128,23 @@ export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitl
       usePlanningStore.getState().clearDraft(draftKey, JSON.stringify(board));
       if (!pending.current) setVersion(saved); else setVersion(current => current ? { ...current, revision: saved.revision } : current);
       if (saved.board.title?.trim() && saved.board.title !== planTitleRef.current) onBoardTitleSyncRef.current?.();
-      onStatus(pending.current ? 'Unsaved changes' : savedLabel);
+      onStatus(pending.current ? (shared ? 'syncing' : 'saving') : savedState);
       onSaved?.();
     } catch (cause) {
       if (shared && (!(cause instanceof ApiError) || cause.status >= 500 || [408, 429].includes(cause.status))) {
         pending.current ??= board;
         nextDelay = 3_000;
-        onStatus('Waiting to sync');
+        onStatus('offline');
       } else {
         blocked.current = true; setConflict(true);
         setError(cause instanceof ApiError && cause.status === 409 ? 'The saved Board changed. Your local draft is preserved.' : cause instanceof Error ? cause.message : 'Could not save the board.');
-        onStatus('Save needs attention');
+        onStatus('error');
       }
     } finally {
       saving.current = false;
       if (mounted.current && pending.current && !blocked.current) timer.current = setTimeout(() => void flush(), nextDelay);
     }
-  }, [workspaceId, planId, onStatus, draftKey, readOnly, savedLabel, shared, onSaved]);
+  }, [workspaceId, planId, onStatus, draftKey, readOnly, savedState, shared, onSaved]);
   useEffect(() => {
     if (shared && version && pending.current && !timer.current && !saving.current && !blocked.current && !readOnly) {
       timer.current = setTimeout(() => void flush(), 700);
@@ -155,7 +155,7 @@ export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitl
     const next = structuredClone(version.board); change(next); generation.current++;
     const previous = usePlanningStore.getState().drafts[draftKey];
     usePlanningStore.getState().setDraft(draftKey, { content: JSON.stringify(next), baseContent: previous?.baseContent ?? JSON.stringify(version.board), baseRevision: previous?.baseRevision ?? version.revision });
-    setVersion(current => current ? { ...current, board: next } : current); pending.current = next; onStatus('Unsaved changes');
+    setVersion(current => current ? { ...current, board: next } : current); pending.current = next; onStatus(shared ? 'syncing' : 'saving');
     if (timer.current) clearTimeout(timer.current); timer.current = setTimeout(() => void flush(), 700);
   }, [version, onStatus, flush, draftKey, readOnly]);
   const select = (next: string[], itemId: string | null = null, edit = false) => {
@@ -192,7 +192,7 @@ export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitl
     setDeleting(null);
   };
   const convert = async () => {
-    try { const result = await apiRequest<PlanningBoardVersion>(`${boardApi(workspaceId, planId)}/convert`, { method: 'POST', body: '{}' }); revision.current = result.revision; setVersion(result); setConflict(false); onStatus('Saved locally'); }
+    try { const result = await apiRequest<PlanningBoardVersion>(`${boardApi(workspaceId, planId)}/convert`, { method: 'POST', body: '{}' }); revision.current = result.revision; setVersion(result); setConflict(false); onStatus(savedState); }
     catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not build the board.'); }
   };
   const reviewDraft = async () => {
@@ -204,7 +204,7 @@ export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitl
     try {
       const result = apply ? await apiRequest<PlanningBoardVersion>(boardApi(workspaceId, planId), { method: 'PUT', body: JSON.stringify({ board: review.draft, expectedRevision: review.latest?.revision ?? null }) }) : review.latest;
       usePlanningStore.getState().clearDraft(draftKey, JSON.stringify(review.draft)); pending.current = null; blocked.current = false; revision.current = result?.revision ?? null;
-      setVersion(result); setConflict(false); setError(''); setReview(null); onStatus(result ? savedLabel : 'No board yet');
+      setVersion(result); setConflict(false); setError(''); setReview(null); onStatus(result ? savedState : 'no_board');
     } catch (cause) { setReview(null); setError(cause instanceof Error ? cause.message : 'Could not save. Compare again before retrying.'); }
     finally { setReviewBusy(false); }
   };

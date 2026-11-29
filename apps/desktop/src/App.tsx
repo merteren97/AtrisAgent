@@ -22,7 +22,6 @@ import { CommandPalette } from '@/components/search/CommandPalette';
 import { UpdateManager } from '@/components/update/UpdateManager';
 import { useAccountStore } from '@/stores/account-store';
 import { AuthSessionProvider, useAuthSession } from '@/lib/auth-session';
-import { usePendingPlanningSync } from '@/components/planning/planning-sharing';
 import { LoginView } from '@/components/auth/login-view';
 import { AccessGate } from '@/components/auth/access-gate';
 import { isTauriRuntime } from '@/lib/secure-storage';
@@ -60,7 +59,6 @@ function AuthLoadingView() {
 
 function WorkspaceApp() {
   const { shellState, session, error, isLoggingIn, isLoggingOut, login, logout, retry } = useAuthSession();
-  usePendingPlanningSync(session.user?.id, shellState === 'workspace' ? session.token : null);
   const fetchWorkspaces = useWorkspaceStore((state) => state.fetchWorkspaces);
   const fetchMissions = useMissionStore((state) => state.fetchMissions);
   const fetchCommandQueue = useMissionStore((state) => state.fetchCommandQueue);

@@ -532,7 +532,13 @@ export const planningWorkspaceLinks = sqliteTable('planning_workspace_links', {
   userId: text('user_id').notNull(),
   workspaceId: text('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
   sharedPlanId: text('shared_plan_id').notNull(),
-}, (table) => [primaryKey({ columns: [table.userId, table.workspaceId, table.sharedPlanId] })]);
+  localPlanId: text('local_plan_id'),
+}, (table) => [
+  primaryKey({ columns: [table.userId, table.workspaceId, table.sharedPlanId] }),
+  uniqueIndex('idx_planning_workspace_links_local_plan')
+    .on(table.userId, table.workspaceId, table.localPlanId)
+    .where(sql`${table.localPlanId} IS NOT NULL`),
+]);
 
 export const planningShareOutbox = sqliteTable('planning_share_outbox', {
   userId: text('user_id').notNull(),
@@ -540,6 +546,7 @@ export const planningShareOutbox = sqliteTable('planning_share_outbox', {
   operationId: text('operation_id').notNull(),
   baseRevision: integer('base_revision').notNull(),
   payload: text('payload').notNull(),
+  dispatched: integer('dispatched').notNull().default(0),
 }, (table) => [primaryKey({ columns: [table.userId, table.planId] })]);
 
 export const orchestratorSettings = sqliteTable('orchestrator_settings', {
