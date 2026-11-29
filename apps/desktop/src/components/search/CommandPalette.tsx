@@ -22,7 +22,7 @@ import { useManualStore } from '@/stores/manual-store';
 import { useMissionStore } from '@/stores/mission-store';
 import { useRightDockStore } from '@/stores/right-dock-store';
 import { useSettingsStore } from '@/stores/settings-store';
-import { useWorkspaceStore } from '@/stores/workspace-store';
+import { orderWorkspaces, useWorkspaceStore } from '@/stores/workspace-store';
 
 interface PaletteItem {
   id: string;
@@ -47,7 +47,7 @@ function modeLabel(mode: ActivityMode): string {
 
 export function CommandPalette() {
   const { commandPaletteOpen, setCommandPaletteOpen, setActiveView } = useSettingsStore();
-  const { workspaces, setActiveWorkspace } = useWorkspaceStore();
+  const { workspaces, workspaceOrder, pinnedWorkspaceIds, setActiveWorkspace } = useWorkspaceStore();
   const { missions, setActiveMission } = useMissionStore();
   const activityItems = useActivityStore((state) => state.items);
 
@@ -93,7 +93,8 @@ export function CommandPalette() {
       { id: 'dock-browser', title: 'Toggle Browser', icon: Globe, type: 'Panel', onSelect: () => useRightDockStore.getState().toggleBrowser() },
     ];
 
-    const workspaceItems: PaletteItem[] = workspaces.map((ws) => ({
+    const orderedWorkspaces = orderWorkspaces(workspaces, workspaceOrder, pinnedWorkspaceIds);
+    const workspaceItems: PaletteItem[] = orderedWorkspaces.map((ws) => ({
       id: `ws-${ws.id}`,
       title: `Switch to ${ws.name}`,
       icon: Folder,
@@ -137,7 +138,7 @@ export function CommandPalette() {
       || item.type.toLowerCase().includes(lowered)
       || (item.subtitle && item.subtitle.toLowerCase().includes(lowered))
     ));
-  }, [activityItems, missions, query, setActiveMission, setActiveView, setActiveWorkspace, workspaces]);
+  }, [activityItems, missions, pinnedWorkspaceIds, query, setActiveMission, setActiveView, setActiveWorkspace, workspaceOrder, workspaces]);
 
   useEffect(() => {
     setSelectedIndex(0);

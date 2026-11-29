@@ -125,6 +125,21 @@ export function extractChatImages(text: string): ChatImageItem[] {
   return images;
 }
 
+export function extractPlanningAssetPath(rawPath: string): string | undefined {
+  const stripped = rawPath.replace(/^(?:\.[/\\])+/, '');
+  const planningAssetMatch = /(?:^|[/\\])\.atris-plans[/\\][^/\\]+[/\\](assets[/\\][^?#]+)$/i.exec(stripped);
+  const candidate = planningAssetMatch
+    ? planningAssetMatch[1]
+    : (/^assets[/\\]/i.test(stripped) ? stripped : undefined);
+  if (!candidate) return undefined;
+  const slashed = candidate.replace(/\\/g, '/');
+  try {
+    return decodeURIComponent(slashed);
+  } catch {
+    return slashed;
+  }
+}
+
 export function ChatImageThumbnail({
   image,
   cwd,
@@ -147,50 +162,69 @@ export function ChatImageThumbnail({
   useEffect(() => {
     let active = true;
     let objectUrl: string | undefined;
+    let refreshTimer: ReturnType<typeof setTimeout> | undefined;
     setUrl(undefined);
     setError(false);
 
-    // If it's a planning asset and planning credentials are provided, use planning media-grant API
-    const planningAssetMatch = /(?:^|[/\\])\.atris-plans[/\\][^/\\]+[/\\](assets[/\\][^\s?#]+)$/.exec(image.path);
-    const planningPath = planningAssetMatch
-      ? planningAssetMatch[1].replace(/\\/g, '/')
-      : (/^assets[/\\]/i.test(image.path) ? image.path.replace(/\\/g, '/') : undefined);
-
-    if (workspaceId && planId && planningPath) {
-      void apiRequest<{ url: string }>(`${planApi(workspaceId, planId)}/media-grant`, {
-        method: 'POST',
-        body: JSON.stringify({ path: planningPath }),
+    const loadBlobFallback = () => {
+      if (!effectiveCwd) {
+        if (active) setError(true);
+        return;
+      }
+      void loadLocalImagePreviewBlob({
+        cwd: effectiveCwd,
+        path: image.path,
       })
-        .then((grant) => {
+        .then((blob) => {
           if (!active) return;
-          setUrl(new URL(grant.url, getApiOrigin()).href);
+          if (objectUrl) URL.revokeObjectURL(objectUrl);
+          objectUrl = URL.createObjectURL(blob);
+          setUrl(objectUrl);
           setError(false);
         })
         .catch(() => {
           if (active) setError(true);
         });
+    };
+
+    // If it's a planning asset and planning credentials are provided, use planning media-grant API
+    const planningPath = extractPlanningAssetPath(image.path);
+
+    if (workspaceId && planId && planningPath) {
+      const fetchGrant = () => {
+        void apiRequest<{ url: string; expiresAt?: string }>(`${planApi(workspaceId, planId)}/media-grant`, {
+          method: 'POST',
+          body: JSON.stringify({ path: planningPath }),
+        })
+          .then((grant) => {
+            if (!active) return;
+            setUrl(new URL(grant.url, getApiOrigin()).href);
+            setError(false);
+            const expiresMs = grant.expiresAt ? Date.parse(grant.expiresAt) : NaN;
+            const delay = Number.isFinite(expiresMs)
+              ? Math.max(5_000, expiresMs - Date.now() - 20_000)
+              : 210_000;
+            refreshTimer = setTimeout(fetchGrant, delay);
+          })
+          .catch(() => {
+            if (!active) return;
+            loadBlobFallback();
+          });
+      };
+      fetchGrant();
       return () => {
         active = false;
+        if (refreshTimer) clearTimeout(refreshTimer);
+        if (objectUrl) URL.revokeObjectURL(objectUrl);
       };
     }
 
     // Otherwise try native Tauri preview with automatic API gateway fallback
-    void loadLocalImagePreviewBlob({
-      cwd: effectiveCwd,
-      path: image.path,
-    })
-      .then((blob) => {
-        if (!active) return;
-        objectUrl = URL.createObjectURL(blob);
-        setUrl(objectUrl);
-        setError(false);
-      })
-      .catch(() => {
-        if (active) setError(true);
-      });
+    loadBlobFallback();
 
     return () => {
       active = false;
+      if (refreshTimer) clearTimeout(refreshTimer);
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
   }, [effectiveCwd, image.path, workspaceId, planId]);
@@ -211,6 +245,10 @@ export function ChatImageThumbnail({
                 src={url}
                 alt={image.name}
                 loading="lazy"
+                onError={() => {
+                  setUrl(undefined);
+                  setError(true);
+                }}
                 className="h-full w-full object-contain transition-transform group-hover:scale-[1.03]"
               />
               <span className="absolute bottom-1.5 right-1.5 rounded-md bg-background/80 p-1 opacity-0 backdrop-blur-sm transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100">

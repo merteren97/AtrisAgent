@@ -7,24 +7,43 @@ import { ApiError, apiRequest } from '@/lib/api-client';
 import { documentKey, planApi, usePlanningStore, type DocumentVersion } from '@/stores/planning-store';
 import { PlanningMedia } from './planning-media';
 
+function normalizeAssetsPath(raw: string): string | null {
+  const parts: string[] = [];
+  for (const part of raw.replace(/\\/g, '/').split('/')) {
+    if (part === '..') { if (!parts.length) return null; parts.pop(); }
+    else if (part && part !== '.') parts.push(part);
+  }
+  const path = parts.join('/');
+  return /^assets\//i.test(path) ? `assets/${path.slice(7)}` : null;
+}
+
 export function resolvePlanningLink(documentPath: string, link: string): string | null {
   let decoded: string;
   try { decoded = decodeURIComponent(link); } catch { return null; }
-  if (/^[a-z][\w+.-]*:|^[\\/]|[\\\x00-\x1f]/i.test(decoded)) return null;
+  if (/[\x00-\x1f]/.test(decoded)) return null;
+  const atrisPlansMatch = /(?:^|[/\\])\.atris-plans[/\\][^/\\]+[/\\](assets[/\\][^?#]+)$/i.exec(decoded);
+  if (atrisPlansMatch && !/^https?:/i.test(decoded)) {
+    return normalizeAssetsPath(atrisPlansMatch[1]);
+  }
+  const stripped = decoded.replace(/^(?:\.[/\\])+/, '');
+  if (/^assets[/\\]/i.test(stripped)) {
+    return normalizeAssetsPath(stripped);
+  }
+  if (/^[a-z][\w+.-]*:|^[\\/]|\\/i.test(stripped)) return null;
   const parts = documentPath.split('/').slice(0, -1);
-  for (const part of decoded.split('/')) { if (part === '..') { if (!parts.length) return null; parts.pop(); } else if (part && part !== '.') parts.push(part); }
+  for (const part of stripped.split('/')) { if (part === '..') { if (!parts.length) return null; parts.pop(); } else if (part && part !== '.') parts.push(part); }
   const path = parts.join('/');
   return path === 'plan.md' || /^(research|assets)\//.test(path) ? path : null;
 }
 
-export function PlanningMarkdown({ content, workspaceId, planId, path, onTask }: { content: string; workspaceId: string; planId: string; path: string; onTask?: (line: number, checked: boolean) => void }) {
+export function PlanningMarkdown({ content, workspaceId, planId, path, cwd, onTask }: { content: string; workspaceId: string; planId: string; path: string; cwd?: string; onTask?: (line: number, checked: boolean) => void }) {
   const nodes: ReactNode[] = []; let buffer: string[] = []; let fenced = false;
-  const flush = () => { if (buffer.length) { nodes.push(<MarkdownContent key={`text-${nodes.length}`} content={buffer.join('\n')} className="text-sm leading-7 [&_p]:leading-7 [&>div.font-semibold]:mt-6 [&>div.font-semibold]:text-lg" />); buffer = []; } };
+  const flush = () => { if (buffer.length) { nodes.push(<MarkdownContent key={`text-${nodes.length}`} content={buffer.join('\n')} workspaceId={workspaceId} planId={planId} cwd={cwd} className="text-sm leading-7 [&_p]:leading-7 [&>div.font-semibold]:mt-6 [&>div.font-semibold]:text-lg" />); buffer = []; } };
   content.split('\n').forEach((line, index) => {
     if (/^\s*```/.test(line)) fenced = !fenced;
     if (!fenced) {
       const task = /^\s*[-*+] \[([ xX])\]\s+(.*)$/.exec(line);
-      if (task) { flush(); nodes.push(<label key={`task-${index}`} className="my-2 flex items-start gap-3 text-sm leading-6"><input type="checkbox" className="mt-1.5 h-3.5 w-3.5 accent-primary" checked={task[1].toLowerCase() === 'x'} disabled={!onTask} onChange={event => onTask?.(index, event.target.checked)} /><MarkdownContent content={task[2]} /></label>); return; }
+      if (task) { flush(); nodes.push(<label key={`task-${index}`} className="my-2 flex items-start gap-3 text-sm leading-6"><input type="checkbox" className="mt-1.5 h-3.5 w-3.5 accent-primary" checked={task[1].toLowerCase() === 'x'} disabled={!onTask} onChange={event => onTask?.(index, event.target.checked)} /><MarkdownContent content={task[2]} workspaceId={workspaceId} planId={planId} cwd={cwd} /></label>); return; }
       const match = /^\s*!?\[([^\]]*)\]\(([^)]+)\)\s*$/.exec(line);
       const local = match ? resolvePlanningLink(path, match[2]) : null;
       if (match && local && /\.(png|jpe?g|gif|webp|mp4|webm|mov|mp3|wav|ogg)$/i.test(local)) { flush(); nodes.push(<PlanningMedia key={`media-${index}-${local}`} workspaceId={workspaceId} planId={planId} path={local} label={match[1]} />); return; }
@@ -35,8 +54,8 @@ export function PlanningMarkdown({ content, workspaceId, planId, path, onTask }:
   return <div className="min-w-0 space-y-3">{nodes}</div>;
 }
 
-export function PlanningDocumentEditor({ workspaceId, planId, path, refreshKey, onStatus, onOpen }: {
-  workspaceId: string; planId: string; path: string; refreshKey: number;
+export function PlanningDocumentEditor({ workspaceId, workspacePath, planId, path, refreshKey, onStatus, onOpen }: {
+  workspaceId: string; workspacePath?: string; planId: string; path: string; refreshKey: number;
   onStatus: (status: string) => void; onOpen: (path: string) => void;
 }) {
   const key = documentKey(workspaceId, planId, path);
@@ -112,7 +131,7 @@ export function PlanningDocumentEditor({ workspaceId, planId, path, refreshKey, 
     {(conflict || error) && <div role="alert" className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/50 px-5 py-3 text-xs"><span className="flex items-start gap-2"><FileWarning className="h-4 w-4 shrink-0 text-amber-500" />{conflict ? 'This file changed on disk. Your draft is preserved.' : error}</span>{conflict ? <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => setReview(true)}>Compare changes</Button> : <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => version ? void save() : void load()}>Retry</Button>}</div>}
     {!version ? <div role="status" className="flex flex-1 items-center justify-center gap-2 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" />Loading document…</div>
       : mode === 'edit' ? <textarea aria-label={`Edit ${path}`} spellCheck={false} value={content} onChange={event => edit(event.target.value)} className="min-h-0 w-full flex-1 resize-none bg-transparent px-6 py-6 font-mono text-[13px] leading-7 text-foreground outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring" />
-        : <div className="min-h-0 flex-1 overflow-y-auto select-text"><article className="mx-auto w-full max-w-[780px] px-7 py-8 sm:px-10"><PlanningMarkdown content={content} workspaceId={workspaceId} planId={planId} path={path} onTask={(index, checked) => { const lines = content.split('\n'); lines[index] = lines[index].replace(/\[([ xX])\]/, checked ? '[x]' : '[ ]'); edit(lines.join('\n')); }} /><div className="mt-10 flex items-center gap-2 border-t border-border/60 pt-4 text-[11px] text-muted-foreground"><Check className="h-3 w-3" />Markdown file · Stored in this workspace</div></article></div>}
+        : <div className="min-h-0 flex-1 overflow-y-auto select-text"><article className="mx-auto w-full max-w-[780px] px-7 py-8 sm:px-10"><PlanningMarkdown content={content} workspaceId={workspaceId} planId={planId} path={path} cwd={workspacePath} onTask={(index, checked) => { const lines = content.split('\n'); lines[index] = lines[index].replace(/\[([ xX])\]/, checked ? '[x]' : '[ ]'); edit(lines.join('\n')); }} /><div className="mt-10 flex items-center gap-2 border-t border-border/60 pt-4 text-[11px] text-muted-foreground"><Check className="h-3 w-3" />Markdown file · Stored in this workspace</div></article></div>}
     <Dialog open={review} onOpenChange={setReview}><DialogContent className="flex max-h-[85vh] w-[calc(100vw-3rem)] max-w-5xl flex-col sm:max-w-5xl"><DialogTitle>Review external changes</DialogTitle><DialogDescription>Compare the latest saved file with your draft before replacing anything.</DialogDescription><div className="grid min-h-0 flex-1 gap-4 overflow-auto sm:grid-cols-2"><section><h3 className="mb-2 text-xs font-semibold">Latest on disk</h3><pre className="max-h-[45vh] overflow-auto whitespace-pre-wrap rounded-lg border border-border bg-muted/30 p-3 text-xs leading-6">{version?.content}</pre></section><section><h3 className="mb-2 text-xs font-semibold">Your draft</h3><pre className="max-h-[45vh] overflow-auto whitespace-pre-wrap rounded-lg border border-border bg-muted/30 p-3 text-xs leading-6">{draft?.content}</pre></section></div><div className="flex flex-wrap justify-end gap-2"><Button size="sm" variant="ghost" onClick={() => { usePlanningStore.getState().clearDraft(key); setConflict(false); setError(''); setReview(false); }}>Use disk version</Button><Button size="sm" variant="outline" onClick={() => void recover()}>Save draft as a new note</Button><Button size="sm" disabled={saving || !version} onClick={() => void save(version!.revision)}>Replace with my draft</Button></div></DialogContent></Dialog>
   </div>;
 }

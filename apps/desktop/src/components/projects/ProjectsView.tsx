@@ -1,5 +1,5 @@
-import { useState, useEffect } from 'react';
-import { useWorkspaceStore, type Workspace } from '@/stores/workspace-store';
+import { useState, useEffect, useMemo } from 'react';
+import { orderWorkspaces, useWorkspaceStore, type Workspace } from '@/stores/workspace-store';
 import { useMissionStore, type Mission } from '@/stores/mission-store';
 import { useManualStore } from '@/stores/manual-store';
 import { useSettingsStore } from '@/stores/settings-store';
@@ -44,7 +44,11 @@ interface PendingWorkspaceRemoval {
 }
 
 export function ProjectsView() {
-  const { workspaces, activeWorkspaceId, setActiveWorkspace, rememberMission, removeWorkspace, fetchWorkspaces } = useWorkspaceStore();
+  const { workspaces, workspaceOrder, pinnedWorkspaceIds, activeWorkspaceId, setActiveWorkspace, rememberMission, removeWorkspace, fetchWorkspaces } = useWorkspaceStore();
+  const orderedWorkspaces = useMemo(
+    () => orderWorkspaces(workspaces, workspaceOrder, pinnedWorkspaceIds),
+    [workspaces, workspaceOrder, pinnedWorkspaceIds],
+  );
   const { missions, fetchMissions, setActiveMission } = useMissionStore();
   const { loadWorkspaceMemory, fetchProjects: fetchMemoryProjects, mutating: memoryMutating } = useMemoryStore();
   const [isDialogOpen, setIsDialogOpen] = useState(false);
@@ -176,7 +180,7 @@ export function ProjectsView() {
        <div className="min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto">
          <div className="mx-auto w-full max-w-7xl p-4 sm:p-6">
            <div className="project-browser">
-            {workspaces.length === 0 ? (
+            {orderedWorkspaces.length === 0 ? (
             <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-border bg-card/30 py-20 text-center">
               <div className="mb-4 flex h-16 w-16 items-center justify-center rounded-2xl border border-primary/20 bg-primary/10">
                 <FolderGit2 className="h-8 w-8 text-primary" />
@@ -187,7 +191,7 @@ export function ProjectsView() {
             </div>
           ) : (
             <div className="min-w-0 divide-y divide-border overflow-hidden rounded-xl border border-border bg-card">
-              {workspaces.map((workspace) => {
+              {orderedWorkspaces.map((workspace) => {
                 const workspaceMissions = missions.filter((mission) => mission.workspaceId === workspace.id);
                 const recentMissions = [...workspaceMissions]
                   .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())

@@ -12,7 +12,7 @@ Object.defineProperty(globalThis, 'localStorage', {
 });
 Object.defineProperty(globalThis, 'window', { value: globalThis, configurable: true });
 
-const { useWorkspaceStore } = await import('./workspace-store');
+const { useWorkspaceStore, orderWorkspaces, migrateWorkspaceStoreState } = await import('./workspace-store');
 const { useManualStore } = await import('./manual-store');
 
 useWorkspaceStore.setState({ lastMissionByWorkspace: {} });
@@ -116,3 +116,124 @@ try {
 
 console.log('workspace navigation cleanup tests passed');
 console.log('workspace removal manual draft cleanup, confirmation and stale-refresh regressions passed');
+
+// --- Workspace ordering, pinning, DnD/step actions, pruning & v2->v3 migration ---
+{
+  const wsA = { id: 'ws-a', name: 'Alpha', path: 'C:/Alpha' };
+  const wsB = { id: 'ws-b', name: 'Beta', path: 'C:/Beta' };
+  const wsC = { id: 'ws-c', name: 'Gamma', path: 'C:/Gamma' };
+  const wsD = { id: 'ws-d', name: 'Delta', path: 'C:/Delta' };
+
+  // orderWorkspaces: pinned-first, custom order, new IDs appended to unpinned, stale IDs ignored
+  const ordered1 = orderWorkspaces(
+    [wsA, wsB, wsC, wsD],
+    ['stale-1', 'ws-c', 'ws-a', 'stale-2'],
+    ['stale-pin', 'ws-b', 'ws-d'],
+  );
+  assert.deepEqual(
+    ordered1.map((w) => w.id),
+    ['ws-b', 'ws-d', 'ws-c', 'ws-a'],
+    'pinned workspaces come first (falling back to pinnedWorkspaceIds order), unpinned follow workspaceOrder',
+  );
+
+  // Newly added workspace (wsD not in workspaceOrder) appended to unpinned
+  const ordered2 = orderWorkspaces(
+    [wsA, wsB, wsC, wsD],
+    ['ws-c', 'ws-a', 'ws-b'],
+    ['ws-b'],
+  );
+  assert.deepEqual(
+    ordered2.map((w) => w.id),
+    ['ws-b', 'ws-c', 'ws-a', 'ws-d'],
+    'newly added workspace is appended to unpinned list after ordered unpinned items',
+  );
+
+  // togglePinWorkspace
+  useWorkspaceStore.setState({
+    workspaces: [wsA, wsB, wsC, wsD],
+    workspaceOrder: [],
+    pinnedWorkspaceIds: [],
+  });
+  useWorkspaceStore.getState().togglePinWorkspace('ws-c');
+  assert.deepEqual(useWorkspaceStore.getState().pinnedWorkspaceIds, ['ws-c']);
+  assert.deepEqual(
+    orderWorkspaces(
+      useWorkspaceStore.getState().workspaces,
+      useWorkspaceStore.getState().workspaceOrder,
+      useWorkspaceStore.getState().pinnedWorkspaceIds,
+    ).map((w) => w.id),
+    ['ws-c', 'ws-a', 'ws-b', 'ws-d'],
+  );
+
+  useWorkspaceStore.getState().togglePinWorkspace('ws-a');
+  assert.deepEqual(useWorkspaceStore.getState().pinnedWorkspaceIds, ['ws-c', 'ws-a']);
+
+  // moveWorkspace within pinned
+  useWorkspaceStore.getState().moveWorkspace('ws-a', 'ws-c', 'before');
+  assert.deepEqual(useWorkspaceStore.getState().pinnedWorkspaceIds, ['ws-a', 'ws-c']);
+  assert.deepEqual(useWorkspaceStore.getState().workspaceOrder, ['ws-a', 'ws-c', 'ws-b', 'ws-d']);
+
+  // moveWorkspace within unpinned
+  useWorkspaceStore.getState().moveWorkspace('ws-d', 'ws-b', 'before');
+  assert.deepEqual(useWorkspaceStore.getState().workspaceOrder, ['ws-a', 'ws-c', 'ws-d', 'ws-b']);
+
+  // Cross-group moveWorkspace is a no-op
+  useWorkspaceStore.getState().moveWorkspace('ws-a', 'ws-b', 'after');
+  assert.deepEqual(useWorkspaceStore.getState().pinnedWorkspaceIds, ['ws-a', 'ws-c']);
+  assert.deepEqual(useWorkspaceStore.getState().workspaceOrder, ['ws-a', 'ws-c', 'ws-d', 'ws-b']);
+
+  // stepWorkspace within pinned and unpinned + boundary safety
+  useWorkspaceStore.getState().stepWorkspace('ws-a', -1); // already at top of pinned
+  assert.deepEqual(useWorkspaceStore.getState().pinnedWorkspaceIds, ['ws-a', 'ws-c']);
+  useWorkspaceStore.getState().stepWorkspace('ws-a', 1); // move down within pinned
+  assert.deepEqual(useWorkspaceStore.getState().pinnedWorkspaceIds, ['ws-c', 'ws-a']);
+  useWorkspaceStore.getState().stepWorkspace('ws-a', 1); // at bottom of pinned -> no-op (does not cross into unpinned)
+  assert.deepEqual(useWorkspaceStore.getState().pinnedWorkspaceIds, ['ws-c', 'ws-a']);
+  assert.deepEqual(useWorkspaceStore.getState().workspaceOrder, ['ws-c', 'ws-a', 'ws-d', 'ws-b']);
+
+  useWorkspaceStore.getState().stepWorkspace('ws-b', -1); // move up within unpinned
+  assert.deepEqual(useWorkspaceStore.getState().workspaceOrder, ['ws-c', 'ws-a', 'ws-b', 'ws-d']);
+
+  // Unpin ws-c
+  useWorkspaceStore.getState().togglePinWorkspace('ws-c');
+  assert.deepEqual(useWorkspaceStore.getState().pinnedWorkspaceIds, ['ws-a']);
+  assert.deepEqual(useWorkspaceStore.getState().workspaceOrder, ['ws-a', 'ws-c', 'ws-b', 'ws-d']);
+
+  // migrate v2 -> v3
+  assert.equal(useWorkspaceStore.persist.getOptions().version, 3);
+  const migrated = migrateWorkspaceStoreState(
+    {
+      activeWorkspaceId: 'ws-b',
+      lastMissionByWorkspace: { 'ws-b': 'mission-9' },
+    },
+    2,
+  );
+  assert.deepEqual(migrated, {
+    activeWorkspaceId: 'ws-b',
+    lastMissionByWorkspace: { 'ws-b': 'mission-9' },
+    workspaceOrder: [],
+    pinnedWorkspaceIds: [],
+  });
+
+  // fetchWorkspaces prunes deleted/stale IDs from workspaceOrder & pinnedWorkspaceIds
+  useWorkspaceStore.setState({
+    workspaces: [wsA, wsB, wsC],
+    workspaceOrder: ['ws-a', 'ws-deleted', 'ws-b', 'ws-c'],
+    pinnedWorkspaceIds: ['ws-deleted', 'ws-a'],
+    activeWorkspaceId: 'ws-a',
+  });
+  const savedFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => new Response(JSON.stringify([wsA, wsC]), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+    await useWorkspaceStore.getState().fetchWorkspaces();
+    assert.deepEqual(useWorkspaceStore.getState().workspaceOrder, ['ws-a', 'ws-c']);
+    assert.deepEqual(useWorkspaceStore.getState().pinnedWorkspaceIds, ['ws-a']);
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+
+  console.log('workspace ordering, pinning, migration, and pruning tests passed');
+}

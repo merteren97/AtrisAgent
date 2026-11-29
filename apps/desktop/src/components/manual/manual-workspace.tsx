@@ -539,10 +539,11 @@ export function ManualWorkspace() {
     const targetAgent = agent;
     setError(null);
     void (async () => {
-      let busy = observations[targetAgent.id]?.state === 'working' || (optimisticBusyUntil.current[targetAgent.id] || 0) > Date.now();
+      const fresh = await apiRequest<{ state?: string }>(`/manual/agents/${targetAgent.id}/activity`).catch(() => ({ state: undefined }));
+      const busy = fresh.state === 'working'
+        || (fresh.state === undefined && (observations[targetAgent.id]?.state === 'working' || (optimisticBusyUntil.current[targetAgent.id] || 0) > Date.now()));
       if (!busy) {
-        const fresh = await apiRequest<{ state?: string }>(`/manual/agents/${targetAgent.id}/activity`).catch(() => ({ state: undefined }));
-        if (fresh.state === 'working') busy = true;
+        delete optimisticBusyUntil.current[targetAgent.id];
       }
       if (!allowSteer && busy) {
         useManualStore.getState().updateQueuedPrompt(targetAgent.id, item.id, { status: 'queued', error: undefined });
@@ -686,7 +687,7 @@ export function ManualWorkspace() {
           <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border bg-background shadow-sm">
             <div className="mx-auto flex w-full max-w-3xl shrink-0 items-center justify-between gap-3 px-6 py-1.5 border-b border-border/40">
                <span className="flex items-center gap-2 text-xs text-muted-foreground"><span className={`h-1.5 w-1.5 rounded-full ${observations[agent.id]?.state === 'attention' && live ? 'bg-amber-500' : live ? 'bg-emerald-500' : 'bg-muted-foreground/50'}`} />{pending === 'model' ? 'Applying model…' : live && observations[agent.id]?.state === 'attention' ? 'Needs your response' : live && observations[agent.id]?.state === 'completed' ? 'Turn finished' : live ? 'CLI connected' : 'CLI closed'}<span className="hidden sm:inline">· Independent session</span></span>
-              {!live ? <Button size="sm" variant="ghost" disabled={!native || Boolean(pending)} onClick={() => void action('open', () => launch(agent))}><RotateCcw className="mr-1 h-3 w-3" />Open agent</Button> : <Button size="sm" variant="ghost" disabled={Boolean(pending) && pending !== 'send'} onClick={() => interrupt(agent)}><Square className="mr-1 h-3 w-3" />Interrupt</Button>}
+              {!live ? <Button size="sm" variant="ghost" disabled={!native || Boolean(pending)} onClick={() => void action('open', () => launch(agent))}><RotateCcw className="mr-1 h-3 w-3" />Open agent</Button> : <Button size="sm" variant="ghost" className={observations[agent.id]?.state === 'completed' || observations[agent.id]?.state === 'ready' ? 'text-muted-foreground opacity-50 hover:opacity-100' : undefined} disabled={Boolean(pending) && pending !== 'send'} onClick={() => interrupt(agent)}><Square className="mr-1 h-3 w-3" />Interrupt</Button>}
             </div>
             {snapshot?.swarm && (
               <ManualSwarmPanel

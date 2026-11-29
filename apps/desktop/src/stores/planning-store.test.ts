@@ -14,7 +14,13 @@ try {
   assert.equal(usePlanningStore.getState().groups['two:manual'], undefined);
   state.select('one', 'p'); state.select('two', 'q');
   const locationKey = documentKey('one', 'p', 'location');
-  state.setLocation(locationKey, { path: ['design', 'screens'], itemId: 'onboarding', query: 'source', appearance: { font: 'editorial', accent: 'sage', density: 'compact' } });
+  state.setLocation(locationKey, { path: ['design', 'screens'], itemId: 'onboarding', query: 'source', appearance: { font: 'editorial', accent: 'sage', density: 'compact', navFont: 'display', navSize: 'lg', navWeight: 'semibold' } });
+  state.setNavWidth(locationKey, 100);
+  assert.equal(usePlanningStore.getState().navWidths[locationKey], 176, 'navWidth clamps to minimum 176');
+  state.setNavWidth(locationKey, 500);
+  assert.equal(usePlanningStore.getState().navWidths[locationKey], 380, 'navWidth clamps to maximum 380');
+  state.setNavWidth(locationKey, 264);
+  assert.equal(usePlanningStore.getState().navWidths[locationKey], 264, 'navWidth stores valid width');
   state.setLocation(locationKey, { view: 'document', documentPath: 'research/notes.md' });
   assert.deepEqual(usePlanningStore.getState().locations[locationKey].path, ['design', 'screens'], 'changing document view preserves board location');
   assert.equal(usePlanningStore.getState().locations[documentKey('two', 'q', 'location')], undefined, 'location is isolated by workspace and plan');
@@ -43,6 +49,10 @@ try {
   await usePlanningStore.persist.rehydrate();
   assert.equal(usePlanningStore.getState().locations[locationKey].itemId, 'onboarding');
   assert.equal(usePlanningStore.getState().locations[locationKey].appearance?.font, 'editorial', 'plan appearance survives hydration');
+  assert.equal(usePlanningStore.getState().locations[locationKey].appearance?.navFont, 'display', 'navFont survives hydration');
+  assert.equal(usePlanningStore.getState().locations[locationKey].appearance?.navSize, 'lg', 'navSize survives hydration');
+  assert.equal(usePlanningStore.getState().locations[locationKey].appearance?.navWeight, 'semibold', 'navWeight survives hydration');
+  assert.equal(usePlanningStore.getState().navWidths[locationKey], 264, 'navWidths survive hydration');
   assert.equal(usePlanningStore.getState().groups['one:manual'], true, 'collapse preferences survive rehydration');
   assert.equal(usePlanningStore.getState().drafts[documentKey('one', 'p', 'plan.md')].content, 'new draft', 'base revision and draft survive rehydration');
   console.log('Planning navigation, stale hydration and draft retention tests passed.');

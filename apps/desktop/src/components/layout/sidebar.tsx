@@ -33,15 +33,18 @@ import {
   BookOpen,
   FileText,
   Globe,
+  Pin,
+  GripVertical,
 } from 'lucide-react';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { NavigationRowActions } from './navigation-row-actions';
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { ConversationDeleteDialog } from '../history/ConversationDeleteDialog';
-import { useWorkspaceStore } from '../../stores/workspace-store';
+import { orderWorkspaces, useWorkspaceStore } from '../../stores/workspace-store';
 import { useMissionStore, type Mission } from '../../stores/mission-store';
 import { useAgentStore, type AgentInstance } from '../../stores/agent-store';
 import { useSettingsStore } from '../../stores/settings-store';
@@ -227,7 +230,42 @@ export function Sidebar() {
   const browserActive = useBrowserStore((state) => Boolean(state.url));
   const activityCounts = useActivityStore((state) => state.counts);
   const newChatWorkspaceIntent = useRef<string | null>(null);
-  const { workspaces, activeWorkspaceId, setActiveWorkspace, rememberMission, loading: workspacesLoading, error: workspaceError, fetchWorkspaces } = useWorkspaceStore();
+  const workspaceListRef = useRef<HTMLDivElement | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const suppressClickRef = useRef(false);
+  const prevRectsRef = useRef<Map<string, number>>(new Map());
+  const skipFlipIdRef = useRef<string | null>(null);
+  const ghostRef = useRef<HTMLDivElement | null>(null);
+  const ghostPosRef = useRef({ x: 0, y: 0, tilt: 0 });
+  const ghostLandingTimerRef = useRef<number | null>(null);
+  const ghostLandingRafRef = useRef<number | null>(null);
+  const recentlyDroppedTimerRef = useRef<number | null>(null);
+  const dragSeqRef = useRef(0);
+  const [draggingWorkspaceId, setDraggingWorkspaceId] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<{ id: string; position: 'before' | 'after' } | null>(null);
+  const [recentlyDroppedId, setRecentlyDroppedId] = useState<string | null>(null);
+  const [dragGhost, setDragGhost] = useState<{
+    dragSeq: number;
+    workspaceId: string;
+    name: string;
+    isPinned: boolean;
+    width: number;
+    height: number;
+  } | null>(null);
+  const {
+    workspaces,
+    workspaceOrder,
+    pinnedWorkspaceIds,
+    activeWorkspaceId,
+    setActiveWorkspace,
+    togglePinWorkspace,
+    moveWorkspace,
+    stepWorkspace,
+    rememberMission,
+    loading: workspacesLoading,
+    error: workspaceError,
+    fetchWorkspaces,
+  } = useWorkspaceStore();
   const { missions, activeMissionId, fetchMissions, setActiveMission, clearActiveMission, setComposerInput } = useMissionStore();
   const agents = useAgentStore((state) => state.agents);
   const selectedAgentId = useAgentStore((state) => state.selectedAgentId);
@@ -309,6 +347,369 @@ export function Sidebar() {
     [activeAgentIds, activeMissionAgents],
   );
   const attentionCount = missions.filter((mission) => mission.workspaceId === activeWorkspaceId && needsMissionAttention(mission.status)).length;
+
+  const orderedWorkspaces = useMemo(
+    () => orderWorkspaces(workspaces, workspaceOrder, pinnedWorkspaceIds),
+    [workspaces, workspaceOrder, pinnedWorkspaceIds],
+  );
+  const pinnedSet = useMemo(() => new Set(pinnedWorkspaceIds), [pinnedWorkspaceIds]);
+  const pinnedWorkspaces = useMemo(
+    () => orderedWorkspaces.filter((workspace) => pinnedSet.has(workspace.id)),
+    [orderedWorkspaces, pinnedSet],
+  );
+  const unpinnedWorkspaces = useMemo(
+    () => orderedWorkspaces.filter((workspace) => !pinnedSet.has(workspace.id)),
+    [orderedWorkspaces, pinnedSet],
+  );
+
+  const prefersReducedMotion = () =>
+    typeof window !== 'undefined'
+    && typeof window.matchMedia === 'function'
+    && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  const captureWorkspaceRects = () => {
+    const container = workspaceListRef.current;
+    if (!container) return;
+    const next = new Map<string, number>();
+    for (const el of container.querySelectorAll<HTMLElement>('[data-workspace-wrapper]')) {
+      const id = el.dataset.workspaceWrapper;
+      if (id) next.set(id, el.getBoundingClientRect().top);
+    }
+    prevRectsRef.current = next;
+  };
+
+  useLayoutEffect(() => {
+    const prevRects = prevRectsRef.current;
+    if (prevRects.size === 0) return;
+    prevRectsRef.current = new Map();
+    const skipId = skipFlipIdRef.current;
+    skipFlipIdRef.current = null;
+
+    if (prefersReducedMotion()) {
+      return;
+    }
+
+    const container = workspaceListRef.current;
+    if (!container) return;
+
+    const cleanups: Array<() => void> = [];
+    for (const el of container.querySelectorAll<HTMLElement>('[data-workspace-wrapper]')) {
+      const id = el.dataset.workspaceWrapper;
+      if (!id || id === skipId) continue;
+      const prevTop = prevRects.get(id);
+      if (prevTop === undefined) continue;
+      const nextTop = el.getBoundingClientRect().top;
+      const deltaY = prevTop - nextTop;
+      if (Math.abs(deltaY) <= 0.5) continue;
+
+      el.style.transition = 'none';
+      el.style.transform = `translateY(${deltaY}px)`;
+      void el.offsetHeight;
+      el.style.transition = 'transform 240ms cubic-bezier(0.22, 1, 0.36, 1)';
+      el.style.transform = '';
+
+      let cleaned = false;
+      const clearStyles = () => {
+        if (cleaned) return;
+        cleaned = true;
+        el.style.transition = '';
+        el.style.transform = '';
+        el.removeEventListener('transitionend', onTransitionEnd);
+        window.clearTimeout(fallbackTimer);
+      };
+      const onTransitionEnd = (event: TransitionEvent) => {
+        if (event.target === el && event.propertyName === 'transform') {
+          clearStyles();
+        }
+      };
+      const fallbackTimer = window.setTimeout(clearStyles, 280);
+      el.addEventListener('transitionend', onTransitionEnd);
+      cleanups.push(clearStyles);
+    }
+
+    return () => {
+      for (const cleanup of cleanups) cleanup();
+    };
+  }, [orderedWorkspaces]);
+
+  useEffect(() => {
+    if (sidebarCollapsed) {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+      if (ghostLandingRafRef.current !== null) {
+        cancelAnimationFrame(ghostLandingRafRef.current);
+        ghostLandingRafRef.current = null;
+      }
+      if (ghostLandingTimerRef.current !== null) {
+        window.clearTimeout(ghostLandingTimerRef.current);
+        ghostLandingTimerRef.current = null;
+      }
+      setDraggingWorkspaceId(null);
+      setDropTarget(null);
+      setDragGhost(null);
+    }
+  }, [sidebarCollapsed]);
+
+  useEffect(() => () => {
+    dragCleanupRef.current?.();
+    if (ghostLandingRafRef.current !== null) {
+      cancelAnimationFrame(ghostLandingRafRef.current);
+    }
+    if (ghostLandingTimerRef.current !== null) {
+      window.clearTimeout(ghostLandingTimerRef.current);
+    }
+    if (recentlyDroppedTimerRef.current !== null) {
+      window.clearTimeout(recentlyDroppedTimerRef.current);
+    }
+  }, []);
+
+  const handleWorkspacePointerDown = (
+    event: ReactPointerEvent<HTMLDivElement>,
+    workspaceId: string,
+    workspaceName: string,
+    isPinned: boolean,
+  ) => {
+    if (sidebarCollapsed || event.button !== 0) return;
+    if ((event.target as HTMLElement | null)?.closest('[data-no-drag], [aria-haspopup]')) return;
+
+    dragCleanupRef.current?.();
+    if (ghostLandingRafRef.current !== null) {
+      cancelAnimationFrame(ghostLandingRafRef.current);
+      ghostLandingRafRef.current = null;
+    }
+    if (ghostLandingTimerRef.current !== null) {
+      window.clearTimeout(ghostLandingTimerRef.current);
+      ghostLandingTimerRef.current = null;
+    }
+    setDragGhost(null);
+
+    const rowEl = event.currentTarget;
+    const startX = event.clientX;
+    const startY = event.clientY;
+    let prevClientX = event.clientX;
+    let offsetX = 0;
+    let offsetY = 0;
+    let originRect: DOMRect | null = null;
+    let prevBodyCursor: string | null = null;
+    let prevBodyUserSelect: string | null = null;
+    let activated = false;
+    let currentTarget: { id: string; position: 'before' | 'after' } | null = null;
+    let autoScrollRaf: number | null = null;
+    let lastClientY = event.clientY;
+
+    const restoreBodyStyles = () => {
+      if (prevBodyCursor !== null) {
+        document.body.style.cursor = prevBodyCursor;
+        prevBodyCursor = null;
+      }
+      if (prevBodyUserSelect !== null) {
+        document.body.style.userSelect = prevBodyUserSelect;
+        prevBodyUserSelect = null;
+      }
+    };
+
+    const computeDropTarget = (clientY: number): { id: string; position: 'before' | 'after' } | null => {
+      const container = workspaceListRef.current;
+      if (!container) return null;
+      const rows = Array.from(container.querySelectorAll<HTMLElement>('.navigation-row[data-workspace-id]'))
+        .filter((el) => (
+          el.dataset.workspacePinned === (isPinned ? 'true' : 'false')
+          && el.dataset.workspaceId !== workspaceId
+        ));
+      if (rows.length === 0) return null;
+
+      let bestRow: HTMLElement | null = null;
+      let bestDistance = Number.POSITIVE_INFINITY;
+      let bestMid = 0;
+
+      for (const row of rows) {
+        const rect = row.getBoundingClientRect();
+        const mid = rect.top + rect.height / 2;
+        const distance = clientY >= rect.top && clientY <= rect.bottom ? 0 : Math.abs(clientY - mid);
+        if (distance < bestDistance) {
+          bestDistance = distance;
+          bestRow = row;
+          bestMid = mid;
+        }
+      }
+
+      if (!bestRow?.dataset.workspaceId) return null;
+      return {
+        id: bestRow.dataset.workspaceId,
+        position: clientY < bestMid ? 'before' : 'after',
+      };
+    };
+
+    const stopAutoScroll = () => {
+      if (autoScrollRaf !== null) {
+        cancelAnimationFrame(autoScrollRaf);
+        autoScrollRaf = null;
+      }
+    };
+
+    const stepAutoScroll = () => {
+      autoScrollRaf = null;
+      if (!activated) return;
+      const viewport = workspaceListRef.current?.querySelector<HTMLElement>('[data-radix-scroll-area-viewport]');
+      if (!viewport) return;
+      const rect = viewport.getBoundingClientRect();
+      const edge = 36;
+      let delta = 0;
+      if (lastClientY < rect.top + edge) delta = -8;
+      else if (lastClientY > rect.bottom - edge) delta = 8;
+
+      if (delta !== 0) {
+        const prevScrollTop = viewport.scrollTop;
+        viewport.scrollTop += delta;
+        if (viewport.scrollTop !== prevScrollTop) {
+          const nextTarget = computeDropTarget(lastClientY);
+          currentTarget = nextTarget;
+          setDropTarget((prev) => (prev?.id === nextTarget?.id && prev?.position === nextTarget?.position ? prev : nextTarget));
+          autoScrollRaf = requestAnimationFrame(stepAutoScroll);
+        }
+      }
+    };
+
+    const onPointerMove = (moveEvent: PointerEvent) => {
+      lastClientY = moveEvent.clientY;
+      if (!activated) {
+        if (Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) < 4) return;
+        activated = true;
+        originRect = rowEl.getBoundingClientRect();
+        offsetX = startX - originRect.left;
+        offsetY = startY - originRect.top;
+        prevBodyCursor = document.body.style.cursor;
+        prevBodyUserSelect = document.body.style.userSelect;
+        document.body.style.cursor = 'grabbing';
+        document.body.style.userSelect = 'none';
+
+        const x = moveEvent.clientX - offsetX;
+        const y = moveEvent.clientY - offsetY;
+        const dx = moveEvent.clientX - prevClientX;
+        const tilt = Math.max(-2.5, Math.min(2.5, dx * 0.25));
+        prevClientX = moveEvent.clientX;
+        ghostPosRef.current = { x, y, tilt };
+
+        setDraggingWorkspaceId(workspaceId);
+        dragSeqRef.current += 1;
+        setDragGhost({
+          dragSeq: dragSeqRef.current,
+          workspaceId,
+          name: workspaceName,
+          isPinned,
+          width: originRect.width,
+          height: originRect.height,
+        });
+      } else {
+        const x = moveEvent.clientX - offsetX;
+        const y = moveEvent.clientY - offsetY;
+        const dx = moveEvent.clientX - prevClientX;
+        const tilt = Math.max(-2.5, Math.min(2.5, dx * 0.25));
+        prevClientX = moveEvent.clientX;
+        ghostPosRef.current = { x, y, tilt };
+        if (ghostRef.current) {
+          ghostRef.current.style.transform = `translate3d(${x}px, ${y}px, 0) scale(1.03) rotate(${tilt}deg)`;
+        }
+      }
+
+      const nextTarget = computeDropTarget(moveEvent.clientY);
+      currentTarget = nextTarget;
+      setDropTarget((prev) => (prev?.id === nextTarget?.id && prev?.position === nextTarget?.position ? prev : nextTarget));
+      if (autoScrollRaf === null) {
+        autoScrollRaf = requestAnimationFrame(stepAutoScroll);
+      }
+    };
+
+    const finishDrag = (commit: boolean) => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerCancel);
+      window.removeEventListener('keydown', onKeyDown, true);
+      stopAutoScroll();
+      restoreBodyStyles();
+      dragCleanupRef.current = null;
+      setDraggingWorkspaceId(null);
+      setDropTarget(null);
+
+      if (activated) {
+        suppressClickRef.current = true;
+        const onCaptureClick = (clickEvent: MouseEvent) => {
+          if (suppressClickRef.current) {
+            clickEvent.preventDefault();
+            clickEvent.stopPropagation();
+            suppressClickRef.current = false;
+          }
+        };
+        window.addEventListener('click', onCaptureClick, { capture: true, once: true });
+        window.setTimeout(() => {
+          window.removeEventListener('click', onCaptureClick, { capture: true });
+          suppressClickRef.current = false;
+        }, 50);
+
+        if (commit && currentTarget) {
+          captureWorkspaceRects();
+          skipFlipIdRef.current = workspaceId;
+          moveWorkspace(workspaceId, currentTarget.id, currentTarget.position);
+          setRecentlyDroppedId(workspaceId);
+          if (recentlyDroppedTimerRef.current !== null) {
+            window.clearTimeout(recentlyDroppedTimerRef.current);
+          }
+          recentlyDroppedTimerRef.current = window.setTimeout(() => {
+            setRecentlyDroppedId(null);
+            recentlyDroppedTimerRef.current = null;
+          }, 450);
+        }
+
+        if (prefersReducedMotion()) {
+          setDragGhost(null);
+        } else {
+          ghostLandingRafRef.current = requestAnimationFrame(() => {
+            ghostLandingRafRef.current = null;
+            const ghostEl = ghostRef.current;
+            if (!ghostEl) return;
+            const landedRow = Array.from(
+              workspaceListRef.current?.querySelectorAll<HTMLElement>('.navigation-row[data-workspace-id]') ?? [],
+            ).find((el) => el.dataset.workspaceId === workspaceId);
+            const targetRect = landedRow?.getBoundingClientRect() ?? originRect;
+            if (targetRect) {
+              ghostEl.style.transition = 'transform 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease-out';
+              ghostEl.style.transform = `translate3d(${targetRect.left}px, ${targetRect.top}px, 0) scale(1) rotate(0deg)`;
+              ghostEl.style.opacity = '0';
+            }
+          });
+          ghostLandingTimerRef.current = window.setTimeout(() => {
+            ghostLandingTimerRef.current = null;
+            setDragGhost(null);
+          }, 210);
+        }
+      }
+    };
+
+    const onPointerUp = () => finishDrag(true);
+    const onPointerCancel = () => finishDrag(false);
+    const onKeyDown = (keyEvent: KeyboardEvent) => {
+      if (keyEvent.key !== 'Escape') return;
+      if (activated) {
+        keyEvent.preventDefault();
+        keyEvent.stopPropagation();
+      }
+      finishDrag(false);
+    };
+
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerCancel);
+    window.addEventListener('keydown', onKeyDown, true);
+
+    dragCleanupRef.current = () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerCancel);
+      window.removeEventListener('keydown', onKeyDown, true);
+      stopAutoScroll();
+      restoreBodyStyles();
+    };
+  };
 
   const handleDrag = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -494,7 +895,7 @@ export function Sidebar() {
         </Tooltip>
       </div>
 
-      <ScrollArea className="min-h-0 flex-1 px-2">
+      <ScrollArea ref={workspaceListRef} className="min-h-0 flex-1 px-2">
         {workspaceError && (
           <div role="alert" className="mt-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-[10px] text-destructive">
             <p>{workspaceError}</p>
@@ -514,15 +915,43 @@ export function Sidebar() {
           </button>
         )}
 
-        {workspaces.map((workspace) => {
+        {!sidebarCollapsed && pinnedWorkspaces.length > 0 && (
+          <div className="mb-1 mt-1 px-2 text-[10px] font-semibold uppercase tracking-wider text-sidebar-muted/80">
+            Pinned
+          </div>
+        )}
+
+        {orderedWorkspaces.map((workspace, index) => {
           const isActiveWorkspace = workspace.id === activeWorkspaceId;
+          const isPinned = pinnedSet.has(workspace.id);
+          const group = isPinned ? pinnedWorkspaces : unpinnedWorkspaces;
+          const groupIndex = group.findIndex((item) => item.id === workspace.id);
+          const isFirstUnpinnedAfterPinned = !isPinned && pinnedWorkspaces.length > 0 && index === pinnedWorkspaces.length;
+          const isDragging = draggingWorkspaceId === workspace.id;
+          const isDropBefore = dropTarget?.id === workspace.id && dropTarget.position === 'before';
+          const isDropAfter = dropTarget?.id === workspace.id && dropTarget.position === 'after';
           const workspaceMissions = isActiveWorkspace ? missions.filter((mission) => mission.workspaceId === workspace.id) : [];
           return (
-            <div key={workspace.id} className="mb-2">
+            <div key={workspace.id} data-workspace-wrapper={workspace.id} className="mb-2">
+              {!sidebarCollapsed && isFirstUnpinnedAfterPinned && (
+                <div className="my-2 border-t border-sidebar-border/60" />
+              )}
               <div
-                className={`navigation-row group/workspace flex w-full items-center rounded-lg text-xs font-medium transition-colors ${sidebarCollapsed ? 'justify-center' : ''} ${isActiveWorkspace ? 'bg-primary/[0.06] text-sidebar-foreground' : 'text-sidebar-foreground/85 hover:bg-sidebar-accent'}`}
+                data-workspace-id={workspace.id}
+                data-workspace-pinned={isPinned ? 'true' : 'false'}
+                onPointerDown={(event) => handleWorkspacePointerDown(event, workspace.id, workspace.name, isPinned)}
+                className={`navigation-row group/workspace flex w-full items-center rounded-lg border text-xs font-medium transition-[color,background-color,border-color,transform,opacity] duration-150 ease-out ${sidebarCollapsed ? 'justify-center' : 'cursor-grab active:cursor-grabbing'} ${isActiveWorkspace ? 'bg-primary/[0.06] text-sidebar-foreground' : 'text-sidebar-foreground/85 hover:bg-sidebar-accent'} ${isDragging ? 'opacity-35 scale-[0.985] border-dashed border-primary/45 bg-primary/[0.05]' : 'border-transparent'} ${isDropBefore ? 'translate-y-[2px]' : isDropAfter ? '-translate-y-[2px]' : ''} ${recentlyDroppedId === workspace.id ? 'atris-workspace-land' : ''}`}
                 title={workspace.path}
               >
+                {(isDropBefore || isDropAfter) && (
+                  <div
+                    aria-hidden="true"
+                    className={`pointer-events-none absolute inset-x-1 z-10 flex items-center ${isDropBefore ? '-top-[2px]' : '-bottom-[2px]'}`}
+                  >
+                    <span className="-ml-1 h-2 w-2 shrink-0 rounded-full bg-primary ring-2 ring-sidebar" />
+                    <span className="h-[2.5px] w-full rounded-full bg-primary shadow-[0_0_10px_hsl(var(--primary)/0.75)]" />
+                  </div>
+                )}
                 <button
                   type="button"
                   onClick={() => handleWorkspaceSelect(workspace.id)}
@@ -530,16 +959,55 @@ export function Sidebar() {
                   aria-current={isActiveWorkspace ? 'true' : undefined}
                    className="flex min-w-0 flex-1 items-center gap-2 py-2.5 pl-1.5"
                 >
+                  {!sidebarCollapsed && <GripVertical className="h-3 w-3 shrink-0 text-sidebar-muted/60 opacity-0 transition-opacity group-hover/workspace:opacity-100" />}
                   {!sidebarCollapsed && <ChevronRight className={`h-3 w-3 shrink-0 text-sidebar-muted transition-transform ${isActiveWorkspace ? 'rotate-90' : ''}`} />}
                   <FolderGit2 className={`h-4 w-4 shrink-0 ${isActiveWorkspace ? 'text-primary' : 'text-sidebar-muted'}`} />
                   {!sidebarCollapsed && <span className="min-w-0 flex-1 truncate text-left">{workspace.name}</span>}
                 </button>
 
-                {!sidebarCollapsed && <NavigationRowActions name={workspace.name} deleteLabel="Remove workspace…" onDelete={() => setNavigationDelete({ kind: 'workspace', id: workspace.id, name: workspace.name })} />}
+                {!sidebarCollapsed && isPinned && (
+                  <button
+                    type="button"
+                    data-no-drag="true"
+                    title="Unpin workspace"
+                    aria-label={`Unpin ${workspace.name}`}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      captureWorkspaceRects();
+                      togglePinWorkspace(workspace.id);
+                    }}
+                    className="mr-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-primary/80 transition-colors hover:bg-sidebar-accent hover:text-primary"
+                  >
+                    <Pin className="h-3 w-3" />
+                  </button>
+                )}
+
+                {!sidebarCollapsed && (
+                  <NavigationRowActions
+                    name={workspace.name}
+                    deleteLabel="Remove workspace…"
+                    onDelete={() => setNavigationDelete({ kind: 'workspace', id: workspace.id, name: workspace.name })}
+                    isPinned={isPinned}
+                    onTogglePin={() => {
+                      captureWorkspaceRects();
+                      togglePinWorkspace(workspace.id);
+                    }}
+                    onMoveUp={() => {
+                      captureWorkspaceRects();
+                      stepWorkspace(workspace.id, -1);
+                    }}
+                    onMoveDown={() => {
+                      captureWorkspaceRects();
+                      stepWorkspace(workspace.id, 1);
+                    }}
+                    canMoveUp={groupIndex > 0}
+                    canMoveDown={groupIndex < group.length - 1}
+                  />
+                )}
                 {!sidebarCollapsed && (
                   <Tooltip delayDuration={0}>
                     <TooltipTrigger asChild>
-                      <button type="button" onClick={(event) => { event.stopPropagation(); handleNewChat(workspace.id); }}
+                      <button type="button" data-no-drag="true" onClick={(event) => { event.stopPropagation(); handleNewChat(workspace.id); }}
                         className="mr-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-sidebar-muted transition-colors hover:bg-sidebar-accent hover:text-primary"
                         aria-label={`New chat in ${workspace.name}`}>
                         <SquarePen className="h-3.5 w-3.5" />
@@ -550,7 +1018,7 @@ export function Sidebar() {
                 )}
               </div>
 
-              {!sidebarCollapsed && isActiveWorkspace && (
+              {!sidebarCollapsed && isActiveWorkspace && !isDragging && (
                 <div className="ml-3 mb-3 pl-2">
                   <div className="mb-1 mt-2 flex h-7 items-center justify-between px-2">
                      <button type="button" aria-expanded={!planning.groups[`${workspace.id}:manual`]} aria-controls={`manual-group-${workspace.id}`} onClick={() => planning.toggleGroup(workspace.id, 'manual')} className="navigation-section-title rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><ChevronRight className={`h-3 w-3 transition-transform ${planning.groups[`${workspace.id}:manual`] ? '' : 'rotate-90'}`} /><TerminalSquare className="h-3.5 w-3.5 text-primary" />Manual <span className="font-normal tabular-nums">{(manual.conversations[workspace.id] || []).length}</span>{(manual.conversations[workspace.id] || []).some(conversation => conversation.agents.some(agent => manualActivity[agent.id]?.state === 'attention')) && <span className="h-1.5 w-1.5 rounded-full bg-amber-500" aria-label="Agent needs attention" />}</button>
@@ -652,6 +1120,25 @@ export function Sidebar() {
       {conversationRename && <ConversationRenameDialog key={`${conversationRename.kind}-${conversationRename.kind === 'manual' ? conversationRename.conversation.id : conversationRename.mission.id}`} target={conversationRename} onClose={() => setConversationRename(null)} />}
       <CreateWorkspaceDialog open={isWorkspaceDialogOpen} onOpenChange={setIsWorkspaceDialogOpen} />
       <ConversationDeleteDialog mission={dialogMission} onOpenChange={(open) => !open && setPendingDeleteMission(null)} onDeleted={handleConversationDeleted} />
+      {dragGhost && typeof document !== 'undefined' && createPortal(
+        <div
+          key={dragGhost.dragSeq}
+          ref={ghostRef}
+          aria-hidden="true"
+          style={{
+            width: dragGhost.width,
+            height: dragGhost.height,
+            transform: `translate3d(${ghostPosRef.current.x}px, ${ghostPosRef.current.y}px, 0) scale(1.03) rotate(${ghostPosRef.current.tilt}deg)`,
+          }}
+          className="pointer-events-none fixed left-0 top-0 z-[100] flex items-center gap-2 rounded-lg border border-primary/50 bg-sidebar/95 px-2.5 py-2 text-xs font-medium text-sidebar-foreground backdrop-blur-md shadow-[0_14px_34px_-6px_rgba(0,0,0,0.4),0_0_0_1px_hsl(var(--primary)/0.25)]"
+        >
+          <GripVertical className="h-3.5 w-3.5 shrink-0 text-primary" />
+          <FolderGit2 className="h-4 w-4 shrink-0 text-primary" />
+          <span className="min-w-0 flex-1 truncate">{dragGhost.name}</span>
+          {dragGhost.isPinned && <Pin className="h-3 w-3 shrink-0 text-primary/80" />}
+        </div>,
+        document.body,
+      )}
     </aside>
   );
 }

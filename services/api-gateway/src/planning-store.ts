@@ -54,10 +54,22 @@ export interface PlanningBoardSection {
   summary?: string; cover?: string; body?: string;
   children?: PlanningBoardSection[]; items?: PlanningBoardItem[];
 }
-export interface PlanningAppearance { font: 'sans' | 'editorial' | 'mono'; accent: 'default' | 'blue' | 'sage' | 'amber' | 'rose'; density: 'comfortable' | 'compact'; }
+export type PlanningCoverFit = 'cover' | 'logo' | 'contain';
+export type PlanningNavFont = 'inherit' | 'sans' | 'editorial' | 'mono' | 'display' | 'rounded';
+export type PlanningNavSize = 'xs' | 'sm' | 'md' | 'lg';
+export type PlanningNavWeight = 'normal' | 'medium' | 'semibold' | 'bold';
+
+export interface PlanningAppearance {
+  font: 'sans' | 'editorial' | 'mono';
+  accent: 'default' | 'blue' | 'sage' | 'amber' | 'rose';
+  density: 'comfortable' | 'compact';
+  navFont?: PlanningNavFont;
+  navSize?: PlanningNavSize;
+  navWeight?: PlanningNavWeight;
+}
 export interface PlanningBoard {
   schemaVersion: 1; planId: string; updatedAt: string; sections: PlanningBoardSection[];
-  summary?: string; cover?: string; appearance?: PlanningAppearance;
+  title?: string; summary?: string; cover?: string; coverFit?: PlanningCoverFit; navLabel?: string; appearance?: PlanningAppearance;
 }
 export interface PlanningBoardVersion { board: PlanningBoard; revision: string; }
 export interface PlanningBoardOutlineSection { id: string; title: string; level: 2 | 3; body: string; }
@@ -73,7 +85,10 @@ interface StoredBoardSection {
   summary?: string; cover?: string; bodyPath: string;
   children?: StoredBoardSection[]; items?: StoredBoardItem[];
 }
-interface StoredBoard { schemaVersion: 1; planId: string; updatedAt: string; sections: StoredBoardSection[]; summary?: string; cover?: string; appearance?: PlanningAppearance; }
+interface StoredBoard {
+  schemaVersion: 1; planId: string; updatedAt: string; sections: StoredBoardSection[];
+  title?: string; summary?: string; cover?: string; coverFit?: PlanningCoverFit; navLabel?: string; appearance?: PlanningAppearance;
+}
 const BOARD_KINDS: PlanningBoardKind[] = ['section', 'gallery', 'comparison', 'checklist', 'research', 'note'];
 const BOARD_STATUSES: PlanningBoardStatus[] = ['idea', 'in-progress', 'review', 'done', 'blocked'];
 const BOARD_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/;
@@ -296,6 +311,27 @@ function boardSource(value: unknown): string | undefined {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') fail('Board source must use http or https.');
   return value;
 }
+const BOARD_COVER_FITS: PlanningCoverFit[] = ['cover', 'logo', 'contain'];
+const BOARD_NAV_FONTS: PlanningNavFont[] = ['inherit', 'sans', 'editorial', 'mono', 'display', 'rounded'];
+const BOARD_NAV_SIZES: PlanningNavSize[] = ['xs', 'sm', 'md', 'lg'];
+const BOARD_NAV_WEIGHTS: PlanningNavWeight[] = ['normal', 'medium', 'semibold', 'bold'];
+
+function boardOptionalLabel(value: unknown, field: string, maxLength: number): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string') fail(`${field} must be text.`);
+  const cleaned = value.replace(/[\x00-\x1f\x7f]/g, '').trim();
+  if (!cleaned) return undefined;
+  if (cleaned.length > maxLength) fail(`${field} must be at most ${maxLength} characters.`);
+  return cleaned;
+}
+
+function boardCoverFit(value: unknown): PlanningCoverFit | undefined {
+  if (typeof value === 'string' && BOARD_COVER_FITS.includes(value as PlanningCoverFit)) {
+    return value as PlanningCoverFit;
+  }
+  return undefined;
+}
+
 export function validatePlanningBoard(value: unknown, planId: string): void { normalizeBoard(value, planId); }
 function boardAppearance(value: unknown): PlanningAppearance | undefined {
   if (value === undefined) return;
@@ -304,7 +340,23 @@ function boardAppearance(value: unknown): PlanningAppearance | undefined {
   if (!['sans', 'editorial', 'mono'].includes(appearance.font as string)
     || !['default', 'blue', 'sage', 'amber', 'rose'].includes(appearance.accent as string)
     || !['comfortable', 'compact'].includes(appearance.density as string)) fail('Invalid board appearance.');
-  return { font: appearance.font, accent: appearance.accent, density: appearance.density } as PlanningAppearance;
+  if (appearance.navFont !== undefined && (typeof appearance.navFont !== 'string' || !BOARD_NAV_FONTS.includes(appearance.navFont as PlanningNavFont))) {
+    fail('Invalid board appearance.');
+  }
+  if (appearance.navSize !== undefined && (typeof appearance.navSize !== 'string' || !BOARD_NAV_SIZES.includes(appearance.navSize as PlanningNavSize))) {
+    fail('Invalid board appearance.');
+  }
+  if (appearance.navWeight !== undefined && (typeof appearance.navWeight !== 'string' || !BOARD_NAV_WEIGHTS.includes(appearance.navWeight as PlanningNavWeight))) {
+    fail('Invalid board appearance.');
+  }
+  return {
+    font: appearance.font as PlanningAppearance['font'],
+    accent: appearance.accent as PlanningAppearance['accent'],
+    density: appearance.density as PlanningAppearance['density'],
+    ...(appearance.navFont === undefined ? {} : { navFont: appearance.navFont as PlanningNavFont }),
+    ...(appearance.navSize === undefined ? {} : { navSize: appearance.navSize as PlanningNavSize }),
+    ...(appearance.navWeight === undefined ? {} : { navWeight: appearance.navWeight as PlanningNavWeight }),
+  };
 }
 function normalizeBoard(value: unknown, planId: string): { manifest: StoredBoard; bodies: Map<string, string> } {
   if (!value || typeof value !== 'object' || Array.isArray(value)) fail('Expected a board object.');
@@ -366,11 +418,18 @@ function normalizeBoard(value: unknown, planId: string): { manifest: StoredBoard
     });
   };
   const normalizedSections = sections(input.sections, 1, 'Board sections');
+  const title = boardOptionalLabel(input.title, 'Board title', 200);
+  const coverFit = boardCoverFit(input.coverFit);
+  const navLabel = boardOptionalLabel(input.navLabel, 'Navigation label', 40);
+  const appearance = boardAppearance(input.appearance);
   const manifest: StoredBoard = {
     schemaVersion: 1, planId, updatedAt: now(), sections: normalizedSections,
+    ...(title === undefined ? {} : { title }),
     ...(input.summary === undefined ? {} : { summary: boardText(input.summary, 'Plan summary', 4000)! }),
     ...(input.cover === undefined ? {} : { cover: boardAsset(input.cover, 'Plan cover') }),
-    ...(input.appearance === undefined ? {} : { appearance: boardAppearance(input.appearance)! }),
+    ...(coverFit === undefined ? {} : { coverFit }),
+    ...(navLabel === undefined ? {} : { navLabel }),
+    ...(appearance === undefined ? {} : { appearance }),
   };
   let total = Buffer.byteLength(JSON.stringify(manifest));
   for (const body of bodies.values()) total += Buffer.byteLength(body);
@@ -415,8 +474,13 @@ function hydrateBoard(raw: unknown, root: string, planId: string): PlanningBoard
     });
   };
   const stored = raw as StoredBoard;
+  const coverFit = boardCoverFit(stored.coverFit);
   return { schemaVersion: 1, planId, updatedAt: stored.updatedAt, sections: walk(stored.sections, 1),
-    ...(stored.summary === undefined ? {} : { summary: stored.summary }), ...(stored.cover === undefined ? {} : { cover: stored.cover }),
+    ...(stored.title === undefined ? {} : { title: stored.title }),
+    ...(stored.summary === undefined ? {} : { summary: stored.summary }),
+    ...(stored.cover === undefined ? {} : { cover: stored.cover }),
+    ...(coverFit === undefined ? {} : { coverFit }),
+    ...(stored.navLabel === undefined ? {} : { navLabel: stored.navLabel }),
     ...(stored.appearance === undefined ? {} : { appearance: stored.appearance }),
   };
 }
@@ -553,6 +617,15 @@ export class PlanningStore {
     }
     metadata.updatedAt = now();
     writeJson(root, 'plan.json', metadata);
+    if (input.title !== undefined) {
+      const boardPath = contained(root, 'board/board.json');
+      if (fs.existsSync(boardPath)) {
+        const raw = json<StoredBoard>(root, 'board/board.json', MAX_PLANNING_BOARD_BYTES);
+        if (typeof raw.title === 'string' && raw.title !== metadata.title) {
+          writeJson(root, 'board/board.json', { ...raw, title: metadata.title });
+        }
+      }
+    }
     return metadata;
   }
   readBoard(workspaceId: string, planId: string): PlanningBoardVersion | null {
@@ -566,7 +639,7 @@ export class PlanningStore {
     return { board: { ...board, updatedAt: manifest.updatedAt }, revision: boardDigest(manifest, bodies) };
   }
   writeBoard(workspaceId: string, planId: string, input: { board: unknown; expectedRevision: unknown }): PlanningBoardVersion {
-    const { root } = this.plan(workspaceId, planId);
+    const { root, metadata } = this.plan(workspaceId, planId);
     const expected = expectedBoardRevision(input.expectedRevision);
     const existing = this.readBoard(workspaceId, planId);
     if (existing ? existing.revision !== expected : expected !== null) fail('Board changed on disk. Reload and merge the draft.', 409, 'REVISION_CONFLICT');
@@ -593,7 +666,8 @@ export class PlanningStore {
     assignPaths(manifest.sections);
     for (const [id, body] of bodies) atomic(root, bodyPath(id), body);
     writeJson(root, 'board/board.json', manifest);
-    this.update(workspaceId, planId, {});
+    const syncedTitle = manifest.title && manifest.title !== metadata.title ? manifest.title : undefined;
+    this.update(workspaceId, planId, syncedTitle ? { title: syncedTitle } : {});
     return this.readBoard(workspaceId, planId)!;
   }
   deriveOutline(workspaceId: string, planId: string): PlanningBoardOutline {

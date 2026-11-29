@@ -1091,4 +1091,48 @@ for (const autoApprove of [false, true]) {
   } finally { await f.controller.close(); }
 }
 
+{
+  // Plan title metadata in context(), new board fields in prompt(), and applying title/coverFit/navLabel/nav typography via atris-plan-update.
+  const temporary = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'atris-ai-board-style-')));
+  const store = new PlanningStore(id => id === 'w' ? { id, path: temporary } : undefined);
+  store.create('w', { id: 'p', title: 'Initial Display Title' });
+  const f = fixture('antigravity');
+  const controller = new PlanningChatController({ ...f.options, store });
+  try {
+    await controller.send('w', 'p', input('board-style'));
+    await until(() => Boolean(f.adapters[0]?.options));
+    const filename = JSON.parse(f.adapters[0].options!.prompt.split('\n')[0].split('JSON quoted): ')[1]);
+    const task = fs.readFileSync(filename, 'utf8');
+    assert.match(task, /"path":"plan\.json","title":"Initial Display Title"/);
+    assert.match(task, /coverFit/);
+    assert.match(task, /navLabel/);
+    assert.match(task, /navFont/);
+    assert.match(task, /items\[\]\.media/);
+    const nextBoard = {
+      schemaVersion: 1,
+      planId: 'p',
+      updatedAt: '',
+      title: 'Refined Display Title',
+      cover: 'assets/brand.png',
+      coverFit: 'logo',
+      navLabel: 'Outline',
+      appearance: { font: 'editorial', accent: 'blue', density: 'compact', navFont: 'display', navSize: 'lg', navWeight: 'bold' },
+      sections: [],
+    };
+    f.adapters[0].emit('task_completed', {
+      result: 'Updated board styling.' + update('board.json', JSON.stringify(nextBoard)),
+    });
+    await until(() => controller.get('w', 'p').status === 'complete');
+    const saved = store.readBoard('w', 'p')!;
+    assert.equal(saved.board.title, 'Refined Display Title');
+    assert.equal(saved.board.coverFit, 'logo');
+    assert.equal(saved.board.navLabel, 'Outline');
+    assert.deepEqual(saved.board.appearance, nextBoard.appearance);
+    assert.equal(store.get('w', 'p').title, 'Refined Display Title');
+  } finally {
+    await controller.close();
+    fs.rmSync(temporary, { recursive: true, force: true });
+  }
+}
+
 console.log('Planning chat: HTTP lifecycle, restart, CAS proposals, cancellation, model validation, independent conversations, archive/reopen, controls, native approval replies and portable attachments passed. No provider processes launched.');

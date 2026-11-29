@@ -1,15 +1,16 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { useTheme } from 'next-themes';
-import { AlertTriangle, ArrowLeft, Check, ChevronRight, ListTree, Loader2, MoreHorizontal, Search, Sparkles, Trash2, X } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, Check, ChevronRight, ListTree, Loader2, MoreHorizontal, Search, Sparkles, Trash2, Upload, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { MarkdownContent } from '@/components/chat/markdown-content';
-import { ApiError, apiRequest } from '@/lib/api-client';
-import { boardApi, documentKey, emptyPlanningLocation, usePlanningStore, type PlanningBoard, type PlanningBoardItem, type PlanningBoardSection, type PlanningBoardStatus, type PlanningBoardVersion, type PlanningFile, type PlanningLocation } from '@/stores/planning-store';
+import { ApiError, apiRequest, getApiBaseUrl, runtimeHeaders } from '@/lib/api-client';
+import { getAuthToken } from '@/lib/token-provider';
+import { boardApi, documentKey, emptyPlanningLocation, planApi, usePlanningStore, type PlanningBoard, type PlanningBoardItem, type PlanningBoardSection, type PlanningBoardStatus, type PlanningBoardVersion, type PlanningCoverFit, type PlanningFile, type PlanningLocation, type PlanningNavFont, type PlanningNavSize, type PlanningNavWeight } from '@/stores/planning-store';
 import { boardChanges, boardStatuses, flattenBoard, searchBoard, sectionAt, validBoardPath, type BoardEntry } from './planning-board-model';
-import { BoardActions, BoardNavigation, BoardOverview, BoardSearchResults, BoardStatus, BoardThumbnail, ItemReading, SectionCard, SectionItems } from './planning-board-content';
+import { BoardActions, BoardNavigation, BoardOverview, BoardSearchResults, BoardStatus, BoardThumbnail, ItemReading, NAV_FONT_STACKS, NAV_SIZE_CLASSES, NAV_WEIGHT_CLASSES, SectionCard, SectionItems } from './planning-board-content';
 import { ItemEditor, SectionEditor } from './planning-board-editor';
 
 function uniqueId(sections: PlanningBoardSection[], base: string): string {
@@ -21,9 +22,10 @@ function reorder<T>(entries: T[], from: number, to: number) {
   const [entry] = entries.splice(from, 1); entries.splice(to, 0, entry);
 }
 
-export function PlanningBoardView({ workspaceId, planId, planTitle = 'Your plan', visible = true, files, refreshKey, onOpenFiles, onOpenDocument = () => {}, onStatus, onAskAI }: {
-  workspaceId: string; planId: string; planTitle?: string; files: PlanningFile[]; refreshKey: number; onOpenFiles: () => void; onOpenDocument?: () => void;
+export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitle = 'Your plan', visible = true, files, refreshKey, onOpenFiles, onOpenDocument = () => {}, onStatus, onAskAI, onRenamePlan, onBoardTitleSync, onFilesChanged }: {
+  workspaceId: string; planId: string; workspacePath?: string; planTitle?: string; files: PlanningFile[]; refreshKey: number; onOpenFiles: () => void; onOpenDocument?: () => void;
   onStatus: (status: string) => void; onAskAI?: (instruction?: string) => void; visible?: boolean;
+  onRenamePlan?: (title: string) => Promise<void>; onBoardTitleSync?: () => void; onFilesChanged?: () => void;
 }) {
   const locationKey = documentKey(workspaceId, planId, 'location');
   const initial = useRef(usePlanningStore.getState().locations[locationKey] || emptyPlanningLocation()).current;
@@ -34,13 +36,19 @@ export function PlanningBoardView({ workspaceId, planId, planTitle = 'Your plan'
   const [query, setQuery] = useState(initial.query), [filter, setFilter] = useState<PlanningBoardStatus | ''>(initial.status);
   const [searchOpen, setSearchOpen] = useState(Boolean(initial.query || initial.status));
   const [editing, setEditing] = useState(false), [navigationOpen, setNavigationOpen] = useState(false), [appearanceOpen, setAppearanceOpen] = useState(false);
+  const [uploadingCover, setUploadingCover] = useState(false), [coverUploadError, setCoverUploadError] = useState('');
+  const [boardWidth, setBoardWidth] = useState(0);
+  const storedNavWidth = usePlanningStore(state => state.navWidths[locationKey] ?? 228);
   const [localAppearance] = useState<NonNullable<PlanningLocation['appearance']>>(initial.appearance || { font: 'sans', accent: 'default', density: 'comfortable' });
   const appearance = version?.board.appearance || localAppearance;
   const { resolvedTheme } = useTheme();
   const [deleting, setDeleting] = useState<{ kind: 'section' | 'item'; path: string[]; itemId?: string; title: string } | null>(null);
   const revision = useRef<string | null>(null), pending = useRef<PlanningBoard | null>(null), saving = useRef(false), blocked = useRef(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null), generation = useRef(0);
+  const boardContainer = useRef<HTMLDivElement>(null), navDrag = useRef<{ x: number; width: number } | null>(null), coverUploadInput = useRef<HTMLInputElement>(null);
   const content = useRef<HTMLDivElement>(null), heading = useRef<HTMLHeadingElement>(null), restoreFocus = useRef(false);
+  const planTitleRef = useRef(planTitle); planTitleRef.current = planTitle;
+  const onBoardTitleSyncRef = useRef(onBoardTitleSync); onBoardTitleSyncRef.current = onBoardTitleSync;
   const scroll = useRef(initial.scroll), scrollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const locationId = JSON.stringify([path, activeItem, Boolean(query.trim() || filter)]);
   const draftKey = documentKey(workspaceId, planId, 'board.json');
@@ -50,6 +58,18 @@ export function PlanningBoardView({ workspaceId, planId, planTitle = 'Your plan'
   const searching = Boolean(query.trim() || filter), results = useMemo(() => searchBoard(entries, query, filter), [entries, query, filter]);
 
   useEffect(() => { usePlanningStore.getState().setLocation(locationKey, { path, itemId: activeItem, query, status: filter, appearance }); }, [locationKey, path, activeItem, query, filter, appearance]);
+  useLayoutEffect(() => {
+    const el = boardContainer.current;
+    if (!el) return;
+    const measure = () => setBoardWidth(el.getBoundingClientRect().width);
+    measure();
+    const observer = new ResizeObserver(entries => {
+      const width = entries[0]?.contentRect.width;
+      if (typeof width === 'number') setBoardWidth(width);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [visible, Boolean(version)]);
   useLayoutEffect(() => {
     if (!visible || !version || !content.current) return;
     content.current.scrollTop = scroll.current[locationId] || 0;
@@ -72,7 +92,10 @@ export function PlanningBoardView({ workspaceId, planId, planTitle = 'Your plan'
       const draft = usePlanningStore.getState().drafts[draftKey];
       revision.current = result?.revision ?? null; blocked.current = Boolean(draft);
       if (draft) { setVersion({ board: JSON.parse(draft.content) as PlanningBoard, revision: draft.baseRevision }); setError('Your local draft is preserved. Compare it with the saved plan to continue.'); }
-      else { setVersion(current => current?.revision === result?.revision ? current : result); setError(''); }
+      else {
+        setVersion(current => current?.revision === result?.revision ? current : result); setError('');
+        if (result?.board.title?.trim() && result.board.title !== planTitleRef.current) onBoardTitleSyncRef.current?.();
+      }
       setConflict(Boolean(draft)); onStatus(draft ? 'Unsaved changes' : result ? 'Saved locally' : 'No board yet');
     } catch (cause) { if (request === generation.current) { setError(cause instanceof Error ? cause.message : 'Could not load the board.'); onStatus('Save needs attention'); } }
     finally { if (request === generation.current) setLoading(false); }
@@ -89,6 +112,7 @@ export function PlanningBoardView({ workspaceId, planId, planTitle = 'Your plan'
       revision.current = saved.revision; setConflict(false); setError('');
       usePlanningStore.getState().clearDraft(draftKey, JSON.stringify(board));
       if (!pending.current) setVersion(saved); else setVersion(current => current ? { ...current, revision: saved.revision } : current);
+      if (saved.board.title?.trim() && saved.board.title !== planTitleRef.current) onBoardTitleSyncRef.current?.();
       onStatus(pending.current ? 'Unsaved changes' : 'Saved locally');
     } catch (cause) {
       blocked.current = true; setConflict(true);
@@ -166,20 +190,57 @@ export function PlanningBoardView({ workspaceId, planId, planTitle = 'Your plan'
     onMove: (direction: -1 | 1) => move(path, entry.id, direction, true), onReorder: (source: string) => reorderTo(path, source, entry.id, true), first: index === 0, last: index === (section?.items?.length || 0) - 1, disabled: conflict,
   });
   const cover = version.board.cover || entries.find(entry => !entry.item && entry.section.cover)?.section.cover;
-  const navigation = <BoardNavigation sections={version.board.sections} path={path} title={planTitle} cover={cover} onSelect={next => select(next)} onDocument={() => { setNavigationOpen(false); onOpenDocument(); }} onFiles={() => { setNavigationOpen(false); onOpenFiles(); }} workspaceId={workspaceId} planId={planId} />;
+  const coverFit: PlanningCoverFit = version.board.coverFit || 'cover';
+  const imageAssets = files.filter(file => file.path.startsWith('assets/') && /\.(png|jpe?g|webp|gif)$/i.test(file.path));
+  const uploadCoverAsset = async (file?: File) => {
+    if (!file || uploadingCover || conflict) return;
+    setUploadingCover(true); setCoverUploadError('');
+    try {
+      const headers = runtimeHeaders({ 'Content-Type': 'application/octet-stream' });
+      const token = getAuthToken();
+      if (token) headers.set('Authorization', `Bearer ${token}`);
+      const response = await fetch(`${getApiBaseUrl()}${planApi(workspaceId, planId)}/assets?filename=${encodeURIComponent(file.name)}&mimeType=${encodeURIComponent(file.type || 'image/png')}`, { method: 'POST', headers, body: file });
+      if (!response.ok) { const body = await response.json().catch(() => ({})); throw new Error(body.error || `Upload failed (${response.status}).`); }
+      const uploaded = await response.json() as PlanningFile;
+      mutate(board => { board.cover = uploaded.path; if (!board.coverFit) board.coverFit = 'cover'; });
+      onFilesChanged?.();
+    } catch (cause) {
+      setCoverUploadError(cause instanceof Error ? cause.message : 'Could not upload image.');
+    } finally {
+      setUploadingCover(false);
+    }
+  };
+  const isCompactSidebar = boardWidth > 0 && boardWidth < 760;
+  const maxNavWidth = Math.min(380, Math.max(176, Math.floor((boardWidth || 1000) * 0.4)));
+  const effectiveNavWidth = Math.max(176, Math.min(maxNavWidth, storedNavWidth));
+  const resizeNav = (nextWidth: number) => usePlanningStore.getState().setNavWidth(locationKey, Math.max(176, Math.min(maxNavWidth, nextWidth)));
+  const navigation = <BoardNavigation sections={version.board.sections} path={path} title={planTitle} cover={cover} coverFit={coverFit} navLabel={version.board.navLabel} appearance={appearance} disabled={conflict} onRenamePlan={onRenamePlan} onRenameNavLabel={label => mutate(board => { if (label.trim()) board.navLabel = label.trim(); else delete board.navLabel; })} onOpenCoverSettings={() => setAppearanceOpen(true)} onSelect={next => select(next)} onDocument={() => { setNavigationOpen(false); onOpenDocument(); }} onFiles={() => { setNavigationOpen(false); onOpenFiles(); }} workspaceId={workspaceId} planId={planId} />;
   const accentHue = { default: 250, blue: 212, sage: 154, amber: 35, rose: 345 }[appearance.accent];
   const style = appearance.accent === 'default' ? undefined : {
     '--primary': `${accentHue} ${appearance.accent === 'sage' ? 38 : 70}% ${resolvedTheme === 'dark' ? 70 : 38}%`,
     '--primary-foreground': resolvedTheme === 'dark' ? '220 20% 10%' : '0 0% 100%', '--ring': `${accentHue} 60% 55%`,
     '--color-primary': 'hsl(var(--primary))', '--color-primary-foreground': 'hsl(var(--primary-foreground))', '--color-ring': 'hsl(var(--ring))',
   } as CSSProperties;
-  const readingStyle: CSSProperties = { fontFamily: appearance.font === 'editorial' ? 'Georgia, Cambria, serif' : appearance.font === 'mono' ? 'ui-monospace, Consolas, monospace' : undefined };
-  return <div className="@container/board flex min-h-0 flex-1 flex-col" style={style}>
+  const readingStyle: CSSProperties = { fontFamily: appearance.font === 'editorial' ? NAV_FONT_STACKS.editorial : appearance.font === 'mono' ? NAV_FONT_STACKS.mono : undefined };
+  return <div ref={boardContainer} className="@container/board flex min-h-0 flex-1 flex-col" style={style}>
     <div className="flex min-h-0 flex-1">
-      <aside className="hidden w-48 shrink-0 border-r border-border/50 bg-muted/10 @min-[820px]/board:block">{navigation}</aside>
+      {!isCompactSidebar && <>
+        <aside className="flex min-h-0 shrink-0 flex-col border-r border-border/50 bg-muted/10" style={{ width: effectiveNavWidth }}>{navigation}</aside>
+        <div role="separator" aria-orientation="vertical" aria-label="Resize plan sidebar" aria-valuemin={176} aria-valuemax={maxNavWidth} aria-valuenow={effectiveNavWidth} tabIndex={0}
+          onPointerDown={event => { navDrag.current = { x: event.clientX, width: effectiveNavWidth }; event.currentTarget.setPointerCapture(event.pointerId); }}
+          onPointerMove={event => { if (navDrag.current) resizeNav(navDrag.current.width + (event.clientX - navDrag.current.x)); }}
+          onPointerUp={() => { navDrag.current = null; }}
+          onPointerCancel={() => { navDrag.current = null; }}
+          onDoubleClick={() => usePlanningStore.getState().setNavWidth(locationKey, 228)}
+          onKeyDown={event => {
+            if (event.key === 'ArrowLeft') { event.preventDefault(); resizeNav(effectiveNavWidth - 12); }
+            else if (event.key === 'ArrowRight') { event.preventDefault(); resizeNav(effectiveNavWidth + 12); }
+          }}
+          className="w-1 shrink-0 cursor-col-resize touch-none select-none transition-colors hover:bg-primary/60 focus-visible:bg-primary/60 focus-visible:outline-none" />
+      </>}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/60 px-4 py-2.5">
-          <nav aria-label="Board breadcrumb" className="flex min-w-0 items-center gap-1 text-xs"><Button variant="ghost" size="icon" className="h-7 w-7 @min-[820px]/board:hidden" aria-label="Browse plan sections" onClick={() => setNavigationOpen(true)}><ListTree className="h-4 w-4" /></Button><button className="rounded px-1 py-1 text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring" onClick={() => select([])}>Overview</button>{path.map((id, index) => <span key={id} className="flex min-w-0 items-center gap-1"><ChevronRight className="h-3 w-3 shrink-0 text-muted-foreground" /><button className="max-w-32 truncate rounded px-1 py-1 focus-visible:ring-2 focus-visible:ring-ring" onClick={() => select(path.slice(0, index + 1))}>{sectionAt(version.board.sections, path.slice(0, index + 1))?.title || id}</button></span>)}</nav>
+          <nav aria-label="Board breadcrumb" className="flex min-w-0 items-center gap-1 text-xs">{isCompactSidebar && <Button variant="ghost" size="icon" className="h-7 w-7" aria-label="Browse plan sections" onClick={() => setNavigationOpen(true)}><ListTree className="h-4 w-4" /></Button>}<button className="rounded px-1 py-1 text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring" onClick={() => select([])}>Overview</button>{path.map((id, index) => <span key={id} className="flex min-w-0 items-center gap-1"><ChevronRight className="h-3 w-3 shrink-0 text-muted-foreground" /><button className="max-w-32 truncate rounded px-1 py-1 focus-visible:ring-2 focus-visible:ring-ring" onClick={() => select(path.slice(0, index + 1))}>{sectionAt(version.board.sections, path.slice(0, index + 1))?.title || id}</button></span>)}</nav>
           <div className="flex items-center gap-1">
             {onAskAI && <Button size="sm" variant="ghost" className="h-8 gap-1.5 text-xs" onClick={askAI}><Sparkles className="h-3.5 w-3.5 text-primary" />Edit with AI</Button>}
             <DropdownMenu><DropdownMenuTrigger asChild><Button size="icon" variant="ghost" className="h-8 w-8 text-muted-foreground" aria-label="Page options"><MoreHorizontal className="h-4 w-4" /></Button></DropdownMenuTrigger><DropdownMenuContent align="end">
@@ -200,7 +261,7 @@ export function PlanningBoardView({ workspaceId, planId, planTitle = 'Your plan'
               <div className="mb-6 flex items-start justify-between gap-3"><div className="min-w-0"><h1 ref={heading} tabIndex={-1} className="break-words text-[28px] font-semibold tracking-tight outline-none">{item.title}</h1>{['review', 'blocked'].includes(item.status || '') && <div className="mt-3"><BoardStatus status={item.status} /></div>}</div>
                 {editing ? <Button size="sm" variant="ghost" onClick={() => setEditing(false)} className="shrink-0 text-xs"><Check className="mr-1 h-3.5 w-3.5" />Reading view</Button> : <BoardActions title={item.title} {...itemActions(item, section.items!.findIndex(entry => entry.id === item.id))} />}
               </div>
-              {editing ? <fieldset disabled={conflict}><ItemEditor key={item.id} item={item} workspaceId={workspaceId} planId={planId} files={files} onChange={patch => updateItem(item.id, patch)} onFiles={onOpenFiles} /></fieldset> : <ItemReading item={item} workspaceId={workspaceId} planId={planId} onCompareMode={mode => { if (item.compare) updateItem(item.id, { compare: { ...item.compare, mode } }); }} />}
+              {editing ? <fieldset disabled={conflict}><ItemEditor key={item.id} item={item} workspaceId={workspaceId} planId={planId} files={files} onChange={patch => updateItem(item.id, patch)} onFiles={onOpenFiles} /></fieldset> : <ItemReading item={item} workspaceId={workspaceId} planId={planId} workspacePath={workspacePath} onCompareMode={mode => { if (item.compare) updateItem(item.id, { compare: { ...item.compare, mode } }); }} />}
             </section>
             : section ? <section aria-label="Section content"><header className="mb-6">
               <div className="flex items-start justify-between gap-3"><h1 ref={heading} tabIndex={-1} className="break-words text-[28px] font-semibold tracking-tight outline-none">{section.title}</h1>
@@ -208,13 +269,13 @@ export function PlanningBoardView({ workspaceId, planId, planTitle = 'Your plan'
               </div>
               {section.summary && <p className="mt-3 max-w-2xl text-[14px] leading-7 text-muted-foreground">{section.summary}</p>}{section.status === 'blocked' && <div className="mt-3"><BoardStatus status={section.status} /></div>}
               </header>
-              {editing ? <fieldset disabled={conflict} className="mb-8"><SectionEditor section={section} files={files} onChange={updateSection} /></fieldset> : <>{section.cover && <div className="mb-6 overflow-hidden rounded-xl"><BoardThumbnail workspaceId={workspaceId} planId={planId} path={section.cover} /></div>}{section.body && <MarkdownContent content={section.body} className="mb-8 text-[13px] leading-7" />}</>}
+              {editing ? <fieldset disabled={conflict} className="mb-8"><SectionEditor section={section} files={files} onChange={updateSection} /></fieldset> : <>{section.cover && <div className="mb-6 overflow-hidden rounded-xl"><BoardThumbnail workspaceId={workspaceId} planId={planId} path={section.cover} /></div>}{section.body && <MarkdownContent content={section.body} workspaceId={workspaceId} planId={planId} cwd={workspacePath} className="mb-8 text-[13px] leading-7" />}</>}
               {Boolean(section.children?.length) && <section className="mb-7"><div className="grid gap-x-6 gap-y-3 @min-[650px]/board:grid-cols-2">{section.children!.map((child, index) => <SectionCard key={child.id} section={child} workspaceId={workspaceId} planId={planId} onOpen={() => select([...path, child.id])} actions={sectionActions(child, index, section.children!, path)} />)}</div></section>}
               <SectionItems section={section} workspaceId={workspaceId} planId={planId} onOpen={entry => select(path, entry.id)} onToggle={(entry, done) => updateItem(entry.id, { status: done ? 'done' : 'idea' })} actions={itemActions} disabled={conflict} />
               {!section.body && !section.items?.length && !section.children?.length && !editing && <p className="py-4 text-sm leading-7 text-muted-foreground">Use Edit with AI to shape this section, add references or explore the next step.</p>}
             </section> : <>
               <h1 ref={heading} tabIndex={-1} className="sr-only outline-none">Plan overview</h1>
-              <BoardOverview title={planTitle} entries={entries} workspaceId={workspaceId} planId={planId} summary={version.board.summary} cover={version.board.cover} />
+              <BoardOverview title={planTitle} entries={entries} workspaceId={workspaceId} planId={planId} workspacePath={workspacePath} summary={version.board.summary} cover={version.board.cover} coverFit={coverFit} disabled={conflict} onRenamePlan={onRenamePlan} />
               {!version.board.sections.length ? <div className="py-6"><p className="mb-5 max-w-md text-sm leading-7 text-muted-foreground">Tell the assistant what you have in mind. It will organize your ideas, references and next steps into a project page.</p>{onAskAI && <Button size="sm" variant="outline" onClick={askAI}><Sparkles className="mr-2 h-3.5 w-3.5" />Create with AI</Button>}</div>
                 : <div className="grid gap-x-7 gap-y-5 @min-[600px]/board:grid-cols-2 @min-[1150px]/board:grid-cols-3">{version.board.sections.map((entry, index) => <SectionCard key={entry.id} section={entry} workspaceId={workspaceId} planId={planId} onOpen={() => select([entry.id])} actions={sectionActions(entry, index, version.board.sections, [])} />)}</div>}
             </>}
@@ -223,13 +284,73 @@ export function PlanningBoardView({ workspaceId, planId, planTitle = 'Your plan'
       </div>
     </div>
     <Dialog open={navigationOpen} onOpenChange={setNavigationOpen}><DialogContent className="flex h-[min(80vh,640px)] max-w-sm flex-col gap-0 p-0"><DialogHeader className="px-5 pt-5"><DialogTitle>Explore plan</DialogTitle><DialogDescription>Sections, documents and references.</DialogDescription></DialogHeader><div className="min-h-0 flex-1">{navigation}</div></DialogContent></Dialog>
-    <Dialog open={appearanceOpen} onOpenChange={setAppearanceOpen}><DialogContent className="max-w-md" style={style}>
-      <DialogHeader><DialogTitle>Plan appearance</DialogTitle><DialogDescription>You can also ask AI to change the typography, colors or spacing.</DialogDescription></DialogHeader>
-      <fieldset disabled={conflict} className="space-y-5 py-2">
-        <label className="grid gap-2 text-xs font-medium">Typography<select aria-label="Plan font" className="h-9 rounded-lg border border-input bg-background px-3" value={appearance.font} onChange={event => setAppearance({ ...appearance, font: event.target.value as typeof appearance.font })}><option value="sans">Modern · Sans serif</option><option value="editorial">Editorial · Serif</option><option value="mono">Technical · Monospace</option></select></label>
-        <div><p className="mb-2 text-xs font-medium">Accent color</p><div className="flex flex-wrap gap-2">{(['default', 'blue', 'sage', 'amber', 'rose'] as const).map(accent => <button key={accent} aria-label={`${accent} accent`} aria-pressed={appearance.accent === accent} onClick={() => setAppearance({ ...appearance, accent })} className={`flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs capitalize focus-visible:ring-2 focus-visible:ring-ring ${appearance.accent === accent ? 'border-primary bg-primary/10 text-primary' : 'border-border'}`}><span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: `hsl(${{ default: 250, blue: 212, sage: 154, amber: 35, rose: 345 }[accent]} 60% 55%)` }} />{accent === 'default' ? 'App theme' : accent}</button>)}</div></div>
-        <label className="grid gap-2 text-xs font-medium">Content spacing<select aria-label="Plan density" className="h-9 rounded-lg border border-input bg-background px-3" value={appearance.density} onChange={event => setAppearance({ ...appearance, density: event.target.value as typeof appearance.density })}><option value="comfortable">Comfortable</option><option value="compact">Compact</option></select></label>
-        <p className="text-xs leading-5 text-muted-foreground">Saved with the plan, alongside its content and images.</p>
+    <Dialog open={appearanceOpen} onOpenChange={setAppearanceOpen}><DialogContent className="flex max-h-[85vh] max-w-lg flex-col" style={style}>
+      <DialogHeader><DialogTitle>Plan appearance</DialogTitle><DialogDescription>Customize branding, sidebar navigation and reading typography.</DialogDescription></DialogHeader>
+      <input ref={coverUploadInput} type="file" accept=".png,.jpg,.jpeg,.webp,.gif" className="hidden" aria-label="Upload cover or logo image" onChange={event => { void uploadCoverAsset(event.target.files?.[0]); event.target.value = ''; }} />
+      <fieldset disabled={conflict} className="min-h-0 flex-1 space-y-6 overflow-y-auto py-2 pr-1">
+        <section className="space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Branding & Cover / Logo</h3>
+            <div className="flex items-center gap-1.5">
+              <Button type="button" size="sm" variant="outline" className="h-7 px-2.5 text-xs" disabled={uploadingCover} onClick={() => coverUploadInput.current?.click()}>{uploadingCover ? <Loader2 className="mr-1.5 h-3 w-3 animate-spin" /> : <Upload className="mr-1.5 h-3 w-3" />}Upload image / logo</Button>
+              {version.board.cover && <Button type="button" size="sm" variant="ghost" className="h-7 px-2 text-xs text-muted-foreground hover:text-destructive" onClick={() => mutate(board => { delete board.cover; })}>Remove</Button>}
+            </div>
+          </div>
+          {coverUploadError && <p role="alert" className="text-xs text-destructive">{coverUploadError}</p>}
+          {imageAssets.length > 0 ? (
+            <div className="grid grid-cols-4 gap-2">
+              {imageAssets.map(file => {
+                const selected = version.board.cover === file.path;
+                return <button key={file.path} type="button" onClick={() => mutate(board => { board.cover = file.path; })} title={file.path} className={`group relative overflow-hidden rounded-lg border transition-all focus-visible:ring-2 focus-visible:ring-ring ${selected ? 'border-primary ring-2 ring-primary/40' : 'border-border/70 hover:border-primary/50'}`}>
+                  <BoardThumbnail eager workspaceId={workspaceId} planId={planId} path={file.path} className="aspect-[16/10]" />
+                </button>;
+              })}
+            </div>
+          ) : (
+            <p className="rounded-lg border border-dashed border-border/70 px-3 py-4 text-center text-xs text-muted-foreground">No images in <code className="text-[11px]">assets/</code> yet. Upload an image or logo above.</p>
+          )}
+          <div>
+            <p className="mb-1.5 text-xs font-medium">Display mode</p>
+            <div className="grid grid-cols-3 gap-2">
+              {([{ id: 'cover', label: 'Cover' }, { id: 'logo', label: 'Logo' }, { id: 'contain', label: 'Fit' }] as const).map(mode => (
+                <button key={mode.id} type="button" aria-pressed={coverFit === mode.id} onClick={() => mutate(board => { board.coverFit = mode.id; })} className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring ${coverFit === mode.id ? 'border-primary bg-primary/10 text-primary' : 'border-border hover:bg-muted/40'}`}>{mode.label}</button>
+              ))}
+            </div>
+          </div>
+        </section>
+
+        <section className="space-y-3 border-t border-border/60 pt-4">
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Sidebar Navigation</h3>
+          <label className="grid gap-1.5 text-xs font-medium">Sidebar heading<Input value={version.board.navLabel ?? ''} maxLength={40} placeholder="Project" onChange={event => mutate(board => { if (event.target.value) board.navLabel = event.target.value; else delete board.navLabel; })} className="h-9 text-xs" /></label>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label className="grid gap-1.5 text-xs font-medium">Category font<select aria-label="Category font" className="h-9 rounded-lg border border-input bg-background px-3 text-xs" value={appearance.navFont || 'inherit'} onChange={event => setAppearance({ ...appearance, navFont: event.target.value as PlanningNavFont })}>
+              <option value="inherit">Inherit</option><option value="sans">Sans</option><option value="editorial">Editorial</option><option value="mono">Mono</option><option value="display">Display</option><option value="rounded">Rounded</option>
+            </select></label>
+            <div>
+              <p className="mb-1.5 text-xs font-medium">Category size</p>
+              <div className="grid grid-cols-4 gap-1.5">{(['xs', 'sm', 'md', 'lg'] as const).map(sz => <button key={sz} type="button" aria-pressed={(appearance.navSize || 'sm') === sz} onClick={() => setAppearance({ ...appearance, navSize: sz as PlanningNavSize })} className={`h-9 rounded-lg border text-xs uppercase focus-visible:ring-2 focus-visible:ring-ring ${(appearance.navSize || 'sm') === sz ? 'border-primary bg-primary/10 font-medium text-primary' : 'border-border hover:bg-muted/40'}`}>{sz}</button>)}</div>
+            </div>
+          </div>
+          <div>
+            <p className="mb-1.5 text-xs font-medium">Category weight</p>
+            <div className="grid grid-cols-4 gap-1.5">{(['normal', 'medium', 'semibold', 'bold'] as const).map(w => <button key={w} type="button" aria-pressed={(appearance.navWeight || 'normal') === w} onClick={() => setAppearance({ ...appearance, navWeight: w as PlanningNavWeight })} className={`rounded-lg border px-2 py-1.5 text-xs capitalize focus-visible:ring-2 focus-visible:ring-ring ${(appearance.navWeight || 'normal') === w ? 'border-primary bg-primary/10 font-medium text-primary' : 'border-border hover:bg-muted/40'}`}>{w}</button>)}</div>
+          </div>
+          <div className="rounded-lg border border-border/60 bg-muted/15 p-3">
+            <p className="mb-1.5 text-[10px] font-medium uppercase tracking-[.16em] text-muted-foreground">{version.board.navLabel?.trim() || 'Project'}</p>
+            <div style={{ fontFamily: NAV_FONT_STACKS[appearance.navFont || 'inherit'] }} className={`space-y-1 ${NAV_SIZE_CLASSES[appearance.navSize || 'sm']}`}>
+              <div className="rounded bg-primary/10 px-2 py-1 font-semibold text-primary">Architecture</div>
+              <div className={`px-2 py-1 text-muted-foreground ${NAV_WEIGHT_CLASSES[appearance.navWeight || 'normal']}`}>Milestones</div>
+            </div>
+          </div>
+        </section>
+
+        <section className="space-y-4 border-t border-border/60 pt-4">
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Reading & Theme</h3>
+          <label className="grid gap-2 text-xs font-medium">Typography<select aria-label="Plan font" className="h-9 rounded-lg border border-input bg-background px-3" value={appearance.font} onChange={event => setAppearance({ ...appearance, font: event.target.value as typeof appearance.font })}><option value="sans">Modern · Sans serif</option><option value="editorial">Editorial · Serif</option><option value="mono">Technical · Monospace</option></select></label>
+          <div><p className="mb-2 text-xs font-medium">Accent color</p><div className="flex flex-wrap gap-2">{(['default', 'blue', 'sage', 'amber', 'rose'] as const).map(accent => <button key={accent} type="button" aria-label={`${accent} accent`} aria-pressed={appearance.accent === accent} onClick={() => setAppearance({ ...appearance, accent })} className={`flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs capitalize focus-visible:ring-2 focus-visible:ring-ring ${appearance.accent === accent ? 'border-primary bg-primary/10 text-primary' : 'border-border'}`}><span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: `hsl(${{ default: 250, blue: 212, sage: 154, amber: 35, rose: 345 }[accent]} 60% 55%)` }} />{accent === 'default' ? 'App theme' : accent}</button>)}</div></div>
+          <label className="grid gap-2 text-xs font-medium">Content spacing<select aria-label="Plan density" className="h-9 rounded-lg border border-input bg-background px-3" value={appearance.density} onChange={event => setAppearance({ ...appearance, density: event.target.value as typeof appearance.density })}><option value="comfortable">Comfortable</option><option value="compact">Compact</option></select></label>
+          <p className="text-xs leading-5 text-muted-foreground">Saved with the plan, alongside its content and images.</p>
+        </section>
       </fieldset>
     </DialogContent></Dialog>
     <Dialog open={Boolean(deleting)} onOpenChange={open => { if (!open) setDeleting(null); }}><DialogContent className="sm:max-w-md"><DialogHeader><DialogTitle>Delete {deleting?.kind === 'item' ? 'item' : 'section'}?</DialogTitle><DialogDescription>“{deleting?.title}” will be removed from this plan. Media files remain in the plan folder.</DialogDescription></DialogHeader><DialogFooter><Button variant="outline" onClick={() => setDeleting(null)}>Cancel</Button><Button variant="destructive" disabled={conflict} onClick={confirmDelete}><Trash2 className="mr-2 h-4 w-4" />Delete</Button></DialogFooter></DialogContent></Dialog>

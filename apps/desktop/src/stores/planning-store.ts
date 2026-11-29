@@ -24,8 +24,32 @@ export interface PlanningBoardSection {
   summary?: string; cover?: string; body?: string;
   children?: PlanningBoardSection[]; items?: PlanningBoardItem[];
 }
-export interface PlanningAppearance { font: 'sans' | 'editorial' | 'mono'; accent: 'default' | 'blue' | 'sage' | 'amber' | 'rose'; density: 'comfortable' | 'compact' }
-export interface PlanningBoard { schemaVersion: 1; planId: string; updatedAt: string; sections: PlanningBoardSection[]; summary?: string; cover?: string; appearance?: PlanningAppearance }
+export type PlanningCoverFit = 'cover' | 'logo' | 'contain';
+export type PlanningNavFont = 'inherit' | 'sans' | 'editorial' | 'mono' | 'display' | 'rounded';
+export type PlanningNavSize = 'xs' | 'sm' | 'md' | 'lg';
+export type PlanningNavWeight = 'normal' | 'medium' | 'semibold' | 'bold';
+
+export interface PlanningAppearance {
+  font: 'sans' | 'editorial' | 'mono';
+  accent: 'default' | 'blue' | 'sage' | 'amber' | 'rose';
+  density: 'comfortable' | 'compact';
+  navFont?: PlanningNavFont;
+  navSize?: PlanningNavSize;
+  navWeight?: PlanningNavWeight;
+}
+
+export interface PlanningBoard {
+  schemaVersion: 1;
+  planId: string;
+  updatedAt: string;
+  title?: string;
+  summary?: string;
+  cover?: string;
+  coverFit?: PlanningCoverFit;
+  navLabel?: string;
+  appearance?: PlanningAppearance;
+  sections: PlanningBoardSection[];
+}
 export interface PlanningBoardVersion { board: PlanningBoard; revision: string }
 export interface PlanningLocation {
   path: string[]; itemId: string | null; query: string; status: PlanningBoardStatus | '';
@@ -42,6 +66,7 @@ interface PlanningState {
   activeByWorkspace: Record<string, string | null>;
   groups: Record<string, boolean>;
   widths: Record<string, number>;
+  navWidths: Record<string, number>;
   chatHidden: Record<string, boolean>;
   drafts: Record<string, PlanningDraft>;
   sources: Record<string, PlanningSource>;
@@ -54,6 +79,7 @@ interface PlanningState {
   select(workspaceId: string, planId: string | null): void;
   toggleGroup(workspaceId: string, group: string): void;
   setWidth(workspaceId: string, width: number): void;
+  setNavWidth(key: string, width: number): void;
   setChatHidden(workspaceId: string, hidden: boolean): void;
   setLocation(key: string, patch: Partial<PlanningLocation>): void;
   setDraft(key: string, draft: PlanningDraft): void;
@@ -67,11 +93,12 @@ interface PlanningState {
 }
 const generations = new Map<string, number>();
 export const usePlanningStore = create<PlanningState>()(persist((set, get) => ({
-  plans: {}, activeByWorkspace: {}, groups: {}, widths: {}, chatHidden: {}, drafts: {}, sources: {}, handoffIds: {}, locations: {}, errors: {}, loading: {}, creating: false,
+  plans: {}, activeByWorkspace: {}, groups: {}, widths: {}, navWidths: {}, chatHidden: {}, drafts: {}, sources: {}, handoffIds: {}, locations: {}, errors: {}, loading: {}, creating: false,
   setCreating: creating => set({ creating }),
   select: (workspaceId, planId) => set(state => ({ activeByWorkspace: { ...state.activeByWorkspace, [workspaceId]: planId } })),
   toggleGroup: (workspaceId, group) => set(state => { const key = `${workspaceId}:${group}`; return { groups: { ...state.groups, [key]: !state.groups[key] } }; }),
   setWidth: (workspaceId, width) => set(state => ({ widths: { ...state.widths, [workspaceId]: Math.max(320, Math.min(640, width)) } })),
+  setNavWidth: (key, width) => set(state => ({ navWidths: { ...state.navWidths, [key]: Math.max(176, Math.min(380, Math.round(width))) } })),
   setChatHidden: (workspaceId, hidden) => set(state => ({ chatHidden: { ...state.chatHidden, [workspaceId]: hidden } })),
   setLocation: (key, patch) => set(state => ({ locations: { ...state.locations, [key]: { ...emptyPlanningLocation(), ...state.locations[key], ...patch } } })),
   setDraft: (key, draft) => set(state => ({ drafts: { ...state.drafts, [key]: draft } })),
@@ -109,5 +136,5 @@ export const usePlanningStore = create<PlanningState>()(persist((set, get) => ({
   },
 }), {
   name: 'atris-planning-workspace', version: 1,
-  partialize: ({ activeByWorkspace, groups, widths, chatHidden, drafts, sources, handoffIds, locations }) => ({ activeByWorkspace, groups, widths, chatHidden, drafts, sources, handoffIds, locations }),
+  partialize: ({ activeByWorkspace, groups, widths, navWidths, chatHidden, drafts, sources, handoffIds, locations }) => ({ activeByWorkspace, groups, widths, navWidths, chatHidden, drafts, sources, handoffIds, locations }),
 }));

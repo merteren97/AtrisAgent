@@ -1,13 +1,36 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, CheckCheck, Circle, CircleAlert, FileText, ImageIcon, Layers, LayoutGrid, ListChecks, MoreHorizontal, Pencil, Trash2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { MarkdownContent } from '@/components/chat/markdown-content';
-import type { PlanningBoardItem, PlanningBoardSection, PlanningBoardStatus } from '@/stores/planning-store';
+import type { PlanningAppearance, PlanningBoardItem, PlanningBoardSection, PlanningBoardStatus, PlanningCoverFit, PlanningNavFont, PlanningNavSize, PlanningNavWeight } from '@/stores/planning-store';
 import { boardStatuses, flattenBoard, type BoardEntry } from './planning-board-model';
 import { PlanningMedia, usePlanningMediaUrl } from './planning-media';
 import { PlanningCompare } from './planning-compare';
+
+export const NAV_FONT_STACKS: Record<PlanningNavFont, string | undefined> = {
+  inherit: undefined,
+  sans: "'Inter', 'Segoe UI', ui-sans-serif, system-ui, sans-serif",
+  editorial: "Georgia, Cambria, 'Times New Roman', serif",
+  mono: "'Cascadia Code', 'JetBrains Mono', ui-monospace, Consolas, monospace",
+  display: "'Segoe UI Variable Display', 'Bahnschrift', 'Inter', ui-sans-serif, sans-serif",
+  rounded: "'Segoe UI Variable Text', 'Trebuchet MS', ui-rounded, 'Inter', sans-serif",
+};
+
+export const NAV_SIZE_CLASSES: Record<PlanningNavSize, string> = {
+  xs: 'text-[12px]',
+  sm: 'text-[13px]',
+  md: 'text-[14px]',
+  lg: 'text-[15px]',
+};
+
+export const NAV_WEIGHT_CLASSES: Record<PlanningNavWeight, string> = {
+  normal: 'font-normal',
+  medium: 'font-medium',
+  semibold: 'font-semibold',
+  bold: 'font-bold',
+};
 
 export const kindIcons = { section: Layers, gallery: ImageIcon, comparison: LayoutGrid, checklist: ListChecks, research: BookOpen, note: FileText };
 export function BoardStatus({ status }: { status?: PlanningBoardStatus }) {
@@ -20,33 +43,80 @@ function ThumbnailImage({ workspaceId, planId, path, fit = 'cover' }: { workspac
   return url && !error ? <img src={url} alt="" loading="lazy" className={`h-full w-full transition-transform duration-200 ${fit === 'contain' ? 'object-contain' : 'object-cover group-hover:scale-[1.02]'}`} onError={() => setError('Preview unavailable')} />
     : <span className="flex h-full items-center justify-center gap-2 text-xs text-muted-foreground"><ImageIcon className="h-5 w-5" />{error ? 'Preview unavailable' : 'Loading preview…'}</span>;
 }
-export function BoardThumbnail({ className = 'aspect-[16/9]', ...props }: { workspaceId: string; planId: string; path: string; className?: string; fit?: 'cover' | 'contain' }) {
-  const host = useRef<HTMLDivElement>(null); const [visible, setVisible] = useState(false);
+export function BoardThumbnail({ className = 'aspect-[16/9]', eager = false, ...props }: { workspaceId: string; planId: string; path: string; className?: string; fit?: 'cover' | 'contain'; eager?: boolean }) {
+  const host = useRef<HTMLDivElement>(null); const [visible, setVisible] = useState(eager);
   useEffect(() => {
-    if (!host.current) return;
+    if (eager || !host.current) return;
     const observer = new IntersectionObserver(entries => { if (entries.some(entry => entry.isIntersecting)) { setVisible(true); observer.disconnect(); } }, { rootMargin: '200px' });
     observer.observe(host.current); return () => observer.disconnect();
-  }, []);
+  }, [eager]);
   return <div ref={host} aria-hidden="true" className={`w-full overflow-hidden bg-muted/40 ${className}`}>{visible && <ThumbnailImage {...props} />}</div>;
 }
 
-export function BoardNavigation({ sections, path, onSelect, onDocument, onFiles, workspaceId, planId, title, cover }: {
-  sections: PlanningBoardSection[]; path: string[]; onSelect: (path: string[]) => void; onDocument: () => void; onFiles: () => void; workspaceId: string; planId: string; title: string; cover?: string;
+function InlineEditable({ value, placeholder, ariaLabel, editLabel, disabled, allowEmpty = false, maxLength = 200, inputClassName, onSave, children }: {
+  value: string; placeholder?: string; ariaLabel: string; editLabel: string; disabled?: boolean; allowEmpty?: boolean; maxLength?: number;
+  inputClassName: string; onSave: (next: string) => void | Promise<void>; children: React.ReactNode;
 }) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(value);
+  const cancelled = useRef(false);
+  useEffect(() => { if (!editing) setDraft(value); }, [value, editing]);
+  const start = () => { if (disabled) return; cancelled.current = false; setDraft(value); setEditing(true); };
+  const commit = () => {
+    if (cancelled.current) { cancelled.current = false; setEditing(false); return; }
+    const trimmed = draft.trim();
+    setEditing(false);
+    if ((allowEmpty || trimmed) && trimmed !== value.trim()) void onSave(trimmed);
+  };
+  if (editing) {
+    return <input autoFocus aria-label={ariaLabel} value={draft} placeholder={placeholder} maxLength={maxLength} onChange={event => setDraft(event.target.value)}
+      onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); commit(); } else if (event.key === 'Escape') { event.preventDefault(); cancelled.current = true; setEditing(false); } }}
+      onBlur={commit} className={`w-full rounded-md border border-primary/50 bg-background px-2 py-0.5 text-foreground outline-none ring-2 ring-ring/40 ${inputClassName}`} />;
+  }
+  return <div className="group/inline flex min-w-0 items-center gap-1.5" onDoubleClick={start}>
+    <div className="min-w-0 flex-1">{children}</div>
+    {!disabled && <button type="button" aria-label={editLabel} onClick={event => { event.stopPropagation(); start(); }} className="shrink-0 rounded p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-muted hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring group-hover/inline:opacity-100 [@media(hover:none)]:opacity-100"><Pencil className="h-3 w-3" /></button>}
+  </div>;
+}
+
+export function BoardNavigation({ sections, path, onSelect, onDocument, onFiles, workspaceId, planId, title, cover, coverFit = 'cover', navLabel, appearance, disabled, onRenamePlan, onRenameNavLabel, onOpenCoverSettings }: {
+  sections: PlanningBoardSection[]; path: string[]; onSelect: (path: string[]) => void; onDocument: () => void; onFiles: () => void;
+  workspaceId: string; planId: string; title: string; cover?: string; coverFit?: PlanningCoverFit; navLabel?: string;
+  appearance?: PlanningAppearance; disabled?: boolean;
+  onRenamePlan?: (title: string) => Promise<void>; onRenameNavLabel?: (label: string) => void; onOpenCoverSettings?: () => void;
+}) {
+  const navFontFamily = NAV_FONT_STACKS[appearance?.navFont || 'inherit'];
+  const navSizeClass = NAV_SIZE_CLASSES[appearance?.navSize || 'sm'];
+  const navWeightClass = NAV_WEIGHT_CLASSES[appearance?.navWeight || 'normal'];
+  const navItemStyle: CSSProperties | undefined = navFontFamily ? { fontFamily: navFontFamily } : undefined;
+  const headingText = navLabel?.trim() || 'Project';
   return <nav aria-label="Plan sections" className="flex h-full min-h-0 flex-col px-3 py-5">
-    <div className="mb-6 px-2">{cover && <div className="mb-3 overflow-hidden rounded-md"><BoardThumbnail workspaceId={workspaceId} planId={planId} path={cover} /></div>}<p className="break-words text-sm font-semibold leading-5">{title}</p></div>
-    <button onClick={() => onSelect([])} aria-current={!path.length ? 'page' : undefined} className={`rounded-md px-2 py-1.5 text-left text-[13px] focus-visible:ring-2 focus-visible:ring-ring ${!path.length ? 'bg-primary/10 font-medium text-primary' : 'text-muted-foreground hover:text-foreground'}`}>Overview</button>
-    <p className="mb-2 mt-6 px-2 text-[10px] font-medium uppercase tracking-[.16em] text-muted-foreground">Project</p>
+    <div className="group/brand relative mb-6 px-2">
+      {cover ? <div className={`relative mb-3 overflow-hidden ${coverFit === 'logo' ? 'flex h-20 items-center justify-center rounded-lg border border-border/50 bg-muted/25 p-2.5' : coverFit === 'contain' ? 'rounded-lg border border-border/50 bg-muted/20 p-1.5' : 'rounded-md'}`}>
+        <BoardThumbnail workspaceId={workspaceId} planId={planId} path={cover} fit={coverFit === 'cover' ? 'cover' : 'contain'} className={coverFit === 'logo' ? 'h-full w-full bg-transparent' : coverFit === 'contain' ? 'aspect-[16/9] bg-transparent' : 'aspect-[16/9]'} />
+        {onOpenCoverSettings && !disabled && <button type="button" aria-label="Change cover or logo" onClick={onOpenCoverSettings} className="absolute right-1.5 top-1.5 rounded-md bg-background/85 p-1.5 text-muted-foreground opacity-0 shadow-sm backdrop-blur-sm transition-opacity hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring group-hover/brand:opacity-100 [@media(hover:none)]:opacity-100"><ImageIcon className="h-3.5 w-3.5" /></button>}
+      </div> : onOpenCoverSettings && !disabled ? <button type="button" onClick={onOpenCoverSettings} className="mb-2 flex items-center gap-1.5 rounded-md px-1.5 py-1 text-[11px] text-muted-foreground opacity-0 transition-opacity hover:bg-muted/60 hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring group-hover/brand:opacity-100 [@media(hover:none)]:opacity-100"><ImageIcon className="h-3 w-3" />Add cover / logo</button> : null}
+      {onRenamePlan ? <InlineEditable value={title} ariaLabel="Rename plan" editLabel="Rename plan" disabled={disabled} inputClassName="text-sm font-semibold" onSave={onRenamePlan}><p className="break-words text-sm font-semibold leading-5">{title}</p></InlineEditable> : <p className="break-words text-sm font-semibold leading-5">{title}</p>}
+    </div>
+    <button onClick={() => onSelect([])} aria-current={!path.length ? 'page' : undefined} style={navItemStyle} className={`relative rounded-md px-2 py-1.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring ${navSizeClass} ${!path.length ? 'bg-primary/10 font-semibold text-primary' : `${navWeightClass} text-muted-foreground hover:bg-muted/50 hover:text-foreground`}`}>Overview</button>
+    <div className="mb-2 mt-6 px-2">
+      {onRenameNavLabel ? <InlineEditable value={navLabel || ''} placeholder="Project" allowEmpty maxLength={40} ariaLabel="Sidebar section heading" editLabel="Edit sidebar heading" disabled={disabled} inputClassName="text-[11px] font-medium" onSave={onRenameNavLabel}><p className="truncate text-[10px] font-medium uppercase tracking-[.16em] text-muted-foreground">{headingText}</p></InlineEditable> : <p className="truncate text-[10px] font-medium uppercase tracking-[.16em] text-muted-foreground">{headingText}</p>}
+    </div>
     <div className="min-h-0 flex-1 overflow-y-auto">
       {!sections.length && <p className="px-3 py-2 text-xs leading-5 text-muted-foreground">Your plan's sections will appear here.</p>}
       {flattenBoard(sections).filter(entry => !entry.item).map(entry => {
         const selected = entry.path.join('/') === path.join('/');
-        return <button key={entry.section.id} onClick={() => onSelect(entry.path)} aria-current={selected ? 'page' : undefined} title={entry.trail.join(' / ')} style={{ paddingLeft: 8 + (entry.path.length - 1) * 12 }} className={`mb-0.5 flex w-full min-w-0 items-center gap-2 rounded-md py-1.5 pr-2 text-left text-[13px] transition-colors focus-visible:ring-2 focus-visible:ring-ring ${selected ? 'bg-primary/10 font-medium text-primary' : 'text-muted-foreground hover:text-foreground'}`}><span className="truncate">{entry.section.title}</span>{entry.section.status === 'blocked' && <span aria-label="Blocked" className="ml-auto h-1.5 w-1.5 shrink-0 rounded-full bg-warning" />}</button>;
+        return <button key={entry.section.id} onClick={() => onSelect(entry.path)} aria-current={selected ? 'page' : undefined} title={entry.trail.join(' / ')} style={{ ...navItemStyle, paddingLeft: 10 + (entry.path.length - 1) * 12 }} className={`relative mb-0.5 flex w-full min-w-0 items-center gap-2 rounded-md py-1.5 pr-2 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring ${navSizeClass} ${selected ? 'bg-primary/10 font-semibold text-primary' : `${navWeightClass} text-muted-foreground hover:bg-muted/50 hover:text-foreground`}`}>
+          {entry.path.length > 1 && <span aria-hidden="true" style={{ left: 10 + (entry.path.length - 2) * 12 }} className="absolute bottom-1 top-1 w-px bg-border/60" />}
+          {selected && <span aria-hidden="true" className="absolute bottom-1 left-0 top-1 w-0.5 rounded-full bg-primary" />}
+          <span className="truncate">{entry.section.title}</span>
+          {entry.section.status === 'blocked' && <span aria-label="Blocked" className="ml-auto h-1.5 w-1.5 shrink-0 rounded-full bg-warning" />}
+        </button>;
       })}
     </div>
     <div className="mt-4 space-y-1 border-t border-border/60 pt-3">
-      <button onClick={onDocument} className="w-full rounded-md px-2 py-1.5 text-left text-xs text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">Plan document</button>
-      <button onClick={onFiles} className="w-full rounded-md px-2 py-1.5 text-left text-xs text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">Files & research</button>
+      <button onClick={onDocument} className="w-full rounded-md px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">Plan document</button>
+      <button onClick={onFiles} className="w-full rounded-md px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">Files & research</button>
     </div>
   </nav>;
 }
@@ -74,20 +144,35 @@ export function SectionCard({ section, workspaceId, planId, onOpen, actions }: {
   </article>;
 }
 
-export function BoardOverview({ title, entries, workspaceId, planId, summary, cover: projectCover }: { title: string; entries: BoardEntry[]; workspaceId: string; planId: string; summary?: string; cover?: string }) {
+export function BoardOverview({ title, entries, workspaceId, planId, workspacePath, summary, cover: projectCover, coverFit = 'cover', disabled, onRenamePlan }: {
+  title: string; entries: BoardEntry[]; workspaceId: string; planId: string; workspacePath?: string; summary?: string;
+  cover?: string; coverFit?: PlanningCoverFit; disabled?: boolean; onRenamePlan?: (title: string) => Promise<void>;
+}) {
   const cover = projectCover || entries.find(entry => !entry.item && entry.section.cover)?.section.cover;
+  const headingNode = onRenamePlan ? <InlineEditable value={title} ariaLabel="Rename plan" editLabel="Rename plan" disabled={disabled} inputClassName="text-[26px] font-semibold tracking-tight" onSave={onRenamePlan}><h1 className="text-[28px] font-semibold leading-tight tracking-tight">{title}</h1></InlineEditable> : <h1 className="text-[28px] font-semibold leading-tight tracking-tight">{title}</h1>;
   return <header className="mb-8">
-    {cover && <div className="mb-6 overflow-hidden rounded-lg"><BoardThumbnail workspaceId={workspaceId} planId={planId} path={cover} fit="contain" className="aspect-[21/8] min-h-32 max-h-72" /></div>}
-    <h1 className="text-[28px] font-semibold leading-tight tracking-tight">{title}</h1>
-    {summary && <MarkdownContent content={summary} className="mt-3 text-[14px] leading-7 text-muted-foreground" />}
+    {cover && coverFit === 'logo' ? (
+      <div className="mb-4 flex flex-col items-start gap-3 @min-[540px]/board:flex-row @min-[540px]/board:items-center @min-[540px]/board:gap-4">
+        <div className="inline-flex h-16 max-w-48 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-border/40 bg-muted/20 p-2">
+          <BoardThumbnail workspaceId={workspaceId} planId={planId} path={cover} fit="contain" className="h-full w-auto min-w-12 bg-transparent" />
+        </div>
+        <div className="min-w-0 flex-1">{headingNode}</div>
+      </div>
+    ) : (
+      <>
+        {cover && <div className={`mb-6 overflow-hidden rounded-xl border border-border/40 ${coverFit === 'contain' ? 'bg-muted/20 p-2' : ''}`}><BoardThumbnail workspaceId={workspaceId} planId={planId} path={cover} fit={coverFit === 'cover' ? 'cover' : 'contain'} className={`aspect-[21/8] min-h-32 max-h-72 ${coverFit === 'contain' ? 'bg-transparent' : ''}`} /></div>}
+        {headingNode}
+      </>
+    )}
+    {summary && <MarkdownContent content={summary} workspaceId={workspaceId} planId={planId} cwd={workspacePath} className="mt-3 text-[14px] leading-7 text-muted-foreground" />}
   </header>;
 }
 
-export function ItemReading({ item, workspaceId, planId, onCompareMode }: { item: PlanningBoardItem; workspaceId: string; planId: string; onCompareMode: (mode: 'slider' | 'side-by-side') => void }) {
+export function ItemReading({ item, workspaceId, planId, workspacePath, onCompareMode }: { item: PlanningBoardItem; workspaceId: string; planId: string; workspacePath?: string; onCompareMode: (mode: 'slider' | 'side-by-side') => void }) {
   return <div className="space-y-5">
     {item.compare && <PlanningCompare workspaceId={workspaceId} planId={planId} compare={item.compare} onModeChange={onCompareMode} />}
     {Boolean(item.media?.length) && <div className="grid gap-4 @min-[700px]/board:grid-cols-2">{item.media!.map(media => <PlanningMedia key={media.path} workspaceId={workspaceId} planId={planId} path={media.path} label={media.label} alt={media.alt} />)}</div>}
-    {item.body ? <MarkdownContent content={item.body} className="text-[13px] leading-7" /> : <p className="text-sm text-muted-foreground">No description yet. Edit this item to add context.</p>}
+    {item.body ? <MarkdownContent content={item.body} workspaceId={workspaceId} planId={planId} cwd={workspacePath} className="text-[13px] leading-7" /> : <p className="text-sm text-muted-foreground">No description yet. Edit this item to add context.</p>}
     {item.source && <a href={item.source} target="_blank" rel="noreferrer" className="inline-flex max-w-full items-center gap-2 break-all text-xs text-primary underline-offset-4 hover:underline"><BookOpen className="h-3.5 w-3.5 shrink-0" />{item.source}</a>}
     {item.prompt && <details className="rounded-lg border border-border/70 px-4 py-3"><summary className="cursor-pointer text-xs font-medium">Prompt / next iteration</summary><p className="mt-3 whitespace-pre-wrap text-xs leading-6 text-muted-foreground">{item.prompt}</p></details>}
     {item.status === 'done' && <p className="flex items-center gap-2 border-t border-border/60 pt-4 text-[11px] text-muted-foreground"><CheckCheck className="h-3.5 w-3.5" />Marked done in this plan. Execution verification is tracked separately.</p>}
