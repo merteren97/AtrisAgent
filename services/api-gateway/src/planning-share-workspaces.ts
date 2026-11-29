@@ -106,13 +106,35 @@ function sha256(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
-function writeReadOnlyFile(baseDir: string, relativePath: string, content: string | Buffer): { byteSize: number; sha256: string } {
-  const target = path.resolve(baseDir, relativePath);
+const SAFE_PATH_SEGMENT = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/;
+
+function assertContained(baseDir: string, candidate: string): string {
   const resolvedBase = path.resolve(baseDir);
-  if (target !== resolvedBase && !target.startsWith(resolvedBase + path.sep)) {
-    problem(400, 'Invalid snapshot path.');
+  const resolvedTarget = path.resolve(candidate);
+  if (resolvedTarget !== resolvedBase && !resolvedTarget.startsWith(resolvedBase + path.sep)) {
+    throw new PlanningError('Invalid snapshot path.', 400);
   }
-  fs.mkdirSync(path.dirname(target), { recursive: true });
+  return resolvedTarget;
+}
+
+function assertSafeSegment(value: string, label: string): string {
+  if (typeof value !== 'string' || !SAFE_PATH_SEGMENT.test(value)) {
+    throw new PlanningError(`Invalid ${label}.`, 400);
+  }
+  return value;
+}
+
+function writeReadOnlyFile(baseDir: string, relativePath: string, content: string | Buffer): { byteSize: number; sha256: string } {
+  const resolvedBase = path.resolve(baseDir);
+  const target = path.resolve(resolvedBase, relativePath);
+  if (!target.startsWith(resolvedBase + path.sep)) {
+    throw new PlanningError('Invalid snapshot path.', 400);
+  }
+  const parentDir = path.dirname(target);
+  if (parentDir !== resolvedBase && !parentDir.startsWith(resolvedBase + path.sep)) {
+    throw new PlanningError('Invalid snapshot directory.', 400);
+  }
+  fs.mkdirSync(parentDir, { recursive: true });
   const bytes = typeof content === 'string' ? Buffer.from(content, 'utf8') : content;
   const fd = fs.openSync(target, 'wx', 0o400);
   try {
@@ -131,18 +153,33 @@ function materializeSharedSnapshot(
   executionId: string,
   target: 'manual' | 'orchestrator',
 ): PlanningExecution & { snapshotPath: string } {
-  const runsRoot = path.join(fs.realpathSync(workspacePath), '.atris', 'plans', '.shared-runs', plan.id);
+  const safePlanId = assertSafeSegment(plan.id, 'planId');
+  const safeExecutionId = assertSafeSegment(executionId, 'executionId');
+  const sharedRunsBase = path.resolve(fs.realpathSync(workspacePath), '.atris', 'plans', '.shared-runs');
+  const runsRoot = path.resolve(sharedRunsBase, safePlanId);
+  if (!runsRoot.startsWith(sharedRunsBase + path.sep)) {
+    throw new PlanningError('Invalid shared runs root.', 400);
+  }
   fs.mkdirSync(runsRoot, { recursive: true });
-  const destination = path.join(runsRoot, executionId);
+  const destination = path.resolve(runsRoot, safeExecutionId);
+  if (!destination.startsWith(runsRoot + path.sep)) {
+    throw new PlanningError('Invalid execution snapshot path.', 400);
+  }
   if (fs.existsSync(destination)) {
-    const receiptPath = path.join(destination, 'request.json');
+    const receiptPath = path.resolve(destination, 'request.json');
+    if (!receiptPath.startsWith(destination + path.sep)) {
+      throw new PlanningError('Invalid execution receipt path.', 400);
+    }
     if (fs.existsSync(receiptPath)) {
       const existing = JSON.parse(fs.readFileSync(receiptPath, 'utf8')) as PlanningExecution;
       if (existing.target !== target) problem(409, 'Execution ID already has a different request.', 'EXECUTION_CONFLICT');
       return { ...existing, snapshotPath: destination };
     }
   }
-  const staging = path.join(runsRoot, `.prepare-${executionId}-${randomUUID()}`);
+  const staging = path.resolve(runsRoot, `.prepare-${safeExecutionId}-${randomUUID()}`);
+  if (!staging.startsWith(runsRoot + path.sep)) {
+    throw new PlanningError('Invalid staging snapshot path.', 400);
+  }
   fs.mkdirSync(staging, { recursive: true });
   const files: PlanningExecution['files'] = [];
   const planDigest = writeReadOnlyFile(staging, 'plan.md', plan.markdown);
@@ -162,9 +199,9 @@ function materializeSharedSnapshot(
   }
   const receipt: PlanningExecution & { sharedRevision?: number } = {
     schemaVersion: 1,
-    id: executionId,
+    id: safeExecutionId,
     workspaceId,
-    planId: plan.id,
+    planId: safePlanId,
     target,
     createdAt: new Date().toISOString(),
     status: 'prepared',
@@ -172,7 +209,11 @@ function materializeSharedSnapshot(
     sharedRevision: plan.revision,
     ...(boardRevision ? { boardRevision } : {}),
   };
-  fs.writeFileSync(path.join(staging, 'request.json'), `${JSON.stringify(receipt, null, 2)}\n`, 'utf8');
+  const stagingReceiptPath = path.resolve(staging, 'request.json');
+  if (!stagingReceiptPath.startsWith(staging + path.sep)) {
+    throw new PlanningError('Invalid receipt path.', 400);
+  }
+  fs.writeFileSync(stagingReceiptPath, `${JSON.stringify(receipt, null, 2)}\n`, 'utf8');
   fs.renameSync(staging, destination);
   return { ...receipt, snapshotPath: destination };
 }
@@ -183,8 +224,17 @@ function recordSharedSnapshotTarget(
   executionId: string,
   targetId: string,
 ): PlanningExecution & { snapshotPath: string } {
-  const snapshotPath = path.join(fs.realpathSync(workspacePath), '.atris', 'plans', '.shared-runs', sharedPlanId, executionId);
-  const receiptPath = path.join(snapshotPath, 'request.json');
+  const safePlanId = assertSafeSegment(sharedPlanId, 'planId');
+  const safeExecutionId = assertSafeSegment(executionId, 'executionId');
+  const sharedRunsBase = path.resolve(fs.realpathSync(workspacePath), '.atris', 'plans', '.shared-runs');
+  const snapshotPath = path.resolve(sharedRunsBase, safePlanId, safeExecutionId);
+  if (!snapshotPath.startsWith(sharedRunsBase + path.sep)) {
+    throw new PlanningError('Invalid snapshot path.', 400);
+  }
+  const receiptPath = path.resolve(snapshotPath, 'request.json');
+  if (!receiptPath.startsWith(snapshotPath + path.sep)) {
+    throw new PlanningError('Invalid receipt path.', 400);
+  }
   if (!fs.existsSync(receiptPath)) problem(404, 'Shared execution snapshot not found.', 'EXECUTION_NOT_FOUND');
   const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8')) as PlanningExecution;
   if (receipt.targetId && receipt.targetId !== targetId) {
@@ -192,7 +242,10 @@ function recordSharedSnapshotTarget(
   }
   receipt.targetId = targetId;
   receipt.status = 'linked';
-  const tempPath = path.join(snapshotPath, `.request-${randomUUID()}.tmp`);
+  const tempPath = assertContained(snapshotPath, path.resolve(snapshotPath, `.request-${randomUUID()}.tmp`));
+  if (!tempPath.startsWith(snapshotPath + path.sep)) {
+    throw new PlanningError('Invalid temp receipt path.', 400);
+  }
   fs.writeFileSync(tempPath, `${JSON.stringify(receipt, null, 2)}\n`, 'utf8');
   fs.renameSync(tempPath, receiptPath);
   return { ...receipt, snapshotPath };
@@ -337,9 +390,13 @@ export function installPlanningShareWorkspaceRoutes(
   }));
   app.get(root + '/:planId/executions', route((req, res) => {
     const { userId, workspaceId, workspacePath } = scope(req);
-    const id = planId(req);
+    const id = assertSafeSegment(planId(req), 'planId');
     if (!linked.get(userId, workspaceId, id)) return problem(404, 'Link this shared plan to the workspace first.');
-    const runsDir = path.join(fs.realpathSync(workspacePath), '.atris', 'plans', '.shared-runs', id);
+    const sharedRunsBase = path.resolve(fs.realpathSync(workspacePath), '.atris', 'plans', '.shared-runs');
+    const runsDir = path.resolve(sharedRunsBase, id);
+    if (!runsDir.startsWith(sharedRunsBase + path.sep)) {
+      throw new PlanningError('Invalid shared runs path.', 400);
+    }
     return res.json({ executions: readExecutionSummariesFromDir(runsDir) });
   }));
   app.post(root + '/:planId/handoff', route(async (req, res) => {
