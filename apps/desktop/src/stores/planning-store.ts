@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { persist } from 'zustand/middleware';
+import { createJSONStorage, persist, type StateStorage } from 'zustand/middleware';
 import { apiRequest } from '@/lib/api-client';
 
 export type PlanSyncState = 'saved' | 'saving' | 'synced' | 'syncing' | 'offline' | 'error' | 'no_board';
@@ -146,6 +146,43 @@ interface PlanningState {
   create(workspaceId: string, title: string, content?: string): Promise<PlanningDocument>;
   update(workspaceId: string, planId: string, patch: Partial<PlanningDocument>): Promise<void>;
 }
+function createDebouncedPlanningStorage(): StateStorage {
+  const pending = new Map<string, string>();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const flush = () => {
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    for (const [key, value] of pending) {
+      try { window.localStorage.setItem(key, value); } catch { /* Ignore storage quota errors on huge drafts. */ }
+    }
+    pending.clear();
+  };
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('pagehide', flush);
+    window.addEventListener('beforeunload', flush);
+  }
+  return {
+    getItem: (name) => {
+      if (pending.has(name)) return pending.get(name)!;
+      if (typeof window === 'undefined' || !window.localStorage) return null;
+      try { return window.localStorage.getItem(name); } catch { return null; }
+    },
+    setItem: (name, value) => {
+      pending.set(name, value);
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(flush, 450);
+      if (typeof timer === 'object' && timer && 'unref' in timer) {
+        (timer as { unref?: () => void }).unref?.();
+      }
+    },
+    removeItem: (name) => {
+      pending.delete(name);
+      if (typeof window === 'undefined' || !window.localStorage) return;
+      try { window.localStorage.removeItem(name); } catch { /* ignore */ }
+    },
+  };
+}
+
 const generations = new Map<string, number>();
 export const usePlanningStore = create<PlanningState>()(persist((set, get) => ({
   plans: {}, activeByWorkspace: {}, linkedPlanByWorkspace: {}, groups: {}, widths: {}, navWidths: {}, chatHidden: {}, drafts: {}, sources: {}, handoffIds: {}, locations: {}, errors: {}, loading: {}, creating: false,
@@ -209,5 +246,6 @@ export const usePlanningStore = create<PlanningState>()(persist((set, get) => ({
   },
 }), {
   name: 'atris-planning-workspace', version: 1,
+  storage: createJSONStorage(() => createDebouncedPlanningStorage()),
   partialize: ({ activeByWorkspace, linkedPlanByWorkspace, groups, widths, navWidths, chatHidden, drafts, sources, handoffIds, locations }) => ({ activeByWorkspace, linkedPlanByWorkspace, groups, widths, navWidths, chatHidden, drafts, sources, handoffIds, locations }),
 }));

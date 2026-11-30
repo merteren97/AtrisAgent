@@ -966,8 +966,11 @@ fn prepare_tui_config(managed: &str, inherited: Option<&str>) -> Result<String, 
     Ok(destination.to_string_lossy().into_owned())
 }
 #[tauri::command]
-pub async fn manual_project_image_preview(cwd: String, path: String) -> Result<Vec<u8>, String> {
-    tauri::async_runtime::spawn_blocking(move || read_project_image(Path::new(&cwd), &path)).await.map_err(|e| e.to_string())?
+pub async fn manual_project_image_preview(cwd: String, path: String) -> Result<tauri::ipc::Response, String> {
+    let bytes = tauri::async_runtime::spawn_blocking(move || read_project_image(Path::new(&cwd), &path))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 fn user_home_dir() -> Option<PathBuf> {
     #[cfg(windows)]

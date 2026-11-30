@@ -332,7 +332,7 @@ export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitl
               {imageAssets.map(file => {
                 const selected = version.board.cover === file.path;
                 return <button key={file.path} type="button" onClick={() => mutate(board => { board.cover = file.path; })} title={file.path} className={`group relative overflow-hidden rounded-lg border transition-all focus-visible:ring-2 focus-visible:ring-ring ${selected ? 'border-primary ring-2 ring-primary/40' : 'border-border/70 hover:border-primary/50'}`}>
-                  <BoardThumbnail eager workspaceId={workspaceId} planId={planId} path={file.path} className="aspect-[16/10]" />
+                  <BoardThumbnail workspaceId={workspaceId} planId={planId} path={file.path} className="aspect-[16/10]" />
                 </button>;
               })}
             </div>

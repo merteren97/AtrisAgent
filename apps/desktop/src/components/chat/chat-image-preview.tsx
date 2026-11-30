@@ -1,11 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { ImageIcon, Loader2, Maximize2 } from 'lucide-react';
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
 import { useWorkspaceStore } from '@/stores/workspace-store';
-import { apiRequest, getApiOrigin } from '@/lib/api-client';
+import { apiRequest } from '@/lib/api-client';
 import { isTauriRuntime } from '@/lib/secure-storage';
-import { planApi } from '@/stores/planning-store';
+import { getPlanningMediaGrant, invalidatePlanningMediaGrant } from '@/lib/planning-media-cache';
 
 export interface ChatImageItem {
   name: string;
@@ -70,12 +70,16 @@ export async function loadLocalImagePreviewBlob(options: { cwd?: string; path: s
 
   if (isTauriRuntime()) {
     try {
-      const bytes = await invoke<number[]>('manual_project_image_preview', {
+      const raw = await invoke<ArrayBuffer | Uint8Array | number[]>('manual_project_image_preview', {
         cwd,
         path: normalizedPath,
       });
-      const data = new Uint8Array(bytes);
-      return new Blob([data], { type: detectImageMime(data, extension) });
+      const data = raw instanceof ArrayBuffer
+        ? new Uint8Array(raw)
+        : raw instanceof Uint8Array
+          ? raw
+          : new Uint8Array(raw);
+      return new Blob([data as BlobPart], { type: detectImageMime(data, extension) });
     } catch {
       // Fall back to the API gateway endpoint when native preview rejects or predates newer allowed roots.
     }
@@ -125,6 +129,24 @@ export function extractChatImages(text: string): ChatImageItem[] {
   return images;
 }
 
+/** Return normalized lowercase paths of images already embedded inline via Markdown `![...](path)`. */
+export function extractEmbeddedMarkdownImagePaths(text: string): Set<string> {
+  const embedded = new Set<string>();
+  if (!text) return embedded;
+  const matches = text.matchAll(/!\[[^\]\n]{0,120}\]\(([^)\n]{1,2048})\)/g);
+  for (const match of matches) {
+    const rawPath = match[1].trim();
+    if (/^https?:\/\//i.test(rawPath)) continue;
+    const path = normalizeImagePath(rawPath);
+    if (/\.(?:png|jpe?g|webp|gif)$/i.test(path)) {
+      embedded.add(path.toLowerCase());
+      const planningPath = extractPlanningAssetPath(path);
+      if (planningPath) embedded.add(planningPath.toLowerCase());
+    }
+  }
+  return embedded;
+}
+
 export function extractPlanningAssetPath(rawPath: string): string | undefined {
   const stripped = rawPath.replace(/^(?:\.[/\\])+/, '');
   const planningAssetMatch = /(?:^|[/\\])\.atris-plans[/\\][^/\\]+[/\\](assets[/\\][^?#]+)$/i.exec(stripped);
@@ -156,14 +178,16 @@ export function ChatImageThumbnail({
   const [url, setUrl] = useState<string>();
   const [error, setError] = useState(false);
   const [open, setOpen] = useState(false);
+  const [retryCount, setRetryCount] = useState(0);
+  const retriedOnError = useRef(false);
   const activeWorkspace = useWorkspaceStore((s) => s.workspaces.find((w) => w.id === s.activeWorkspaceId));
   const effectiveCwd = cwd || activeWorkspace?.path || '';
+
+  useEffect(() => { retriedOnError.current = false; }, [effectiveCwd, image.path, workspaceId, planId]);
 
   useEffect(() => {
     let active = true;
     let objectUrl: string | undefined;
-    let refreshTimer: ReturnType<typeof setTimeout> | undefined;
-    setUrl(undefined);
     setError(false);
 
     const loadBlobFallback = () => {
@@ -187,34 +211,22 @@ export function ChatImageThumbnail({
         });
     };
 
-    // If it's a planning asset and planning credentials are provided, use planning media-grant API
+    // If it's a planning asset and planning credentials are provided, use shared planning media-grant cache
     const planningPath = extractPlanningAssetPath(image.path);
 
     if (workspaceId && planId && planningPath) {
-      const fetchGrant = () => {
-        void apiRequest<{ url: string; expiresAt?: string }>(`${planApi(workspaceId, planId)}/media-grant`, {
-          method: 'POST',
-          body: JSON.stringify({ path: planningPath }),
+      void getPlanningMediaGrant(workspaceId, planId, planningPath, retryCount > 0)
+        .then((grant) => {
+          if (!active) return;
+          setUrl(current => current === grant.url ? current : grant.url);
+          setError(false);
         })
-          .then((grant) => {
-            if (!active) return;
-            setUrl(new URL(grant.url, getApiOrigin()).href);
-            setError(false);
-            const expiresMs = grant.expiresAt ? Date.parse(grant.expiresAt) : NaN;
-            const delay = Number.isFinite(expiresMs)
-              ? Math.max(5_000, expiresMs - Date.now() - 20_000)
-              : 210_000;
-            refreshTimer = setTimeout(fetchGrant, delay);
-          })
-          .catch(() => {
-            if (!active) return;
-            loadBlobFallback();
-          });
-      };
-      fetchGrant();
+        .catch(() => {
+          if (!active) return;
+          loadBlobFallback();
+        });
       return () => {
         active = false;
-        if (refreshTimer) clearTimeout(refreshTimer);
         if (objectUrl) URL.revokeObjectURL(objectUrl);
       };
     }
@@ -224,10 +236,9 @@ export function ChatImageThumbnail({
 
     return () => {
       active = false;
-      if (refreshTimer) clearTimeout(refreshTimer);
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [effectiveCwd, image.path, workspaceId, planId]);
+  }, [effectiveCwd, image.path, workspaceId, planId, retryCount]);
 
   return (
     <>
@@ -245,7 +256,15 @@ export function ChatImageThumbnail({
                 src={url}
                 alt={image.name}
                 loading="lazy"
+                decoding="async"
                 onError={() => {
+                  const planningPath = extractPlanningAssetPath(image.path);
+                  if (workspaceId && planId && planningPath && !retriedOnError.current) {
+                    retriedOnError.current = true;
+                    invalidatePlanningMediaGrant(workspaceId, planId, planningPath);
+                    setRetryCount(c => c + 1);
+                    return;
+                  }
                   setUrl(undefined);
                   setError(true);
                 }}
@@ -277,6 +296,7 @@ export function ChatImageThumbnail({
             <img
               src={url}
               alt={image.name}
+              decoding="async"
               className="mx-auto max-h-[calc(100vh-9rem)] max-w-full object-contain"
             />
           )}

@@ -39,8 +39,10 @@ export function BoardStatus({ status }: { status?: PlanningBoardStatus }) {
 }
 
 function ThumbnailImage({ workspaceId, planId, path, fit = 'cover' }: { workspaceId: string; planId: string; path: string; fit?: 'cover' | 'contain' }) {
-  const { url, error, setError } = usePlanningMediaUrl(workspaceId, planId, path);
-  return url && !error ? <img src={url} alt="" loading="lazy" className={`h-full w-full transition-transform duration-200 ${fit === 'contain' ? 'object-contain' : 'object-cover group-hover:scale-[1.02]'}`} onError={() => setError('Preview unavailable')} />
+  const { url, error, setError, retry } = usePlanningMediaUrl(workspaceId, planId, path);
+  const retried = useRef(false);
+  useEffect(() => { retried.current = false; }, [workspaceId, planId, path]);
+  return url && !error ? <img src={url} alt="" loading="lazy" decoding="async" className={`h-full w-full transition-transform duration-200 ${fit === 'contain' ? 'object-contain' : 'object-cover group-hover:scale-[1.02]'}`} onError={() => { if (!retried.current) { retried.current = true; retry(); return; } setError('Preview unavailable'); }} />
     : <span className="flex h-full items-center justify-center gap-2 text-xs text-muted-foreground"><ImageIcon className="h-5 w-5" />{error ? 'Preview unavailable' : 'Loading preview…'}</span>;
 }
 export function BoardThumbnail({ className = 'aspect-[16/9]', eager = false, ...props }: { workspaceId: string; planId: string; path: string; className?: string; fit?: 'cover' | 'contain'; eager?: boolean }) {
@@ -50,7 +52,7 @@ export function BoardThumbnail({ className = 'aspect-[16/9]', eager = false, ...
     const observer = new IntersectionObserver(entries => { if (entries.some(entry => entry.isIntersecting)) { setVisible(true); observer.disconnect(); } }, { rootMargin: '200px' });
     observer.observe(host.current); return () => observer.disconnect();
   }, [eager]);
-  return <div ref={host} aria-hidden="true" className={`w-full overflow-hidden bg-muted/40 ${className}`}>{visible && <ThumbnailImage {...props} />}</div>;
+  return <div ref={host} aria-hidden="true" className={`${/\bw-/.test(className) ? '' : 'w-full '}overflow-hidden bg-muted/40 ${className}`}>{visible && <ThumbnailImage {...props} />}</div>;
 }
 
 function InlineEditable({ value, placeholder, ariaLabel, editLabel, disabled, allowEmpty = false, maxLength = 200, inputClassName, onSave, children }: {
@@ -131,6 +133,27 @@ export function BoardActions({ title, onEdit, onDelete, onMove, first, last, dis
   </DropdownMenuContent></DropdownMenu>;
 }
 
+/** Lightweight inline markdown renderer for card snippets (inline code, bold, italic, links). */
+function InlineSnippet({ text, className }: { text: string; className?: string }) {
+  const cleaned = text.replace(/^#{1,6}\s+/gm, '').replace(/\s+/g, ' ').trim();
+  const tokens: Array<{ kind: 'text' | 'code' | 'bold'; value: string }> = [];
+  const regex = /`([^`\n]+)`|\*\*([^*\n]+)\*\*/g;
+  let last = 0;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(cleaned)) !== null) {
+    if (match.index > last) tokens.push({ kind: 'text', value: cleaned.slice(last, match.index) });
+    if (match[1] !== undefined) tokens.push({ kind: 'code', value: match[1] });
+    else if (match[2] !== undefined) tokens.push({ kind: 'bold', value: match[2] });
+    last = match.index + match[0].length;
+  }
+  if (last < cleaned.length) tokens.push({ kind: 'text', value: cleaned.slice(last) });
+  return <p className={className}>{tokens.map((token, idx) => token.kind === 'code'
+    ? <code key={idx} className="rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground/90">{token.value}</code>
+    : token.kind === 'bold'
+      ? <strong key={idx} className="font-semibold text-foreground/90">{token.value}</strong>
+      : <span key={idx}>{token.value}</span>)}</p>;
+}
+
 export function SectionCard({ section, workspaceId, planId, onOpen, actions }: {
   section: PlanningBoardSection; workspaceId: string; planId: string; onOpen: () => void; actions: CardActions;
 }) {
@@ -138,7 +161,7 @@ export function SectionCard({ section, workspaceId, planId, onOpen, actions }: {
   return <article draggable={!actions.disabled} onDragStart={event => { event.dataTransfer.setData('application/x-atris-section', section.id); event.dataTransfer.effectAllowed = 'move'; }} onDragOver={event => { if (!actions.disabled && event.dataTransfer.types.includes('application/x-atris-section')) event.preventDefault(); }} onDrop={event => { const source = event.dataTransfer.getData('application/x-atris-section'); if (source && !actions.disabled) { event.preventDefault(); actions.onReorder(source); } }} className="group flex min-w-0 flex-col overflow-hidden">
     {preview && <button onClick={onOpen} aria-label={`Open ${section.title}`} className="block focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"><BoardThumbnail workspaceId={workspaceId} planId={planId} path={preview} /></button>}
     <div className="flex items-start gap-2 py-3">
-      <button onClick={onOpen} className="min-w-0 flex-1 rounded text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><h3 className="break-words text-sm font-semibold leading-6 group-hover:text-primary">{section.title}</h3>{(section.summary || section.body) && <p className="mt-1 line-clamp-3 text-[13px] leading-6 text-muted-foreground">{section.summary || section.body}</p>}</button>
+      <button onClick={onOpen} className="min-w-0 flex-1 rounded text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><h3 className="break-words text-sm font-semibold leading-6 group-hover:text-primary">{section.title}</h3>{(section.summary || section.body) && <InlineSnippet text={section.summary || section.body || ''} className="mt-1 line-clamp-3 text-[13px] leading-6 text-muted-foreground" />}</button>
       <div className="opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"><BoardActions title={section.title} {...actions} /></div>
     </div>
   </article>;
@@ -190,7 +213,7 @@ export function SectionItems({ section, workspaceId, planId, onOpen, onToggle, a
     return <article key={item.id} draggable={!disabled} onDragStart={event => { event.dataTransfer.setData('application/x-atris-item', item.id); event.dataTransfer.effectAllowed = 'move'; }} onDragOver={event => { if (!disabled && event.dataTransfer.types.includes('application/x-atris-item')) event.preventDefault(); }} onDrop={event => { const source = event.dataTransfer.getData('application/x-atris-item'); if (source && !disabled) { event.preventDefault(); actions(item, index).onReorder(source); } }} className={prose ? 'group flex min-w-0 items-start gap-3 py-4' : 'group min-w-0 overflow-hidden'}>
       {checklist && <input type="checkbox" aria-label={`Mark ${item.title} done`} checked={item.status === 'done'} disabled={disabled} onChange={event => onToggle(item, event.target.checked)} className="mt-1 h-4 w-4 shrink-0 accent-primary" />}
       {!checklist && !prose && preview && <button onClick={() => onOpen(item)} aria-label={`Open ${item.title}`} className="block w-full focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"><BoardThumbnail workspaceId={workspaceId} planId={planId} path={preview} /></button>}
-      <div className={`min-w-0 flex-1 ${prose ? '' : 'pt-3'}`}><div className="flex items-start justify-between gap-2"><button onClick={() => onOpen(item)} className="min-w-0 rounded text-left focus-visible:ring-2 focus-visible:ring-ring"><h3 className={`break-words text-sm font-medium leading-6 ${item.status === 'done' && checklist ? 'text-muted-foreground line-through' : 'group-hover:text-primary'}`}>{item.title}</h3>{item.body && <p className={`mt-1 text-[13px] leading-6 text-muted-foreground ${prose ? 'line-clamp-4' : 'line-clamp-2'}`}>{item.body}</p>}</button><div className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"><BoardActions title={item.title} {...actions(item, index)} /></div></div>
+      <div className={`min-w-0 flex-1 ${prose ? '' : 'pt-3'}`}><div className="flex items-start justify-between gap-2"><button onClick={() => onOpen(item)} className="min-w-0 rounded text-left focus-visible:ring-2 focus-visible:ring-ring"><h3 className={`break-words text-sm font-medium leading-6 ${item.status === 'done' && checklist ? 'text-muted-foreground line-through' : 'group-hover:text-primary'}`}>{item.title}</h3>{item.body && <InlineSnippet text={item.body} className={`mt-1 text-[13px] leading-6 text-muted-foreground ${prose ? 'line-clamp-4' : 'line-clamp-2'}`} />}</button><div className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"><BoardActions title={item.title} {...actions(item, index)} /></div></div>
         {['blocked', 'review'].includes(item.status || '') && <div className="mt-2"><BoardStatus status={item.status} /></div>}
       </div>
     </article>;

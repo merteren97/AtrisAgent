@@ -34,12 +34,21 @@ export function planningByteRange(header: string | undefined, size: number): { s
 }
 function sendContent(store: PlanningStore, req: Request, res: Response, workspaceId: string, planId: string, relative: string): void {
   const file = store.resolveFile(workspaceId, planId, relative);
+  const stat = fs.statSync(file.absolutePath);
+  const etag = `W/"${file.byteSize.toString(16)}-${Math.trunc(stat.mtimeMs).toString(16)}"`;
+  const isInlineMedia = /^(image|video|audio)\//.test(file.mimeType);
   res.set({
-    'Cache-Control': 'no-store', 'Accept-Ranges': 'bytes', 'X-Content-Type-Options': 'nosniff',
+    'Cache-Control': isInlineMedia ? 'private, max-age=300' : 'no-store',
+    'ETag': etag,
+    'Accept-Ranges': 'bytes', 'X-Content-Type-Options': 'nosniff',
     'Content-Security-Policy': "default-src 'none'; sandbox", 'Referrer-Policy': 'no-referrer',
     'Content-Type': file.mimeType,
-    'Content-Disposition': `${/^(image|video|audio)\//.test(file.mimeType) ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(relative.split('/').pop()!)}`,
+    'Content-Disposition': `${isInlineMedia ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(relative.split('/').pop()!)}`,
   });
+  if (!req.headers.range && req.headers['if-none-match'] === etag) {
+    res.status(304).end();
+    return;
+  }
   let range: ReturnType<typeof planningByteRange>;
   try { range = planningByteRange(req.headers.range, file.byteSize); }
   catch (error) { res.set('Content-Range', `bytes */${file.byteSize}`); throw error; }
@@ -67,7 +76,7 @@ export interface PlanningMediaAccess {
 export function createPlanningMediaAccess(store: PlanningStore, options: { fenced?: Fence; ttlMs?: number; clock?: () => number } = {}): PlanningMediaAccess {
   const grants = new Map<string, MediaGrant>();
   const clock = options.clock || Date.now;
-  const ttl = Math.min(Math.max(options.ttlMs ?? 120_000, 1), 300_000);
+  const ttl = Math.min(Math.max(options.ttlMs ?? 300_000, 1), 600_000);
   const prune = () => { for (const [key, grant] of grants) if (grant.expiresAt <= clock()) grants.delete(key); };
   const lookup = (req: Request): MediaGrant | null => {
     if (!['GET', 'HEAD'].includes(req.method) || typeof req.query.grant !== 'string' || req.query.grant.length !== 43 || typeof req.query.path !== 'string') return null;

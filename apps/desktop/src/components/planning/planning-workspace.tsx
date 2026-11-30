@@ -396,7 +396,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
   const importFiles = (incoming: File[]) =>
     planId &&
     void action(async () => {
-      for (const file of incoming) {
+      const uploadOne = async (file: File) => {
         if (file.size > 512 * 1024 * 1024) throw new Error(`${file.name} exceeds 512 MB.`);
         if (/\.md$/i.test(file.name)) {
           if (file.size > 4 * 1024 * 1024) throw new Error('Markdown files must be 4 MB or smaller.');
@@ -404,20 +404,28 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
             method: 'POST',
             body: JSON.stringify({ filename: file.name, content: await file.text() }),
           });
-        } else {
-          const headers = runtimeHeaders({ 'Content-Type': 'application/octet-stream' });
-          const token = getAuthToken();
-          if (token) headers.set('Authorization', `Bearer ${token}`);
-          const response = await fetch(
-            `${getApiBaseUrl()}${planApi(workspaceId, planId)}/assets?filename=${encodeURIComponent(file.name)}&mimeType=${encodeURIComponent(mimeFor(file))}`,
-            { method: 'POST', headers, body: file },
-          );
-          if (!response.ok) {
-            const result = await response.json().catch(() => ({}));
-            throw new Error(result.error || `Import failed (${response.status}).`);
-          }
+          return;
         }
-      }
+        const headers = runtimeHeaders({ 'Content-Type': 'application/octet-stream' });
+        const token = getAuthToken();
+        if (token) headers.set('Authorization', `Bearer ${token}`);
+        const response = await fetch(
+          `${getApiBaseUrl()}${planApi(workspaceId, planId)}/assets?filename=${encodeURIComponent(file.name)}&mimeType=${encodeURIComponent(mimeFor(file))}`,
+          { method: 'POST', headers, body: file },
+        );
+        if (!response.ok) {
+          const result = await response.json().catch(() => ({}));
+          throw new Error(result.error || `Import failed (${response.status}).`);
+        }
+      };
+      const concurrency = Math.min(3, incoming.length);
+      let cursor = 0;
+      await Promise.all(Array.from({ length: concurrency }, async () => {
+        while (cursor < incoming.length) {
+          const next = incoming[cursor++];
+          await uploadOne(next);
+        }
+      }));
       await refreshFiles();
       setFilesOpen(true);
       setNotice(`${incoming.length} file${incoming.length === 1 ? '' : 's'} saved in this plan.`);

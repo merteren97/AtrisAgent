@@ -529,6 +529,9 @@ function outlineFromMarkdown(content: string): PlanningBoardOutlineSection[] {
 
 export class PlanningStore {
   readonly maxAssetBytes: number;
+  private readonly planDirCache = new Map<string, string>();
+  private readonly messageCache = new Map<string, { mtimeMs: number; size: number; messages: PlanningMessage[]; ids: Set<string> }>();
+  private readonly boardCache = new Map<string, { mtimeMs: number; size: number; version: PlanningBoardVersion }>();
   constructor(private readonly resolveWorkspace: (id: string) => { id: string; path: string } | undefined, options: { maxAssetBytes?: number } = {}) {
     this.maxAssetBytes = Math.min(options.maxAssetBytes ?? MAX_PLANNING_ASSET_BYTES, MAX_PLANNING_ASSET_BYTES);
     if (!Number.isSafeInteger(this.maxAssetBytes) || this.maxAssetBytes < 1) fail('Invalid asset size limit.');
@@ -571,8 +574,28 @@ export class PlanningStore {
   }
   private plan(workspaceId: string, planId: string): { root: string; metadata: PlanningDocument } {
     identifier(planId);
+    const cacheKey = `${workspaceId}\0${planId}`;
+    const cachedDir = this.planDirCache.get(cacheKey);
+    if (cachedDir) {
+      try {
+        const root = this.root(workspaceId);
+        if (root) {
+          const planRoot = contained(root, cachedDir);
+          if (fs.existsSync(planRoot) && fs.lstatSync(planRoot).isDirectory()) {
+            const metadata = json<PlanningDocument>(planRoot, 'plan.json');
+            if (metadata && metadata.schemaVersion === 1 && (metadata.id === planId || cachedDir === planId || (planId.includes('--') && metadata.id === planId.split('--').pop()))) {
+              return { root: planRoot, metadata: { ...metadata, workspaceId } };
+            }
+          }
+        }
+      } catch {
+        // Fall through to full directory scan if cached entry moved or became invalid.
+      }
+      this.planDirCache.delete(cacheKey);
+    }
     const result = this.records(workspaceId).find((record) => record.metadata.id === planId || path.basename(record.root) === planId || (planId.includes('--') && record.metadata.id === planId.split('--').pop()));
     if (!result) fail('Plan not found in this workspace.', 404, 'PLANNING_NOT_FOUND');
+    this.planDirCache.set(cacheKey, path.basename(result.root));
     return result;
   }
   list(workspaceId: string): PlanningDocument[] {
@@ -632,12 +655,39 @@ export class PlanningStore {
   readBoard(workspaceId: string, planId: string): PlanningBoardVersion | null {
     const { root } = this.plan(workspaceId, planId);
     const manifestPath = contained(root, 'board/board.json');
-    if (!fs.existsSync(manifestPath)) return null;
+    if (!fs.existsSync(manifestPath)) {
+      this.boardCache.delete(manifestPath);
+      return null;
+    }
+    let manifestStat: fs.Stats | undefined;
+    try {
+      manifestStat = fs.lstatSync(manifestPath);
+      const cached = this.boardCache.get(manifestPath);
+      if (cached && manifestStat.isFile() && !manifestStat.isSymbolicLink()
+        && cached.mtimeMs === manifestStat.mtimeMs && cached.size === manifestStat.size) {
+        return structuredClone(cached.version);
+      }
+    } catch {
+      this.boardCache.delete(manifestPath);
+    }
     const raw = json<StoredBoard>(root, 'board/board.json', MAX_PLANNING_BOARD_BYTES);
     const board = hydrateBoard(raw, root, planId);
     const { manifest, bodies } = normalizeBoard(board, planId);
     manifest.updatedAt = raw.updatedAt ?? manifest.updatedAt;
-    return { board: { ...board, updatedAt: manifest.updatedAt }, revision: boardDigest(manifest, bodies) };
+    const version: PlanningBoardVersion = { board: { ...board, updatedAt: manifest.updatedAt }, revision: boardDigest(manifest, bodies) };
+    // Only cache when all body paths are content-addressed (immutable files).
+    const allContentAddressed = (entries: StoredBoardSection[]): boolean => entries.every(sec =>
+      typeof sec.bodyPath === 'string' && /-[a-f0-9]{64}\.md$/.test(sec.bodyPath)
+      && (sec.items ?? []).every(it => typeof it.bodyPath === 'string' && /-[a-f0-9]{64}\.md$/.test(it.bodyPath))
+      && (!sec.children || allContentAddressed(sec.children)));
+    if (manifestStat && manifestStat.isFile() && !manifestStat.isSymbolicLink() && allContentAddressed(raw.sections)) {
+      if (this.boardCache.size >= 64) {
+        const oldest = this.boardCache.keys().next().value;
+        if (oldest !== undefined) this.boardCache.delete(oldest);
+      }
+      this.boardCache.set(manifestPath, { mtimeMs: manifestStat.mtimeMs, size: manifestStat.size, version: structuredClone(version) });
+    }
+    return version;
   }
   writeBoard(workspaceId: string, planId: string, input: { board: unknown; expectedRevision: unknown }): PlanningBoardVersion {
     const { root, metadata } = this.plan(workspaceId, planId);
@@ -817,14 +867,32 @@ export class PlanningStore {
   readMessages(workspaceId: string, planId: string): PlanningMessage[] {
     const { root } = this.plan(workspaceId, planId);
     const filename = contained(root, 'chat/messages.jsonl');
-    if (!fs.existsSync(filename)) return [];
+    if (!fs.existsSync(filename)) {
+      this.messageCache.delete(filename);
+      return [];
+    }
+    const stat = fs.lstatSync(filename);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) fail('Unsafe planning file.', 409);
+    const cached = this.messageCache.get(filename);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return cached.messages.slice();
+    }
     const source = text(readBytes(root, 'chat/messages.jsonl', MAX_CHAT_BYTES));
     try {
       const result = source.split('\n').filter(Boolean).map((line) => JSON.parse(line) as PlanningMessage);
       const ids = new Set<string>();
       for (const message of result) { this.validateMessage(message); if (ids.has(message.id)) fail('Duplicate chat message ID.', 409); ids.add(message.id); }
-      return result;
-    } catch (error) { if (error instanceof SyntaxError) fail('Chat log is invalid; existing history was preserved.', 409, 'INVALID_PLANNING_DATA'); throw error; }
+      if (this.messageCache.size >= 64) {
+        const oldest = this.messageCache.keys().next().value;
+        if (oldest !== undefined) this.messageCache.delete(oldest);
+      }
+      this.messageCache.set(filename, { mtimeMs: stat.mtimeMs, size: stat.size, messages: result, ids });
+      return result.slice();
+    } catch (error) {
+      this.messageCache.delete(filename);
+      if (error instanceof SyntaxError) fail('Chat log is invalid; existing history was preserved.', 409, 'INVALID_PLANNING_DATA');
+      throw error;
+    }
   }
   readConversations(workspaceId: string, planId: string): PlanningConversation[] {
     const { root } = this.plan(workspaceId, planId);
@@ -910,7 +978,10 @@ export class PlanningStore {
     const normalized: PlanningMessage = { id: message.id, role: message.role, text: message.text, createdAt: message.createdAt,
       ...(message.turnId === undefined ? {} : { turnId: message.turnId }), ...(message.catalogId === undefined ? {} : { catalogId: message.catalogId }),
       ...(message.planningChat === undefined ? {} : { planningChat: JSON.parse(JSON.stringify(message.planningChat)) as Record<string, unknown> }) };
-    const messages = this.readMessages(workspaceId, planId);
+    const { root } = this.plan(workspaceId, planId);
+    const filename = contained(root, 'chat/messages.jsonl', true);
+    const exists = fs.existsSync(filename);
+    const messages = exists ? this.readMessages(workspaceId, planId) : [];
     const existing = messages.find((entry) => entry.id === message.id);
     if (existing) {
       if ((Object.keys(normalized) as Array<keyof PlanningMessage>).some((key) => key === 'planningChat' ? JSON.stringify(existing[key]) !== JSON.stringify(normalized[key]) : existing[key] !== normalized[key])
@@ -918,10 +989,42 @@ export class PlanningStore {
         || JSON.stringify(existing.planningChat) !== JSON.stringify(normalized.planningChat)) fail('Message ID already has different content.', 409, 'MESSAGE_CONFLICT');
       return existing;
     }
-    const { root } = this.plan(workspaceId, planId);
-    const source = `${messages.map((entry) => JSON.stringify(entry)).join('\n')}${messages.length ? '\n' : ''}${JSON.stringify(normalized)}\n`;
-    if (Buffer.byteLength(source) > MAX_CHAT_BYTES) fail('Chat log exceeds 16 MiB.', 413);
-    atomic(root, 'chat/messages.jsonl', source);
+    const line = `${JSON.stringify(normalized)}\n`;
+    const lineBytes = Buffer.byteLength(line);
+    if (!exists) {
+      if (lineBytes > MAX_CHAT_BYTES) fail('Chat log exceeds 16 MiB.', 413);
+      atomic(root, 'chat/messages.jsonl', line);
+      const stat = fs.lstatSync(filename);
+      this.messageCache.set(filename, { mtimeMs: stat.mtimeMs, size: stat.size, messages: [normalized], ids: new Set([normalized.id]) });
+      return normalized;
+    }
+    const beforeStat = fs.lstatSync(filename);
+    if (!beforeStat.isFile() || beforeStat.isSymbolicLink() || beforeStat.nlink !== 1) fail('Unsafe planning file.', 409);
+    const needsLeadingNewline = beforeStat.size > 0 && (() => {
+      const probe = Buffer.alloc(1);
+      const probeFd = fs.openSync(filename, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+      try { fs.readSync(probeFd, probe, 0, 1, beforeStat.size - 1); } finally { fs.closeSync(probeFd); }
+      return probe[0] !== 0x0a;
+    })();
+    const chunk = needsLeadingNewline ? `\n${line}` : line;
+    const chunkBytes = Buffer.byteLength(chunk);
+    if (beforeStat.size + chunkBytes > MAX_CHAT_BYTES) fail('Chat log exceeds 16 MiB.', 413);
+    const fd = fs.openSync(filename, fs.constants.O_WRONLY | fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW || 0), 0o600);
+    try {
+      const opened = fs.fstatSync(fd);
+      if (!opened.isFile() || opened.nlink !== 1) fail('Unsafe planning file.', 409);
+      fs.writeFileSync(fd, chunk);
+      const afterStat = fs.fstatSync(fd);
+      const cached = this.messageCache.get(filename);
+      if (cached && cached.size === beforeStat.size) {
+        cached.messages.push(normalized);
+        cached.ids.add(normalized.id);
+        cached.size = afterStat.size;
+        cached.mtimeMs = afterStat.mtimeMs;
+      } else {
+        this.messageCache.delete(filename);
+      }
+    } finally { fs.closeSync(fd); }
     return normalized;
   }
   readChatState<T = Record<string, unknown>>(workspaceId: string, planId: string): T | null {

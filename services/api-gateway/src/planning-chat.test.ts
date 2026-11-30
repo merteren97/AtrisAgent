@@ -490,7 +490,7 @@ for (const end of ['stop', 'complete', 'close'] as const) {
     (f: ReturnType<typeof fixture>) => { f.profile.authStatus = 'login_required'; },
     (f: ReturnType<typeof fixture>) => { f.profile.runtimeType = 'opencode'; },
     (f: ReturnType<typeof fixture>) => { f.model.supportedReasoning = ['low']; },
-    (f: ReturnType<typeof fixture>) => { f.profile.allowedRoles = ['builder']; },
+    (f: ReturnType<typeof fixture>) => { f.profile.allowedRoles = ['qa']; },
   ]) {
     const f = fixture(); change(f);
     await assert.rejects(f.controller.send('w', 'p', input()));
@@ -894,7 +894,7 @@ for (const runtime of ['codex', 'claude_code', 'opencode', 'antigravity'] as con
     await assert.rejects(f.controller.updateConversation('w', 'p', a, { closed: true }), /Stop the active/);
     await f.controller.updateConversation('w', 'p', a, { codexPermissionMode: 'full-access', fullAccessConfirmed: true });
     assert.equal(one.get('w', 'p').conversation?.codexPermissionMode, 'full-access', 'Preference saves for next turn');
-    assert.equal(f.adapters[0].options!.planningControls?.codexPermissionMode, 'read-only');
+    assert.equal(f.adapters[0].options!.planningControls?.codexPermissionMode, 'ask-for-approval');
     f.adapters[0].emit('task_completed', { result: 'First answer' + update('plan.md', '# First proposal') });
     f.adapters[1].emit('task_completed', { result: 'Second answer' + update('plan.md', '# Second proposal') });
     assert.equal(one.get('w', 'p').proposals[0].status, 'applied');
@@ -1199,6 +1199,96 @@ for (const autoApprove of [false, true]) {
     assert.equal(saved.board.navLabel, 'Outline');
     assert.deepEqual(saved.board.appearance, nextBoard.appearance);
     assert.equal(store.get('w', 'p').title, 'Refined Display Title');
+  } finally {
+    await controller.close();
+    fs.rmSync(temporary, { recursive: true, force: true });
+  }
+}
+
+// Native JSON board updates, 4-backtick / nested code fences, full CRUD board edits, patch/append documents, and unblocked execution prompt.
+{
+  const temporary = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'atris-planning-enhanced-')));
+  const store = new PlanningStore(id => id === 'w' ? { id, path: temporary } : undefined);
+  store.create('w', { id: 'p', title: 'Pots & Paws', content: '# Pots & Paws\n\n## Economy\nInitial economy spec.\n\n## Audio\nPending.\n' });
+  const f = fixture('antigravity');
+  f.profile.allowedRoles = ['builder']; // Builder-only account must be permitted in planning chat.
+  const controller = new PlanningChatController({ ...f.options, store });
+  try {
+    // 1. Native JSON full board object (no double-escaping), 4-backtick fence, trailing comma, and patch mode on plan.md.
+    await controller.send('w', 'p', input('enhanced-1'));
+    await until(() => Boolean(f.adapters[0]?.options));
+    const wrapper = f.adapters[0].options!.prompt;
+    const filename = JSON.parse(wrapper.split('\n')[0].split('JSON quoted): ')[1]);
+    const task = fs.readFileSync(filename, 'utf8');
+    assert.doesNotMatch(wrapper, /Do not implement/i, 'Wrapper prompt must not forbid repository execution');
+    assert.doesNotMatch(task, /Do not implement/i, 'Task prompt must not forbid repository execution');
+
+    const nativeResponse = [
+      'Updated plan and board with native JSON.',
+      '````atris-plan-update',
+      '{"path":"plan.md","mode":"patch","patches":[{"find":"Initial economy spec.","replace":"Harvest -> XP -> Market gold loop.\\n```csharp\\nint xp = 50;\\n```"}],}',
+      '````',
+      '```atris-plan-update',
+      JSON.stringify({
+        path: 'board.json',
+        content: {
+          schemaVersion: 1,
+          planId: 'p',
+          updatedAt: '',
+          summary: 'Cozy balcony plant game',
+          sections: [
+            {
+              id: 'economy',
+              title: 'Economy & Loop',
+              kind: 'section',
+              items: [
+                { id: 'harvest', title: 'Harvest XP', status: 'review', body: 'Formula: `round(50 * lv^1.45)`' },
+              ],
+            },
+          ],
+        },
+      }),
+      '```',
+    ].join('\n');
+
+    f.adapters[0].emit('task_completed', { result: nativeResponse });
+    await until(() => controller.get('w', 'p').status === 'complete');
+    assert.match(store.readDocument('w', 'p', 'plan.md').content, /Harvest -> XP -> Market gold loop/);
+    assert.match(store.readDocument('w', 'p', 'plan.md').content, /int xp = 50;/);
+    let savedBoard = store.readBoard('w', 'p')!;
+    assert.equal(savedBoard.board.sections.length, 1);
+    assert.equal(savedBoard.board.sections[0].items?.[0].id, 'harvest');
+
+    // 2. Full CRUD board edits (add_section, add_item, update with bodyAppend, move, delete) + append mode on plan.md.
+    await controller.send('w', 'p', input('enhanced-2'));
+    await until(() => Boolean(f.adapters[1]?.options));
+    const crudEdits = [
+      { op: 'add_section', section: { id: 'unity-setup', title: 'Unity Setup', kind: 'checklist', items: [] } },
+      { op: 'add_item', sectionId: 'unity-setup', item: { id: 'urp-2d', title: 'Configure URP 2D', status: 'in-progress', body: 'Lighting 2D' } },
+      { op: 'add_item', sectionId: 'economy', item: { id: 'temp-item', title: 'Temporary', status: 'idea', body: '' } },
+      { target: 'item', id: 'harvest', changes: { status: 'done', bodyAppend: 'Verified in Unity.' } },
+      { op: 'move', target: 'item', id: 'temp-item', sectionId: 'unity-setup', index: 0 },
+      { op: 'delete', target: 'item', id: 'temp-item' },
+    ];
+    const crudResponse = [
+      'Applied CRUD board edits and appended research notes.',
+      '```atris-plan-update',
+      JSON.stringify({ path: 'board.json', content: crudEdits }), // mode auto-detected as 'edits' from array!
+      '```',
+      '```atris-plan-update',
+      JSON.stringify({ path: 'plan.md', mode: 'append', content: '## Unity Setup\nProject initialized.' }),
+      '```',
+    ].join('\n');
+    f.adapters[1].emit('task_completed', { result: crudResponse });
+    await until(() => controller.get('w', 'p').status === 'complete');
+    savedBoard = store.readBoard('w', 'p')!;
+    assert.equal(savedBoard.board.sections.length, 2);
+    assert.equal(savedBoard.board.sections[1].id, 'unity-setup');
+    assert.equal(savedBoard.board.sections[1].items?.length, 1);
+    assert.equal(savedBoard.board.sections[1].items?.[0].id, 'urp-2d');
+    assert.equal(savedBoard.board.sections[0].items?.[0].status, 'done');
+    assert.match(savedBoard.board.sections[0].items?.[0].body || '', /Verified in Unity\./);
+    assert.match(store.readDocument('w', 'p', 'plan.md').content, /## Unity Setup\nProject initialized\./);
   } finally {
     await controller.close();
     fs.rmSync(temporary, { recursive: true, force: true });
