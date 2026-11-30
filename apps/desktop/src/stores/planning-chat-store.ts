@@ -17,7 +17,7 @@ export interface PlanningChatMessage {
 }
 export interface PlanningChatProposal {
   id: string; turnId: string; path: string; content: string; baseRevision: string | null;
-  mode?: 'edits';
+  mode?: 'edits' | 'patch' | 'append';
   status: 'pending' | 'applied' | 'conflict'; revision?: string; error?: string;
 }
 export interface PlanningQueuedMessage {
@@ -103,18 +103,20 @@ export const usePlanningChatStore = create<PlanningChatStore>()(persist((set, ge
 
 /** Hide update payloads, including an unfinished streaming fence/header. */
 export function planningChatDisplayText(content: string): string {
-  let hidden = false;
+  let hiddenTicks = 0;
   const lines: string[] = [];
   for (const line of content.split(/\r?\n/)) {
-    if (hidden) {
-      if (/^```\s*$/.test(line)) hidden = false;
+    if (hiddenTicks > 0) {
+      const close = /^(`{3,})\s*$/.exec(line);
+      if (close && close[1].length >= hiddenTicks) hiddenTicks = 0;
       continue;
     }
-    if (/^```atris-plan-update\b/.test(line)) { hidden = true; continue; }
+    const open = /^(`{3,})atris-plan-update\b/.exec(line);
+    if (open) { hiddenTicks = open[1].length; continue; }
     lines.push(line);
   }
   // Partial language tags arrive before the JSON. Avoid briefly showing them.
   const last = lines[lines.length - 1];
-  if (last && last.startsWith('```a') && '```atris-plan-update'.startsWith(last.trimEnd())) lines.pop();
+  if (last && /^`{3,}a/.test(last) && 'atris-plan-update'.startsWith(last.replace(/^`+/, '').trimEnd())) lines.pop();
   return lines.join('\n').trim();
 }

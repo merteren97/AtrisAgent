@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -18,9 +18,9 @@ import {
 import { cn } from '@/lib/utils';
 import { browserUrl, useBrowserStore } from '@/stores/browser-store';
 import { useWorkspaceStore } from '@/stores/workspace-store';
-import { apiRequest, getApiOrigin } from '@/lib/api-client';
-import { isSharedPlanningWorkspace, planApi } from '@/stores/planning-store';
+import { isSharedPlanningWorkspace } from '@/stores/planning-store';
 import { sharedPlanningMedia } from '@/lib/planning-share-media';
+import { getPlanningMediaGrant, invalidatePlanningMediaGrant } from '@/lib/planning-media-cache';
 import { extractPlanningAssetPath, loadLocalImagePreviewBlob, normalizeImagePath } from './chat-image-preview';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
@@ -349,11 +349,12 @@ function LocalMarkdownImage({
     return () => window.removeEventListener('focus', onFocus);
   }, [error]);
 
+  const retriedOnError = useRef(false);
+  useEffect(() => { retriedOnError.current = false; }, [effectiveCwd, normalizedPath, workspaceId, planId]);
+
   useEffect(() => {
     let active = true;
     let objectUrl: string | undefined;
-    let refreshTimer: ReturnType<typeof setTimeout> | undefined;
-    setUrl(undefined);
     setError(false);
 
     const loadBlobFallback = () => {
@@ -390,30 +391,18 @@ function LocalMarkdownImage({
     }
 
     if (workspaceId && planId && planningPath) {
-      const fetchGrant = () => {
-        void apiRequest<{ url: string; expiresAt?: string }>(`${planApi(workspaceId, planId)}/media-grant`, {
-          method: 'POST',
-          body: JSON.stringify({ path: planningPath }),
+      void getPlanningMediaGrant(workspaceId, planId, planningPath, attempt > 0)
+        .then(grant => {
+          if (!active) return;
+          setUrl(current => current === grant.url ? current : grant.url);
+          setError(false);
         })
-          .then(grant => {
-            if (!active) return;
-            setUrl(new URL(grant.url, getApiOrigin()).href);
-            setError(false);
-            const expiresMs = grant.expiresAt ? Date.parse(grant.expiresAt) : NaN;
-            const delay = Number.isFinite(expiresMs)
-              ? Math.max(5_000, expiresMs - Date.now() - 20_000)
-              : 210_000;
-            refreshTimer = setTimeout(fetchGrant, delay);
-          })
-          .catch(() => {
-            if (!active) return;
-            loadBlobFallback();
-          });
-      };
-      fetchGrant();
+        .catch(() => {
+          if (!active) return;
+          loadBlobFallback();
+        });
       return () => {
         active = false;
-        if (refreshTimer) clearTimeout(refreshTimer);
         if (objectUrl) URL.revokeObjectURL(objectUrl);
       };
     }
@@ -422,7 +411,6 @@ function LocalMarkdownImage({
 
     return () => {
       active = false;
-      if (refreshTimer) clearTimeout(refreshTimer);
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
   }, [effectiveCwd, normalizedPath, workspaceId, planId, attempt]);
@@ -433,6 +421,8 @@ function LocalMarkdownImage({
         onLocalImageLink(normalizedPath);
         return;
       }
+      const planningPath = extractPlanningAssetPath(normalizedPath);
+      if (workspaceId && planId && planningPath) invalidatePlanningMediaGrant(workspaceId, planId, planningPath);
       setAttempt(n => n + 1);
       return;
     }
@@ -444,6 +434,13 @@ function LocalMarkdownImage({
   };
 
   const handleImgError = () => {
+    const planningPath = extractPlanningAssetPath(normalizedPath);
+    if (workspaceId && planId && planningPath && !retriedOnError.current) {
+      retriedOnError.current = true;
+      invalidatePlanningMediaGrant(workspaceId, planId, planningPath);
+      setAttempt(n => n + 1);
+      return;
+    }
     setUrl(undefined);
     setError(true);
   };
@@ -460,7 +457,7 @@ function LocalMarkdownImage({
         >
           <span className="relative flex max-h-64 min-h-20 w-full items-center justify-center overflow-hidden bg-muted/30">
             {url ? (
-              <img src={url} alt={displayName} loading="lazy" onError={handleImgError} className="max-h-60 max-w-full object-contain" />
+              <img src={url} alt={displayName} loading="lazy" decoding="async" onError={handleImgError} className="max-h-60 max-w-full object-contain" />
             ) : error ? (
               <span className="flex items-center gap-1.5 px-3 py-2 text-xs text-muted-foreground">
                 <ImageIcon className="h-4 w-4 shrink-0 text-primary" />
@@ -478,7 +475,7 @@ function LocalMarkdownImage({
           <DialogContent className="w-[min(1100px,calc(100vw-2rem))] max-w-none gap-3 p-4 sm:max-w-none">
             <DialogTitle className="pr-8 text-sm">{displayName}</DialogTitle>
             {url ? (
-              <img src={url} alt={displayName} className="mx-auto max-h-[calc(100vh-9rem)] max-w-full object-contain" />
+              <img src={url} alt={displayName} decoding="async" className="mx-auto max-h-[calc(100vh-9rem)] max-w-full object-contain" />
             ) : (
               <p role="status" className="py-12 text-center text-sm text-muted-foreground">
                 {error ? 'Image unavailable' : 'Loading image…'}
@@ -508,6 +505,7 @@ function LocalMarkdownImage({
                   src={url}
                   alt={displayName}
                   loading="lazy"
+                  decoding="async"
                   onError={handleImgError}
                   className="max-h-[400px] max-w-full rounded-lg object-contain transition-transform group-hover:scale-[1.01]"
                 />
@@ -539,7 +537,7 @@ function LocalMarkdownImage({
         <DialogContent className="w-[min(1100px,calc(100vw-2rem))] max-w-none gap-3 p-4 sm:max-w-none">
           <DialogTitle className="pr-8 text-sm">{displayName}</DialogTitle>
           {url ? (
-            <img src={url} alt={displayName} className="mx-auto max-h-[calc(100vh-9rem)] max-w-full object-contain" />
+            <img src={url} alt={displayName} decoding="async" className="mx-auto max-h-[calc(100vh-9rem)] max-w-full object-contain" />
           ) : (
             <p role="status" className="py-12 text-center text-sm text-muted-foreground">
               {error ? 'Image unavailable' : 'Loading image…'}

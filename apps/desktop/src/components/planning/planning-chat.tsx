@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, FileText, History, ImagePlus, Loader2, Maximize2, Minimize2, MoreHorizontal, Plus, RefreshCw, RotateCcw, Sparkles, Square, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -17,11 +17,11 @@ import { getAuthToken } from '@/lib/token-provider';
 import { useAccountStore, type DiscoveredModel } from '@/stores/account-store';
 import { useWorkspaceStore } from '@/stores/workspace-store';
 import type { PlanningBoardVersion } from '@/stores/planning-store';
-import type { ManualToolArtifact } from '@/stores/manual-store';
+import type { ManualToolArtifact, ManualToolItem } from '@/stores/manual-store';
 import { PlanningCliSetup, planningCliName } from './planning-cli-setup';
 import { PlanningMedia } from './planning-media';
 import { flattenBoard } from './planning-board-model';
-import { extractChatImages, ChatImageGallery, normalizeImagePath } from '@/components/chat/chat-image-preview';
+import { extractChatImages, extractEmbeddedMarkdownImagePaths, extractPlanningAssetPath, ChatImageGallery, normalizeImagePath } from '@/components/chat/chat-image-preview';
 import type { CodexPermissionMode } from '@atris-agent-code/domain';
 import {
   EMPTY_PLANNING_CHAT, planningChatDisplayText, planningChatKey, usePlanningChatStore,
@@ -41,16 +41,124 @@ function boardEditReview(version: PlanningBoardVersion, content: string): string
   const nodes = new Map(flattenBoard(version.board.sections).map(({ section, item }) => [
     item ? 'item:' + item.id : 'section:' + section.id, item ?? section,
   ]));
-  const edits = JSON.parse(content) as Array<{ target: 'board' | 'section' | 'item'; id?: string; changes: Record<string, unknown> }>;
-  return JSON.stringify(edits.map(({ target, id, changes }) => {
+  const edits = JSON.parse(content) as Array<{ op?: string; target?: 'board' | 'section' | 'item'; id?: string; changes?: Record<string, unknown>; sectionId?: string; parentId?: string }>;
+  return JSON.stringify(edits.map((edit) => {
+    const { op, target, id, changes } = edit;
+    if (op && op !== 'update') {
+      return { op, ...(target ? { target } : {}), ...(id ? { id } : {}), ...(edit.sectionId ? { sectionId: edit.sectionId } : {}), ...(edit.parentId ? { parentId: edit.parentId } : {}) };
+    }
     const node = target === 'board' ? version.board : nodes.get(target + ':' + id);
     const values = node as unknown as Record<string, unknown> | undefined;
-    return { target, id, ...(values
+    return { target, id, ...(values && changes
       ? { fields: Object.fromEntries(Object.keys(changes).map(field => [field, values[field] ?? null])) }
       : { missing: true }) };
   }), null, 2);
 }
 const fileMime = (file: File) => ({ md: 'text/markdown', txt: 'text/plain', csv: 'text/csv', json: 'application/json', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', pdf: 'application/pdf' }[file.name.split('.').pop()?.toLowerCase() || ''] || file.type);
+
+const PlanningMessageRow = memo(function PlanningMessageRow({
+  message,
+  showAuthor,
+  proposals,
+  running,
+  activeTurnId,
+  busy,
+  workspaceId,
+  planId,
+  workspacePath,
+  allTools,
+  openArtifact,
+  onOpenArtifact,
+  onPreviewAttachment,
+  onDocumentChange,
+  onLoadReview,
+  onResolveArtifact,
+}: {
+  message: PlanningChatMessage;
+  showAuthor: boolean;
+  proposals: PlanningChatProposal[];
+  running: boolean;
+  activeTurnId: string | null;
+  busy: boolean;
+  workspaceId: string;
+  planId: string;
+  workspacePath: string;
+  allTools: ManualToolItem[] | undefined;
+  openArtifact: ManualToolArtifact | null;
+  onOpenArtifact: (artifact: ManualToolArtifact | null) => void;
+  onPreviewAttachment: (path: string) => void;
+  onDocumentChange: (path: string) => void;
+  onLoadReview: (proposal: PlanningChatProposal) => void;
+  onResolveArtifact: (messageTools: ManualToolItem[] | undefined, path: string) => void;
+}) {
+  const text = useMemo(
+    () => (message.role === 'assistant' ? planningChatDisplayText(message.content) : message.content),
+    [message.role, message.content],
+  );
+  const { images, galleryImages } = useMemo(() => {
+    if (message.role !== 'assistant') return { images: [], galleryImages: [] };
+    const all = extractChatImages(text);
+    if (!all.length) return { images: all, galleryImages: all };
+    const embedded = extractEmbeddedMarkdownImagePaths(text);
+    const filtered = embedded.size
+      ? all.filter(img => {
+          const lower = img.path.toLowerCase();
+          if (embedded.has(lower)) return false;
+          const planningPath = extractPlanningAssetPath(img.path)?.toLowerCase();
+          return !planningPath || !embedded.has(planningPath);
+        })
+      : all;
+    return { images: all, galleryImages: filtered };
+  }, [message.role, text]);
+  const hasProcess = message.role === 'assistant' && Boolean(message.thinking?.trim() || message.tools?.length);
+  const handleFileLink = useCallback(
+    (path: string) => onResolveArtifact(message.tools, path),
+    [message.tools, onResolveArtifact],
+  );
+  const handleImageLink = useCallback(
+    (path: string) => {
+      const clean = normalizeImagePath(path);
+      const target = images.find(image => image.path === path || image.path === clean || normalizeImagePath(image.path) === clean);
+      if (target && /^assets[/\\]/i.test(target.path)) {
+        onPreviewAttachment(target.path.replace(/\\/g, '/'));
+      }
+    },
+    [images, onPreviewAttachment],
+  );
+  void allTools;
+  return (
+    <article data-chat-message className={message.role === 'user' ? 'ml-auto max-w-[90%] rounded-xl bg-secondary px-4 py-3' : `min-w-0 space-y-2${showAuthor ? '' : ' !mt-3'}`}>
+      {showAuthor && <p className={`text-[11px] font-medium text-muted-foreground ${message.role === 'user' ? 'mb-2' : ''}`}>{message.role === 'user' ? 'You' : message.role === 'assistant' ? 'Assistant' : 'Activity'}{message.partial && running && message.turnId === activeTurnId ? ' · Writing' : ''}</p>}
+      {hasProcess && <AssistantTurnProcess thinking={message.thinking} thinkingTokens={message.thinkingTokens} tools={message.tools} cwd={workspacePath} openArtifact={openArtifact} onOpenArtifact={onOpenArtifact} />}
+      {text && (message.role === 'assistant' ? <div className="min-w-0 text-sm leading-relaxed [overflow-wrap:anywhere] [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_table]:block [&_table]:max-w-full [&_table]:overflow-x-auto">
+        <MarkdownContent content={text} cwd={workspacePath} workspaceId={workspaceId} planId={planId} onLocalImageLink={images.length ? handleImageLink : undefined} onLocalFileLink={handleFileLink} />
+        {galleryImages.length > 0 && <ChatImageGallery images={galleryImages} workspaceId={workspaceId} planId={planId} />}
+      </div> : <p className={`whitespace-pre-wrap [overflow-wrap:anywhere] ${message.role === 'user' ? 'text-sm leading-relaxed' : 'text-xs leading-relaxed text-muted-foreground'}`}>{text}</p>)}
+      {!!message.attachmentPaths?.length && <div aria-label="Sent attachments" className={`flex flex-wrap gap-2 ${message.role === 'user' ? 'mt-2' : ''}`}>{message.attachmentPaths.map(path => <button type="button" key={path} onClick={() => onPreviewAttachment(path)} className="flex max-w-full items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-1.5 text-xs text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"><FileText className="h-3 w-3 shrink-0" /><span className="truncate">{path.split('/').pop()}</span></button>)}</div>}
+      {message.role === 'assistant' && !text && !hasProcess && message.partial && running && <p className="text-xs text-muted-foreground">Preparing document update…</p>}
+      {message.role === 'assistant' && proposals.map(proposal => <div key={proposal.id} className="min-w-0 rounded-lg border border-border bg-card p-3">
+        <div className="flex items-center gap-2"><FileText className="size-4 shrink-0 text-muted-foreground" /><span className="min-w-0 flex-1 break-all text-xs font-medium">{proposal.path}</span>{proposal.status === 'applied' && <Check className="size-3.5 shrink-0 text-primary" />}</div>
+        <p className="mt-2 text-xs leading-relaxed text-muted-foreground">{proposal.status === 'applied' ? proposal.path === 'board.json' ? 'Board updated' : 'Document updated' : proposal.status === 'conflict' ? 'Changed while the assistant was working. Compare before applying.' : 'Update pending'}</p>
+        <div className="mt-2 flex flex-wrap gap-2"><Button variant="ghost" size="sm" className="h-7 px-2" onClick={() => onDocumentChange(proposal.path)}>{proposal.path === 'board.json' ? 'Show board' : 'Show in document'}</Button>{proposal.status !== 'applied' && <Button variant="outline" size="sm" className="h-7 px-2" disabled={running || busy} onClick={() => onLoadReview(proposal)}>Review update</Button>}</div>
+      </div>)}
+    </article>
+  );
+});
+
+function samePlanningChatState(a: PlanningChatState | undefined, b: PlanningChatState): boolean {
+  if (!a) return false;
+  return a.revision === b.revision
+    && a.status === b.status
+    && a.turnId === b.turnId
+    && a.activity === b.activity
+    && a.error === b.error
+    && (a.queue?.length || 0) === (b.queue?.length || 0)
+    && (a.approvals?.length || 0) === (b.approvals?.length || 0)
+    && (a.questions?.length || 0) === (b.questions?.length || 0)
+    && (!a.queue?.length || JSON.stringify(a.queue) === JSON.stringify(b.queue))
+    && (!a.approvals?.length || JSON.stringify(a.approvals) === JSON.stringify(b.approvals))
+    && (!a.questions?.length || JSON.stringify(a.questions) === JSON.stringify(b.questions));
+}
 
 /** Keying the session isolates in-flight responses, scroll position, and review dialogs. */
 export function PlanningChat(props: PlanningChatProps) {
@@ -364,6 +472,10 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
 
   const accept = useCallback((state: PlanningChatState) => {
     if (!alive.current || (latest.current && state.revision < latest.current.revision)) return;
+    if (samePlanningChatState(latest.current, state)) {
+      setLoadError(undefined);
+      return;
+    }
     const previous = latest.current;
     latest.current = state;
     setChat(state);
@@ -439,17 +551,27 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
       const store = usePlanningChatStore.getState();
       const recovered = !sentFiles.length ? store.plans[key]?.attempts.find(item => item.text === text && item.catalogId === model.catalogId && item.reasoning === reasoning && (!retry || JSON.stringify(item.attachmentPaths || []) === JSON.stringify(retry.attachmentPaths || []))) : undefined;
       const paths: string[] = retry?.attachmentPaths ? [...retry.attachmentPaths] : [];
-      if (!recovered) for (const file of sentFiles) {
-        let path = usePlanningChatStore.getState().staged[key]?.find(item => item.file === file)?.path;
-        if (!path) {
-          const headers = runtimeHeaders({ 'Content-Type': 'application/octet-stream' });
-          const token = getAuthToken(); if (token) headers.set('Authorization', `Bearer ${token}`);
-          const response = await fetch(`${getApiBaseUrl()}/workspaces/${encodeURIComponent(workspaceId)}/plans/${encodeURIComponent(planId)}/assets?filename=${encodeURIComponent(file.name)}&mimeType=${encodeURIComponent(fileMime(file))}`, { method: 'POST', headers, body: file });
-          const result = await response.json(); if (!response.ok) throw new Error(result.error || 'Could not attach file.');
-          path = result.path; if (!path) throw new Error('The attachment did not return a saved path.');
-          usePlanningChatStore.getState().stageFile(key, file, path);
-        }
-        paths.push(path);
+      if (!recovered && sentFiles.length) {
+        const uploadedPaths = new Array<string>(sentFiles.length);
+        const concurrency = Math.min(3, sentFiles.length);
+        let cursor = 0;
+        await Promise.all(Array.from({ length: concurrency }, async () => {
+          while (cursor < sentFiles.length) {
+            const index = cursor++;
+            const file = sentFiles[index];
+            let path = usePlanningChatStore.getState().staged[key]?.find(item => item.file === file)?.path;
+            if (!path) {
+              const headers = runtimeHeaders({ 'Content-Type': 'application/octet-stream' });
+              const token = getAuthToken(); if (token) headers.set('Authorization', `Bearer ${token}`);
+              const response = await fetch(`${getApiBaseUrl()}/workspaces/${encodeURIComponent(workspaceId)}/plans/${encodeURIComponent(planId)}/assets?filename=${encodeURIComponent(file.name)}&mimeType=${encodeURIComponent(fileMime(file))}`, { method: 'POST', headers, body: file });
+              const result = await response.json(); if (!response.ok) throw new Error(result.error || 'Could not attach file.');
+              path = result.path; if (!path) throw new Error('The attachment did not return a saved path.');
+              usePlanningChatStore.getState().stageFile(key, file, path);
+            }
+            uploadedPaths[index] = path;
+          }
+        }));
+        paths.push(...uploadedPaths);
       }
       const input: PlanningChatInput = recovered || usePlanningChatStore.getState().prepare(key, text, model.catalogId, reasoning, paths);
       const state = await request<PlanningChatState>(`${base}/messages`, input);
@@ -563,7 +685,24 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
   const anchorIndex = historyAnchor ? chat?.messages.findIndex(message => message.id === historyAnchor) ?? -1 : -1;
   const historyStart = anchorIndex < 0 ? tailStart : Math.min(anchorIndex, tailStart);
   const allTools = useMemo(() => chat?.messages.flatMap(item => item.tools || []), [chat?.messages]);
-  const visibleMessages = chat?.messages.slice(historyStart) || [];
+  const proposalsByTurn = useMemo(() => {
+    const map = new Map<string, PlanningChatProposal[]>();
+    for (const proposal of chat?.proposals || []) {
+      const list = map.get(proposal.turnId);
+      if (list) list.push(proposal);
+      else map.set(proposal.turnId, [proposal]);
+    }
+    return map;
+  }, [chat?.proposals]);
+  const EMPTY_PROPOSALS = useRef<PlanningChatProposal[]>([]).current;
+  const resolveArtifact = useCallback((messageTools: ManualToolItem[] | undefined, path: string) => {
+    const lookup = ++artifactLookup.current;
+    const matched = findMatchingArtifact(messageTools, path) ?? findMatchingArtifact(allTools, path);
+    if (matched && artifactLookup.current === lookup) setOpenArtifact(matched);
+  }, [allTools]);
+  const handleDocumentChange = useCallback((path: string) => onChange.current(path), []);
+  const handleLoadReview = useCallback((proposal: PlanningChatProposal) => { void loadReview(proposal); }, [workspaceId, planId, request]);
+  const visibleMessages = useMemo(() => chat?.messages.slice(historyStart) || [], [chat?.messages, historyStart]);
   const addIncomingFiles = (incoming: File[]) => {
     if (!incoming.length) return;
     try {
@@ -610,40 +749,27 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
           scroll.preservePosition();
           setHistoryAnchor(chat.messages[Math.max(0, historyStart - CHAT_HISTORY_PAGE_SIZE)].id);
         }} />}
-        {visibleMessages.map((message, index) => {
-          const showAuthor = index === 0 || visibleMessages[index - 1].role !== message.role;
-          const text = message.role === 'assistant' ? planningChatDisplayText(message.content) : message.content;
-          const images = message.role === 'assistant' ? extractChatImages(text) : [];
-          const proposals = chat!.proposals.filter(proposal => proposal.turnId === message.turnId);
-          const hasProcess = message.role === 'assistant' && Boolean(message.thinking?.trim() || message.tools?.length);
-          const handleFileLink = (path: string) => {
-            const lookup = ++artifactLookup.current;
-            const matched = findMatchingArtifact(message.tools, path) ?? findMatchingArtifact(allTools, path);
-            if (matched && artifactLookup.current === lookup) setOpenArtifact(matched);
-          };
-          const handleImageLink = (path: string) => {
-            const clean = normalizeImagePath(path);
-            const target = images.find(image => image.path === path || image.path === clean || normalizeImagePath(image.path) === clean);
-            if (target && /^assets[/\\]/i.test(target.path)) {
-              setAttachmentPreview(target.path.replace(/\\/g, '/'));
-            }
-          };
-          return <article key={message.id} data-chat-message className={message.role === 'user' ? 'ml-auto max-w-[90%] rounded-xl bg-secondary px-4 py-3' : `min-w-0 space-y-2${showAuthor ? '' : ' !mt-3'}`}>
-            {showAuthor && <p className={`text-[11px] font-medium text-muted-foreground ${message.role === 'user' ? 'mb-2' : ''}`}>{message.role === 'user' ? 'You' : message.role === 'assistant' ? 'Assistant' : 'Activity'}{message.partial && running && message.turnId === chat!.turnId ? ' · Writing' : ''}</p>}
-            {hasProcess && <AssistantTurnProcess thinking={message.thinking} thinkingTokens={message.thinkingTokens} tools={message.tools} cwd={workspacePath} openArtifact={openArtifact} onOpenArtifact={setOpenArtifact} />}
-            {text && (message.role === 'assistant' ? <div className="min-w-0 text-sm leading-relaxed [overflow-wrap:anywhere] [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_table]:block [&_table]:max-w-full [&_table]:overflow-x-auto">
-              <MarkdownContent content={text} cwd={workspacePath} workspaceId={workspaceId} planId={planId} onLocalImageLink={images.length ? handleImageLink : undefined} onLocalFileLink={handleFileLink} />
-              {images.length > 0 && <ChatImageGallery images={images} workspaceId={workspaceId} planId={planId} />}
-            </div> : <p className={`whitespace-pre-wrap [overflow-wrap:anywhere] ${message.role === 'user' ? 'text-sm leading-relaxed' : 'text-xs leading-relaxed text-muted-foreground'}`}>{text}</p>)}
-            {!!message.attachmentPaths?.length && <div aria-label="Sent attachments" className={`flex flex-wrap gap-2 ${message.role === 'user' ? 'mt-2' : ''}`}>{message.attachmentPaths.map(path => <button type="button" key={path} onClick={() => setAttachmentPreview(path)} className="flex max-w-full items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-1.5 text-xs text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"><FileText className="h-3 w-3 shrink-0" /><span className="truncate">{path.split('/').pop()}</span></button>)}</div>}
-            {message.role === 'assistant' && !text && !hasProcess && message.partial && running && <p className="text-xs text-muted-foreground">Preparing document update…</p>}
-            {message.role === 'assistant' && proposals.map(proposal => <div key={proposal.id} className="min-w-0 rounded-lg border border-border bg-card p-3">
-              <div className="flex items-center gap-2"><FileText className="size-4 shrink-0 text-muted-foreground" /><span className="min-w-0 flex-1 break-all text-xs font-medium">{proposal.path}</span>{proposal.status === 'applied' && <Check className="size-3.5 shrink-0 text-primary" />}</div>
-              <p className="mt-2 text-xs leading-relaxed text-muted-foreground">{proposal.status === 'applied' ? proposal.path === 'board.json' ? 'Board updated' : 'Document updated' : proposal.status === 'conflict' ? 'Changed while the assistant was working. Compare before applying.' : 'Update pending'}</p>
-              <div className="mt-2 flex flex-wrap gap-2"><Button variant="ghost" size="sm" className="h-7 px-2" onClick={() => onDocumentChange(proposal.path)}>{proposal.path === 'board.json' ? 'Show board' : 'Show in document'}</Button>{proposal.status !== 'applied' && <Button variant="outline" size="sm" className="h-7 px-2" disabled={running || busy} onClick={() => void loadReview(proposal)}>Review update</Button>}</div>
-            </div>)}
-          </article>;
-        })}
+        {visibleMessages.map((message, index) => (
+          <PlanningMessageRow
+            key={message.id}
+            message={message}
+            showAuthor={index === 0 || visibleMessages[index - 1].role !== message.role}
+            proposals={proposalsByTurn.get(message.turnId) || EMPTY_PROPOSALS}
+            running={running}
+            activeTurnId={chat?.turnId ?? null}
+            busy={busy}
+            workspaceId={workspaceId}
+            planId={planId}
+            workspacePath={workspacePath}
+            allTools={allTools}
+            openArtifact={openArtifact}
+            onOpenArtifact={setOpenArtifact}
+            onPreviewAttachment={setAttachmentPreview}
+            onDocumentChange={handleDocumentChange}
+            onLoadReview={handleLoadReview}
+            onResolveArtifact={resolveArtifact}
+          />
+        ))}
       </div>
     </div>
     {scroll.detached && (

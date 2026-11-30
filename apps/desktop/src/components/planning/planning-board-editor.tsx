@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Input } from '@/components/ui/input';
 import { documentKey, usePlanningStore, type PlanningBoardItem, type PlanningBoardSection, type PlanningBoardStatus, type PlanningFile } from '@/stores/planning-store';
 import { boardKinds, boardStatuses } from './planning-board-model';
@@ -6,6 +6,68 @@ import { PlanningMedia } from './planning-media';
 
 const selectClass = 'h-9 w-full min-w-0 rounded-lg border border-input bg-background px-2 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring';
 const textClass = 'w-full resize-y rounded-lg border border-input bg-background px-3 py-2 text-[13px] leading-6 outline-none focus-visible:ring-2 focus-visible:ring-ring';
+
+function DebouncedTextarea({
+  value,
+  onCommit,
+  ...props
+}: {
+  value: string;
+  onCommit: (next: string) => void;
+  'aria-label': string;
+  className?: string;
+  rows?: number;
+  maxLength?: number;
+  placeholder?: string;
+}) {
+  const [local, setLocal] = useState(value);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dirty = useRef(false);
+  const latestCommit = useRef(onCommit);
+  latestCommit.current = onCommit;
+  const latestLocal = useRef(local);
+  latestLocal.current = local;
+
+  useEffect(() => {
+    if (!dirty.current) setLocal(value);
+  }, [value]);
+
+  useEffect(() => () => {
+    if (timer.current) {
+      clearTimeout(timer.current);
+      timer.current = null;
+      if (dirty.current) {
+        dirty.current = false;
+        latestCommit.current(latestLocal.current);
+      }
+    }
+  }, []);
+
+  const flush = () => {
+    if (timer.current) { clearTimeout(timer.current); timer.current = null; }
+    if (dirty.current) {
+      dirty.current = false;
+      latestCommit.current(latestLocal.current);
+    }
+  };
+
+  return (
+    <textarea
+      {...props}
+      value={local}
+      onChange={event => {
+        const next = event.target.value;
+        setLocal(next);
+        latestLocal.current = next;
+        dirty.current = true;
+        if (timer.current) clearTimeout(timer.current);
+        timer.current = setTimeout(flush, 220);
+      }}
+      onBlur={flush}
+    />
+  );
+}
+
 export function StatusSelect({ value, onChange }: { value?: PlanningBoardStatus; onChange: (value: PlanningBoardStatus | undefined) => void }) {
   return <label className="grid gap-1.5 text-xs font-medium">Status<select aria-label="Content status" value={value || ''} onChange={event => onChange((event.target.value || undefined) as PlanningBoardStatus | undefined)} className={selectClass}><option value="">No status</option>{boardStatuses.map(status => <option key={status.id} value={status.id}>{status.label}</option>)}</select></label>;
 }
@@ -14,9 +76,9 @@ export function SectionEditor({ section, files, onChange }: { section: PlanningB
   return <div className="space-y-5 rounded-xl border border-primary/20 bg-muted/10 p-5">
     <label className="grid gap-1.5 text-xs font-medium">Title<Input aria-label="Category title" value={section.title} maxLength={200} onChange={event => onChange({ title: event.target.value })} /></label>
     <div className="grid gap-4 @min-[550px]/board:grid-cols-2"><label className="grid gap-1.5 text-xs font-medium">View type<select aria-label="Category kind" value={section.kind} onChange={event => onChange({ kind: event.target.value as PlanningBoardSection['kind'] })} className={selectClass}>{boardKinds.map(kind => <option key={kind.id} value={kind.id}>{kind.label}</option>)}</select></label><StatusSelect value={section.status} onChange={status => onChange({ status })} /></div>
-    <label className="grid gap-1.5 text-xs font-medium">Summary<textarea aria-label="Category summary" value={section.summary || ''} maxLength={2000} rows={2} onChange={event => onChange({ summary: event.target.value || undefined })} className={textClass} /></label>
+    <label className="grid gap-1.5 text-xs font-medium">Summary<DebouncedTextarea key={`${section.id}:summary`} aria-label="Category summary" value={section.summary || ''} maxLength={2000} rows={2} onCommit={next => onChange({ summary: next || undefined })} className={textClass} /></label>
     <label className="grid gap-1.5 text-xs font-medium">Cover image<select aria-label="Cover image" value={section.cover || ''} onChange={event => onChange({ cover: event.target.value || undefined })} className={selectClass}><option value="">No cover</option>{section.cover && !images.some(file => file.path === section.cover) && <option value={section.cover}>{section.cover} (unavailable)</option>}{images.map(file => <option key={file.path} value={file.path}>{file.path}</option>)}</select></label>
-    <label className="grid gap-1.5 text-xs font-medium">Content · Markdown<textarea aria-label="Category body" value={section.body || ''} rows={8} onChange={event => onChange({ body: event.target.value })} className={`${textClass} font-mono text-xs`} placeholder="Context, decisions and links for this section." /></label>
+    <label className="grid gap-1.5 text-xs font-medium">Content · Markdown<DebouncedTextarea key={`${section.id}:body`} aria-label="Category body" value={section.body || ''} rows={8} onCommit={next => onChange({ body: next })} className={`${textClass} font-mono text-xs`} placeholder="Context, decisions and links for this section." /></label>
     <p className="text-[11px] text-muted-foreground">Changes save automatically. Switch to reading to preview this section.</p>
   </div>;
 }
@@ -33,8 +95,8 @@ export function ItemEditor({ item, workspaceId, planId, files, onChange, onFiles
   return <div className="space-y-5 rounded-xl border border-primary/20 bg-muted/10 p-5">
     <label className="grid gap-1.5 text-xs font-medium">Title<Input aria-label="Item title" value={item.title} maxLength={200} onChange={event => onChange({ title: event.target.value })} /></label>
     <StatusSelect value={item.status} onChange={status => onChange({ status })} />
-    <label className="grid gap-1.5 text-xs font-medium">Content · Markdown<textarea aria-label="Item body" value={item.body || ''} rows={8} onChange={event => onChange({ body: event.target.value })} className={`${textClass} font-mono text-xs`} /></label>
-    <label className="grid gap-1.5 text-xs font-medium">Prompt / next iteration<textarea aria-label="Item prompt" value={item.prompt || ''} rows={3} onChange={event => onChange({ prompt: event.target.value || undefined })} className={textClass} /></label>
+    <label className="grid gap-1.5 text-xs font-medium">Content · Markdown<DebouncedTextarea key={`${item.id}:body`} aria-label="Item body" value={item.body || ''} rows={8} onCommit={next => onChange({ body: next })} className={`${textClass} font-mono text-xs`} /></label>
+    <label className="grid gap-1.5 text-xs font-medium">Prompt / next iteration<DebouncedTextarea key={`${item.id}:prompt`} aria-label="Item prompt" value={item.prompt || ''} rows={3} onCommit={next => onChange({ prompt: next || undefined })} className={textClass} /></label>
     <label className="grid gap-1.5 text-xs font-medium">Source URL<Input aria-label="Item source" value={item.source || ''} onChange={event => onChange({ source: event.target.value || undefined })} placeholder="https://…" /></label>
     <section><div className="mb-3 flex flex-wrap items-center justify-between gap-2"><h3 className="text-sm font-semibold">Media gallery</h3><button onClick={onFiles} className="text-xs text-primary underline-offset-4 hover:underline">Upload files</button></div>
       <select aria-label="Add gallery file" value="" className={selectClass} onChange={event => { if (event.target.value) onChange({ media: [...(item.media || []), { path: event.target.value }] }); }}><option value="">Link a file…</option>{assets.filter(file => !item.media?.some(media => media.path === file.path)).map(file => <option key={file.path} value={file.path}>{file.path}</option>)}</select>

@@ -2,13 +2,21 @@ import { PlanningError, validatePlanningBoard, type PlanningBoard, type Planning
 
 const fields = {
   board: ['title', 'summary', 'cover', 'coverFit', 'navLabel', 'appearance'],
-  section: ['title', 'kind', 'status', 'summary', 'cover', 'body'],
-  item: ['title', 'status', 'body', 'media', 'compare', 'prompt', 'source'],
+  section: ['title', 'kind', 'status', 'summary', 'cover', 'body', 'bodyAppend'],
+  item: ['title', 'status', 'body', 'bodyAppend', 'media', 'compare', 'prompt', 'source'],
 } as const;
 type Target = keyof typeof fields;
 type Node = PlanningBoardSection | PlanningBoardItem;
-type Edit = { target: Target; id?: string; changes: Record<string, unknown> };
+export type BoardEdit =
+  | { op?: 'update'; target: Target; id?: string; changes: Record<string, unknown> }
+  | { op: 'add_section'; parentId?: string; index?: number; section: PlanningBoardSection }
+  | { op: 'add_item'; sectionId: string; index?: number; item: PlanningBoardItem }
+  | { op: 'delete'; target: 'section' | 'item'; id: string }
+  | { op: 'move'; target: 'section' | 'item'; id: string; parentId?: string; sectionId?: string; index?: number };
 type Scope = Map<string, Set<string>>;
+
+const BOARD_EDIT_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/;
+const MAX_BOARD_EDITS = 64;
 
 const keyOf = (target: Target, id?: string) => target === 'board' ? target : target + ':' + id;
 const invalid = (message: string): never => { throw new PlanningError(message); };
@@ -58,8 +66,8 @@ export function boardEditContext(board: PlanningBoard, text: string) {
   scope.set('board', boardFields);
   const index: Array<{ target: 'section' | 'item'; id: string; title: string; parent?: string; status?: string }> = [];
   const details: Array<{ target: 'section' | 'item'; id: string; fields: Record<string, unknown>; omitted: string[] }> = [];
-  let indexBudget = 12_000;
-  let detailBudget = 15_000;
+  let indexBudget = 16_000;
+  let detailBudget = 20_000;
   for (const { target, node, parent, score } of nodes) {
     const entry = { target, id: node.id, title: node.title, parent, status: node.status };
     const size = bytes(entry) + 1;
@@ -69,13 +77,13 @@ export function boardEditContext(board: PlanningBoard, text: string) {
     const current = pick(node, fields[target]);
     const allowed = new Set<string>(fields[target]);
     scope.set(keyOf(target, node.id), allowed);
-    // The index exposes title/status. Other existing fields require their full value in context.
+    // The index exposes title/status. Other existing fields require their full value in context (bodyAppend is always safe).
     const omitted = new Set(Object.keys(current).filter(field => field !== 'title' && field !== 'status'));
-    if (details.length < 10) {
+    if (details.length < 18) {
       const detail = { target, id: node.id, fields: {} as Record<string, unknown>, omitted: [] as string[] };
       for (const field of omitted) {
         const candidate = { ...detail.fields, [field]: current[field] };
-        if (bytes(candidate) > Math.min(score >= 100 ? 13_000 : 5_000, detailBudget)) continue;
+        if (bytes(candidate) > Math.min(score >= 100 ? 15_000 : 6_000, detailBudget)) continue;
         detail.fields = candidate;
         omitted.delete(field);
       }
@@ -93,20 +101,104 @@ export function boardEditContext(board: PlanningBoard, text: string) {
   return { scope, overview, index, details, indexIncomplete: index.length < nodes.length };
 }
 
-export function parseBoardEdits(value: unknown, scope?: Scope): Edit[] {
-  if (!Array.isArray(value) || value.length === 0 || value.length > 32) return invalid('Expected 1–32 board edits.');
-  const seen = new Set<string>();
-  return value.map(edit => {
-    if (!edit || typeof edit !== 'object' || typeof edit.target !== 'string' || !Object.hasOwn(fields, edit.target)) return invalid('Unknown board edit target.');
-    const { target, id, changes } = edit as Edit;
+function validOptionalIndex(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 500) {
+    return invalid('Board edit index must be a non-negative integer.');
+  }
+  return value;
+}
+
+export function parseBoardEdits(value: unknown, scope?: Scope): BoardEdit[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_BOARD_EDITS) {
+    return invalid(`Expected 1–${MAX_BOARD_EDITS} board edits.`);
+  }
+  const seenUpdates = new Set<string>();
+  return value.map((raw): BoardEdit => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return invalid('Invalid board edit entry.');
+    const edit = raw as Record<string, unknown>;
+    const op = edit.op === undefined ? 'update' : edit.op;
+    if (op === 'add_section') {
+      const parentId = edit.parentId === undefined || edit.parentId === null ? undefined : edit.parentId;
+      if (parentId !== undefined && (typeof parentId !== 'string' || !BOARD_EDIT_ID.test(parentId))) {
+        return invalid('Invalid parent section ID.');
+      }
+      const index = validOptionalIndex(edit.index);
+      const section = edit.section;
+      if (!section || typeof section !== 'object' || Array.isArray(section)) return invalid('add_section requires a section object.');
+      const sec = section as Record<string, unknown>;
+      if (typeof sec.id !== 'string' || !BOARD_EDIT_ID.test(sec.id) || typeof sec.title !== 'string' || !sec.title.trim()) {
+        return invalid('add_section requires a valid section id and title.');
+      }
+      return {
+        op: 'add_section',
+        ...(parentId !== undefined ? { parentId } : {}),
+        ...(index !== undefined ? { index } : {}),
+        section: { ...sec, kind: sec.kind ?? 'section' } as unknown as PlanningBoardSection,
+      };
+    }
+    if (op === 'add_item') {
+      if (typeof edit.sectionId !== 'string' || !BOARD_EDIT_ID.test(edit.sectionId)) {
+        return invalid('add_item requires a valid sectionId.');
+      }
+      const index = validOptionalIndex(edit.index);
+      const item = edit.item;
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return invalid('add_item requires an item object.');
+      const node = item as Record<string, unknown>;
+      if (typeof node.id !== 'string' || !BOARD_EDIT_ID.test(node.id) || typeof node.title !== 'string' || !node.title.trim()) {
+        return invalid('add_item requires a valid item id and title.');
+      }
+      return {
+        op: 'add_item',
+        sectionId: edit.sectionId,
+        ...(index !== undefined ? { index } : {}),
+        item: node as unknown as PlanningBoardItem,
+      };
+    }
+    if (op === 'delete') {
+      if ((edit.target !== 'section' && edit.target !== 'item') || typeof edit.id !== 'string' || !BOARD_EDIT_ID.test(edit.id)) {
+        return invalid('delete requires target ("section" or "item") and a valid id.');
+      }
+      return { op: 'delete', target: edit.target, id: edit.id };
+    }
+    if (op === 'move') {
+      if ((edit.target !== 'section' && edit.target !== 'item') || typeof edit.id !== 'string' || !BOARD_EDIT_ID.test(edit.id)) {
+        return invalid('move requires target ("section" or "item") and a valid id.');
+      }
+      const parentId = edit.parentId === undefined || edit.parentId === null ? undefined : edit.parentId;
+      const sectionId = edit.sectionId === undefined || edit.sectionId === null ? undefined : edit.sectionId;
+      if (parentId !== undefined && (typeof parentId !== 'string' || !BOARD_EDIT_ID.test(parentId))) {
+        return invalid('Invalid move parentId.');
+      }
+      if (sectionId !== undefined && (typeof sectionId !== 'string' || !BOARD_EDIT_ID.test(sectionId))) {
+        return invalid('Invalid move sectionId.');
+      }
+      const index = validOptionalIndex(edit.index);
+      return {
+        op: 'move',
+        target: edit.target,
+        id: edit.id,
+        ...(parentId !== undefined ? { parentId } : {}),
+        ...(sectionId !== undefined ? { sectionId } : {}),
+        ...(index !== undefined ? { index } : {}),
+      };
+    }
+    if (op !== 'update') return invalid('Unknown board edit operation.');
+    if (typeof edit.target !== 'string' || !Object.hasOwn(fields, edit.target)) return invalid('Unknown board edit target.');
+    const target = edit.target as Target;
+    const id = edit.id as string | undefined;
+    const changes = edit.changes as Record<string, unknown>;
     if (target === 'board' ? id !== undefined : typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(id)) return invalid('Invalid board edit ID.');
     const key = keyOf(target, id);
-    if (seen.has(key) || !changes || typeof changes !== 'object' || Array.isArray(changes)) return invalid('Invalid or duplicate board edit.');
-    seen.add(key);
+    if (seenUpdates.has(key) || !changes || typeof changes !== 'object' || Array.isArray(changes)) return invalid('Invalid or duplicate board edit.');
+    seenUpdates.add(key);
     const keys = Object.keys(changes);
     const allowed: readonly string[] = fields[target];
-    if (!keys.length || keys.some(field => !allowed.includes(field) || (scope && !scope.get(key)?.has(field)))) {
+    if (!keys.length || keys.some(field => !allowed.includes(field) || (scope && field !== 'bodyAppend' && !scope.get(key)?.has(field)))) {
       return invalid('The board edit includes an unsupported or unavailable field. No updates were applied.');
+    }
+    if (Object.hasOwn(changes, 'bodyAppend') && typeof changes.bodyAppend !== 'string') {
+      return invalid('bodyAppend must be a string.');
     }
     if (keys.some(field => changes[field] === null && (field === 'kind' || (target !== 'board' && field === 'title')))) {
       return invalid('Required board fields cannot be cleared.');
@@ -122,15 +214,104 @@ export function parseBoardEdits(value: unknown, scope?: Scope): Edit[] {
   });
 }
 
-export function applyBoardEdits(current: PlanningBoard, edits: Edit[]) {
+function findSection(sections: PlanningBoardSection[], id: string): PlanningBoardSection | undefined {
+  for (const section of sections) {
+    if (section.id === id) return section;
+    if (section.children?.length) {
+      const nested = findSection(section.children, id);
+      if (nested) return nested;
+    }
+  }
+  return undefined;
+}
+
+function removeSection(sections: PlanningBoardSection[], id: string): PlanningBoardSection | undefined {
+  const idx = sections.findIndex(section => section.id === id);
+  if (idx >= 0) return sections.splice(idx, 1)[0];
+  for (const section of sections) {
+    if (section.children?.length) {
+      const removed = removeSection(section.children, id);
+      if (removed) return removed;
+    }
+  }
+  return undefined;
+}
+
+function removeItem(sections: PlanningBoardSection[], id: string): { item: PlanningBoardItem; from: PlanningBoardSection } | undefined {
+  for (const section of sections) {
+    if (section.items?.length) {
+      const idx = section.items.findIndex(item => item.id === id);
+      if (idx >= 0) return { item: section.items.splice(idx, 1)[0], from: section };
+    }
+    if (section.children?.length) {
+      const removed = removeItem(section.children, id);
+      if (removed) return removed;
+    }
+  }
+  return undefined;
+}
+
+function insertAt<T>(list: T[], entry: T, index?: number): void {
+  if (index === undefined || index >= list.length) list.push(entry);
+  else list.splice(Math.max(0, index), 0, entry);
+}
+
+export function applyBoardEdits(current: PlanningBoard, edits: BoardEdit[]) {
   const board = structuredClone(current);
-  const nodes = new Map(boardNodes(board).map(({ target, node }) => [keyOf(target, node.id), node]));
-  for (const { target, id, changes } of edits) {
+  for (const edit of edits) {
+    if (edit.op === 'add_section') {
+      const container = edit.parentId
+        ? (() => {
+            const parent = findSection(board.sections, edit.parentId);
+            if (!parent) throw new PlanningError(`Parent section "${edit.parentId}" no longer exists.`, 409, 'REVISION_CONFLICT');
+            return (parent.children ??= []);
+          })()
+        : board.sections;
+      insertAt(container, structuredClone(edit.section), edit.index);
+      continue;
+    }
+    if (edit.op === 'add_item') {
+      const section = findSection(board.sections, edit.sectionId);
+      if (!section) throw new PlanningError(`Target section "${edit.sectionId}" no longer exists.`, 409, 'REVISION_CONFLICT');
+      insertAt((section.items ??= []), structuredClone(edit.item), edit.index);
+      continue;
+    }
+    if (edit.op === 'delete') {
+      const removed = edit.target === 'section' ? removeSection(board.sections, edit.id) : removeItem(board.sections, edit.id);
+      if (!removed) throw new PlanningError(`The board ${edit.target} "${edit.id}" no longer exists.`, 409, 'REVISION_CONFLICT');
+      continue;
+    }
+    if (edit.op === 'move') {
+      if (edit.target === 'section') {
+        const section = removeSection(board.sections, edit.id);
+        if (!section) throw new PlanningError(`Section "${edit.id}" no longer exists.`, 409, 'REVISION_CONFLICT');
+        const container = edit.parentId
+          ? (() => {
+              const parent = findSection(board.sections, edit.parentId);
+              if (!parent) throw new PlanningError(`Target parent section "${edit.parentId}" no longer exists.`, 409, 'REVISION_CONFLICT');
+              return (parent.children ??= []);
+            })()
+          : board.sections;
+        insertAt(container, section, edit.index);
+      } else {
+        const removed = removeItem(board.sections, edit.id);
+        if (!removed) throw new PlanningError(`Item "${edit.id}" no longer exists.`, 409, 'REVISION_CONFLICT');
+        const dest = edit.sectionId ? findSection(board.sections, edit.sectionId) : removed.from;
+        if (!dest) throw new PlanningError(`Target section "${edit.sectionId}" no longer exists.`, 409, 'REVISION_CONFLICT');
+        insertAt((dest.items ??= []), removed.item, edit.index);
+      }
+      continue;
+    }
+    const nodes = new Map(boardNodes(board).map(({ target, node }) => [keyOf(target, node.id), node]));
+    const { target, id, changes } = edit;
     const node = target === 'board' ? board : nodes.get(keyOf(target, id));
     if (!node) throw new PlanningError('The board edit target no longer exists.', 409, 'REVISION_CONFLICT');
     const next = node as unknown as Record<string, unknown>;
     for (const [field, value] of Object.entries(changes)) {
-      if (value === null) delete next[field];
+      if (field === 'bodyAppend' && typeof value === 'string') {
+        const existing = typeof next.body === 'string' ? next.body : '';
+        next.body = existing ? `${existing.replace(/\s+$/, '')}\n\n${value}` : value;
+      } else if (value === null) delete next[field];
       else if (field === 'appearance') {
         next[field] = { font: 'sans', accent: 'default', density: 'comfortable', ...board.appearance, ...value as object };
       } else next[field] = value;
