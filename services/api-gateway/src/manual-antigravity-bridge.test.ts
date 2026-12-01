@@ -441,5 +441,123 @@ try {
   }));
   assert.equal(bridge.activity(third).state, 'working', 'New USER_INPUT after swarm_wait reports working');
 
+  // 5. Historical backgrounded run_command tasks remain status="RUNNING" forever in Antigravity
+  // transcripts even after finishing via SYSTEM_MESSAGE or after the turn completes. They must NOT
+  // keep activity stuck in 'working' once a final PLANNER_RESPONSE completes.
+  const bgTaskId = `${thirdSession}/task-2`;
+  const bgCompletedRows = [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'Run tests' }),
+    JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      source: 'MODEL',
+      status: 'DONE',
+      tool_calls: [{ name: 'run_command', args: { CommandLine: '"npm test"', toolSummary: '"Run tests"' } }],
+    }),
+    JSON.stringify({
+      step_index: 2,
+      type: 'GENERIC',
+      source: 'MODEL',
+      status: 'RUNNING',
+      content: `Created At: 2026-12-01T18:00:00+03:00\nTool is running as a background task with task id: ${bgTaskId}\nTask logs are available at: file:///tmp/task-2.log`,
+    }),
+    JSON.stringify({
+      step_index: 3,
+      type: 'SYSTEM_MESSAGE',
+      source: 'SYSTEM',
+      status: 'DONE',
+      content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-01T15:00:10Z sender=${bgTaskId} priority=MESSAGE_PRIORITY_HIGH content=Task id "${bgTaskId}" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>`,
+    }),
+    JSON.stringify({
+      step_index: 4,
+      type: 'PLANNER_RESPONSE',
+      source: 'MODEL',
+      status: 'DONE',
+      content: 'All tests passed.',
+    }),
+  ].join('\n');
+  fs.writeFileSync(fullTranscript, bgCompletedRows);
+  assert.equal(bridge.activity(third).state, 'completed', 'Completed turn with historical RUNNING background task must report completed');
+  const bgParsed = bridge.read(third).messages;
+  assert.equal(bgParsed.find(m => m.id === `${thirdSession}:1`)?.tools?.[0].status, 'completed', 'Finished background task tool item must report completed');
+
+  // Same historical backgrounded task inside a Swarm whose members.json still says coordinator working:
+  fs.writeFileSync(path.join(swarmRoot, 'members.json'), JSON.stringify({
+    title: 'Audit Swarm',
+    members: {
+      coordinator: { conversation_id: thirdSession, role: 'coordinator', phase: 'RUNNING', wake_mode: 'working' },
+    },
+  }));
+  assert.equal(bridge.activity(third).state, 'completed', 'Swarm coordinator with final PLANNER_RESPONSE and historical RUNNING background tasks must report completed');
+
+  // While a backgrounded run_command just yielded and no later PLANNER_RESPONSE exists yet, agent IS working:
+  const bgInProgressRows = [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'Run tests' }),
+    JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      source: 'MODEL',
+      status: 'DONE',
+      tool_calls: [{ name: 'run_command', args: { CommandLine: '"npm test"' } }],
+    }),
+    JSON.stringify({
+      step_index: 2,
+      type: 'GENERIC',
+      source: 'MODEL',
+      status: 'RUNNING',
+      content: `Created At: 2026-12-01T18:00:00+03:00\nTool is running as a background task with task id: ${bgTaskId}`,
+    }),
+  ].join('\n');
+  fs.writeFileSync(fullTranscript, bgInProgressRows);
+  assert.equal(bridge.activity(third).state, 'working', 'Fresh backgrounded task before next PLANNER_RESPONSE stays working');
+
+  // Foreground (non-background) RUNNING tool in the current turn stays working:
+  fs.writeFileSync(fullTranscript, [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'Read file' }),
+    JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      source: 'MODEL',
+      status: 'DONE',
+      tool_calls: [{ name: 'run_command', args: { CommandLine: '"npm run build"' } }],
+    }),
+    JSON.stringify({ step_index: 2, type: 'GENERIC', source: 'MODEL', status: 'RUNNING', content: '' }),
+  ].join('\n'));
+  assert.equal(bridge.activity(third).state, 'working', 'Active foreground RUNNING tool in current turn stays working');
+
+  // 6. Log-based cancellation after an trailing SYSTEM_MESSAGE / USER_INPUT resolves stuck working -> completed,
+  // and a subsequent new USER_INPUT flips back to working.
+  const trailingSysMsgRows = [
+    ...bgCompletedRows.split('\n'),
+    JSON.stringify({
+      step_index: 5,
+      type: 'SYSTEM_MESSAGE',
+      source: 'SYSTEM',
+      status: 'DONE',
+      content: `<SYSTEM_MESSAGE>\n[Message] sender=${thirdSession}/task-99 content=Task id "${thirdSession}/task-99" finished\n</SYSTEM_MESSAGE>`,
+    }),
+  ].join('\n');
+  fs.writeFileSync(fullTranscript, trailingSysMsgRows);
+  const olderTranscriptTime = new Date(Date.now() - 10_000);
+  fs.utimesSync(fullTranscript, olderTranscriptTime, olderTranscriptTime);
+  const cancelIso = new Date(Date.now() - 2_000).toISOString();
+  fs.appendFileSync(
+    thirdLaunch[1],
+    `\n${cancelIso} Cancelling in-progress response for conversation ${thirdSession}\n${cancelIso} Cancel requested for cascade ${thirdSession} (kill_background_tasks=false)\n`,
+  );
+  assert.equal(bridge.activity(third).state, 'completed', 'Log cancellation after transcript mtime must resolve stuck turn to completed');
+
+  // New user turn after cancellation flips back to working:
+  const newerTurnTime = new Date(Date.now() + 2_000);
+  fs.writeFileSync(fullTranscript, trailingSysMsgRows + '\n' + JSON.stringify({
+    step_index: 6,
+    type: 'USER_INPUT',
+    source: 'USER_EXPLICIT',
+    status: 'DONE',
+    content: 'Continue with next task',
+  }));
+  fs.utimesSync(fullTranscript, newerTurnTime, newerTurnTime);
+  assert.equal(bridge.activity(third).state, 'working', 'New USER_INPUT after cancellation must resume working state');
+
   console.log('Antigravity transcript parsing, isolated log binding, resume and ambiguity tests passed.');
 } finally { fs.rmSync(root,{recursive:true,force:true}); }

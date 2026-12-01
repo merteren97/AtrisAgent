@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { renderToStaticMarkup } from 'react-dom/server';
 
 // Same lightweight standalone assertion style as the existing desktop tests.
@@ -334,5 +335,10 @@ const centeredLatestHtml = renderToStaticMarkup(
 );
 assert.match(centeredLatestHtml, /justify-center/);
 assert.match(centeredLatestHtml, /Latest messages/);
+
+// Planning chat must not wire Project Memory UI or render a duplicate composer-top activity bar.
+const planningChatSource = fs.readFileSync(new URL('./planning-chat.tsx', import.meta.url), 'utf8');
+assert.doesNotMatch(planningChatSource, /MemoryTab|onMemory=/, 'Planning chat must not expose memory UI');
+assert.doesNotMatch(planningChatSource, /Working on your plan|Ready for your next thought/, 'Planning chat must not render a duplicate composer status bar');
 
 console.log('Planning chat assertions passed: per-tab state/attachments, durable request identity, shared Manual composer/mentions/CLI controls, queue/steer UI, and provider parity.');

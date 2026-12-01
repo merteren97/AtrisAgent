@@ -9,7 +9,6 @@ import { ManualComposer, addManualFiles } from '@/components/manual/manual-compo
 import { ArtifactPreviewDialog, AssistantTurnProcess, findMatchingArtifact } from '@/components/manual/manual-chat-content';
 import { ManualQuestionCard } from '@/components/manual/manual-question';
 import { CodexPermissions } from '@/components/manual/codex-permissions';
-import { MemoryTab } from '@/components/inspector/memory-tab';
 import { ChatQueuePanel } from '@/components/shared/ChatQueuePanel';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
@@ -477,7 +476,6 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
   const [review, setReview] = useState<Review>();
   const [attachmentPreview, setAttachmentPreview] = useState<string>();
   const [openArtifact, setOpenArtifact] = useState<ManualToolArtifact | null>(null);
-  const [memoryOpen, setMemoryOpen] = useState(false);
   const [dismissedChatErrorKey, setDismissedChatErrorKey] = useState<string>();
   const [draggingFiles, setDraggingFiles] = useState(false);
   const dragDepth = useRef(0);
@@ -851,7 +849,6 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
     </div>
     <div className="shrink-0 border-t border-border/70 px-4 pt-2">
       <div className="mx-auto w-full max-w-4xl">
-        <div role="status" className="mb-2 flex min-h-4 items-center gap-2 text-[11px] text-muted-foreground">{running ? <><Loader2 className="size-3 shrink-0 animate-spin" /><span className="min-w-0 break-words">{chat?.activity || 'Working on your plan'}</span></> : chat?.status === 'cancelled' ? 'Stopped · partial response kept' : chat?.status === 'complete' ? 'Ready for your next thought' : failed ? 'Response stopped · partial reply kept' : 'Plan, board and research in context'}</div>
         {retryMessage && (
           <div className="mb-2 flex flex-wrap items-center gap-2">
             {updateFailure && (
@@ -910,7 +907,7 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
           onRetry={itemId => void retryQueued(itemId)}
           onCancel={itemId => void cancelQueued(itemId)}
         />
-        <ManualComposer key={conversation.id} surface="planning" agent={controlAgent} agents={conversations} native live={Boolean(chat) && !loadError} pending={busy} sendDisabled={!model} draft={preferences.draft} files={files} onDraft={value => update(key, { draft: value })} onAddFiles={addIncomingFiles} onRemoveFile={file => usePlanningChatStore.getState().updateFiles(key, current => current.filter(item => item !== file))} onSend={() => void send()} onMemory={() => setMemoryOpen(true)} onApply={applyModel} autoApprove={conversation.runtimeType === 'opencode' ? { available: Boolean(chat), enabled: conversation.openCodeAutoApprove } : undefined} onAutoApprove={async enabled => { await onPatch({ openCodeAutoApprove: enabled }); }} permissionControl={conversation.runtimeType === 'codex' ? <CodexPermissions agent={controlAgent} live={false} disabled={busy} onApply={applyPermissions} /> : undefined} statusText={running ? 'Working · settings apply next reply' : busy ? 'Saving…' : 'Ready · @ for integrations'} />
+        <ManualComposer key={conversation.id} surface="planning" agent={controlAgent} agents={conversations} native live={Boolean(chat) && !loadError} pending={busy} sendDisabled={!model} draft={preferences.draft} files={files} onDraft={value => update(key, { draft: value })} onAddFiles={addIncomingFiles} onRemoveFile={file => usePlanningChatStore.getState().updateFiles(key, current => current.filter(item => item !== file))} onSend={() => void send()} onApply={applyModel} autoApprove={conversation.runtimeType === 'opencode' ? { available: Boolean(chat), enabled: conversation.openCodeAutoApprove } : undefined} onAutoApprove={async enabled => { await onPatch({ openCodeAutoApprove: enabled }); }} permissionControl={conversation.runtimeType === 'codex' ? <CodexPermissions agent={controlAgent} live={false} disabled={busy} onApply={applyPermissions} /> : undefined} statusText={running ? 'Working · settings apply next reply' : busy ? 'Saving…' : chat?.status === 'cancelled' ? 'Stopped · partial response kept' : failed ? 'Response stopped · partial reply kept' : 'Ready · @ for integrations'} />
       </div>
     </div>
     <Dialog open={!!review} onOpenChange={open => { if (!open && !busy) setReview(undefined); }}>
@@ -925,17 +922,6 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
       </DialogContent>
     </Dialog>
     <Dialog open={Boolean(attachmentPreview)} onOpenChange={open => { if (!open) setAttachmentPreview(undefined); }}><DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-3xl"><DialogHeader><DialogTitle className="break-all text-sm">{attachmentPreview?.split('/').pop()}</DialogTitle><DialogDescription>Saved with this plan.</DialogDescription></DialogHeader>{attachmentPreview && <PlanningMedia workspaceId={workspaceId} planId={planId} path={attachmentPreview} />}</DialogContent></Dialog>
-    <Dialog open={memoryOpen} onOpenChange={setMemoryOpen}>
-      <DialogContent className="flex h-[calc(100vh-3rem)] w-[calc(100vw-3rem)] max-w-none flex-col overflow-hidden rounded-2xl p-0 sm:max-w-none">
-        <DialogHeader className="shrink-0 border-b border-border px-6 py-4">
-          <DialogTitle>Project memory</DialogTitle>
-          <DialogDescription>Saved workspace decisions, architecture notes, and references.</DialogDescription>
-        </DialogHeader>
-        <div className="min-h-0 flex-1 overflow-auto">
-          <MemoryTab />
-        </div>
-      </DialogContent>
-    </Dialog>
     <ArtifactPreviewDialog
       artifact={openArtifact}
       cwd={workspacePath}
