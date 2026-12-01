@@ -275,33 +275,20 @@ export class ManualConversationStore {
     let workspaceRoot: string;
     try { workspaceRoot = fs.realpathSync(this.workspace(workspaceId).path); } catch { return undefined; }
     const targetNorm = process.platform === 'win32' ? relativePath.toLowerCase() : relativePath;
+    const slashIdx = relativePath.indexOf('/');
+    const targetTopDir = slashIdx > 0 ? relativePath.slice(0, slashIdx).toLowerCase() : '';
     const now = Date.now();
     const bridge = new ManualProviderBridge(this.dataDir);
+    const MAX_WORKING_AGE_MS = 15 * 60_000;
 
-    // 1. Highest precision: exact file path touched by a tab's CLI tool call in this workspace.
-    let bestExact: { conversationId: string; agentId: string; at: number; isWrite: boolean } | undefined;
-    for (const conv of conversations) {
-      for (const agent of conv.agents) {
-        const touches = bridge.recentFileTouches(agent, now - 120_000);
-        for (const touch of touches) {
-          const rels = this.normalizeRelativePaths(workspaceRoot, [touch.path]);
-          const matched = rels.some(rel => (process.platform === 'win32' ? rel.toLowerCase() : rel) === targetNorm);
-          if (!matched) continue;
-          const isWrite = touch.kind === 'write';
-          if (
-            !bestExact
-            || (isWrite && !bestExact.isWrite)
-            || (isWrite === bestExact.isWrite && touch.at >= bestExact.at)
-          ) {
-            bestExact = { conversationId: conv.id, agentId: agent.id, at: touch.at, isWrite };
-          }
-        }
-      }
-    }
-    if (bestExact) return { conversationId: bestExact.conversationId, agentId: bestExact.agentId };
-
-    // 2. Active-turn attribution (catches shell commands, Bash, run_command, subagents, codegen).
-    let bestActive: { conversationId: string; agentId: string; priority: number; at: number } | undefined;
+    type CandidateInfo = {
+      conversationId: string;
+      agentId: string;
+      priority: number;
+      at: number;
+      touches: Array<{ rels: string[]; kind: 'read' | 'write'; at: number }>;
+    };
+    const candidates: CandidateInfo[] = [];
     for (const conv of conversations) {
       for (const agent of conv.agents) {
         const hint = this.turnHints.get(agent.id);
@@ -314,7 +301,7 @@ export class ManualConversationStore {
 
         let priority = 0;
         let at = 0;
-        if (act.state === 'working') {
+        if (act.state === 'working' && (actAge <= MAX_WORKING_AGE_MS || hintAge <= MAX_WORKING_AGE_MS)) {
           priority = 3;
           at = Number.isFinite(actAt) ? actAt : (hint?.at || now);
         } else if (hintAge <= 45_000 && act.state !== 'completed') {
@@ -328,9 +315,66 @@ export class ManualConversationStore {
           at = hint!.at;
         }
 
-        if (priority > 0 && (!bestActive || priority > bestActive.priority || (priority === bestActive.priority && at > bestActive.at))) {
-          bestActive = { conversationId: conv.id, agentId: agent.id, priority, at };
+        const rawTouches = bridge.recentFileTouches(agent, now - 600_000);
+        const touches = rawTouches.map(touch => ({
+          rels: this.normalizeRelativePaths(workspaceRoot, [touch.path]),
+          kind: touch.kind,
+          at: touch.at,
+        }));
+        candidates.push({ conversationId: conv.id, agentId: agent.id, priority, at, touches });
+      }
+    }
+
+    // 1. Highest precision: exact file path touched by a tab's CLI tool call in this workspace.
+    // Write touches within 120s always qualify; read-only touches only qualify if the agent is currently active
+    // so an idle chat that previously read a file cannot hijack an external edit or another chat's edit.
+    let bestExact: { conversationId: string; agentId: string; at: number; isWrite: boolean } | undefined;
+    for (const candidate of candidates) {
+      for (const touch of candidate.touches) {
+        if (now - touch.at > 120_000) continue;
+        const isWrite = touch.kind === 'write';
+        if (!isWrite && candidate.priority === 0) continue;
+        const matched = touch.rels.some(rel => (process.platform === 'win32' ? rel.toLowerCase() : rel) === targetNorm);
+        if (!matched) continue;
+        if (
+          !bestExact
+          || (isWrite && !bestExact.isWrite)
+          || (isWrite === bestExact.isWrite && touch.at >= bestExact.at)
+        ) {
+          bestExact = { conversationId: candidate.conversationId, agentId: candidate.agentId, at: touch.at, isWrite };
         }
+      }
+    }
+    if (bestExact) return { conversationId: bestExact.conversationId, agentId: bestExact.agentId };
+
+    // 2. Active-turn attribution (catches shell commands, Bash, run_command, subagents, codegen).
+    // In multi-subproject workspaces (e.g. AtrisUniverse/AtrisAgent vs AtrisUniverse/AtrisHub),
+    // prefer an active agent that has recently touched files in the same top-level subproject folder.
+    let bestActive: { conversationId: string; agentId: string; tier: number; sameSubproject: number; priority: number; at: number } | undefined;
+    for (const candidate of candidates) {
+      if (candidate.priority <= 0) continue;
+      const tier = candidate.priority >= 2 ? 2 : 1;
+      const sameSubproject = targetTopDir && candidate.touches.some(touch =>
+        touch.rels.some(rel => {
+          const idx = rel.indexOf('/');
+          return idx > 0 && rel.slice(0, idx).toLowerCase() === targetTopDir;
+        }),
+      ) ? 1 : 0;
+      if (
+        !bestActive
+        || tier > bestActive.tier
+        || (tier === bestActive.tier && sameSubproject > bestActive.sameSubproject)
+        || (tier === bestActive.tier && sameSubproject === bestActive.sameSubproject && candidate.priority > bestActive.priority)
+        || (tier === bestActive.tier && sameSubproject === bestActive.sameSubproject && candidate.priority === bestActive.priority && candidate.at > bestActive.at)
+      ) {
+        bestActive = {
+          conversationId: candidate.conversationId,
+          agentId: candidate.agentId,
+          tier,
+          sameSubproject,
+          priority: candidate.priority,
+          at: candidate.at,
+        };
       }
     }
     if (bestActive) return { conversationId: bestActive.conversationId, agentId: bestActive.agentId };

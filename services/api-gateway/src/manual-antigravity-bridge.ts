@@ -1064,25 +1064,56 @@ export class ManualAntigravityBridge {
     } catch {
       return [];
     }
+    const lastUserIndex = [...parsed.sortedSteps].reverse().find(([, s]) => s.type === 'USER_INPUT' && s.source === 'USER_EXPLICIT')?.[0] ?? -1;
+    const lastPlannerIndex = [...parsed.sortedSteps].reverse().find(([, s]) => s.type === 'PLANNER_RESPONSE' && s.source === 'MODEL')?.[0] ?? -1;
+    const latestTurnStart = Math.max(lastUserIndex, lastPlannerIndex);
+    const parseHeaderMs = (content: unknown): number | undefined => {
+      if (typeof content !== 'string') return undefined;
+      const completed = /^Completed At:\s*([^\r\n]+)/im.exec(content);
+      if (completed) {
+        const parsedMs = Date.parse(completed[1].trim());
+        if (Number.isFinite(parsedMs)) return parsedMs;
+      }
+      const created = /^Created At:\s*([^\r\n]+)/im.exec(content);
+      if (created) {
+        const parsedMs = Date.parse(created[1].trim());
+        if (Number.isFinite(parsedMs)) return parsedMs;
+      }
+      return undefined;
+    };
     const writeTools = new Set(['edit_file', 'write_file', 'replace_file_content', 'multi_replace_file_content', 'write_to_file', 'delete_file']);
     const touches: Array<{ path: string; kind: 'read' | 'write'; at: number }> = [];
-    for (const [, step] of parsed.sortedSteps) {
+    for (const [stepIndex, step] of parsed.sortedSteps) {
       if (step.type !== 'PLANNER_RESPONSE' || !Array.isArray(step.tool_calls)) continue;
-      const tsStr = stepTimestamp(step);
-      const at = tsStr ? Date.parse(tsStr) : fallbackMs;
-      if (Number.isFinite(at) && at < sinceMs) continue;
-      for (const call of step.tool_calls) {
+      const stepTsStr = stepTimestamp(step);
+      const stepTs = stepTsStr ? Date.parse(stepTsStr) : NaN;
+      step.tool_calls.forEach((call: any, callIndex: number) => {
         const name = String(call?.name || '');
         const kind = writeTools.has(name) ? 'write' : name === 'read_file' ? 'read' : undefined;
-        if (!kind) continue;
+        if (!kind) return;
+        const resultStep = parsed.steps.get(stepIndex + 1 + callIndex);
+        const resultTsStr = stepTimestamp(resultStep);
+        const resultTs = (resultTsStr ? Date.parse(resultTsStr) : NaN);
+        const headerTs = parseHeaderMs(resultStep?.content);
+        const explicitAt = Number.isFinite(headerTs)
+          ? headerTs!
+          : Number.isFinite(resultTs)
+            ? resultTs
+            : Number.isFinite(stepTs)
+              ? stepTs
+              : undefined;
+        // Only fall back to transcript mtime for the latest turn when no step/result timestamp exists;
+        // never re-stamp historical tool calls from hours ago as "just touched".
+        const at = explicitAt !== undefined ? explicitAt : (stepIndex >= latestTurnStart ? fallbackMs : NaN);
+        if (!Number.isFinite(at) || at < sinceMs) return;
         const args = unwrapAntigravityArgsRecord(call?.args && typeof call.args === 'object' ? call.args : {});
         for (const key of ['Path', 'path', 'TargetFile', 'file_path']) {
           const candidate = args[key];
           if (typeof candidate === 'string' && candidate.trim()) {
-            touches.push({ path: candidate.trim(), kind, at: Number.isFinite(at) ? at : fallbackMs });
+            touches.push({ path: candidate.trim(), kind, at });
           }
         }
-      }
+      });
     }
     return touches;
   }

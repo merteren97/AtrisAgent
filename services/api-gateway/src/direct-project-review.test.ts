@@ -170,3 +170,70 @@ test('conversation-scoped review ignores pre-existing Git diff, aggregates multi
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('multi-subproject workspace skips fake root .git, falls back to owning subproject Git HEAD for preview, ignores startup diffs, and prunes excluded caches', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'atris-direct-multi-'));
+  const project = path.join(root, 'AtrisUniverse');
+  const subRepo = path.join(project, 'SubApp');
+  const data = path.join(root, 'data');
+  fs.mkdirSync(path.join(project, '.git', 'info'), { recursive: true });
+  fs.writeFileSync(path.join(project, '.git', 'info', 'exclude'), '.atris-worktrees/\n');
+  fs.mkdirSync(path.join(subRepo, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(project, 'local-release', 'cache', 'cargo-target'), { recursive: true });
+  fs.mkdirSync(data, { recursive: true });
+
+  const runGit = (...args: string[]) => execFileSync('git', args, { cwd: subRepo, windowsHide: true });
+  runGit('init', '-q');
+  runGit('config', 'user.email', 'test@example.com');
+  runGit('config', 'user.name', 'Test User');
+  fs.writeFileSync(path.join(subRepo, 'src', 'app.ts'), 'export const v = 1;\n');
+  runGit('add', 'src/app.ts');
+  runGit('commit', '-q', '-m', 'init');
+  // Compiled/cache artifacts must be excluded from direct review.
+  fs.writeFileSync(path.join(subRepo, 'tsconfig.tsbuildinfo'), '{"cache":true}');
+  fs.writeFileSync(path.join(project, 'local-release', 'cache', 'cargo-target', 'dep.rlib'), Buffer.alloc(1024, 1));
+
+  const db = new Database(path.join(data, 'test.db'));
+  db.exec('PRAGMA foreign_keys=ON; CREATE TABLE workspaces (id TEXT PRIMARY KEY, path TEXT NOT NULL)');
+  db.prepare('INSERT INTO workspaces VALUES (?,?)').run('universe', project);
+
+  let activeAttribution: { conversationId: string; agentId?: string } | undefined = { conversationId: 'conv-1', agentId: 'a1' };
+  let review = new DirectProjectReview(db, data, id => id === 'universe' ? project : undefined, () => activeAttribution);
+  try {
+    await review.ready('universe');
+    // Seeded cleanly without excluded cache files, and startup never attributes files to conv-1.
+    assert.deepEqual((await review.listForConversation('universe', 'conv-1', false)).files, []);
+    const trackedPaths = (db.prepare('SELECT path FROM direct_review_head WHERE project = ?').all('universe') as Array<{ path: string }>).map(r => r.path);
+    assert.deepEqual(trackedPaths, ['SubApp/src/app.ts']);
+
+    // Close, make an external pre-startup edit on disk AND inject legacy stale cache rows into DB, then reopen.
+    await review.close();
+    fs.writeFileSync(path.join(subRepo, 'src', 'app.ts'), 'export const v = 2;\n');
+    db.prepare('INSERT INTO direct_review_blob VALUES (?, ?, ?)').run('universe', 'stale-blob', Buffer.alloc(2048, 7));
+    db.prepare('INSERT INTO direct_review_head VALUES (?, ?, ?, ?, ?, NULL)').run('universe', 'local-release/cache/cargo-target/dep.rlib', 'stale-blob', 's', 0o644);
+    db.prepare('INSERT INTO direct_review_conversation_entry VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)')
+      .run('conv-1', 'universe', 'SubApp/tsconfig.tsbuildinfo', 'a', 0o644, 'b', 'rev-cache', 'pending', new Date().toISOString());
+
+    review = new DirectProjectReview(db, data, id => id === 'universe' ? project : undefined, () => activeAttribution);
+    await review.ready('universe');
+    // Pre-startup external edit must NOT pollute conv-1, and stale excluded rows/blobs are pruned automatically.
+    assert.deepEqual((await review.listForConversation('universe', 'conv-1', false)).files, []);
+    assert.equal((db.prepare('SELECT COUNT(*) AS c FROM direct_review_blob WHERE digest = ?').get('stale-blob') as { c: number } | undefined)?.c, 0);
+
+    // Live edit after startup IS attributed to conv-1.
+    fs.writeFileSync(path.join(subRepo, 'src', 'app.ts'), 'export const v = 3;\n');
+    const files = (await review.listForConversation('universe', 'conv-1', true)).files;
+    assert.equal(files.length, 1);
+    assert.equal(files[0].path, 'SubApp/src/app.ts');
+    assert.equal(files[0].restorable, true);
+
+    // Even if SQLite blobs were missing (legacy budget-exhausted DB), preview falls back to owning subproject Git HEAD + disk.
+    db.prepare('DELETE FROM direct_review_blob WHERE project = ?').run('universe');
+    const fallbackPreview = await review.previewForConversation('universe', 'conv-1', 'SubApp/src/app.ts', files[0].revision);
+    assert.deepEqual(fallbackPreview, { before: 'export const v = 1;\n', after: 'export const v = 3;\n' });
+  } finally {
+    await review.close();
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

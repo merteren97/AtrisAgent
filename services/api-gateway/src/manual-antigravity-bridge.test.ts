@@ -559,5 +559,43 @@ try {
   fs.utimesSync(fullTranscript, newerTurnTime, newerTurnTime);
   assert.equal(bridge.activity(third).state, 'working', 'New USER_INPUT after cancellation must resume working state');
 
+  // 7. recentFileTouches must respect per-step Created At / Completed At timestamps so historical
+  // reads from hours ago are not treated as touched 1 second ago when the transcript mtime updates.
+  const recentIso = new Date().toISOString();
+  fs.writeFileSync(fullTranscript, [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'Old turn' }),
+    JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      source: 'MODEL',
+      status: 'DONE',
+      tool_calls: [{ name: 'read_file', args: { Path: '"/repo/old-read.ts"' } }],
+    }),
+    JSON.stringify({
+      step_index: 2,
+      type: 'GENERIC',
+      source: 'MODEL',
+      status: 'DONE',
+      content: 'Created At: 2020-01-01T00:00:00Z\nCompleted At: 2020-01-01T00:00:01Z\nold file content',
+    }),
+    JSON.stringify({ step_index: 3, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'New turn' }),
+    JSON.stringify({
+      step_index: 4,
+      type: 'PLANNER_RESPONSE',
+      source: 'MODEL',
+      status: 'DONE',
+      tool_calls: [{ name: 'edit_file', args: { Path: '"/repo/fresh-edit.ts"' } }],
+    }),
+    JSON.stringify({
+      step_index: 5,
+      type: 'GENERIC',
+      source: 'MODEL',
+      status: 'DONE',
+      content: `Created At: ${recentIso}\nCompleted At: ${recentIso}\nEdited`,
+    }),
+  ].join('\n'));
+  const touches = bridge.recentFileTouches(third, Date.now() - 60_000);
+  assert.deepEqual(touches.map(t => ({ path: t.path, kind: t.kind })), [{ path: '/repo/fresh-edit.ts', kind: 'write' }]);
+
   console.log('Antigravity transcript parsing, isolated log binding, resume and ambiguity tests passed.');
 } finally { fs.rmSync(root,{recursive:true,force:true}); }
