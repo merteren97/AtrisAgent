@@ -1295,4 +1295,75 @@ for (const autoApprove of [false, true]) {
   }
 }
 
+// Stability regressions: unclosed/glued/tagged fences, exact-repeat Antigravity snapshots,
+// agent_progressed keepalive, trailing-whitespace patch fallback, direct-edit modifiedPaths, and retryQueued.
+{
+  // 1. Unclosed fence at EOF with valid JSON, json tag, glued opening/closing fences.
+  const unclosedValid = 'Summary done.\n```atris-plan-update\n{"path":"plan.md","content":"# Recovered plan"}';
+  assert.deepEqual(extractPlanningUpdates(unclosedValid), [{ path: 'plan.md', content: '# Recovered plan' }]);
+
+  const taggedAndGlued = 'Updated.```atris-plan-update json\n{"path":"plan.md","content":"# Tagged"}\n```';
+  assert.deepEqual(extractPlanningUpdates(taggedAndGlued), [{ path: 'plan.md', content: '# Tagged' }]);
+
+  const inlineClose = '```atris-plan-update\n{"path":"plan.md","content":"# Inline close"}```';
+  assert.deepEqual(extractPlanningUpdates(inlineClose), [{ path: 'plan.md', content: '# Inline close' }]);
+
+  // Genuinely truncated JSON inside unclosed fence must still fail.
+  assert.throws(() => extractPlanningUpdates('```atris-plan-update\n{"path":"plan.md","content":"# Truncated'), /incomplete document update/);
+
+  // 2. Exact-repeat Antigravity text_delta snapshot must not duplicate output or atris-plan-update blocks.
+  const f = fixture('antigravity');
+  try {
+    await f.controller.send('w', 'p', input('dedup-1'));
+    await until(() => Boolean(f.adapters[0]?.options));
+    const snapshotPayload = 'Dokümantasyon güncellendi.\n```atris-plan-update\n{"path":"plan.md","content":"# Deduplicated Plan"}\n```';
+    f.adapters[0].emit('text_delta', { content: snapshotPayload });
+    f.adapters[0].emit('text_delta', { content: snapshotPayload }); // exact repeat on step done
+    f.adapters[0].emit('task_completed', { result: 'Antigravity task completed' });
+    const done = f.controller.get('w', 'p');
+    assert.equal(done.status, 'complete', 'Exact-repeat Antigravity snapshot must not trigger duplicate-block failure');
+    assert.equal(f.store.readDocument('w', 'p', 'plan.md').content, '# Deduplicated Plan');
+
+    // 3. agent_progressed extends the inactivity timeout.
+    f.options.timeoutMs = 100;
+    f.options.maxDurationMs = 2_000;
+    await f.controller.send('w', 'p', input('prog-1'));
+    await until(() => Boolean(f.adapters[1]?.options));
+    for (let i = 0; i < 4; i += 1) {
+      await delay(40);
+      f.adapters[1].emit('agent_progressed', { progress: `Step ${i}` });
+      assert.equal(f.controller.get('w', 'p').status, 'running');
+    }
+    // Trailing-whitespace patch fallback + direct edit modifiedPaths
+    f.store.documents.set('w:p:plan.md', { content: '# Plan  \nOld line   \nEnd', revision: 'ws-rev' });
+    f.store.documents.set('w:p:research/context.md', { content: 'Directly edited by CLI tool', revision: 'direct-rev-2' });
+    f.adapters[1].emit('task_completed', {
+      result: 'Patched.\n```atris-plan-update\n{"path":"plan.md","mode":"patch","patches":[{"find":"Old line","replace":"New line"}]}\n```',
+    });
+    const patchedState = f.controller.get('w', 'p');
+    assert.equal(patchedState.status, 'complete');
+    assert.equal(patchedState.proposals.at(-1)?.status, 'conflict', 'Different revision from pre-turn snapshot triggers conflict as expected');
+    assert.deepEqual(patchedState.modifiedPaths, ['plan.md', 'research/context.md']);
+  } finally {
+    await f.controller.close();
+  }
+
+  // 4. Trailing-whitespace fallback succeeds when revision matches.
+  const f2 = fixture('antigravity');
+  f2.store.documents.set('w:p:plan.md', { content: '# Plan  \nOld line   \nEnd', revision: 'ws-rev' });
+  try {
+    await f2.controller.send('w', 'p', input('ws-patch'));
+    await until(() => Boolean(f2.adapters[0]?.options));
+    f2.adapters[0].emit('task_completed', {
+      result: 'Patched.\n```atris-plan-update\n{"path":"plan.md","mode":"patch","patches":[{"find":"Old line\\nEnd","replace":"New line\\nEnd"}]}\n```',
+    });
+    const st = f2.controller.get('w', 'p');
+    assert.equal(st.status, 'complete');
+    assert.equal(st.proposals.at(-1)?.status, 'applied');
+    assert.equal(f2.store.readDocument('w', 'p', 'plan.md').content, '# Plan  \nNew line\nEnd');
+  } finally {
+    await f2.controller.close();
+  }
+}
+
 console.log('Planning chat: HTTP lifecycle, restart, CAS proposals, cancellation, model validation, independent conversations, archive/reopen, controls, native approval replies and portable attachments passed. No provider processes launched.');

@@ -1,3 +1,6 @@
+export * from './mobile-types';
+export * from './remote-agent-commands';
+
 export interface Pairing {
   version: 1;
   relay: string;
@@ -119,14 +122,31 @@ export class RemoteClient {
       });
     });
   }
-  request<T>(method: string, params?: Record<string, unknown>): Promise<T> {
+  isSocketOpen(): boolean {
+    return this.socket?.readyState === 1;
+  }
+  request<T>(method: string, params?: Record<string, unknown>, options?: { timeoutMs?: number }): Promise<T> {
     const socket = this.socket; const channel = this.channel;
     if (!socket || socket.readyState !== 1 || !channel) return Promise.reject(new Error('Desktop is disconnected.'));
+    const timeoutMs = typeof options?.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : 30_000;
     const id = crypto.randomUUID();
     return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error('Desktop did not confirm the operation.')); }, 30_000);
+      const timer = setTimeout(() => {
+        if (this.pending.delete(id)) reject(new Error('Desktop did not confirm the operation.'));
+      }, timeoutMs);
       this.pending.set(id, { resolve: value => resolve(value as T), reject, timer });
-      this.transmit = this.transmit.then(async () => { const packet = await channel.seal({ id, method, params }); if (this.socket !== socket) throw new Error('Connection changed.'); socket.send(JSON.stringify(packet)); }).catch(() => { this.pending.delete(id); clearTimeout(timer); reject(new Error('Could not send to desktop.')); });
+      this.transmit = this.transmit.then(async () => {
+        const packet = await channel.seal({ id, method, params });
+        if (this.socket !== socket) throw new Error('Connection changed.');
+        socket.send(JSON.stringify(packet));
+      }).catch(() => {
+        const pending = this.pending.get(id);
+        if (pending) {
+          this.pending.delete(id);
+          clearTimeout(pending.timer);
+          reject(new Error('Could not send to desktop.'));
+        }
+      });
     });
   }
   private rejectPending() { for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(new Error('Connection lost; delivery is not confirmed.')); } this.pending.clear(); }
@@ -134,14 +154,49 @@ export class RemoteClient {
 }
 
 export interface DeviceConnection { id: string; username: string; approved: boolean; online?: boolean; deviceId?: string }
+const MAX_ACTIVE_DEVICES = 8;
+const MAX_APPROVED_DEVICES = 16;
 export class RemoteHost {
   private socket?: SocketLike;
   private devices = new Map<string, { channel?: EncryptedChannel; info: DeviceConnection; verified: boolean; queue: Promise<void> }>();
   private transmit = Promise.resolve();
-  constructor(private readonly pairing: Pairing, private readonly handle: (method: string, params: Record<string, unknown>) => Promise<unknown>, private readonly changed: (devices: DeviceConnection[]) => void, private readonly factory: SocketFactory = url => new WebSocket(url), private readonly disconnected: () => void = () => {}, initialApprovedDevices: DeviceConnection[] = []) {
+  constructor(private readonly pairing: Pairing, private readonly handle: (method: string, params: Record<string, unknown>) => Promise<unknown>, private readonly changed: (devices: DeviceConnection[]) => void, private readonly factory: SocketFactory = url => new WebSocket(url), private readonly disconnected: (code?: number, reason?: string) => void = () => {}, initialApprovedDevices: DeviceConnection[] = []) {
     for (const item of initialApprovedDevices) {
       if (!item?.id || !item.approved) continue;
       this.devices.set(item.id, { info: { id: item.id, username: String(item.username || '').slice(0, 80), approved: true, online: false, ...(item.deviceId ? { deviceId: item.deviceId } : {}) }, verified: true, queue: Promise.resolve() });
+    }
+    this.trimApprovedDevices();
+  }
+  private activeDeviceCount(): number {
+    let count = 0;
+    for (const device of this.devices.values()) {
+      if (device.info.online !== false) count++;
+    }
+    return count;
+  }
+  private trimApprovedDevices(): void {
+    let approvedCount = 0;
+    for (const device of this.devices.values()) {
+      if (device.info.approved) approvedCount++;
+    }
+    if (approvedCount <= MAX_APPROVED_DEVICES) return;
+    for (const [id, device] of this.devices.entries()) {
+      if (approvedCount <= MAX_APPROVED_DEVICES) break;
+      if (device.info.approved && device.info.online === false) {
+        this.devices.delete(id);
+        approvedCount--;
+      }
+    }
+  }
+  private markDevicesDisconnected(): void {
+    for (const [id, device] of this.devices.entries()) {
+      if (device.info.approved) {
+        device.channel = undefined;
+        device.verified = true;
+        device.info = { ...device.info, online: false };
+      } else {
+        this.devices.delete(id);
+      }
     }
   }
   private findApprovedMatch(username: string, deviceId?: string): [string, { channel?: EncryptedChannel; info: DeviceConnection; verified: boolean; queue: Promise<void> }] | undefined {
@@ -169,7 +224,7 @@ export class RemoteHost {
             const username = String(message.username).slice(0, 80);
             const incomingDeviceId = typeof message.deviceId === 'string' && message.deviceId.length > 0 && message.deviceId.length <= 128 ? message.deviceId : undefined;
             const matched = this.findApprovedMatch(username, incomingDeviceId);
-            if (!matched && (Date.now() > this.pairing.expiresAt || this.devices.size >= 8)) { this.disconnectDevice(message.sessionId); return; }
+            if (!matched && (Date.now() > this.pairing.expiresAt || this.activeDeviceCount() >= MAX_ACTIVE_DEVICES)) { this.disconnectDevice(message.sessionId); return; }
             if (matched) {
               const [oldKey, existing] = matched;
               if (oldKey !== message.sessionId) this.devices.delete(oldKey);
@@ -230,11 +285,31 @@ export class RemoteHost {
         } catch { reject(new Error('Invalid relay response.')); this.close(); }
       });
       socket.addEventListener('error', () => { clearTimeout(timer); reject(new Error('Relay connection failed.')); });
-      socket.addEventListener('close', () => { clearTimeout(timer); reject(new Error('Relay disconnected.')); if (this.socket === socket) { this.socket = undefined; this.devices.clear(); this.notify(); this.disconnected(); } });
+      socket.addEventListener('close', (event: any) => {
+        clearTimeout(timer);
+        reject(new Error('Relay disconnected.'));
+        if (this.socket === socket) {
+          this.socket = undefined;
+          this.markDevicesDisconnected();
+          const code = typeof event?.code === 'number' ? event.code : undefined;
+          const reason = typeof event?.reason === 'string' ? event.reason : undefined;
+          this.disconnected(code, reason);
+          this.notify();
+        }
+      });
     });
   }
-  approve(id: string): void { const device = this.devices.get(id); if (device?.verified) device.info.approved = true; this.notify(); }
+  approve(id: string): void {
+    const device = this.devices.get(id);
+    if (device?.verified) {
+      device.info.approved = true;
+      this.devices.delete(id);
+      this.devices.set(id, device);
+      this.trimApprovedDevices();
+    }
+    this.notify();
+  }
   disconnectDevice(id: string): void { this.devices.delete(id); this.socket?.send(JSON.stringify({ type: 'disconnect', sessionId: id })); this.notify(); }
   private notify() { this.changed([...this.devices.values()].filter(device => device.verified).map(device => ({ ...device.info }))); }
-  close(): void { const socket = this.socket; this.socket = undefined; socket?.close(); this.devices.clear(); this.notify(); }
+  close(): void { const socket = this.socket; this.socket = undefined; socket?.close(); this.markDevicesDisconnected(); this.notify(); }
 }

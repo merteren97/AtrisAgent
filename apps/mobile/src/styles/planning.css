@@ -1,0 +1,222 @@
+/*
+ * AtrisAgent Mobile Planning & Mission DAG Styles
+ */
+
+.plan-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.plan-section {
+  display: grid;
+  gap: 8px;
+}
+
+.plan-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 2px;
+}
+
+.plan-section-header h3 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--fg);
+}
+
+.plan-count-badge {
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--muted-bg);
+  color: var(--muted-fg);
+}
+
+.board-card,
+.mission-card {
+  width: 100%;
+  text-align: left;
+  padding: 14px;
+  border-radius: 14px;
+  border: 1px solid var(--border-hairline);
+  background: var(--card-bg);
+  color: var(--card-fg);
+  box-shadow: var(--shadow-card);
+  display: grid;
+  gap: 8px;
+  transition: border-color 150ms ease;
+}
+
+.board-card:hover,
+.mission-card:hover {
+  border-color: color-mix(in srgb, hsl(var(--primary)) 50%, hsl(var(--border)));
+}
+
+.board-card-top,
+.mission-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.board-card-title,
+.mission-card-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+.board-card-summary {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted-fg);
+}
+
+.board-card-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted-fg);
+}
+
+.status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  border: 1px solid var(--border-hairline);
+  background: var(--muted-bg);
+  color: var(--fg);
+  text-transform: capitalize;
+  flex-shrink: 0;
+}
+
+.status-badge--idea { color: var(--muted-fg); }
+.status-badge--in-progress {
+  color: hsl(var(--primary));
+  border-color: color-mix(in srgb, hsl(var(--primary)) 45%, transparent);
+  background: color-mix(in srgb, hsl(var(--primary)) 12%, transparent);
+}
+.status-badge--review {
+  color: hsl(var(--warning));
+  border-color: color-mix(in srgb, hsl(var(--warning)) 45%, transparent);
+  background: color-mix(in srgb, hsl(var(--warning)) 12%, transparent);
+}
+.status-badge--done {
+  color: hsl(var(--success));
+  border-color: color-mix(in srgb, hsl(var(--success)) 45%, transparent);
+  background: color-mix(in srgb, hsl(var(--success)) 12%, transparent);
+}
+.status-badge--blocked,
+.status-badge--failed {
+  color: hsl(var(--destructive));
+  border-color: color-mix(in srgb, hsl(var(--destructive)) 45%, transparent);
+  background: color-mix(in srgb, hsl(var(--destructive)) 12%, transparent);
+}
+
+.plan-toc {
+  border: 1px solid var(--border-hairline);
+  border-radius: 12px;
+  background: var(--card-bg);
+  padding: 10px 12px;
+  display: grid;
+  gap: 4px;
+}
+
+.plan-toc-item {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  text-align: left;
+  font-size: 13px;
+  padding: 4px 8px;
+  border-radius: 8px;
+}
+
+.plan-toc-item:hover {
+  background: var(--accent-bg);
+}
+
+.plan-run-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-elevated);
+}
+
+.plan-proposal-card {
+  margin-top: 8px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, hsl(var(--primary)) 40%, hsl(var(--border)));
+  background: var(--card-bg);
+  display: grid;
+  gap: 8px;
+}
+
+.mission-dag-deps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mission-dep-pill {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 7px;
+  background: var(--muted-bg);
+  color: var(--muted-fg);
+  border: 1px solid var(--border-hairline);
+}
+
+.mission-action-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mission-action-row button {
+  flex: 1;
+  min-width: 110px;
+  min-height: 44px;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 700;
+  border: 1px solid var(--border-hairline);
+  background: var(--secondary-bg);
+  color: var(--secondary-fg);
+}
+
+.mission-action-row .btn-approve {
+  background: hsl(var(--success));
+  border-color: hsl(var(--success));
+  color: #fff;
+}
+
+.mission-action-row .btn-reject {
+  background: color-mix(in srgb, hsl(var(--destructive)) 15%, hsl(var(--card)));
+  border-color: hsl(var(--destructive));
+  color: hsl(var(--destructive));
+}

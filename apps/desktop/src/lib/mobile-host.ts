@@ -1,27 +1,70 @@
 import { invoke } from '@tauri-apps/api/core';
 import { create } from 'zustand';
-import { createPairing, encodePairing, RemoteHost, type DeviceConnection } from '@atris-agent-code/remote';
+import { createPairing, encodePairing, RemoteHost, type DeviceConnection, type MobileCapability, type SocketFactory } from '@atris-agent-code/remote';
 import { apiRequest } from './api-client';
 import { RemoteAgentCommands } from './remote-agent-commands';
 import { createRemoteAgentHost } from './remote-agent-host';
+import { handleManualMobileRpc, MANUAL_MUTATING_METHODS } from './mobile-rpc-manual';
+import { handleOrchestratorMobileRpc, ORCHESTRATOR_MUTATING_METHODS } from './mobile-rpc-orchestrator';
+import { handlePlanningMobileRpc, PLANNING_MUTATING_METHODS, summarizeWorkspacePlans } from './mobile-rpc-planning';
 import type { ManualAgent, ManualConversation, ManualMessage } from '@/stores/manual-store';
 import { useManualStore } from '@/stores/manual-store';
 import { useAccountStore } from '@/stores/account-store';
 import { isTauriRuntime } from './secure-storage';
 
+const MOBILE_CAPABILITIES: MobileCapability[] = [
+  'chatSnapshot',
+  'steer',
+  'swarm',
+  'changes',
+  'missionGraph',
+  'planningBoard',
+  'planChat',
+  'planHandoff',
+];
+
 const defaultRelay = import.meta.env?.VITE_ATRIS_RELAY_URL || 'wss://agent.atrishub.com/remote/v1/ws';
-const STORAGE_KEY = 'atris.desktop.mobile-host.v1';
+const MOBILE_HOST_SECRET_REF = 'session:mobile-host-v1';
+const LEGACY_STORAGE_KEY = 'atris.desktop.mobile-host.v1';
+const RECONNECT_DELAYS_MS = [2_000, 4_000, 8_000, 15_000, 30_000];
+const HOST_REPLACED_CLOSE_CODE = 4009;
 interface PersistedMobileHost { hostId: string; secret: string; relay: string; approvedDevices: DeviceConnection[] }
-interface MobileHostState { status: 'disabled' | 'connecting' | 'online' | 'error'; code: string; error: string; devices: DeviceConnection[]; expiresAt: number }
-export const useMobileHost = create<MobileHostState>(() => ({ status: 'disabled', code: '', error: '', devices: [], expiresAt: 0 }));
+export type MobileHostStatus = 'disabled' | 'connecting' | 'reconnecting' | 'online' | 'error';
+interface MobileHostState { status: MobileHostStatus; code: string; error: string; devices: DeviceConnection[]; expiresAt: number; reconnectAttempt: number }
+export interface StartMobileHostOptions { resetPairing?: boolean; openPairingWindow?: boolean; socketFactory?: SocketFactory }
+export const useMobileHost = create<MobileHostState>(() => ({ status: 'disabled', code: '', error: '', devices: [], expiresAt: 0, reconnectAttempt: 0 }));
 let host: RemoteHost | undefined;
 let generation = 0;
+let activeToken = '';
+let activeRelay = defaultRelay;
+let activeSocketFactory: SocketFactory | undefined;
+let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+let reconnectAttempt = 0;
+let wakeListenersCleanup: (() => void) | undefined;
+let cachedPersistedHost: PersistedMobileHost | null = null;
 
-function readPersistedHost(): PersistedMobileHost | null {
-  if (typeof localStorage === 'undefined') return null;
+function getReconnectDelayMs(attempt: number): number {
+  const base = RECONNECT_DELAYS_MS[Math.min(attempt, RECONNECT_DELAYS_MS.length - 1)];
+  const jitter = 0.85 + Math.random() * 0.3;
+  return Math.round(base * jitter);
+}
+
+function clearReconnectTimer(): void {
+  if (reconnectTimer !== undefined) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = undefined;
+  }
+}
+
+function markDevicesOffline(devices: DeviceConnection[]): DeviceConnection[] {
+  return devices
+    .filter(device => device.approved)
+    .map(device => ({ ...device, online: false }));
+}
+
+function parsePersistedHost(raw: string | null | undefined): PersistedMobileHost | null {
+  if (!raw) return null;
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<PersistedMobileHost>;
     if (!parsed || typeof parsed.hostId !== 'string' || !/^[0-9a-f-]{36}$/i.test(parsed.hostId) || typeof parsed.secret !== 'string' || !parsed.secret || typeof parsed.relay !== 'string' || !parsed.relay) return null;
     const approvedDevices = Array.isArray(parsed.approvedDevices)
@@ -35,9 +78,54 @@ function readPersistedHost(): PersistedMobileHost | null {
   }
 }
 
-function writePersistedHost(data: PersistedMobileHost): void {
+function purgeLegacyLocalStorage(): void {
   if (typeof localStorage === 'undefined') return;
-  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(data)); } catch { /* ignore storage quota/privacy errors */ }
+  try { localStorage.removeItem(LEGACY_STORAGE_KEY); } catch { /* ignore */ }
+}
+
+async function hydratePersistedHost(): Promise<PersistedMobileHost | null> {
+  if (isTauriRuntime()) {
+    try {
+      const stored = await invoke<string | null>('read_local_secret', { secretRef: MOBILE_HOST_SECRET_REF });
+      const parsed = parsePersistedHost(stored);
+      if (parsed) {
+        cachedPersistedHost = parsed;
+        purgeLegacyLocalStorage();
+        return parsed;
+      }
+    } catch {
+      /* fall through to legacy migration check or cached state */
+    }
+    // One-time migration from legacy plaintext localStorage into OS secure storage (DPAPI / keyring).
+    if (typeof localStorage !== 'undefined') {
+      try {
+        const legacy = parsePersistedHost(localStorage.getItem(LEGACY_STORAGE_KEY));
+        if (legacy) {
+          purgeLegacyLocalStorage();
+          writePersistedHost(legacy);
+          return legacy;
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  return cachedPersistedHost;
+}
+
+function readPersistedHost(): PersistedMobileHost | null {
+  return cachedPersistedHost;
+}
+
+function writePersistedHost(data: PersistedMobileHost): void {
+  cachedPersistedHost = data;
+  purgeLegacyLocalStorage();
+  if (isTauriRuntime()) {
+    void invoke('store_local_secret', {
+      secretRef: MOBILE_HOST_SECRET_REF,
+      value: JSON.stringify(data),
+    }).catch(() => { /* ignore secure storage errors */ });
+  }
 }
 
 function syncApprovedDevices(devices: DeviceConnection[]): void {
@@ -50,14 +138,18 @@ function syncApprovedDevices(devices: DeviceConnection[]): void {
 }
 
 function clearPersistedHost(): void {
-  if (typeof localStorage === 'undefined') return;
-  try { localStorage.removeItem(STORAGE_KEY); } catch { /* ignore */ }
+  cachedPersistedHost = null;
+  purgeLegacyLocalStorage();
+  if (isTauriRuntime()) {
+    void invoke('delete_local_secret', { secretRef: MOBILE_HOST_SECRET_REF }).catch(() => { /* ignore */ });
+  }
 }
 
 const commands = new RemoteAgentCommands(createRemoteAgentHost({
   conversations: workspaceId => apiRequest<ManualConversation[]>(`/manual/conversations?workspaceId=${encodeURIComponent(workspaceId)}`),
   terminalStatus: id => invoke('manual_terminal_snapshot', { id, after: 0, statusOnly: true }),
   writeMessage: (id, text) => invoke('manual_terminal_write', { id, data: text, paste: true }),
+  sendPrompt: (id, text, delivery) => apiRequest(`/manual/agents/${encodeURIComponent(id)}/prompt`, { method: 'POST', body: JSON.stringify({ text, delivery }) }),
 }));
 function required(value: unknown): string { if (typeof value !== 'string' || !value || value.length > 200) throw new Error('Invalid identifier'); return value; }
 async function findAgent(id: string): Promise<{ agent: ManualAgent; workspaceId: string }> {
@@ -75,28 +167,44 @@ async function agentView(agent: ManualAgent) {
   return { id: agent.id, conversationId: agent.conversationId, name: agent.name, model: model?.name || agent.model, modelId: agent.catalogId, reasoning: agent.reasoning, runtime: agent.runtimeType, status: status.status !== 'open' ? 'offline' : status.inputReady === false || activity.state === 'attention' ? 'waiting' : activity.state === 'working' ? 'working' : ['ready', 'completed'].includes(activity.state) ? 'idle' : 'unknown' };
 }
 
+const AGENT_MUTATING_METHODS = new Set<string>(['send', 'setModel', 'replyQuestion', 'setPermissions', 'setAutoApprove', ...MANUAL_MUTATING_METHODS]);
+const PLANNING_MUTATING_SET = new Set<string>(PLANNING_MUTATING_METHODS);
+const ORCHESTRATOR_MUTATING_SET = new Set<string>(ORCHESTRATOR_MUTATING_METHODS);
+
+function mutationLockKey(method: string, params: Record<string, unknown>): string {
+  if (AGENT_MUTATING_METHODS.has(method)) return `agent:${required(params.agentId)}`;
+  if (PLANNING_MUTATING_SET.has(method)) return `plan:${required(params.workspaceId)}:${required(params.planId)}`;
+  if (ORCHESTRATOR_MUTATING_SET.has(method)) return `mission:${required(params.missionId)}`;
+  return '';
+}
+
 const activeMutations = new Set<string>();
 export async function handleMobileRequest(method: string, params: Record<string, unknown>): Promise<unknown> {
-  const mutating = ['send', 'setModel', 'replyQuestion', 'setPermissions', 'setAutoApprove'].includes(method);
-  const key = mutating ? required(params.agentId) : '';
-  if (mutating && activeMutations.has(key)) throw new Error('Another remote action is in progress for this agent.');
-  if (mutating) activeMutations.add(key);
+  const key = mutationLockKey(method, params);
+  if (key && activeMutations.has(key)) throw new Error('Another remote action is in progress for this target.');
+  if (key) activeMutations.add(key);
   try { return await executeMobileRequest(method, params); }
-  finally { if (mutating) activeMutations.delete(key); }
+  finally { if (key) activeMutations.delete(key); }
 }
 async function executeMobileRequest(method: string, params: Record<string, unknown>): Promise<unknown> {
-  if (method === 'session') return { connected: true, desktopName: 'AtrisAgent Desktop' };
+  if (method === 'session') return { connected: true, desktopName: 'AtrisAgent Desktop', capabilities: MOBILE_CAPABILITIES };
   if (method === 'workspaces') {
     const workspaces = await apiRequest<Array<{ id: string; name: string }>>('/workspaces');
     return Promise.all(workspaces.map(async workspace => {
       const conversations = await apiRequest<ManualConversation[]>(`/manual/conversations?workspaceId=${encodeURIComponent(workspace.id)}`);
       const [plans, missions] = await Promise.all([
-        apiRequest<Array<{ id: string; title: string; status: string; archivedAt: string | null }>>(`/workspaces/${encodeURIComponent(workspace.id)}/plans`).then(items => items.filter(item => !item.archivedAt).map(({ id, title, status }) => ({ id, title, status }))).catch(() => null),
+        summarizeWorkspacePlans(workspace.id, apiRequest).catch(() => null),
         apiRequest<Array<{ id: string; title: string; status: string }>>(`/missions?workspaceId=${encodeURIComponent(workspace.id)}`).then(items => items.map(({ id, title, status }) => ({ id, title, status }))).catch(() => null),
       ]);
       return { id: workspace.id, name: workspace.name, agents: await Promise.all(conversations.flatMap(conversation => conversation.agents).map(agentView)), plans, missions };
     }));
   }
+  const planningResult = await handlePlanningMobileRpc(method, params, { apiRequest, required });
+  if (planningResult.handled) return planningResult.result;
+  const orchestratorResult = await handleOrchestratorMobileRpc(method, params, { apiRequest, required });
+  if (orchestratorResult.handled) return orchestratorResult.result;
+  const manualResult = await handleManualMobileRpc(method, params, { apiRequest, findAgent, required });
+  if (manualResult.handled) return manualResult.result;
   if (method === 'planDetail') {
     const workspaceId = required(params.workspaceId); const planId = required(params.planId);
     const plans = await apiRequest<Array<{ id: string; archivedAt: string | null }>>(`/workspaces/${encodeURIComponent(workspaceId)}/plans`);
@@ -139,7 +247,7 @@ async function executeMobileRequest(method: string, params: Record<string, unkno
   }
   if (method === 'send') {
     if (params.workspaceId !== workspaceId || params.conversationId !== agent.conversationId) throw new Error('Agent context changed. Refresh the workspace.');
-    return commands.send({ id: params.id, workspaceId, conversationId: agent.conversationId, agentId: agent.id, text: params.text });
+    return commands.send({ id: params.id, workspaceId, conversationId: agent.conversationId, agentId: agent.id, text: params.text, ...(params.delivery !== undefined ? { delivery: params.delivery } : {}) });
   }
   if (method === 'models') return useAccountStore.getState().discoveredModels.filter(model => model.accountProfileId === agent.accountProfileId && model.runtimeType === agent.runtimeType).map(model => ({ id: model.catalogId, name: model.name, runtime: model.runtimeType, reasoning: model.supportedReasoning, available: model.available, selected: model.catalogId === agent.catalogId }));
   if (method === 'setModel') {
@@ -170,36 +278,233 @@ async function executeMobileRequest(method: string, params: Record<string, unkno
   throw new Error('Unsupported remote operation.');
 }
 
-export async function startMobileHost(token: string, relay = defaultRelay, options?: { resetPairing?: boolean }): Promise<void> {
-  if (!isTauriRuntime()) { useMobileHost.setState({ status: 'error', error: 'Mobile access requires the installed desktop app.' }); return; }
-  disconnectMobileHost(); const current = generation;
-  const existing = options?.resetPairing ? null : readPersistedHost();
-  const base = existing && existing.relay === relay
-    ? { version: 1 as const, relay: existing.relay, hostId: existing.hostId, secret: existing.secret, expiresAt: Date.now() + 10 * 60_000 }
-    : createPairing(relay);
-  const initialApproved = existing && existing.relay === relay ? existing.approvedDevices : [];
-  writePersistedHost({ hostId: base.hostId, secret: base.secret, relay: base.relay, approvedDevices: initialApproved });
-  useMobileHost.setState({ status: 'connecting', error: '', devices: initialApproved, expiresAt: base.expiresAt });
-  const next = new RemoteHost(base, handleMobileRequest, devices => {
-    if (current !== generation || host !== next) return;
-    useMobileHost.setState({ devices });
-    if (useMobileHost.getState().status === 'online') syncApprovedDevices(devices);
-  }, undefined, () => {
-    if (current === generation && host === next) useMobileHost.setState({ status: 'error', error: 'Relay disconnected. Enable mobile access again to reconnect.', code: '' });
-  }, initialApproved);
-  host = next;
-  try { await next.connect(token); if (current === generation && host === next) useMobileHost.setState({ status: 'online', code: encodePairing(base) }); }
-  catch (cause) { if (current === generation && host === next) { host = undefined; next.close(); useMobileHost.setState({ status: 'error', error: cause instanceof Error ? cause.message : 'Could not connect to relay.', code: '', devices: initialApproved }); } }
+function scheduleReconnect(expectedGeneration: number, delayMs: number): void {
+  clearReconnectTimer();
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = undefined;
+    if (expectedGeneration !== generation || !activeToken || !readPersistedHost()) return;
+    void connectMobileHost(expectedGeneration, { openPairingWindow: false });
+  }, delayMs);
 }
-export async function restoreMobileHost(token: string, relay = defaultRelay): Promise<void> {
+
+function triggerImmediateReconnect(): void {
+  const state = useMobileHost.getState();
+  if (!activeToken || !readPersistedHost()) return;
+  if (state.status !== 'reconnecting') return;
+  clearReconnectTimer();
+  reconnectAttempt = 0;
+  void connectMobileHost(generation, { openPairingWindow: false });
+}
+
+function installWakeListeners(): void {
+  if (wakeListenersCleanup) return;
+  const cleanups: Array<() => void> = [];
+  const onWake = () => { triggerImmediateReconnect(); };
+  const onVisibility = () => {
+    if (typeof document !== 'undefined' && !document.hidden) {
+      triggerImmediateReconnect();
+    }
+  };
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('online', onWake);
+    window.addEventListener('focus', onWake);
+    cleanups.push(() => {
+      window.removeEventListener('online', onWake);
+      window.removeEventListener('focus', onWake);
+    });
+  }
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', onVisibility);
+    cleanups.push(() => {
+      document.removeEventListener('visibilitychange', onVisibility);
+    });
+  }
+  wakeListenersCleanup = () => {
+    for (const fn of cleanups) fn();
+  };
+}
+
+async function connectMobileHost(current: number, options?: { resetPairing?: boolean; openPairingWindow?: boolean }): Promise<void> {
+  if (current !== generation || !activeToken) return;
+  const existing = options?.resetPairing ? null : await hydratePersistedHost();
+  if (current !== generation || !activeToken) return;
+  const base = existing && existing.relay === activeRelay
+    ? {
+        version: 1 as const,
+        relay: existing.relay,
+        hostId: existing.hostId,
+        secret: existing.secret,
+        expiresAt: options?.openPairingWindow ? Date.now() + 10 * 60_000 : 0,
+      }
+    : createPairing(activeRelay);
+  const initialApproved = existing && existing.relay === activeRelay ? existing.approvedDevices : [];
+  if (!existing || existing.relay !== activeRelay || options?.resetPairing) {
+    writePersistedHost({ hostId: base.hostId, secret: base.secret, relay: base.relay, approvedDevices: initialApproved });
+  }
+  useMobileHost.setState(prev => ({
+    status: prev.status === 'reconnecting' ? 'reconnecting' : 'connecting',
+    error: prev.status === 'reconnecting' ? prev.error : '',
+    devices: initialApproved,
+    expiresAt: base.expiresAt,
+  }));
+  const next = new RemoteHost(
+    base,
+    handleMobileRequest,
+    devices => {
+      if (current !== generation || host !== next) return;
+      useMobileHost.setState({ devices });
+      if (useMobileHost.getState().status === 'online') syncApprovedDevices(devices);
+    },
+    activeSocketFactory,
+    (code, reason) => {
+      if (current !== generation || host !== next) return;
+      host = undefined;
+      if (code === HOST_REPLACED_CLOSE_CODE) {
+        clearReconnectTimer();
+        reconnectAttempt = 0;
+        useMobileHost.setState(prev => ({
+          status: 'error',
+          error: 'Connected in another window. Close the other window or reconnect here.',
+          code: '',
+          expiresAt: 0,
+          reconnectAttempt: 0,
+          devices: markDevicesOffline(prev.devices),
+        }));
+        return;
+      }
+      if (!activeToken || !readPersistedHost()) {
+        useMobileHost.setState(prev => ({
+          status: 'disabled',
+          error: '',
+          code: '',
+          expiresAt: 0,
+          reconnectAttempt: 0,
+          devices: markDevicesOffline(prev.devices),
+        }));
+        return;
+      }
+      const delay = getReconnectDelayMs(reconnectAttempt);
+      reconnectAttempt++;
+      useMobileHost.setState(prev => ({
+        status: 'reconnecting',
+        error: reason ? `Relay disconnected (${reason}). Reconnecting…` : 'Relay disconnected. Reconnecting…',
+        code: '',
+        expiresAt: 0,
+        reconnectAttempt,
+        devices: markDevicesOffline(prev.devices),
+      }));
+      scheduleReconnect(current, delay);
+    },
+    initialApproved,
+  );
+  host = next;
+  try {
+    await next.connect(activeToken);
+    if (current === generation && host === next) {
+      reconnectAttempt = 0;
+      useMobileHost.setState({
+        status: 'online',
+        code: base.expiresAt > 0 ? encodePairing(base) : '',
+        error: '',
+        expiresAt: base.expiresAt,
+        reconnectAttempt: 0,
+      });
+    }
+  } catch (cause) {
+    if (current !== generation || host !== next) return;
+    host = undefined;
+    next.close();
+    if (!activeToken || !readPersistedHost()) {
+      useMobileHost.setState({
+        status: 'error',
+        error: cause instanceof Error ? cause.message : 'Could not connect to relay.',
+        code: '',
+        expiresAt: 0,
+        reconnectAttempt: 0,
+        devices: initialApproved,
+      });
+      return;
+    }
+    const delay = getReconnectDelayMs(reconnectAttempt);
+    reconnectAttempt++;
+    useMobileHost.setState({
+      status: 'reconnecting',
+      error: cause instanceof Error ? cause.message : 'Could not connect to relay.',
+      code: '',
+      expiresAt: 0,
+      reconnectAttempt,
+      devices: initialApproved,
+    });
+    scheduleReconnect(current, delay);
+  }
+}
+
+export async function startMobileHost(token: string, relay = defaultRelay, options?: StartMobileHostOptions): Promise<void> {
+  if (!isTauriRuntime()) { useMobileHost.setState({ status: 'error', error: 'Mobile access requires the installed desktop app.' }); return; }
+  clearReconnectTimer();
+  generation++;
+  host?.close();
+  host = undefined;
+  reconnectAttempt = 0;
+  activeToken = token;
+  activeRelay = relay;
+  activeSocketFactory = options?.socketFactory;
+  installWakeListeners();
+  await connectMobileHost(generation, {
+    resetPairing: options?.resetPairing,
+    openPairingWindow: options?.openPairingWindow,
+  });
+}
+
+export async function restoreMobileHost(token: string, relay = defaultRelay, options?: { socketFactory?: SocketFactory }): Promise<void> {
   if (!isTauriRuntime()) return;
-  const existing = readPersistedHost();
+  const existing = await hydratePersistedHost();
   if (!existing) return;
   const status = useMobileHost.getState().status;
   if (host && (status === 'online' || status === 'connecting')) return;
-  await startMobileHost(token, existing.relay || relay);
+  await startMobileHost(token, existing.relay || relay, {
+    openPairingWindow: false,
+    socketFactory: options?.socketFactory,
+  });
 }
+
+export async function reconnectMobileHost(): Promise<void> {
+  if (!isTauriRuntime() || !activeToken || !readPersistedHost()) return;
+  clearReconnectTimer();
+  generation++;
+  host?.close();
+  host = undefined;
+  reconnectAttempt = 0;
+  await connectMobileHost(generation, { openPairingWindow: false });
+}
+
 export function approveMobile(id: string): void { host?.approve(id); }
-export function revokeMobile(id: string): void { host?.disconnectDevice(id); }
-export function disconnectMobileHost(): void { generation++; host?.close(); host = undefined; useMobileHost.setState({ status: 'disabled', code: '', error: '', devices: [], expiresAt: 0 }); }
+
+export function revokeMobile(id: string): void {
+  const current = readPersistedHost();
+  if (current) {
+    writePersistedHost({
+      ...current,
+      approvedDevices: current.approvedDevices.filter(device => device.id !== id),
+    });
+  }
+  useMobileHost.setState(prev => ({
+    devices: prev.devices.filter(device => device.id !== id),
+  }));
+  host?.disconnectDevice(id);
+}
+
+export function disconnectMobileHost(): void {
+  generation++;
+  clearReconnectTimer();
+  reconnectAttempt = 0;
+  activeToken = '';
+  activeSocketFactory = undefined;
+  wakeListenersCleanup?.();
+  wakeListenersCleanup = undefined;
+  host?.close();
+  host = undefined;
+  useMobileHost.setState({ status: 'disabled', code: '', error: '', devices: [], expiresAt: 0, reconnectAttempt: 0 });
+}
+
 export function stopMobileHost(): void { clearPersistedHost(); disconnectMobileHost(); }

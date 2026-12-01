@@ -37,6 +37,7 @@ export interface PlanningChatState {
   questions?: ManualQuestion[];
   queue?: PlanningQueuedMessage[];
   queued?: boolean;
+  modifiedPaths?: string[];
 }
 interface PlanPreferences {
   draft: string; catalogId: string; reasoning: string;
@@ -103,20 +104,29 @@ export const usePlanningChatStore = create<PlanningChatStore>()(persist((set, ge
 
 /** Hide update payloads, including an unfinished streaming fence/header. */
 export function planningChatDisplayText(content: string): string {
+  const normalized = content.replace(/([^\r\n`])(`{3,}atris-plan-update\b)/gi, '$1\n$2');
   let hiddenTicks = 0;
   const lines: string[] = [];
-  for (const line of content.split(/\r?\n/)) {
+  for (const line of normalized.split(/\r?\n/)) {
     if (hiddenTicks > 0) {
-      const close = /^(`{3,})\s*$/.exec(line);
-      if (close && close[1].length >= hiddenTicks) hiddenTicks = 0;
+      const close = /^[ ]{0,3}(`{3,})[^\S\r\n]*$/.exec(line);
+      if (close && close[1].length >= hiddenTicks) { hiddenTicks = 0; continue; }
+      const inlineClose = new RegExp(`\`{${hiddenTicks},}[^\\S\\r\\n]*$`);
+      if (inlineClose.test(line)) { hiddenTicks = 0; continue; }
       continue;
     }
-    const open = /^(`{3,})atris-plan-update\b/.exec(line);
-    if (open) { hiddenTicks = open[1].length; continue; }
+    const open = /^[ ]{0,3}(`{3,})atris-plan-update\b/i.exec(line);
+    if (open) {
+      const ticks = open[1].length;
+      const rest = line.slice(open[0].length);
+      const inlineClose = new RegExp(`\`{${ticks},}[^\\S\\r\\n]*$`);
+      if (!rest.trim() || !inlineClose.test(rest)) hiddenTicks = ticks;
+      continue;
+    }
     lines.push(line);
   }
   // Partial language tags arrive before the JSON. Avoid briefly showing them.
   const last = lines[lines.length - 1];
-  if (last && /^`{3,}a/.test(last) && 'atris-plan-update'.startsWith(last.replace(/^`+/, '').trimEnd())) lines.pop();
+  if (last && /^[ ]{0,3}`{3,}a/i.test(last) && 'atris-plan-update'.startsWith(last.trimStart().replace(/^`+/, '').trimEnd().toLowerCase())) lines.pop();
   return lines.join('\n').trim();
 }

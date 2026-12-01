@@ -18,6 +18,7 @@ const updateBlock = '```atris-plan-update\n{"path":"plan.md","content":"' + 'sec
 assert.equal(display('A short explanation.\n' + updateBlock), 'A short explanation.');
 assert.equal(display('A\n```atris-plan-up'), 'A');
 assert.equal(display('A\n```atris-plan-update\n{}\n```\nB\n```atris-plan-update\n{}\n```'), 'A\nB');
+assert.equal(display('Done.```atris-plan-update json\n{"path":"plan.md","content":"x"}```\nAfter'), 'Done.\nAfter');
 assert.equal(display('```json\n{"normal":"code"}\n```'), '```json\n{"normal":"code"}\n```');
 assert.equal(display('Planı birlikte netleştirelim. Ne yapmak istiyorsunuz?'), 'Planı birlikte netleştirelim. Ne yapmak istiyorsunuz?');
 

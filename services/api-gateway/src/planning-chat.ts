@@ -70,6 +70,7 @@ export interface PlanningChatState {
   approvals?: PlanningChatApproval[];
   questions?: ManualQuestion[];
   queue?: PlanningQueuedMessage[];
+  modifiedPaths?: string[];
 }
 export interface PlanningChatApproval { id: string; turnId: string; toolName?: string; description: string; path?: string; command?: string; status?: 'pending' | 'replying' | 'failed'; error?: string }
 export interface PlanningChatInput { id: string; text: string; catalogId: string; reasoning?: string; attachmentPaths?: string[] }
@@ -264,29 +265,122 @@ function parsePlanUpdateJson(raw: string): unknown {
   }
 }
 
+function extractBalancedJsonPrefix(raw: string): string | null {
+  const start = raw.search(/[\[{]/);
+  if (start < 0) return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{' || ch === '[') {
+      depth += 1;
+    } else if (ch === '}' || ch === ']') {
+      depth -= 1;
+      if (depth === 0) return raw.slice(start, i + 1);
+      if (depth < 0) return null;
+    }
+  }
+  return null;
+}
+
+function recoverUnclosedUpdateBody(rawBody: string): string | null {
+  const trimmed = rawBody.trim();
+  if (!trimmed) return null;
+  // Strip trailing closing backticks glued to the end of the JSON object, e.g. "}```".
+  const strippedTrailingFence = trimmed.replace(/`{3,}[^\S\r\n]*$/, '').trim();
+  try {
+    parsePlanUpdateJson(strippedTrailingFence);
+    return strippedTrailingFence;
+  } catch {
+    // Fall back to balanced JSON prefix extraction when trailing prose follows.
+  }
+  const prefix = extractBalancedJsonPrefix(strippedTrailingFence);
+  if (!prefix) return null;
+  try {
+    parsePlanUpdateJson(prefix);
+    return prefix;
+  } catch {
+    return null;
+  }
+}
+
 function scanPlanUpdateFences(output: string): { blocks: string[]; incomplete: boolean } {
-  const lines = output.split(/\r?\n/);
+  // Separate a fence opening accidentally glued onto the end of a sentence (e.g. "done.```atris-plan-update").
+  const normalized = output.replace(/([^\r\n`])(`{3,}atris-plan-update\b)/gi, '$1\n$2');
+  const lines = normalized.split(/\r?\n/);
   const blocks: string[] = [];
   let i = 0;
   while (i < lines.length) {
-    const open = /^(`{3,})atris-plan-update[^\S\r\n]*$/.exec(lines[i]);
-    if (!open) {
-      if (/^`{3,}atris-plan-update\b/.test(lines[i])) return { blocks, incomplete: true };
+    const open = /^[ ]{0,3}(`{3,})atris-plan-update(?:[^\S\r\n]+jsonc?)?[^\S\r\n]*$/i.exec(lines[i]);
+    const inlineOpen = !open
+      ? /^[ ]{0,3}(`{3,})atris-plan-update(?:[^\S\r\n]+jsonc?)?[^\S\r\n]+(\{[\s\S]*)$/i.exec(lines[i])
+      : null;
+    if (!open && !inlineOpen) {
+      if (/^[ ]{0,3}`{3,}atris-plan-update\b/i.test(lines[i])) return { blocks, incomplete: true };
       i += 1;
       continue;
     }
-    const ticks = open[1].length;
-    const closePattern = new RegExp(`^\`{${ticks},}[^\\S\\r\\n]*$`);
-    const candidateClosers: number[] = [];
-    for (let j = i + 1; j < lines.length; j += 1) {
-      if (/^`{3,}atris-plan-update\b/.test(lines[j])) break;
-      if (closePattern.test(lines[j])) candidateClosers.push(j);
+    const ticks = (open ? open[1] : inlineOpen![1]).length;
+    const inlineFirstLine = inlineOpen ? inlineOpen[2] : undefined;
+    const closePattern = new RegExp(`^[ ]{0,3}\`{${ticks},}[^\\S\\r\\n]*$`);
+    const inlineClosePattern = new RegExp(`^(.*?)(\`{${ticks},})[^\\S\\r\\n]*$`);
+    const candidateClosers: Array<{ line: number; inlinePrefix?: string }> = [];
+    let stopIndex = lines.length;
+    if (inlineFirstLine !== undefined) {
+      const sameLineClose = inlineClosePattern.exec(inlineFirstLine);
+      if (sameLineClose && sameLineClose[1].trim()) {
+        candidateClosers.push({ line: i, inlinePrefix: sameLineClose[1] });
+      }
     }
-    if (!candidateClosers.length) return { blocks, incomplete: true };
+    for (let j = i + 1; j < lines.length; j += 1) {
+      if (/^[ ]{0,3}`{3,}atris-plan-update\b/i.test(lines[j])) {
+        stopIndex = j;
+        break;
+      }
+      if (closePattern.test(lines[j])) {
+        candidateClosers.push({ line: j });
+      } else {
+        const inlineClose = inlineClosePattern.exec(lines[j]);
+        if (inlineClose && inlineClose[1].trim()) {
+          candidateClosers.push({ line: j, inlinePrefix: inlineClose[1] });
+        }
+      }
+    }
+    const buildBody = (endLine: number, inlinePrefix?: string): string => {
+      if (endLine === i && inlinePrefix !== undefined) return inlinePrefix;
+      const bodyLines = inlineFirstLine !== undefined
+        ? [inlineFirstLine, ...lines.slice(i + 1, endLine)]
+        : lines.slice(i + 1, endLine);
+      if (inlinePrefix !== undefined) bodyLines.push(inlinePrefix);
+      return bodyLines.join('\n');
+    };
+    if (!candidateClosers.length) {
+      const rawTail = buildBody(stopIndex);
+      const recovered = recoverUnclosedUpdateBody(rawTail);
+      if (recovered !== null) {
+        blocks.push(recovered);
+        i = stopIndex;
+        continue;
+      }
+      return { blocks, incomplete: true };
+    }
     let chosen = candidateClosers[0];
     if (candidateClosers.length > 1) {
       for (const candidate of candidateClosers) {
-        const body = lines.slice(i + 1, candidate).join('\n');
+        const body = buildBody(candidate.line, candidate.inlinePrefix);
         try {
           parsePlanUpdateJson(body);
           chosen = candidate;
@@ -296,8 +390,8 @@ function scanPlanUpdateFences(output: string): { blocks: string[]; incomplete: b
         }
       }
     }
-    blocks.push(lines.slice(i + 1, chosen).join('\n'));
-    i = chosen + 1;
+    blocks.push(buildBody(chosen.line, chosen.inlinePrefix));
+    i = chosen.line + 1;
   }
   return { blocks, incomplete: false };
 }
@@ -326,20 +420,48 @@ export function applyDocumentPatches(current: string, patches: PlanningDocumentP
       continue;
     }
     // Retry with normalized LF line endings if the file uses CRLF.
+    const usesCrlf = next.includes('\r\n');
     const normalizedDoc = next.replace(/\r\n/g, '\n');
     const normalizedFind = patch.find.replace(/\r\n/g, '\n');
+    const normalizedReplace = patch.replace.replace(/\r\n/g, '\n');
     const normalizedIndex = normalizedDoc.indexOf(normalizedFind);
-    if (normalizedIndex < 0) {
+    if (normalizedIndex >= 0) {
+      const patched = normalizedDoc.slice(0, normalizedIndex)
+        + normalizedReplace
+        + normalizedDoc.slice(normalizedIndex + normalizedFind.length);
+      next = usesCrlf ? patched.replace(/\n/g, '\r\n') : patched;
+      continue;
+    }
+    // Fallback: match lines ignoring trailing whitespace differences.
+    const docLines = normalizedDoc.split('\n');
+    const findLines = normalizedFind.split('\n');
+    const trimmedFind = findLines.map(line => line.trimEnd());
+    let matchedStart = -1;
+    for (let start = 0; start <= docLines.length - findLines.length; start += 1) {
+      let ok = true;
+      for (let k = 0; k < findLines.length; k += 1) {
+        if (docLines[start + k].trimEnd() !== trimmedFind[k]) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        matchedStart = start;
+        break;
+      }
+    }
+    if (matchedStart < 0) {
       throw Object.assign(
         new Error('A document patch target was not found in the current document.'),
         { status: 409, code: 'REVISION_CONFLICT' },
       );
     }
-    const usesCrlf = next.includes('\r\n');
-    const patched = normalizedDoc.slice(0, normalizedIndex)
-      + patch.replace.replace(/\r\n/g, '\n')
-      + normalizedDoc.slice(normalizedIndex + normalizedFind.length);
-    next = usesCrlf ? patched.replace(/\n/g, '\r\n') : patched;
+    const patchedLines = [
+      ...docLines.slice(0, matchedStart),
+      ...normalizedReplace.split('\n'),
+      ...docLines.slice(matchedStart + findLines.length),
+    ].join('\n');
+    next = usesCrlf ? patchedLines.replace(/\n/g, '\r\n') : patchedLines;
   }
   return next;
 }
@@ -737,6 +859,7 @@ export class PlanningChatController {
         if ('error' in meta) state.error = meta.error as string | undefined;
         if ('activity' in meta) state.activity = meta.activity as string | undefined;
         if ('questions' in meta) state.questions = Array.isArray(meta.questions) ? meta.questions as ManualQuestion[] : undefined;
+        if ('modifiedPaths' in meta) state.modifiedPaths = Array.isArray(meta.modifiedPaths) ? meta.modifiedPaths as string[] : undefined;
       }
     }
     state.messages = [...messages.values()];
@@ -968,6 +1091,25 @@ export class PlanningChatController {
     return await this.send(w, p, entry.input, Boolean(this.options.conversationId));
   }
 
+  async retryQueued(w: string, p: string, itemId: string): Promise<PlanningChatState> {
+    if (this.closed) return fail('Planning chat is shutting down.', 503);
+    const id = required(itemId, 'queued item ID', 128);
+    const key = this.key(w, p);
+    const list = this.queues.get(key) || [];
+    const index = list.findIndex(entry => entry.item.id === id);
+    if (index < 0) return fail('Queued planning message not found.', 404);
+    const entry = list[index];
+    entry.item.status = 'queued';
+    entry.item.error = undefined;
+    if (!this.active.has(key)) {
+      list.splice(index, 1);
+      if (list.length) this.queues.set(key, list);
+      else this.queues.delete(key);
+      return await this.send(w, p, entry.input, Boolean(this.options.conversationId));
+    }
+    return this.read(w, p);
+  }
+
   private scheduleQueueFlush(w: string, p: string): void {
     const key = this.key(w, p);
     if (this.closed || !this.queues.get(key)?.some(entry => entry.item.status === 'queued')) return;
@@ -1090,7 +1232,7 @@ export class PlanningChatController {
     ].join('\n\n');
   }
 
-  private finish(w: string, p: string, active: ActiveTurn, status: PlanningChatStatus, error?: string): void {
+  private finish(w: string, p: string, active: ActiveTurn, status: PlanningChatStatus, error?: string, modifiedPaths?: string[]): void {
     if (active.closed) return;
     // Fence first, before any asynchronous cancellation can deliver late events.
     active.closed = true;
@@ -1116,7 +1258,14 @@ export class PlanningChatController {
         }
       }
       this.flushStream(w, p, active);
-      this.append(w, p, { kind: 'state', turnId: active.turnId, status, error, activity: status === 'complete' ? 'Complete' : status });
+      this.append(w, p, {
+        kind: 'state',
+        turnId: active.turnId,
+        status,
+        error,
+        activity: status === 'complete' ? 'Complete' : status,
+        ...(modifiedPaths?.length ? { modifiedPaths } : {}),
+      });
     } finally {
       if (status === 'complete' && !this.closed && !(active.questions?.length)) {
         this.scheduleQueueFlush(w, p);
@@ -1277,10 +1426,19 @@ export class PlanningChatController {
       const touch = (activity?: string) => {
         if (activity) active.lastActivity = activity;
         if (active.timer) clearTimeout(active.timer);
-        const hasRunningSubagent = [...(active.tools?.values() || [])].some(
-          item => item.status === 'running' && (item.name === 'invoke_subagent' || item.name === 'swarm' || Boolean(item.subagent)),
+        const runningTools = [...(active.tools?.values() || [])].filter(item => item.status === 'running');
+        const hasRunningSubagent = runningTools.some(
+          item => item.name === 'invoke_subagent' || item.name === 'swarm' || item.name === 'run_workflow' || Boolean(item.subagent),
         );
-        const effectiveIdleMs = hasRunningSubagent ? Math.max(idleMs, 1_200_000) : idleMs;
+        const hasPendingUserInput = Boolean(active.questions?.length)
+          || [...(active.approvals?.values() || [])].some(entry => !entry.delivered);
+        const effectiveIdleMs = hasPendingUserInput
+          ? Math.max(idleMs, 1_800_000)
+          : hasRunningSubagent
+            ? Math.max(idleMs, 1_200_000)
+            : runningTools.length > 0
+              ? Math.max(idleMs, 900_000)
+              : idleMs;
         active.timer = setTimeout(() => {
           if (current()) this.finish(w, p, active, 'failed', `The planner timed out after ${Math.round(effectiveIdleMs / 1000)} seconds without activity. Last activity: ${active.lastActivity || 'starting provider'}. Partial replies are kept; unfinished updates were not applied. Retry the last message to continue.`);
         }, effectiveIdleMs);
@@ -1288,7 +1446,7 @@ export class PlanningChatController {
       touch('Starting provider');
       active.deadlineTimer = setTimeout(() => {
         if (current()) this.finish(w, p, active, 'failed', 'The planning turn reached its maximum duration. Partial replies are kept; unfinished updates were not applied. Retry the last message with a smaller request.');
-      }, this.options.maxDurationMs ?? 1_800_000);
+      }, this.options.maxDurationMs ?? 2_700_000);
       adapter.configureProfile(profile);
       const capabilities = await adapter.probeCapabilities(profile.id);
       if (!current()) return;
@@ -1304,18 +1462,22 @@ export class PlanningChatController {
           if (event.type === 'text_delta') {
             if (event.content) touch('Writing response');
             // Codex item.updated and OpenCode part.updated emit growing snapshots.
-            // Antigravity normally emits incremental text_delta chunks, so only strip
-            // a repeated prefix when it is a genuine longer cumulative snapshot.
+            // Antigravity normally emits incremental text_delta chunks, so strip a repeated
+            // prefix when it is a cumulative snapshot OR an exact repeat of a substantial step snapshot
+            // (>= 24 chars, avoiding false matches on short repeated incremental tokens like "a", "a").
             const snapshot = (
               ['opencode', 'codex'].includes(profile.runtimeType)
                 ? Boolean(previousProviderText && event.content.startsWith(previousProviderText))
                 : profile.runtimeType === 'antigravity'
                   && Boolean(previousProviderText)
-                  && event.content.length > previousProviderText.length
                   && event.content.startsWith(previousProviderText)
+                  && (event.content.length > previousProviderText.length || event.content.length >= 24)
             );
-            const delta = snapshot ? event.content.slice(previousProviderText.length) : event.content;
+            let delta = snapshot ? event.content.slice(previousProviderText.length) : event.content;
             previousProviderText = event.content;
+            if (delta && output && !output.endsWith('\n') && /^[ ]{0,3}`{3,}atris-plan-update\b/i.test(delta)) {
+              delta = `\n${delta}`;
+            }
             if (output.length + delta.length > MAX_OUTPUT) return this.finish(w, p, active, 'failed', 'The planner response exceeded the supported size. Request a smaller update.');
             if (delta) { output += delta; this.queueStream(w, p, active, delta); }
           } else if (event.type === 'agent_thought') {
@@ -1327,8 +1489,8 @@ export class PlanningChatController {
                   ? Boolean(previousThinking && rawThought.startsWith(previousThinking))
                   : profile.runtimeType === 'antigravity'
                     && Boolean(previousThinking)
-                    && rawThought.length > previousThinking.length
                     && rawThought.startsWith(previousThinking)
+                    && (rawThought.length > previousThinking.length || rawThought.length >= 24)
               );
               const delta = snapshot ? rawThought.slice(previousThinking.length) : rawThought;
               previousThinking = rawThought;
@@ -1342,7 +1504,8 @@ export class PlanningChatController {
           } else if (event.type === 'task_completed') {
             // OpenCode's task_completed result is a lifecycle marker, not the
             // assistant answer. Other adapters also supply fallback marker strings.
-            // Never overwrite a fuller streamed `output` with a shorter trailing chunk.
+            // Never overwrite a fuller streamed `output` with a shorter trailing chunk,
+            // unless `output` has a broken atris-plan-update block and `result` has a valid one.
             const result = String(event.result || '');
             const marker = /^(?:OpenCode session|Codex turn|Claude task|Antigravity task) completed$/.test(result);
             const useResult = !marker && Boolean(result) && (
@@ -1354,8 +1517,22 @@ export class PlanningChatController {
               answer = formatQuestionsMarkdown(active.questions);
             }
             if (!answer || answer.length > MAX_OUTPUT) return fail('The provider returned an empty or oversized planning response.');
+            let updates: PlanningUpdate[];
+            try {
+              updates = extractPlanningUpdates(answer);
+            } catch (primaryError) {
+              if (!marker && result && result.trim() && result.trim() !== answer) {
+                try {
+                  updates = extractPlanningUpdates(result.trim());
+                  answer = result.trim();
+                } catch {
+                  throw primaryError;
+                }
+              } else {
+                throw primaryError;
+              }
+            }
             this.append(w, p, { kind: 'answer', turnId: active.turnId }, answer, 'assistant');
-            const updates = extractPlanningUpdates(answer);
             // Validate every structured payload before applying any update.
             for (const update of updates) {
               if (update.path === 'board.json') {
@@ -1375,13 +1552,26 @@ export class PlanningChatController {
                 parseDocumentPatches(parsePlanUpdateJson(update.content));
               }
             }
+            const appliedPaths = new Set<string>();
             for (const update of updates) {
               const proposal: PlanningChatProposal = { ...update, id: randomUUID(), turnId: active.turnId,
                 baseRevision: revisions.get(update.path) ?? null, status: 'pending' };
               this.saveProposal(w, p, proposal);
-              this.applyProposal(w, p, proposal, proposal.baseRevision);
+              if (this.applyProposal(w, p, proposal, proposal.baseRevision)) {
+                appliedPaths.add(update.path);
+              }
             }
-            this.finish(w, p, active, 'complete');
+            // Detect direct file edits made via native CLI file tools (e.g. edit_file on plan.md/research/*.md)
+            // so the desktop editor automatically reloads modified documents.
+            const directModified: string[] = [];
+            for (const [docPath, previousRevision] of revisions.entries()) {
+              if (docPath === 'board.json' || appliedPaths.has(docPath)) continue;
+              try {
+                const latestDoc = this.options.store.readDocument(w, p, docPath);
+                if (latestDoc.revision !== previousRevision) directModified.push(docPath);
+              } catch { /* Ignore deleted or inaccessible files. */ }
+            }
+            this.finish(w, p, active, 'complete', undefined, directModified);
           } else if (event.type === 'task_failed') {
             this.finish(w, p, active, 'failed', diagnostic(event.error));
           } else if (event.type === 'approval_requested' && profile.runtimeType === 'opencode') {
@@ -1457,6 +1647,11 @@ export class PlanningChatController {
             const activity = describePlanningToolActivity(event.type, toolName, built);
             touch(activity);
             this.queueStream(w, p, active, undefined, activity.slice(0, 240), undefined, built);
+          } else if (event.type === 'agent_progressed') {
+            const progress = typeof event.progress === 'string' && event.progress.trim()
+              ? event.progress.trim().slice(0, 120)
+              : undefined;
+            touch(progress || active.lastActivity || 'Working on your plan');
           } else if (event.type === 'agent_started') {
             touch('Thinking');
             this.queueStream(w, p, active, undefined, 'Thinking');
@@ -1487,6 +1682,9 @@ export class PlanningChatController {
     // the account registry's actual configured directory (or native shared profile).
     if (profile.runtimeType === 'codex') return { env: { CODEX_HOME: profile.configDir } };
     if (profile.runtimeType === 'claude_code') return { env: { CLAUDE_CONFIG_DIR: profile.configDir } };
+    if (profile.runtimeType === 'antigravity' && !process.env.ATRIS_ANTIGRAVITY_PRINT_TIMEOUT) {
+      return { env: { ATRIS_ANTIGRAVITY_PRINT_TIMEOUT: '30m' } };
+    }
     return {};
   }
 
@@ -1598,12 +1796,14 @@ export function installPlanningChatRoutes(app: Application, options: PlanningCha
   app.post(`${thread}/messages`, route(async (req, res, w, p) => res.status(202).json(await conversation(req, w, p).send(w, p, req.body, true))));
   app.delete(`${thread}/queue/:itemId`, route((req, res, w, p) => res.json(conversation(req, w, p).removeQueued(w, p, required(req.params.itemId, 'queued item ID', 128)))));
   app.post(`${thread}/queue/:itemId/steer`, route(async (req, res, w, p) => res.status(202).json(await conversation(req, w, p).steerQueued(w, p, required(req.params.itemId, 'queued item ID', 128)))));
+  app.post(`${thread}/queue/:itemId/retry`, route(async (req, res, w, p) => res.status(202).json(await conversation(req, w, p).retryQueued(w, p, required(req.params.itemId, 'queued item ID', 128)))));
   app.post(`${thread}/stop`, route((req, res, w, p) => res.json(conversation(req, w, p).stop(w, p, req.body?.turnId === undefined ? undefined : required(req.body.turnId, 'turn ID')))));
   app.post(`${thread}/updates/:proposalId/apply`, route((req, res, w, p) => res.json(conversation(req, w, p).apply(w, p, required(req.params.proposalId, 'proposal ID'), req.body?.expectedRevision))));
   app.post(`${thread}/approvals/:approvalId/reply`, route(async (req, res, w, p) => res.json(await conversation(req, w, p).replyApproval(w, p, required(req.params.approvalId, 'approval ID'), req.body))));
   app.post(`${ROOT}/messages`, route(async (req, res, w, p) => res.status(202).json(await controller.send(w, p, req.body))));
   app.delete(`${ROOT}/queue/:itemId`, route((req, res, w, p) => res.json(controller.removeQueued(w, p, required(req.params.itemId, 'queued item ID', 128)))));
   app.post(`${ROOT}/queue/:itemId/steer`, route(async (req, res, w, p) => res.status(202).json(await controller.steerQueued(w, p, required(req.params.itemId, 'queued item ID', 128)))));
+  app.post(`${ROOT}/queue/:itemId/retry`, route(async (req, res, w, p) => res.status(202).json(await controller.retryQueued(w, p, required(req.params.itemId, 'queued item ID', 128)))));
   app.post(`${ROOT}/stop`, route((req, res, w, p) => res.json(controller.stop(w, p, req.body?.turnId === undefined ? undefined : required(req.body.turnId, 'turn ID')))));
   app.post(`${ROOT}/updates/:proposalId/apply`, route((req, res, w, p) => res.json(controller.apply(w, p, required(req.params.proposalId, 'proposal ID'), req.body?.expectedRevision))));
   return controller;

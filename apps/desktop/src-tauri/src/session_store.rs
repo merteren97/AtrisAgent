@@ -5,15 +5,24 @@ use std::{
 
 use tauri::{AppHandle, Manager};
 
-const FILE_NAME: &str = "session-token.dpapi";
+const SESSION_FILE_NAME: &str = "session-token.dpapi";
+const MOBILE_HOST_FILE_NAME: &str = "mobile-host.dpapi";
 
-fn token_path(app: &AppHandle) -> Result<PathBuf, String> {
+fn file_name_for_ref(secret_ref: &str) -> Result<&'static str, String> {
+    match secret_ref {
+        "session:atris-token" => Ok(SESSION_FILE_NAME),
+        "session:mobile-host-v1" => Ok(MOBILE_HOST_FILE_NAME),
+        _ => Err("Unsupported secret reference.".to_string()),
+    }
+}
+
+fn secret_path(app: &AppHandle, secret_ref: &str) -> Result<PathBuf, String> {
     Ok(app
         .path()
         .app_local_data_dir()
         .map_err(|error| error.to_string())?
         .join("auth")
-        .join(FILE_NAME))
+        .join(file_name_for_ref(secret_ref)?))
 }
 
 fn crypt(data: &[u8], decrypt: bool) -> Result<Vec<u8>, String> {
@@ -64,8 +73,8 @@ fn crypt(data: &[u8], decrypt: bool) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-pub fn save(app: &AppHandle, token: &str) -> Result<(), String> {
-    let target = token_path(app)?;
+pub fn save_for_ref(app: &AppHandle, secret_ref: &str, token: &str) -> Result<(), String> {
+    let target = secret_path(app, secret_ref)?;
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
@@ -106,8 +115,8 @@ fn atomic_replace(temp: &Path, target: &Path) -> Result<(), String> {
     }
 }
 
-pub fn load(app: &AppHandle) -> Result<Option<String>, String> {
-    match fs::read(token_path(app)?) {
+pub fn load_for_ref(app: &AppHandle, secret_ref: &str) -> Result<Option<String>, String> {
+    match fs::read(secret_path(app, secret_ref)?) {
         Ok(bytes) => {
             let bytes = crypt(&bytes, true)?;
             String::from_utf8(bytes)
@@ -119,8 +128,8 @@ pub fn load(app: &AppHandle) -> Result<Option<String>, String> {
     }
 }
 
-pub fn clear(app: &AppHandle) -> Result<(), String> {
-    match fs::remove_file(token_path(app)?) {
+pub fn clear_for_ref(app: &AppHandle, secret_ref: &str) -> Result<(), String> {
+    match fs::remove_file(secret_path(app, secret_ref)?) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.to_string()),

@@ -27,7 +27,7 @@ export async function authorizeHub(token: string): Promise<Identity> {
 
 /** The relay only routes ciphertext. Device control approval is enforced by
  * the desktop after the encrypted pairing-secret challenge succeeds. */
-export function createMobileRelay(options: { authorize?: (token: string) => Promise<Identity>; revalidateMs?: number } = {}) {
+export function createMobileRelay(options: { authorize?: (token: string) => Promise<Identity>; revalidateMs?: number; heartbeatIntervalMs?: number } = {}) {
   const authorize = options.authorize || authorizeHub;
   const server = http.createServer((req, res) => {
     res.setHeader('Content-Type', 'application/json'); res.setHeader('Cache-Control', 'no-store');
@@ -39,7 +39,7 @@ export function createMobileRelay(options: { authorize?: (token: string) => Prom
   const peers = new Map<WebSocket, Peer>();
   const hosts = new Map<string, Peer>();
   const sessions = new Map<string, Peer>();
-  const alive = new WeakMap<WebSocket, boolean>();
+  const missedPings = new WeakMap<WebSocket, number>();
   server.on('upgrade', (req, socket, head) => {
     const onSocketError = () => { if (!socket.destroyed) socket.destroy(); };
     socket.on('error', onSocketError);
@@ -51,12 +51,13 @@ export function createMobileRelay(options: { authorize?: (token: string) => Prom
   });
   const send = (ws: WebSocket, message: unknown) => { if (ws.readyState === WebSocket.OPEN) { if (ws.bufferedAmount > 2_000_000) ws.terminate(); else ws.send(JSON.stringify(message)); } };
   wss.on('connection', socket => {
-    alive.set(socket, true);
-    socket.on('pong', () => alive.set(socket, true));
+    missedPings.set(socket, 0);
+    socket.on('pong', () => missedPings.set(socket, 0));
     let authenticating = false;
     let count = 0; let windowStart = Date.now();
     const deadline = setTimeout(() => socket.close(1008, 'Authentication required'), 10_000);
     socket.on('message', (raw, binary) => {
+      missedPings.set(socket, 0);
       void (async () => {
         if (binary) throw new Error('Binary frames are not supported');
         if (Date.now() - windowStart > 10_000) { count = 0; windowStart = Date.now(); }
@@ -68,12 +69,30 @@ export function createMobileRelay(options: { authorize?: (token: string) => Prom
           authenticating = true;
           const identity = await authorize(message.token);
           if (socket.readyState !== WebSocket.OPEN) return;
-          const existing = [...peers.values()].filter(value => value.identity.id === identity.id);
+          const existingHost = message.role === 'host' ? hosts.get(message.hostId) : undefined;
+          if (existingHost && existingHost.identity.id !== identity.id) throw new Error('Host already connected');
+          const existing = [...peers.values()].filter(value => value.identity.id === identity.id && value !== existingHost);
           if (existing.length >= 12) throw new Error('Account connection limit');
           const next: Peer = { socket, identity, token: message.token, role: message.role, hostId: message.hostId };
           if (next.role === 'host') {
-            if (hosts.has(next.hostId)) throw new Error('Host already connected');
-            hosts.set(next.hostId, next); peers.set(socket, next);
+            if (existingHost) {
+              for (const device of sessions.values()) {
+                if (device.hostId === next.hostId) {
+                  sessions.delete(device.sessionId!);
+                  peers.delete(device.socket);
+                  device.socket.close(1001, 'Desktop disconnected');
+                }
+              }
+              peers.delete(existingHost.socket);
+              hosts.set(next.hostId, next);
+              peers.set(socket, next);
+              if (existingHost.socket.readyState === WebSocket.OPEN) {
+                existingHost.socket.close(4009, 'Host replaced');
+              }
+            } else {
+              hosts.set(next.hostId, next);
+              peers.set(socket, next);
+            }
             send(socket, { type: 'registered' });
           } else {
             const host = hosts.get(next.hostId);
@@ -124,8 +143,10 @@ export function createMobileRelay(options: { authorize?: (token: string) => Prom
       clearTimeout(deadline);
       const peer = peers.get(socket); peers.delete(socket);
       if (peer?.role === 'host') {
-        if (hosts.get(peer.hostId) === peer) hosts.delete(peer.hostId);
-        for (const device of sessions.values()) if (device.hostId === peer.hostId) device.socket.close(1001, 'Desktop disconnected');
+        if (hosts.get(peer.hostId) === peer) {
+          hosts.delete(peer.hostId);
+          for (const device of sessions.values()) if (device.hostId === peer.hostId) device.socket.close(1001, 'Desktop disconnected');
+        }
       } else if (peer?.sessionId) {
         sessions.delete(peer.sessionId);
         const host = hosts.get(peer.hostId);
@@ -149,10 +170,11 @@ export function createMobileRelay(options: { authorize?: (token: string) => Prom
   interval.unref();
   const heartbeat = setInterval(() => {
     for (const socket of wss.clients) {
-      if (!alive.get(socket)) { socket.terminate(); continue; }
-      alive.set(socket, false); socket.ping();
+      const missed = missedPings.get(socket) ?? 0;
+      if (missed >= 2) { socket.terminate(); continue; }
+      missedPings.set(socket, missed + 1); socket.ping();
     }
-  }, 30_000);
+  }, options.heartbeatIntervalMs || 30_000);
   heartbeat.unref();
   return { server, close: async () => { clearInterval(interval); clearInterval(heartbeat); for (const socket of wss.clients) socket.terminate(); await new Promise<void>(resolve => wss.close(() => resolve())); if (server.listening) await new Promise<void>(resolve => server.close(() => resolve())); } };
 }
