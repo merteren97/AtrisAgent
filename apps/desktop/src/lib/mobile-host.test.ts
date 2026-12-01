@@ -5,13 +5,17 @@ import type { AddressInfo } from 'node:net';
 async function main() {
   let writes = 0; let closed = 0; let terminal = 'open'; let activity = 'ready';
   const stored = new Map<string, string>();
+  const secureSecrets = new Map<string, string>();
   const storage = { getItem: (key: string) => stored.get(key) || null, setItem: (key: string, value: string) => { stored.set(key, value); }, removeItem: (key: string) => { stored.delete(key); } };
   (globalThis as any).localStorage = storage;
   (globalThis as any).window = { __TAURI_INTERNALS__: { invoke: async (command: string, args: any) => {
     if (command === 'manual_terminal_snapshot') return { status: terminal, inputReady: true };
     if (command === 'manual_terminal_write') { assert.equal(args.id, 'agent'); assert.equal(args.paste, true); writes++; return; }
     if (command === 'manual_terminal_close') { closed++; return; }
-    throw new Error('Unexpected native command');
+    if (command === 'read_local_secret') return secureSecrets.get(args.secretRef) ?? null;
+    if (command === 'store_local_secret') { secureSecrets.set(args.secretRef, args.value); return null; }
+    if (command === 'delete_local_secret') { secureSecrets.delete(args.secretRef); return null; }
+    throw new Error(`Unexpected native command: ${command}`);
   } } };
   (globalThis as any).window.localStorage = storage;
   const agent = { id: 'agent', conversationId: 'conversation', name: 'Codex', catalogId: 'model-a', runtimeType: 'codex', model: 'model-a', accountProfileId: 'account', providerSessionId: 'provider-session', cwd: 'test-workspace', createdAt: '' };
@@ -70,16 +74,21 @@ async function main() {
       relay: 'ws://127.0.0.1:4190/remote/v1/ws',
       approvedDevices: [{ id: 'sess-1', username: 'owner', approved: true, online: false, deviceId: 'phone-1' }],
     };
+    // Legacy plaintext localStorage entry must migrate into OS secure storage and be purged from localStorage.
     storage.setItem('atris.desktop.mobile-host.v1', JSON.stringify(persisted));
     disconnectMobileHost();
-    assert.ok(storage.getItem('atris.desktop.mobile-host.v1'), 'disconnectMobileHost must preserve persisted pairing');
-    // restoreMobileHost attempts to connect to the relay; even if relay is offline, it restores initialApprovedDevices first.
+    // restoreMobileHost migrates from legacy localStorage into secureSecrets and restores initialApprovedDevices.
     await restoreMobileHost('owner-token');
+    assert.equal(storage.getItem('atris.desktop.mobile-host.v1'), null, 'legacy plaintext localStorage secret must be purged after migration');
+    assert.ok(secureSecrets.get('session:mobile-host-v1'), 'migrated pairing must be stored in OS secure storage');
     assert.equal(useMobileHost.getState().devices.length, 1);
     assert.equal(useMobileHost.getState().devices[0].deviceId, 'phone-1');
     assert.equal(useMobileHost.getState().expiresAt, 0, 'restoreMobileHost must use expiresAt: 0');
+    disconnectMobileHost();
+    assert.ok(secureSecrets.get('session:mobile-host-v1'), 'disconnectMobileHost must preserve persisted pairing in secure storage');
     stopMobileHost();
-    assert.equal(storage.getItem('atris.desktop.mobile-host.v1'), null, 'stopMobileHost must clear persisted pairing');
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(secureSecrets.get('session:mobile-host-v1'), undefined, 'stopMobileHost must clear persisted pairing from secure storage');
 
     // Mock window event listeners for wake triggers & fake sockets for disconnect/reconnect/4009 tests.
     const windowListeners = new Map<string, Set<() => void>>();
@@ -125,7 +134,7 @@ async function main() {
     };
 
     // 1. Unexpected relay disconnect preserves approvedDevices and reconnects with expiresAt: 0.
-    storage.setItem('atris.desktop.mobile-host.v1', JSON.stringify(persisted));
+    secureSecrets.set('session:mobile-host-v1', JSON.stringify(persisted));
     await restoreMobileHost('owner-token', undefined, { socketFactory: fakeFactory });
     assert.equal(useMobileHost.getState().status, 'online');
     assert.equal(useMobileHost.getState().expiresAt, 0, 'silent restore must keep expiresAt: 0');
@@ -134,7 +143,7 @@ async function main() {
     sockets[0].emit('close', { code: 1006, reason: 'network drop' });
     assert.equal(useMobileHost.getState().status, 'reconnecting');
     assert.equal(useMobileHost.getState().expiresAt, 0);
-    const afterUnexpectedClose = JSON.parse(storage.getItem('atris.desktop.mobile-host.v1') || '{}');
+    const afterUnexpectedClose = JSON.parse(secureSecrets.get('session:mobile-host-v1') || '{}');
     assert.equal(afterUnexpectedClose.approvedDevices.length, 1, 'unexpected disconnect must preserve persisted approvedDevices');
     assert.equal(afterUnexpectedClose.approvedDevices[0].deviceId, 'phone-1');
 
@@ -152,12 +161,13 @@ async function main() {
     for (const listener of windowListeners.get('focus') || []) listener();
     await new Promise(resolve => setTimeout(resolve, 20));
     assert.equal(sockets.length, 2, 'close code 4009 must not auto-reconnect');
-    const after4009 = JSON.parse(storage.getItem('atris.desktop.mobile-host.v1') || '{}');
+    const after4009 = JSON.parse(secureSecrets.get('session:mobile-host-v1') || '{}');
     assert.equal(after4009.approvedDevices.length, 1, '4009 disconnect must preserve persisted approvedDevices');
 
     // 3. Explicit revokeMobile removes device from persisted approvedDevices and state.
     revokeMobile('sess-1');
-    const afterRevoke = JSON.parse(storage.getItem('atris.desktop.mobile-host.v1') || '{}');
+    await new Promise(resolve => setTimeout(resolve, 10));
+    const afterRevoke = JSON.parse(secureSecrets.get('session:mobile-host-v1') || '{}');
     assert.equal(afterRevoke.approvedDevices.length, 0, 'revokeMobile must remove device from persisted approvedDevices');
     assert.equal(useMobileHost.getState().devices.length, 0, 'revokeMobile must remove device from store state');
 
@@ -166,6 +176,7 @@ async function main() {
     assert.equal(useMobileHost.getState().status, 'online');
     assert.ok(useMobileHost.getState().expiresAt > Date.now(), 'explicit openPairingWindow must set future expiresAt');
     assert.ok(useMobileHost.getState().code.startsWith('atrisagent:'), 'explicit openPairingWindow must generate pairing code');
+    assert.equal(storage.getItem('atris.desktop.mobile-host.v1'), null, 'mobile host secret must never be written to localStorage');
 
     stopMobileHost();
     assert.equal(windowListeners.get('online')?.size ?? 0, 0, 'stopMobileHost must clean up wake listeners');

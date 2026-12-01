@@ -24,7 +24,8 @@ const MOBILE_CAPABILITIES: MobileCapability[] = [
 ];
 
 const defaultRelay = import.meta.env?.VITE_ATRIS_RELAY_URL || 'wss://agent.atrishub.com/remote/v1/ws';
-const STORAGE_KEY = 'atris.desktop.mobile-host.v1';
+const MOBILE_HOST_SECRET_REF = 'session:mobile-host-v1';
+const LEGACY_STORAGE_KEY = 'atris.desktop.mobile-host.v1';
 const RECONNECT_DELAYS_MS = [2_000, 4_000, 8_000, 15_000, 30_000];
 const HOST_REPLACED_CLOSE_CODE = 4009;
 interface PersistedMobileHost { hostId: string; secret: string; relay: string; approvedDevices: DeviceConnection[] }
@@ -40,6 +41,7 @@ let activeSocketFactory: SocketFactory | undefined;
 let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 let reconnectAttempt = 0;
 let wakeListenersCleanup: (() => void) | undefined;
+let cachedPersistedHost: PersistedMobileHost | null = null;
 
 function getReconnectDelayMs(attempt: number): number {
   const base = RECONNECT_DELAYS_MS[Math.min(attempt, RECONNECT_DELAYS_MS.length - 1)];
@@ -60,11 +62,9 @@ function markDevicesOffline(devices: DeviceConnection[]): DeviceConnection[] {
     .map(device => ({ ...device, online: false }));
 }
 
-function readPersistedHost(): PersistedMobileHost | null {
-  if (typeof localStorage === 'undefined') return null;
+function parsePersistedHost(raw: string | null | undefined): PersistedMobileHost | null {
+  if (!raw) return null;
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<PersistedMobileHost>;
     if (!parsed || typeof parsed.hostId !== 'string' || !/^[0-9a-f-]{36}$/i.test(parsed.hostId) || typeof parsed.secret !== 'string' || !parsed.secret || typeof parsed.relay !== 'string' || !parsed.relay) return null;
     const approvedDevices = Array.isArray(parsed.approvedDevices)
@@ -78,9 +78,54 @@ function readPersistedHost(): PersistedMobileHost | null {
   }
 }
 
-function writePersistedHost(data: PersistedMobileHost): void {
+function purgeLegacyLocalStorage(): void {
   if (typeof localStorage === 'undefined') return;
-  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(data)); } catch { /* ignore storage quota/privacy errors */ }
+  try { localStorage.removeItem(LEGACY_STORAGE_KEY); } catch { /* ignore */ }
+}
+
+async function hydratePersistedHost(): Promise<PersistedMobileHost | null> {
+  if (isTauriRuntime()) {
+    try {
+      const stored = await invoke<string | null>('read_local_secret', { secretRef: MOBILE_HOST_SECRET_REF });
+      const parsed = parsePersistedHost(stored);
+      if (parsed) {
+        cachedPersistedHost = parsed;
+        purgeLegacyLocalStorage();
+        return parsed;
+      }
+    } catch {
+      /* fall through to legacy migration check or cached state */
+    }
+    // One-time migration from legacy plaintext localStorage into OS secure storage (DPAPI / keyring).
+    if (typeof localStorage !== 'undefined') {
+      try {
+        const legacy = parsePersistedHost(localStorage.getItem(LEGACY_STORAGE_KEY));
+        if (legacy) {
+          purgeLegacyLocalStorage();
+          writePersistedHost(legacy);
+          return legacy;
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  return cachedPersistedHost;
+}
+
+function readPersistedHost(): PersistedMobileHost | null {
+  return cachedPersistedHost;
+}
+
+function writePersistedHost(data: PersistedMobileHost): void {
+  cachedPersistedHost = data;
+  purgeLegacyLocalStorage();
+  if (isTauriRuntime()) {
+    void invoke('store_local_secret', {
+      secretRef: MOBILE_HOST_SECRET_REF,
+      value: JSON.stringify(data),
+    }).catch(() => { /* ignore secure storage errors */ });
+  }
 }
 
 function syncApprovedDevices(devices: DeviceConnection[]): void {
@@ -93,8 +138,11 @@ function syncApprovedDevices(devices: DeviceConnection[]): void {
 }
 
 function clearPersistedHost(): void {
-  if (typeof localStorage === 'undefined') return;
-  try { localStorage.removeItem(STORAGE_KEY); } catch { /* ignore */ }
+  cachedPersistedHost = null;
+  purgeLegacyLocalStorage();
+  if (isTauriRuntime()) {
+    void invoke('delete_local_secret', { secretRef: MOBILE_HOST_SECRET_REF }).catch(() => { /* ignore */ });
+  }
 }
 
 const commands = new RemoteAgentCommands(createRemoteAgentHost({
@@ -278,7 +326,8 @@ function installWakeListeners(): void {
 
 async function connectMobileHost(current: number, options?: { resetPairing?: boolean; openPairingWindow?: boolean }): Promise<void> {
   if (current !== generation || !activeToken) return;
-  const existing = options?.resetPairing ? null : readPersistedHost();
+  const existing = options?.resetPairing ? null : await hydratePersistedHost();
+  if (current !== generation || !activeToken) return;
   const base = existing && existing.relay === activeRelay
     ? {
         version: 1 as const,
@@ -409,7 +458,7 @@ export async function startMobileHost(token: string, relay = defaultRelay, optio
 
 export async function restoreMobileHost(token: string, relay = defaultRelay, options?: { socketFactory?: SocketFactory }): Promise<void> {
   if (!isTauriRuntime()) return;
-  const existing = readPersistedHost();
+  const existing = await hydratePersistedHost();
   if (!existing) return;
   const status = useMobileHost.getState().status;
   if (host && (status === 'online' || status === 'connecting')) return;

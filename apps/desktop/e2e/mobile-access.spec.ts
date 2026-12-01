@@ -329,7 +329,12 @@ test.describe('Desktop Mobile Access & Smoke E2E', () => {
       await expect(page.getByText('Paired phones')).toHaveCount(0);
       await expect.poll(() => closed || !client.isSocketOpen(), { timeout: 10_000 }).toBe(true);
 
-      const persistedRaw = await page.evaluate(() => localStorage.getItem('atris.desktop.mobile-host.v1'));
+      const persistedRaw = await page.evaluate(async () => {
+        const legacy = localStorage.getItem('atris.desktop.mobile-host.v1');
+        if (legacy !== null) throw new Error('Legacy plaintext mobile-host secret must not be in localStorage');
+        const internals = (window as unknown as { __TAURI_INTERNALS__?: { invoke: (cmd: string, args: Record<string, unknown>) => Promise<string | null> } }).__TAURI_INTERNALS__;
+        return internals ? internals.invoke('read_local_secret', { secretRef: 'session:mobile-host-v1' }) : null;
+      });
       expect(persistedRaw).toBeTruthy();
       const persisted = JSON.parse(persistedRaw!);
       expect(persisted.approvedDevices).toEqual([]);

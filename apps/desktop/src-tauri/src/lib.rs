@@ -12,6 +12,7 @@ use app_updater::{check_for_updates, get_update_runtime_info, install_update};
 
 const KEYRING_SERVICE: &str = "com.atris.agent";
 const SESSION_TOKEN_KEY: &str = "session:atris-token";
+const MOBILE_HOST_SECRET_KEY: &str = "session:mobile-host-v1";
 
 mod app_lifecycle;
 mod app_updater;
@@ -22,15 +23,16 @@ mod link_browser;
 mod session_store;
 
 fn validate_secret_ref(secret_ref: &str) -> Result<(), String> {
-    if secret_ref == SESSION_TOKEN_KEY {
+    if secret_ref == SESSION_TOKEN_KEY || secret_ref == MOBILE_HOST_SECRET_KEY {
         Ok(())
     } else {
         Err("Unsupported secret reference.".to_string())
     }
 }
 
-fn keyring_entry() -> Result<Entry, String> {
-    Entry::new(KEYRING_SERVICE, SESSION_TOKEN_KEY).map_err(|error| error.to_string())
+fn keyring_entry_for(secret_ref: &str) -> Result<Entry, String> {
+    validate_secret_ref(secret_ref)?;
+    Entry::new(KEYRING_SERVICE, secret_ref).map_err(|error| error.to_string())
 }
 
 #[derive(Serialize)]
@@ -181,27 +183,23 @@ fn greet(name: &str) -> String {
 #[tauri::command]
 async fn store_local_secret(app: AppHandle, secret_ref: String, value: String) -> Result<(), String> {
     validate_secret_ref(&secret_ref)?;
+    let _ = &app;
     tauri::async_runtime::spawn_blocking(move || {
-        if secret_ref == SESSION_TOKEN_KEY {
-            #[cfg(windows)]
-            {
-                session_store::save(&app, &value)?;
-                // Once DPAPI has been written, remove any pre-DPAPI keyring copy.
-                if let Ok(entry) = keyring_entry() {
-                    let _ = entry.delete_credential();
-                }
-                return Ok(());
+        #[cfg(windows)]
+        {
+            session_store::save_for_ref(&app, &secret_ref, &value)?;
+            // Once DPAPI has been written, remove any pre-DPAPI keyring copy.
+            if let Ok(entry) = keyring_entry_for(&secret_ref) {
+                let _ = entry.delete_credential();
             }
-            #[cfg(not(windows))]
-            {
-                return keyring_entry()?
-                    .set_password(&value)
-                    .map_err(|error| error.to_string());
-            }
+            return Ok(());
         }
-        keyring_entry()?
-            .set_password(&value)
-            .map_err(|error| error.to_string())
+        #[cfg(not(windows))]
+        {
+            keyring_entry_for(&secret_ref)?
+                .set_password(&value)
+                .map_err(|error| error.to_string())
+        }
     })
     .await
     .map_err(|error| format!("Secret storage worker failed: {error}"))?
@@ -210,43 +208,37 @@ async fn store_local_secret(app: AppHandle, secret_ref: String, value: String) -
 #[tauri::command]
 async fn read_local_secret(app: AppHandle, secret_ref: String) -> Result<Option<String>, String> {
     validate_secret_ref(&secret_ref)?;
+    let _ = &app;
     tauri::async_runtime::spawn_blocking(move || {
-        if secret_ref == SESSION_TOKEN_KEY {
-            #[cfg(windows)]
-            {
-                if let Some(token) = session_store::load(&app)? {
-                    if let Ok(entry) = keyring_entry() {
-                        let _ = entry.delete_credential();
-                    }
-                    return Ok(Some(token));
+        #[cfg(windows)]
+        {
+            if let Some(value) = session_store::load_for_ref(&app, &secret_ref)? {
+                if let Ok(entry) = keyring_entry_for(&secret_ref) {
+                    let _ = entry.delete_credential();
                 }
-                return match keyring_entry()?.get_password() {
-                    Ok(token) => {
-                        // Migrate the legacy keyring token into the DPAPI file once.
-                        if session_store::save(&app, &token).is_ok() {
-                            if let Ok(entry) = keyring_entry() {
-                                let _ = entry.delete_credential();
-                            }
+                return Ok(Some(value));
+            }
+            return match keyring_entry_for(&secret_ref)?.get_password() {
+                Ok(value) => {
+                    // Migrate any legacy keyring copy into the DPAPI file once.
+                    if session_store::save_for_ref(&app, &secret_ref, &value).is_ok() {
+                        if let Ok(entry) = keyring_entry_for(&secret_ref) {
+                            let _ = entry.delete_credential();
                         }
-                        Ok(Some(token))
                     }
-                    Err(keyring::Error::NoEntry) => Ok(None),
-                    Err(error) => Err(error.to_string()),
-                };
-            }
-            #[cfg(not(windows))]
-            {
-                return match keyring_entry()?.get_password() {
-                    Ok(value) => Ok(Some(value)),
-                    Err(keyring::Error::NoEntry) => Ok(None),
-                    Err(error) => Err(error.to_string()),
-                };
-            }
+                    Ok(Some(value))
+                }
+                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(error) => Err(error.to_string()),
+            };
         }
-        match keyring_entry()?.get_password() {
-            Ok(value) => Ok(Some(value)),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(error) => Err(error.to_string()),
+        #[cfg(not(windows))]
+        {
+            match keyring_entry_for(&secret_ref)?.get_password() {
+                Ok(value) => Ok(Some(value)),
+                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(error) => Err(error.to_string()),
+            }
         }
     })
     .await
@@ -256,29 +248,24 @@ async fn read_local_secret(app: AppHandle, secret_ref: String) -> Result<Option<
 #[tauri::command]
 async fn delete_local_secret(app: AppHandle, secret_ref: String) -> Result<(), String> {
     validate_secret_ref(&secret_ref)?;
+    let _ = &app;
     tauri::async_runtime::spawn_blocking(move || {
-        if secret_ref == SESSION_TOKEN_KEY {
-            #[cfg(windows)]
-            {
-                // Delete the legacy copy first; if this fails, leave DPAPI intact so
-                // a retry cannot resurrect a session from an inconsistent state.
-                match keyring_entry()?.delete_credential() {
-                    Ok(()) | Err(keyring::Error::NoEntry) => {}
-                    Err(error) => return Err(error.to_string()),
-                }
-                return session_store::clear(&app);
+        #[cfg(windows)]
+        {
+            // Delete the legacy copy first; if this fails, leave DPAPI intact so
+            // a retry cannot resurrect a secret from an inconsistent state.
+            match keyring_entry_for(&secret_ref)?.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => {}
+                Err(error) => return Err(error.to_string()),
             }
-            #[cfg(not(windows))]
-            {
-                return match keyring_entry()?.delete_credential() {
-                    Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-                    Err(error) => Err(error.to_string()),
-                };
-            }
+            return session_store::clear_for_ref(&app, &secret_ref);
         }
-        match keyring_entry()?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(error) => Err(error.to_string()),
+        #[cfg(not(windows))]
+        {
+            match keyring_entry_for(&secret_ref)?.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                Err(error) => Err(error.to_string()),
+            }
         }
     })
     .await
@@ -287,11 +274,12 @@ async fn delete_local_secret(app: AppHandle, secret_ref: String) -> Result<(), S
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_secret_ref, SESSION_TOKEN_KEY};
+    use super::{validate_secret_ref, MOBILE_HOST_SECRET_KEY, SESSION_TOKEN_KEY};
 
     #[test]
-    fn secret_ref_allowlist_accepts_only_the_session_token() {
+    fn secret_ref_allowlist_accepts_only_allowlisted_keys() {
         assert!(validate_secret_ref(SESSION_TOKEN_KEY).is_ok());
+        assert!(validate_secret_ref(MOBILE_HOST_SECRET_KEY).is_ok());
         assert!(validate_secret_ref("session:other-token").is_err());
         assert!(validate_secret_ref("../../untrusted").is_err());
         assert!(validate_secret_ref("").is_err());
