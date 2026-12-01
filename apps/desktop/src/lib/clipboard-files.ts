@@ -1,39 +1,55 @@
+const GENERIC_CLIPBOARD_IMAGE_NAME = /^image\.(png|jpe?g|webp|gif|bmp)$/i;
+
+function isGenericClipboardImageName(name: string): boolean {
+  return !name || name === 'blob' || GENERIC_CLIPBOARD_IMAGE_NAME.test(name);
+}
+
+function normalizeClipboardFile(file: File, index: number, now: number): File {
+  if (!isGenericClipboardImageName(file.name)) return file;
+  const mime = file.type || 'image/png';
+  const ext = (mime.split('/')[1] || 'png').replace('jpeg', 'jpg');
+  const name = `pasted-image-${now}-${index + 1}.${ext}`;
+  return new File([file], name, { type: mime, lastModified: now });
+}
+
+function clipboardFileKey(file: File): string {
+  const mime = file.type || '';
+  if (isGenericClipboardImageName(file.name)) {
+    return `generic:${mime}:${file.size}`;
+  }
+  return `named:${file.name}:${file.size}:${mime}:${file.lastModified}`;
+}
+
 export function extractClipboardFiles(clipboardData: DataTransfer | null | undefined): File[] {
   if (!clipboardData) return [];
   const files: File[] = [];
   const seen = new Set<string>();
+  const now = Date.now();
 
-  // 1. Check items (handles screenshots from Snipping Tool, PrintScreen, browser image copy)
+  const pushUnique = (file: File | null | undefined) => {
+    if (!file) return;
+    const key = clipboardFileKey(file);
+    if (seen.has(key)) return;
+    seen.add(key);
+    files.push(normalizeClipboardFile(file, files.length, now));
+  };
+
+  // 1. Prefer clipboardData.items (screenshots, copied browser images, explorer files).
+  // In Chromium/WebView2, clipboardData.files mirrors the same items with fresh File instances
+  // whose lastModified timestamps can differ, which would otherwise attach every pasted image twice.
   if (clipboardData.items?.length) {
     for (let i = 0; i < clipboardData.items.length; i++) {
       const item = clipboardData.items[i];
       if (item.kind === 'file') {
-        const file = item.getAsFile();
-        if (file) {
-          const key = `${file.name}-${file.size}-${file.lastModified}`;
-          if (!seen.has(key)) {
-            let name = file.name;
-            if (!name || name === 'image.png' || name === 'blob') {
-              const ext = (file.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
-              name = `pasted-image-${Date.now()}-${i + 1}.${ext}`;
-            }
-            files.push(new File([file], name, { type: file.type || 'image/png', lastModified: Date.now() }));
-            seen.add(key);
-          }
-        }
+        pushUnique(item.getAsFile());
       }
     }
   }
 
-  // 2. Check files (handles files copied from file explorer or desktop)
-  if (clipboardData.files?.length) {
+  // 2. Fall back to clipboardData.files only when items were absent or yielded no files.
+  if (!files.length && clipboardData.files?.length) {
     for (let i = 0; i < clipboardData.files.length; i++) {
-      const file = clipboardData.files[i];
-      const key = `${file.name}-${file.size}-${file.lastModified}`;
-      if (!seen.has(key)) {
-        files.push(file);
-        seen.add(key);
-      }
+      pushUnique(clipboardData.files[i]);
     }
   }
 

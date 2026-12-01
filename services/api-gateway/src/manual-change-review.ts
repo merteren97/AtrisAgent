@@ -5,14 +5,24 @@ import { createHash, randomUUID } from 'node:crypto';
 const maxFiles = 20_000;
 const maxBytes = 256 * 1024 * 1024;
 const previewBytes = 160 * 1024;
-const excluded = new Set(['.git', '.svn', '.hg', 'node_modules', 'dist', 'build', 'target', 'out', 'vendor', 'coverage', '__pycache__', '.next', '.venv', '.cache', '.turbo', '.npmrc']);
+const excluded = new Set([
+  '.git', '.svn', '.hg', 'node_modules', 'dist', 'build', 'target', 'out', 'vendor', 'coverage',
+  '__pycache__', '.next', '.venv', '.cache', '.turbo', '.npmrc',
+  '.gradle', '.vite', '.nuxt', '.svelte-kit', '.parcel-cache', '.pytest_cache', '.mypy_cache',
+  '.ruff_cache', '.playwright-mcp', '.dart_tool', '.expo', 'cargo-target',
+]);
 const conflict = (message: string, status = 409): never => { throw Object.assign(new Error(message), { status }); };
 const digest = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 
 export function excludedName(name: string): boolean {
   const normalized = name.toLowerCase();
-  return excluded.has(normalized) || normalized === '.cargo-target' || normalized.startsWith('.cargo-target-') || normalized.startsWith('.atris-') || (normalized.startsWith('.env') && normalized !== '.env.example')
-    || /\.(?:pem|key|pfx|p12|sqlite3?|db|credentials|secrets?)$/i.test(name);
+  return excluded.has(normalized)
+    || normalized === '.cargo-target'
+    || normalized.startsWith('.cargo-target-')
+    || normalized.startsWith('cargo-target-')
+    || normalized.startsWith('.atris-')
+    || (normalized.startsWith('.env') && normalized !== '.env.example')
+    || /\.(?:pem|key|pfx|p12|sqlite3?|db|credentials|secrets?|tsbuildinfo|rlib|rmeta|pdb|ilk|o|pyc|pyo|class|dll|so|dylib|exe)$/i.test(name);
 }
 
 export function parts(relative: string): string[] {

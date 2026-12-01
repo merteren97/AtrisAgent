@@ -87,6 +87,40 @@ export interface ManualToolItem {
 
 const UUID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 const UUID_FINDER = /\b([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})\b/i;
+const BACKGROUND_TASK_RE = /Tool is running as a background task with task id:\s*([^\s\r\n]+)/i;
+const GLOG_TS_RE = /^[IWEF](\d{2})(\d{2})\s+(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?/;
+
+function extractBackgroundTaskId(step: any): string | undefined {
+  if (!step || step.type !== 'GENERIC' || typeof step.content !== 'string') return undefined;
+  const match = BACKGROUND_TASK_RE.exec(step.content);
+  return match?.[1]?.trim().toLowerCase() || undefined;
+}
+
+function parseLogLineTimestampMs(line: string, refMs: number | undefined): number | undefined {
+  const isoMatch = /\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))\b/.exec(line);
+  if (isoMatch) {
+    const parsed = Date.parse(isoMatch[1]);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  const glogMatch = GLOG_TS_RE.exec(line);
+  if (glogMatch) {
+    const refDate = refMs !== undefined && Number.isFinite(refMs) ? new Date(refMs) : new Date();
+    const month = Number(glogMatch[1]) - 1;
+    const day = Number(glogMatch[2]);
+    const hour = Number(glogMatch[3]);
+    const minute = Number(glogMatch[4]);
+    const second = Number(glogMatch[5]);
+    const ms = glogMatch[6] ? Number(glogMatch[6].slice(0, 3).padEnd(3, '0')) : 0;
+    let year = refDate.getFullYear();
+    let candidate = new Date(year, month, day, hour, minute, second, ms).getTime();
+    if (candidate - refDate.getTime() > 180 * 24 * 60 * 60 * 1000) {
+      year -= 1;
+      candidate = new Date(year, month, day, hour, minute, second, ms).getTime();
+    }
+    if (Number.isFinite(candidate)) return candidate;
+  }
+  return undefined;
+}
 interface Binding { launchId: string; sessionId?: string }
 interface CachedTranscript { mtimeMs: number; size: number; truncated: boolean; parsed: ParsedTranscriptState }
 const TRANSCRIPT_CACHE = new Map<string, CachedTranscript>();
@@ -511,6 +545,7 @@ interface ParsedTranscriptState {
 function parseTranscriptInternal(source: string, sessionId: string): ParsedTranscriptState {
   const steps = new Map<number, any>();
   const completedSubagents = new Set<string>();
+  const completedTasks = new Set<string>();
   const lastSystemSenderStep = new Map<string, number>();
   const killedSwarmWorkers = new Set<string>();
   const lastMentionPostStep = new Map<string, number>();
@@ -526,6 +561,12 @@ function parseTranscriptInternal(source: string, sessionId: string): ParsedTrans
         completedSubagents.add(senderId);
         const prev = lastSystemSenderStep.get(senderId) ?? -1;
         if (item.step_index > prev) lastSystemSenderStep.set(senderId, item.step_index);
+      }
+      for (const match of item.content.matchAll(/\bsender=([a-f0-9-]{36}\/[^\s\]]+)/gi)) {
+        completedTasks.add(match[1].toLowerCase());
+      }
+      for (const match of item.content.matchAll(/Task id "([^"]+)" finished/gi)) {
+        completedTasks.add(match[1].trim().toLowerCase());
       }
     }
   }
@@ -663,7 +704,14 @@ function parseTranscriptInternal(source: string, sessionId: string): ParsedTrans
             hasRunningSubagent = true;
           }
         } else {
-          status = resultStep?.status === 'DONE' ? 'completed' : 'running';
+          const bgTaskId = extractBackgroundTaskId(resultStep);
+          if (resultStep?.status === 'DONE') {
+            status = 'completed';
+          } else if (bgTaskId) {
+            status = completedTasks.has(bgTaskId) || hasLaterFinalPlannerResponse ? 'completed' : 'running';
+          } else {
+            status = hasLaterFinalPlannerResponse ? 'completed' : 'running';
+          }
         }
 
         const output = resultStep && (resultStep.status === 'DONE' || resultStep.status === 'ERROR') && cleanedResultContent
@@ -769,18 +817,24 @@ function stepTimestamp(step: any): string | undefined {
   return undefined;
 }
 
-function parseLogActivity(logText: string, fallbackAt?: string): {
+function parseLogActivity(logText: string, fallbackAt?: string, sessionId?: string): {
   pendingQuestionSteps: Set<string>;
   readyForInput: boolean;
   latestAt?: string;
+  lastCancelAtMs?: number;
+  lastUserSendAtMs?: number;
 } {
   const pendingQuestionSteps = new Set<string>();
   let readyForInput = false;
   let latestAt = fallbackAt;
+  const fallbackMs = fallbackAt ? Date.parse(fallbackAt) : undefined;
+  const normalizedSession = sessionId?.toLowerCase();
+  let lastCancelAtMs: number | undefined;
+  let lastUserSendAtMs: number | undefined;
 
   for (const line of logText.split(/\r?\n/)) {
-    const tsMatch = /\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))\b/.exec(line);
-    if (tsMatch && Number.isFinite(Date.parse(tsMatch[1]))) latestAt = tsMatch[1];
+    const lineMs = parseLogLineTimestampMs(line, fallbackMs);
+    if (lineMs !== undefined) latestAt = new Date(lineMs).toISOString();
 
     const surfaceMatch = /Surfacing ask_question at step (\d+)/i.exec(line);
     if (surfaceMatch) pendingQuestionSteps.add(surfaceMatch[1]);
@@ -789,9 +843,28 @@ function parseLogActivity(logText: string, fallbackAt?: string): {
     if (responseMatch) pendingQuestionSteps.delete(responseMatch[1]);
 
     if (/CLI ready for user input/i.test(line)) readyForInput = true;
+
+    if (normalizedSession && line.toLowerCase().includes(normalizedSession)) {
+      const lower = line.toLowerCase();
+      if (
+        lower.includes(`cancelling in-progress response for conversation ${normalizedSession}`)
+        || lower.includes(`cancel requested for cascade ${normalizedSession}`)
+        || (lower.includes(`stream completed for ${normalizedSession}`) && lower.includes('clearing responsepending'))
+      ) {
+        const ts = lineMs ?? fallbackMs;
+        if (ts !== undefined && Number.isFinite(ts) && (lastCancelAtMs === undefined || ts >= lastCancelAtMs)) {
+          lastCancelAtMs = ts;
+        }
+      } else if (lower.includes('send_user_cascade_message_latency') && lower.includes(`cascade_id:${normalizedSession}`)) {
+        const ts = lineMs ?? fallbackMs;
+        if (ts !== undefined && Number.isFinite(ts) && (lastUserSendAtMs === undefined || ts >= lastUserSendAtMs)) {
+          lastUserSendAtMs = ts;
+        }
+      }
+    }
   }
 
-  return { pendingQuestionSteps, readyForInput, latestAt };
+  return { pendingQuestionSteps, readyForInput, latestAt, lastCancelAtMs, lastUserSendAtMs };
 }
 
 /** Bind only through the log assigned to this specific CLI launch. Never use
@@ -991,25 +1064,56 @@ export class ManualAntigravityBridge {
     } catch {
       return [];
     }
+    const lastUserIndex = [...parsed.sortedSteps].reverse().find(([, s]) => s.type === 'USER_INPUT' && s.source === 'USER_EXPLICIT')?.[0] ?? -1;
+    const lastPlannerIndex = [...parsed.sortedSteps].reverse().find(([, s]) => s.type === 'PLANNER_RESPONSE' && s.source === 'MODEL')?.[0] ?? -1;
+    const latestTurnStart = Math.max(lastUserIndex, lastPlannerIndex);
+    const parseHeaderMs = (content: unknown): number | undefined => {
+      if (typeof content !== 'string') return undefined;
+      const completed = /^Completed At:\s*([^\r\n]+)/im.exec(content);
+      if (completed) {
+        const parsedMs = Date.parse(completed[1].trim());
+        if (Number.isFinite(parsedMs)) return parsedMs;
+      }
+      const created = /^Created At:\s*([^\r\n]+)/im.exec(content);
+      if (created) {
+        const parsedMs = Date.parse(created[1].trim());
+        if (Number.isFinite(parsedMs)) return parsedMs;
+      }
+      return undefined;
+    };
     const writeTools = new Set(['edit_file', 'write_file', 'replace_file_content', 'multi_replace_file_content', 'write_to_file', 'delete_file']);
     const touches: Array<{ path: string; kind: 'read' | 'write'; at: number }> = [];
-    for (const [, step] of parsed.sortedSteps) {
+    for (const [stepIndex, step] of parsed.sortedSteps) {
       if (step.type !== 'PLANNER_RESPONSE' || !Array.isArray(step.tool_calls)) continue;
-      const tsStr = stepTimestamp(step);
-      const at = tsStr ? Date.parse(tsStr) : fallbackMs;
-      if (Number.isFinite(at) && at < sinceMs) continue;
-      for (const call of step.tool_calls) {
+      const stepTsStr = stepTimestamp(step);
+      const stepTs = stepTsStr ? Date.parse(stepTsStr) : NaN;
+      step.tool_calls.forEach((call: any, callIndex: number) => {
         const name = String(call?.name || '');
         const kind = writeTools.has(name) ? 'write' : name === 'read_file' ? 'read' : undefined;
-        if (!kind) continue;
+        if (!kind) return;
+        const resultStep = parsed.steps.get(stepIndex + 1 + callIndex);
+        const resultTsStr = stepTimestamp(resultStep);
+        const resultTs = (resultTsStr ? Date.parse(resultTsStr) : NaN);
+        const headerTs = parseHeaderMs(resultStep?.content);
+        const explicitAt = Number.isFinite(headerTs)
+          ? headerTs!
+          : Number.isFinite(resultTs)
+            ? resultTs
+            : Number.isFinite(stepTs)
+              ? stepTs
+              : undefined;
+        // Only fall back to transcript mtime for the latest turn when no step/result timestamp exists;
+        // never re-stamp historical tool calls from hours ago as "just touched".
+        const at = explicitAt !== undefined ? explicitAt : (stepIndex >= latestTurnStart ? fallbackMs : NaN);
+        if (!Number.isFinite(at) || at < sinceMs) return;
         const args = unwrapAntigravityArgsRecord(call?.args && typeof call.args === 'object' ? call.args : {});
         for (const key of ['Path', 'path', 'TargetFile', 'file_path']) {
           const candidate = args[key];
           if (typeof candidate === 'string' && candidate.trim()) {
-            touches.push({ path: candidate.trim(), kind, at: Number.isFinite(at) ? at : fallbackMs });
+            touches.push({ path: candidate.trim(), kind, at });
           }
         }
-      }
+      });
     }
     return touches;
   }
@@ -1029,7 +1133,7 @@ export class ManualAntigravityBridge {
         }
       } catch {}
     }
-    const logInfo = parseLogActivity(logText, logMtime);
+    const logInfo = parseLogActivity(logText, logMtime, sessionId);
     const filename = this.resolveTranscriptFile(sessionId);
     if (!filename) {
       if (logInfo.pendingQuestionSteps.size > 0) return { state: 'attention', at: logInfo.latestAt };
@@ -1040,8 +1144,20 @@ export class ManualAntigravityBridge {
     const { parsed, mtimeIso: fileMtime } = readParsedTranscript(filename, sessionId);
     const latestStep = parsed.sortedSteps.at(-1)?.[1];
     const at = stepTimestamp(latestStep) || fileMtime || logInfo.latestAt;
+    const latestStepAtMs = stepTimestamp(latestStep) ? Date.parse(stepTimestamp(latestStep)!) : NaN;
+    const fileMtimeMs = fileMtime ? Date.parse(fileMtime) : NaN;
+    const latestTranscriptMs = Number.isFinite(latestStepAtMs) && Number.isFinite(fileMtimeMs)
+      ? Math.max(latestStepAtMs, fileMtimeMs)
+      : (Number.isFinite(latestStepAtMs) ? latestStepAtMs : fileMtimeMs);
+    const cancelledAfterTranscript = logInfo.lastCancelAtMs !== undefined
+      && Number.isFinite(latestTranscriptMs)
+      && logInfo.lastCancelAtMs > latestTranscriptMs
+      && (logInfo.lastUserSendAtMs === undefined || logInfo.lastCancelAtMs > logInfo.lastUserSendAtMs);
+    const cancelAtIso = cancelledAfterTranscript
+      ? new Date(Math.max(latestTranscriptMs, logInfo.lastCancelAtMs!)).toISOString()
+      : undefined;
 
-    if (parsed.questions.length > 0) {
+    if (parsed.questions.length > 0 && !cancelledAfterTranscript) {
       return { state: 'attention', at };
     }
     const maxStepIndex = parsed.sortedSteps.at(-1)?.[0] ?? -1;
@@ -1057,7 +1173,7 @@ export class ManualAntigravityBridge {
       }
       return true;
     });
-    if (unresolvedLogQuestions.length > 0) {
+    if (unresolvedLogQuestions.length > 0 && !cancelledAfterTranscript) {
       return { state: 'attention', at };
     }
 
@@ -1069,7 +1185,23 @@ export class ManualAntigravityBridge {
       return logInfo.readyForInput ? { state: 'ready', at: logInfo.latestAt || at } : { state: 'unknown' };
     }
 
-    if (parsed.sortedSteps.some(([, step]) => step.status === 'RUNNING' || step.status === 'PENDING' || step.status === 'WAITING')) {
+    if (cancelledAfterTranscript) {
+      return { state: 'completed', at: cancelAtIso || at };
+    }
+
+    const lastUserEntry = [...parsed.sortedSteps].reverse().find(([, step]) => step.type === 'USER_INPUT' && step.source === 'USER_EXPLICIT');
+    const lastPlannerEntry = [...parsed.sortedSteps].reverse().find(([, step]) => step.type === 'PLANNER_RESPONSE' && step.source === 'MODEL');
+    const latestTurnStart = Math.max(lastUserEntry?.[0] ?? -1, lastPlannerEntry?.[0] ?? -1);
+
+    // Backgrounded run_command tasks leave their GENERIC step as status="RUNNING" permanently
+    // in transcript_full.jsonl even after finishing via SYSTEM_MESSAGE or after later turns finish.
+    // Only non-background steps belonging to the current turn frontier keep the agent working.
+    const hasActiveCurrentTurnStep = parsed.sortedSteps.some(([stepIdx, step]) =>
+      stepIdx >= latestTurnStart
+      && (step.status === 'RUNNING' || step.status === 'PENDING' || step.status === 'WAITING')
+      && !extractBackgroundTaskId(step),
+    );
+    if (hasActiveCurrentTurnStep) {
       return { state: 'working', at };
     }
 
@@ -1079,7 +1211,6 @@ export class ManualAntigravityBridge {
     }
 
     // Check if the latest turn ended with a completed artifact requesting feedback or a swarm wait/park tool
-    const lastPlannerEntry = [...parsed.sortedSteps].reverse().find(([, step]) => step.type === 'PLANNER_RESPONSE' && step.source === 'MODEL');
     let lastPlannerIsLatestTurn = false;
     let lastPlannerAllDone = false;
     let hasSwarmParkCall = false;
@@ -1089,7 +1220,7 @@ export class ManualAntigravityBridge {
       lastPlannerIsLatestTurn = plannerIdx + calls.length === maxStepIndex;
       lastPlannerAllDone = calls.every((_, callIdx) => {
         const res = parsed.steps.get(plannerIdx + 1 + callIdx);
-        return res?.type === 'GENERIC' && (res.status === 'DONE' || res.status === 'ERROR');
+        return res?.type === 'GENERIC' && (res.status === 'DONE' || res.status === 'ERROR' || Boolean(extractBackgroundTaskId(res)));
       });
       const hasFeedbackArtifact = calls.some((call) => {
         if (call?.name !== 'write_file') return false;

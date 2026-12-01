@@ -9,11 +9,33 @@ import { reviewFileHash, replaceReviewedFile, type FileBytes } from './live-proj
 
 const git = promisify(execFile);
 const fileLimit = 2 * 1024 * 1024;
+const seedBlobLimit = 256 * 1024;
 const previewLimit = 160 * 1024;
 const projectBudget = 128 * 1024 * 1024;
+const seedBudget = Math.floor(projectBudget * 0.75);
 const entryLimit = 20_000;
 const missing = '-';
 const fail = (message: string, status = 409) => Object.assign(new Error(message), { status });
+
+function isRealGitDir(dir: string): boolean {
+  const dotGit = path.join(dir, '.git');
+  try {
+    const stat = fs.lstatSync(dotGit);
+    if (stat.isFile()) return true;
+    if (stat.isDirectory()) return fs.existsSync(path.join(dotGit, 'HEAD'));
+  } catch {}
+  return false;
+}
+
+function findOwningGitRoot(startDir: string, stopAtDir?: string): string | undefined {
+  const stop = stopAtDir ? path.resolve(stopAtDir) : undefined;
+  for (let candidate = path.resolve(startDir); ; candidate = path.dirname(candidate)) {
+    if (isRealGitDir(candidate)) return candidate;
+    if (stop && candidate.toLowerCase() === stop.toLowerCase()) return undefined;
+    const parent = path.dirname(candidate);
+    if (parent === candidate) return undefined;
+  }
+}
 type State = 'pending' | 'approved' | 'reverted';
 type Entry = { path: string; revision: string; state: State; before_key: string; after_key: string; before_mode: number; previous: string | null; undoing: number };
 type ConversationEntry = { conversation_id: string; project: string; path: string; before_key: string; before_mode: number; after_key: string; revision: string; last_agent_id: string | null; state: State; updated_at: string };
@@ -91,6 +113,7 @@ export class DirectProjectReview {
     this.guard(project);
     if (path.relative(path.resolve(this.dataDir), root) === '' || root.startsWith(`${path.resolve(this.dataDir)}${path.sep}`)) throw fail('The app data folder cannot be reviewed as a project.');
     this.db.prepare('INSERT OR IGNORE INTO direct_review_project (id,root) VALUES (?, ?)').run(id, root);
+    this.pruneExcluded(project);
     const size = this.db.prepare('SELECT COALESCE(SUM(length(bytes)),0) AS bytes FROM direct_review_blob WHERE project = ?').get(id) as {bytes: number};
     project.bytes = size.bytes;
     project.tracked = (this.db.prepare('SELECT COUNT(*) AS count FROM direct_review_head WHERE project=?').get(id) as {count: number}).count;
@@ -111,7 +134,9 @@ export class DirectProjectReview {
       project.watcher.on('error', () => { project.watcher?.close(); project.watcher = undefined; project.full = true; this.schedule(project); });
     } catch { /* Reconcile on a timer where recursive notifications are unavailable. */ }
     project.ready = this.enqueue(project, async () => {
-      try { await this.reconcile(project, !project.seeded); }
+      // Initial startup reconciliation syncs disk state as baseline and must NEVER attribute
+      // pre-existing disk edits to newly opened or idle conversations.
+      try { await this.reconcile(project, !project.seeded, false); }
       catch (error) { if (!project.closed) project.issue = error instanceof Error ? error.message : 'File history is limited.'; }
       finally { project.settled = true; this.schedule(project); }
     });
@@ -175,6 +200,26 @@ export class DirectProjectReview {
     }, 250).unref();
   }
 
+  private pruneExcluded(project: Project) {
+    const headPaths = this.db.prepare('SELECT path FROM direct_review_head WHERE project = ?').all(project.id) as Array<{ path: string }>;
+    const convPaths = this.db.prepare('SELECT DISTINCT path FROM direct_review_conversation_entry WHERE project = ?').all(project.id) as Array<{ path: string }>;
+    const excludedHeads = headPaths.map(row => row.path).filter(p => !relativePath(p) || this.isAppData(project, p));
+    const excludedConv = convPaths.map(row => row.path).filter(p => !relativePath(p) || this.isAppData(project, p));
+    if (!excludedHeads.length && !excludedConv.length) return;
+    this.db.transaction(() => {
+      const delHead = this.db.prepare('DELETE FROM direct_review_head WHERE project = ? AND path = ?');
+      const delEntry = this.db.prepare('DELETE FROM direct_review_entry WHERE project = ? AND path = ? AND undoing = 0');
+      const delConv = this.db.prepare('DELETE FROM direct_review_conversation_entry WHERE project = ? AND path = ?');
+      for (const p of excludedHeads) {
+        delHead.run(project.id, p);
+        delEntry.run(project.id, p);
+      }
+      for (const p of excludedConv) {
+        delConv.run(project.id, p);
+      }
+    })();
+    this.trim(project);
+  }
   private hasChildren(project: Project, relative: string) {
     return this.db.prepare('SELECT 1 FROM direct_review_head WHERE project=? AND path>=? AND path<? LIMIT 1').get(project.id, `${relative}/`, `${relative}0`);
   }
@@ -195,8 +240,38 @@ export class DirectProjectReview {
   private blob(project: Project, digest: string): Buffer | null | undefined {
     return digest === missing ? null : (this.db.prepare('SELECT bytes FROM direct_review_blob WHERE project=? AND digest=?').get(project.id, digest) as {bytes: Buffer} | undefined)?.bytes;
   }
-  private storeBlob(project: Project, value: Snapshot) {
-    if (!value.bytes || project.bytes + value.bytes.length > projectBudget) return;
+  private evictIdleSeedBlobs(project: Project, bytesNeeded: number) {
+    const candidates = this.db.prepare(`
+      SELECT digest, length(bytes) AS len
+      FROM direct_review_blob
+      WHERE project = ?
+        AND digest NOT IN (SELECT before_key FROM direct_review_entry WHERE project = ?)
+        AND digest NOT IN (SELECT after_key FROM direct_review_entry WHERE project = ?)
+        AND digest NOT IN (SELECT before_key FROM direct_review_conversation_entry WHERE project = ? AND state = 'pending')
+        AND digest NOT IN (SELECT after_key FROM direct_review_conversation_entry WHERE project = ? AND state = 'pending')
+      ORDER BY length(bytes) DESC
+      LIMIT 512
+    `).all(project.id, project.id, project.id, project.id, project.id) as Array<{ digest: string; len: number }>;
+    if (!candidates.length) return;
+    const del = this.db.prepare('DELETE FROM direct_review_blob WHERE project = ? AND digest = ?');
+    for (const candidate of candidates) {
+      if (project.bytes + bytesNeeded <= projectBudget) break;
+      if (del.run(project.id, candidate.digest).changes) {
+        project.bytes = Math.max(0, project.bytes - candidate.len);
+      }
+    }
+  }
+  private storeBlob(project: Project, value: Snapshot, priority = false) {
+    if (!value.bytes) return;
+    if (this.db.prepare('SELECT 1 FROM direct_review_blob WHERE project = ? AND digest = ?').get(project.id, value.digest)) return;
+    if (!priority) {
+      // Never let large or binary untouched files fill the blob budget during background seeding.
+      if (value.bytes.length > seedBlobLimit || value.bytes.includes(0)) return;
+      if (project.bytes + value.bytes.length > seedBudget) return;
+    } else if (project.bytes + value.bytes.length > projectBudget) {
+      this.evictIdleSeedBlobs(project, value.bytes.length);
+      if (project.bytes + value.bytes.length > projectBudget) return;
+    }
     if (this.db.prepare('INSERT OR IGNORE INTO direct_review_blob VALUES (?, ?, ?)').run(project.id, value.digest, value.bytes).changes) project.bytes += value.bytes.length;
   }
 
@@ -225,11 +300,14 @@ export class DirectProjectReview {
     } finally { await fd?.close(); }
   }
 
-  private async reconcile(project: Project, seed: boolean) {
+  private async reconcile(project: Project, seed: boolean, attributeChanges = !seed) {
     this.guard(project);
     project.issue = undefined;
     const headRows = this.db.prepare('SELECT path, digest, stamp, mode, revision FROM direct_review_head WHERE project = ?').all(project.id) as Array<Head & { path: string }>;
     const headCache = new Map<string, Head>(headRows.map(row => [row.path, { digest: row.digest, stamp: row.stamp, mode: row.mode, revision: row.revision }]));
+    const blobDigests = seed
+      ? new Set<string>((this.db.prepare('SELECT digest FROM direct_review_blob WHERE project = ?').all(project.id) as Array<{ digest: string }>).map(row => row.digest))
+      : undefined;
     const undoingRevisions = new Set<string>(
       (this.db.prepare('SELECT revision FROM direct_review_entry WHERE project = ? AND undoing = 1').all(project.id) as Array<{ revision: string }>).map(row => row.revision),
     );
@@ -239,7 +317,7 @@ export class DirectProjectReview {
       this.guard(project);
       this.db.transaction(() => {
         for (const item of pendingWrites) {
-          this.commitObserved(project, item.relative, item.old, item.next, item.seed);
+          this.commitObserved(project, item.relative, item.old, item.next, item.seed, attributeChanges);
         }
       })();
       pendingWrites.length = 0;
@@ -267,9 +345,21 @@ export class DirectProjectReview {
           seen.add(relative);
           try {
             const old = headCache.get(relative);
+            let backfillBlob = false;
             if (old && (!old.revision || !undoingRevisions.has(old.revision))) {
               const current = await fs.promises.lstat(path.join(project.root, relative), { bigint: true });
-              if (stamp(current) === old.stamp) continue;
+              if (stamp(current) === old.stamp) {
+                const needsSeedBlob = Boolean(
+                  seed
+                  && blobDigests
+                  && old.digest !== missing
+                  && !blobDigests.has(old.digest)
+                  && current.size <= BigInt(seedBlobLimit)
+                  && project.bytes < seedBudget,
+                );
+                if (!needsSeedBlob) continue;
+                backfillBlob = true;
+              }
             }
             const next = await this.readFile(project, relative);
             if (project.closed) break;
@@ -278,7 +368,8 @@ export class DirectProjectReview {
               hitLimit = true;
               break;
             }
-            if (old?.digest === next.digest && old.stamp === next.stamp) continue;
+            if (!backfillBlob && old?.digest === next.digest && old.stamp === next.stamp) continue;
+            if (backfillBlob && next.bytes) blobDigests?.add(next.digest);
             pendingWrites.push({ relative, old, next, seed });
             if (pendingWrites.length >= 128) flushWrites();
           } catch { project.issue = 'Some files could not be recorded. Only captured versions can be undone.'; }
@@ -294,7 +385,7 @@ export class DirectProjectReview {
       for (const [relative, old] of headCache) {
         if (project.closed) break;
         if (old.digest !== missing && !seen.has(relative)) {
-          try { await this.observe(project, relative, false); }
+          try { await this.observe(project, relative, false, false, attributeChanges); }
           catch { project.issue = 'Some files could not be recorded. Only captured versions can be undone.'; }
         }
       }
@@ -315,21 +406,23 @@ export class DirectProjectReview {
     await this.enqueue(project, async () => {
       for (const relative of unique) {
         if (project.closed) break;
-        if (this.head(project, relative)) continue;
+        const existing = this.head(project, relative);
+        if (existing && (existing.digest === missing || this.blob(project, existing.digest) !== undefined)) continue;
         try {
           const snapshot = await this.readFile(project, relative);
           if (project.closed) break;
           this.db.transaction(() => {
-            this.storeBlob(project, snapshot);
-            this.writeHead(project, relative, snapshot, null);
+            this.storeBlob(project, snapshot, true);
+            if (!existing) this.writeHead(project, relative, snapshot, null);
           })();
         } catch { /* Ignore unreadable/transient files during lazy baseline capture. */ }
       }
     }).catch(() => {});
   }
 
-  private commitObserved(project: Project, relative: string, old: Head | undefined, next: Snapshot, seed: boolean) {
-    this.storeBlob(project, next);
+  private commitObserved(project: Project, relative: string, old: Head | undefined, next: Snapshot, seed: boolean, attributeChanges = !seed) {
+    const isRealChange = !(seed && !old) && old?.digest !== next.digest;
+    this.storeBlob(project, next, isRealChange);
     if (old?.revision) {
       const interrupted = this.entry(project, relative, old.revision);
       if (interrupted?.undoing) {
@@ -338,14 +431,14 @@ export class DirectProjectReview {
         if (next.digest === interrupted.before_key) { this.writeHead(project, relative, next, this.undoHead(project, interrupted)); return; }
       }
     }
-    if ((seed && !old) || old?.digest === next.digest) { this.writeHead(project, relative, next, old?.revision ?? null); return; }
+    if (!isRealChange) { this.writeHead(project, relative, next, old?.revision ?? null); return; }
     // Missing history after a partial baseline is unknown, not proof of a new file.
     const before = old?.digest ?? (project.seeded ? missing : 'unavailable');
     const revision = randomUUID();
     this.db.prepare('INSERT INTO direct_review_entry (project,revision,path,before_key,after_key,before_mode,previous) VALUES (?,?,?,?,?,?,?)')
       .run(project.id, revision, relative, before, next.digest, old?.mode ?? 0, old?.revision ?? null);
     this.writeHead(project, relative, next, revision);
-    if (!seed) {
+    if (attributeChanges) {
       const attribution = this.attributeChange?.(project.id, relative);
       if (attribution?.conversationId) {
         const now = new Date().toISOString();
@@ -375,7 +468,7 @@ export class DirectProjectReview {
     }
   }
 
-  private async observe(project: Project, relative: string, seed: boolean, skipUnchanged = false) {
+  private async observe(project: Project, relative: string, seed: boolean, skipUnchanged = false, attributeChanges = !seed) {
     const old = this.head(project, relative);
     if (skipUnchanged && old && (!old.revision || !this.entry(project, relative, old.revision)?.undoing)) {
       const current = await fs.promises.lstat(path.join(project.root, relative), { bigint: true });
@@ -384,10 +477,11 @@ export class DirectProjectReview {
     const next = await this.readFile(project, relative);
     this.guard(project);
     if (!old && next.digest === missing) return;
-    if (!old && project.tracked >= entryLimit) { project.issue = 'The project history limit was reached. Only captured versions can be undone.'; return; }
+    // Never drop live observed file saves due to the background seed entry cap.
+    if (seed && !old && project.tracked >= entryLimit) { project.issue = 'The project history limit was reached. Only captured versions can be undone.'; return; }
     if (old?.digest === next.digest && old.stamp === next.stamp) return;
     this.db.transaction(() => {
-      this.commitObserved(project, relative, old, next, seed);
+      this.commitObserved(project, relative, old, next, seed, attributeChanges);
     })();
   }
 
@@ -424,9 +518,80 @@ export class DirectProjectReview {
     return project.gitRead;
   }
   private gitRoot(root: string) {
-    for (let candidate = root; ; candidate = path.dirname(candidate)) {
-      if (fs.existsSync(path.join(candidate, '.git')) || path.dirname(candidate) === candidate) return candidate;
+    return findOwningGitRoot(root) ?? root;
+  }
+  private async gitHeadFileBytes(project: Project, relative: string): Promise<Buffer | null | undefined> {
+    const fullPath = path.join(project.root, relative);
+    const owningRepo = findOwningGitRoot(path.dirname(fullPath));
+    if (!owningRepo) return undefined;
+    const repoRel = path.relative(owningRepo, fullPath).split(path.sep).join('/');
+    if (!repoRel || repoRel.startsWith('..') || path.isAbsolute(repoRel)) return undefined;
+    try {
+      const { stdout } = await git(
+        'git',
+        ['--no-optional-locks', '-c', 'core.fsmonitor=false', 'show', `HEAD:${repoRel}`],
+        { cwd: owningRepo, encoding: 'buffer', windowsHide: true, timeout: 5000, maxBuffer: previewLimit + 64 * 1024 },
+      );
+      return stdout;
+    } catch {
+      // If the file is not tracked at HEAD in this owning repo, treat HEAD version as absent (newly added).
+      try {
+        await git(
+          'git',
+          ['--no-optional-locks', '-c', 'core.fsmonitor=false', 'cat-file', '-e', `HEAD:${repoRel}`],
+          { cwd: owningRepo, windowsHide: true, timeout: 5000 },
+        );
+        return undefined; // Exists at HEAD (e.g. exceeded maxBuffer), so cannot safely synthesize.
+      } catch {
+        return null;
+      }
     }
+  }
+  private async previewWithFallback(project: Project, relative: string, beforeKey: string, afterKey: string) {
+    let before = this.blob(project, beforeKey);
+    let after = this.blob(project, afterKey);
+    if (before !== undefined && after !== undefined) {
+      return this.textPreview(before, after);
+    }
+    if (after === undefined) {
+      if (afterKey === missing) {
+        after = null;
+      } else {
+        const disk = await this.readFile(project, relative).catch(() => undefined);
+        this.guard(project);
+        if (disk && disk.digest !== missing && disk.bytes) {
+          after = disk.bytes;
+        }
+      }
+    }
+    if (before === undefined) {
+      if (beforeKey === missing) {
+        before = null;
+      } else {
+        const gitBefore = await this.gitHeadFileBytes(project, relative);
+        this.guard(project);
+        if (gitBefore !== undefined) before = gitBefore;
+      }
+    }
+    if (before !== undefined && after !== undefined) {
+      return this.textPreview(before, after);
+    }
+    // Last-resort unified diff from the owning subproject or workspace Git repo.
+    const fullPath = path.join(project.root, relative);
+    const owningRepo = findOwningGitRoot(path.dirname(fullPath));
+    if (owningRepo) {
+      const repoRel = path.relative(owningRepo, fullPath).split(path.sep).join('/');
+      if (repoRel && !repoRel.startsWith('..') && !path.isAbsolute(repoRel)) {
+        const difference = await git(
+          'git',
+          ['--no-optional-locks', '-c', 'core.fsmonitor=false', 'diff', '--no-ext-diff', '--no-textconv', 'HEAD', '--', `:(literal)${repoRel}`],
+          { cwd: owningRepo, windowsHide: true, timeout: 5000, maxBuffer: previewLimit },
+        ).catch(() => undefined);
+        this.guard(project);
+        if (difference?.stdout) return { diff: difference.stdout };
+      }
+    }
+    return this.textPreview(before, after);
   }
 
   async list(id: string, refresh = false) {
@@ -475,7 +640,7 @@ export class DirectProjectReview {
     }
     const entry = this.entry(project, relative, revision);
     if (!entry) throw fail('This file revision is unavailable.');
-    return this.textPreview(this.blob(project, entry.before_key), this.blob(project, entry.after_key));
+    return this.previewWithFallback(project, relative, entry.before_key, entry.after_key);
   }
   private textPreview(before: Buffer | null | undefined, after: Buffer | null | undefined) {
     if (before === undefined || after === undefined) return { unavailable: 'history' };
@@ -559,10 +724,10 @@ export class DirectProjectReview {
     const ce = this.db.prepare(
       'SELECT * FROM direct_review_conversation_entry WHERE conversation_id=? AND project=? AND path=? AND revision=?'
     ).get(conversationId, project.id, relative, revision) as ConversationEntry | undefined;
-    if (ce) return this.textPreview(this.blob(project, ce.before_key), this.blob(project, ce.after_key));
+    if (ce) return this.previewWithFallback(project, relative, ce.before_key, ce.after_key);
     const entry = this.entry(project, relative, revision);
     if (!entry) throw fail('This file revision is unavailable.');
-    return this.textPreview(this.blob(project, entry.before_key), this.blob(project, entry.after_key));
+    return this.previewWithFallback(project, relative, entry.before_key, entry.after_key);
   }
 
   async resolveForConversation(id: string, conversationId: string, action: 'approve' | 'undo', selection: Selection) {
