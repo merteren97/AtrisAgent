@@ -1,0 +1,252 @@
+/*
+ * AtrisAgent Mobile Design Tokens
+ * Exact Light/Dark HSL tokens & 5 data-palette themes ported from Desktop.
+ * Default theme: .dark + data-palette="default"
+ */
+
+:root {
+  --background: 0 0% 98%;
+  --foreground: 222.2 84% 4.9%;
+  --card: 0 0% 100%;
+  --card-foreground: 222.2 84% 4.9%;
+  --popover: 0 0% 100%;
+  --popover-foreground: 222.2 84% 4.9%;
+  --primary: 250 80% 60%;
+  --primary-foreground: 0 0% 100%;
+  --secondary: 210 40% 96.1%;
+  --secondary-foreground: 222.2 47.4% 11.2%;
+  --muted: 210 40% 96.1%;
+  --muted-foreground: 215.4 16.3% 46.9%;
+  --accent: 210 40% 96.1%;
+  --accent-foreground: 222.2 47.4% 11.2%;
+  --destructive: 0 84.2% 60.2%;
+  --destructive-foreground: 210 40% 98%;
+  --success: 142 71% 45%;
+  --warning: 38 92% 50%;
+  --border: 214.3 31.8% 85%;
+  --input: 214.3 31.8% 85%;
+  --ring: 250 80% 60%;
+
+  --radius: 0.75rem;
+
+  /* Typography & layout tokens */
+  --font-sans: 'DM Sans', 'Inter', ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-display: 'Manrope', 'Inter', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace;
+
+  /* Derived surface & hairline helpers */
+  --bg: hsl(var(--background));
+  --fg: hsl(var(--foreground));
+  --card-bg: hsl(var(--card));
+  --card-fg: hsl(var(--card-foreground));
+  --popover-bg: hsl(var(--popover));
+  --popover-fg: hsl(var(--popover-foreground));
+  --primary-bg: hsl(var(--primary));
+  --primary-fg: hsl(var(--primary-foreground));
+  --secondary-bg: hsl(var(--secondary));
+  --secondary-fg: hsl(var(--secondary-foreground));
+  --muted-bg: hsl(var(--muted));
+  --muted-fg: hsl(var(--muted-foreground));
+  --accent-bg: hsl(var(--accent));
+  --accent-fg: hsl(var(--accent-foreground));
+  --destructive-fg: hsl(var(--destructive));
+  --success-fg: hsl(var(--success));
+  --warning-fg: hsl(var(--warning));
+  --border-color: hsl(var(--border));
+  --input-border: hsl(var(--input));
+  --ring-color: hsl(var(--ring));
+
+  --border-hairline: color-mix(in srgb, hsl(var(--border)) 72%, transparent);
+  --surface-glass: color-mix(in srgb, hsl(var(--background)) 88%, transparent);
+  --surface-elevated: color-mix(in srgb, hsl(var(--card)) 94%, hsl(var(--primary)) 6%);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.06), 0 4px 14px rgba(0, 0, 0, 0.04);
+  --shadow-sheet: 0 -10px 44px rgba(0, 0, 0, 0.22);
+}
+
+.dark {
+  --background: 225 15% 7%;
+  --foreground: 210 20% 92%;
+  --card: 225 15% 10%;
+  --card-foreground: 210 20% 92%;
+  --popover: 225 15% 10%;
+  --popover-foreground: 210 20% 92%;
+  --primary: 250 80% 60%;
+  --primary-foreground: 0 0% 100%;
+  --secondary: 225 15% 15%;
+  --secondary-foreground: 210 20% 88%;
+  --muted: 225 15% 14%;
+  --muted-foreground: 215 12% 64%;
+  --accent: 225 15% 16%;
+  --accent-foreground: 210 20% 92%;
+  --destructive: 0 72% 51%;
+  --destructive-foreground: 0 0% 100%;
+  --success: 142 71% 45%;
+  --warning: 38 92% 50%;
+  --border: 225 15% 20%;
+  --input: 225 15% 20%;
+  --ring: 250 80% 60%;
+
+  --shadow-card: inset 0 1px rgba(255, 255, 255, 0.04), 0 8px 24px rgba(2, 6, 16, 0.28);
+  --shadow-sheet: 0 -12px 50px rgba(0, 0, 0, 0.52);
+}
+
+/* Palettes: independent of light/dark appearance */
+:root[data-palette="graphite"] {
+  --background: 210 17% 97%;
+  --foreground: 216 21% 16%;
+  --card: 0 0% 100%;
+  --card-foreground: 216 21% 16%;
+  --popover: 0 0% 100%;
+  --popover-foreground: 216 21% 16%;
+  --primary: 212 20% 36%;
+  --primary-foreground: 0 0% 100%;
+  --secondary: 210 14% 93%;
+  --secondary-foreground: 216 19% 20%;
+  --muted: 210 13% 94%;
+  --muted-foreground: 214 10% 40%;
+  --accent: 210 13% 92%;
+  --accent-foreground: 216 19% 20%;
+  --border: 212 12% 82%;
+  --input: 212 12% 82%;
+  --ring: 212 20% 36%;
+}
+
+.dark[data-palette="graphite"] {
+  --background: 216 13% 9%;
+  --foreground: 210 17% 89%;
+  --card: 213 12% 13%;
+  --card-foreground: 210 17% 89%;
+  --popover: 213 12% 13%;
+  --popover-foreground: 210 17% 89%;
+  --primary: 208 20% 76%;
+  --primary-foreground: 216 20% 10%;
+  --secondary: 213 11% 19%;
+  --secondary-foreground: 210 15% 86%;
+  --muted: 213 11% 18%;
+  --muted-foreground: 211 11% 68%;
+  --accent: 213 11% 22%;
+  --accent-foreground: 210 17% 89%;
+  --border: 214 11% 27%;
+  --input: 214 11% 27%;
+  --ring: 208 20% 76%;
+}
+
+:root[data-palette="ocean"] {
+  --background: 200 36% 97%;
+  --foreground: 204 45% 15%;
+  --card: 0 0% 100%;
+  --card-foreground: 204 45% 15%;
+  --popover: 0 0% 100%;
+  --popover-foreground: 204 45% 15%;
+  --primary: 197 90% 31%;
+  --primary-foreground: 0 0% 100%;
+  --secondary: 198 29% 93%;
+  --secondary-foreground: 204 37% 20%;
+  --muted: 199 27% 94%;
+  --muted-foreground: 203 16% 39%;
+  --accent: 198 32% 90%;
+  --accent-foreground: 204 37% 20%;
+  --border: 201 25% 82%;
+  --input: 201 25% 82%;
+  --ring: 197 90% 31%;
+}
+
+.dark[data-palette="ocean"] {
+  --background: 206 46% 9%;
+  --foreground: 195 35% 91%;
+  --card: 205 39% 13%;
+  --card-foreground: 195 35% 91%;
+  --popover: 205 39% 13%;
+  --popover-foreground: 195 35% 91%;
+  --primary: 188 66% 63%;
+  --primary-foreground: 207 48% 8%;
+  --secondary: 205 34% 19%;
+  --secondary-foreground: 195 32% 87%;
+  --muted: 205 32% 18%;
+  --muted-foreground: 198 20% 70%;
+  --accent: 204 32% 23%;
+  --accent-foreground: 195 35% 91%;
+  --border: 204 28% 26%;
+  --input: 204 28% 26%;
+  --ring: 188 66% 63%;
+}
+
+:root[data-palette="forest"] {
+  --background: 145 23% 97%;
+  --foreground: 152 24% 16%;
+  --card: 0 0% 100%;
+  --card-foreground: 152 24% 16%;
+  --popover: 0 0% 100%;
+  --popover-foreground: 152 24% 16%;
+  --primary: 154 58% 30%;
+  --primary-foreground: 0 0% 100%;
+  --secondary: 145 18% 93%;
+  --secondary-foreground: 152 22% 19%;
+  --muted: 145 17% 94%;
+  --muted-foreground: 151 12% 39%;
+  --accent: 145 21% 90%;
+  --accent-foreground: 152 22% 19%;
+  --border: 149 19% 82%;
+  --input: 149 19% 82%;
+  --ring: 154 58% 30%;
+}
+
+.dark[data-palette="forest"] {
+  --background: 155 30% 9%;
+  --foreground: 142 27% 91%;
+  --card: 154 25% 13%;
+  --card-foreground: 142 27% 91%;
+  --popover: 154 25% 13%;
+  --popover-foreground: 142 27% 91%;
+  --primary: 153 47% 65%;
+  --primary-foreground: 158 33% 9%;
+  --secondary: 153 22% 19%;
+  --secondary-foreground: 142 24% 87%;
+  --muted: 153 21% 18%;
+  --muted-foreground: 149 16% 69%;
+  --accent: 153 22% 23%;
+  --accent-foreground: 142 27% 91%;
+  --border: 153 21% 26%;
+  --input: 153 21% 26%;
+  --ring: 153 47% 65%;
+}
+
+:root[data-palette="copper"] {
+  --background: 31 37% 97%;
+  --foreground: 23 25% 17%;
+  --card: 0 0% 100%;
+  --card-foreground: 23 25% 17%;
+  --popover: 0 0% 100%;
+  --popover-foreground: 23 25% 17%;
+  --primary: 21 70% 38%;
+  --primary-foreground: 0 0% 100%;
+  --secondary: 29 29% 93%;
+  --secondary-foreground: 23 23% 21%;
+  --muted: 31 25% 94%;
+  --muted-foreground: 25 15% 39%;
+  --accent: 29 30% 90%;
+  --accent-foreground: 23 23% 21%;
+  --border: 28 24% 82%;
+  --input: 28 24% 82%;
+  --ring: 21 70% 38%;
+}
+
+.dark[data-palette="copper"] {
+  --background: 25 24% 10%;
+  --foreground: 33 36% 91%;
+  --card: 25 24% 14%;
+  --card-foreground: 33 36% 91%;
+  --popover: 25 24% 14%;
+  --popover-foreground: 33 36% 91%;
+  --primary: 27 72% 70%;
+  --primary-foreground: 23 33% 10%;
+  --secondary: 25 21% 20%;
+  --secondary-foreground: 33 31% 86%;
+  --muted: 25 20% 19%;
+  --muted-foreground: 31 18% 70%;
+  --accent: 25 22% 24%;
+  --accent-foreground: 33 36% 91%;
+  --border: 26 21% 27%;
+  --input: 26 21% 27%;
+  --ring: 27 72% 70%;
+}

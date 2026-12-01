@@ -63,7 +63,7 @@ async function main() {
     await assert.rejects(handleMobileRequest('arbitrary-command', { agentId: 'agent' }), /Unsupported/);
 
     // Persisted desktop mobile host state survives disconnectMobileHost and is cleared by stopMobileHost.
-    const { disconnectMobileHost, restoreMobileHost, stopMobileHost, useMobileHost } = await import('./mobile-host');
+    const { disconnectMobileHost, restoreMobileHost, revokeMobile, startMobileHost, stopMobileHost, useMobileHost } = await import('./mobile-host');
     const persisted = {
       hostId: '11111111-1111-4111-8111-111111111111',
       secret: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
@@ -77,8 +77,99 @@ async function main() {
     await restoreMobileHost('owner-token');
     assert.equal(useMobileHost.getState().devices.length, 1);
     assert.equal(useMobileHost.getState().devices[0].deviceId, 'phone-1');
+    assert.equal(useMobileHost.getState().expiresAt, 0, 'restoreMobileHost must use expiresAt: 0');
     stopMobileHost();
     assert.equal(storage.getItem('atris.desktop.mobile-host.v1'), null, 'stopMobileHost must clear persisted pairing');
+
+    // Mock window event listeners for wake triggers & fake sockets for disconnect/reconnect/4009 tests.
+    const windowListeners = new Map<string, Set<() => void>>();
+    (globalThis as any).window.addEventListener = (type: string, listener: () => void) => {
+      if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+      windowListeners.get(type)!.add(listener);
+    };
+    (globalThis as any).window.removeEventListener = (type: string, listener: () => void) => {
+      windowListeners.get(type)?.delete(listener);
+    };
+
+    class FakeSocket {
+      readyState = 0;
+      sent: string[] = [];
+      private listeners = new Map<string, Array<(event: any) => void>>();
+      addEventListener(type: string, listener: (event: any) => void) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type)!.push(listener);
+      }
+      send(data: string) {
+        this.sent.push(data);
+        const parsed = JSON.parse(data);
+        if (parsed.type === 'auth') {
+          queueMicrotask(() => this.emit('message', { data: JSON.stringify({ type: 'registered' }) }));
+        }
+      }
+      close() {
+        this.readyState = 3;
+      }
+      emit(type: string, event: any) {
+        if (type === 'open') this.readyState = 1;
+        if (type === 'close') this.readyState = 3;
+        for (const listener of this.listeners.get(type) || []) listener(event);
+      }
+    }
+
+    const sockets: FakeSocket[] = [];
+    const fakeFactory = () => {
+      const socket = new FakeSocket();
+      sockets.push(socket);
+      queueMicrotask(() => socket.emit('open', {}));
+      return socket;
+    };
+
+    // 1. Unexpected relay disconnect preserves approvedDevices and reconnects with expiresAt: 0.
+    storage.setItem('atris.desktop.mobile-host.v1', JSON.stringify(persisted));
+    await restoreMobileHost('owner-token', undefined, { socketFactory: fakeFactory });
+    assert.equal(useMobileHost.getState().status, 'online');
+    assert.equal(useMobileHost.getState().expiresAt, 0, 'silent restore must keep expiresAt: 0');
+    assert.equal(useMobileHost.getState().code, '', 'silent restore must not expose a pairing code');
+
+    sockets[0].emit('close', { code: 1006, reason: 'network drop' });
+    assert.equal(useMobileHost.getState().status, 'reconnecting');
+    assert.equal(useMobileHost.getState().expiresAt, 0);
+    const afterUnexpectedClose = JSON.parse(storage.getItem('atris.desktop.mobile-host.v1') || '{}');
+    assert.equal(afterUnexpectedClose.approvedDevices.length, 1, 'unexpected disconnect must preserve persisted approvedDevices');
+    assert.equal(afterUnexpectedClose.approvedDevices[0].deviceId, 'phone-1');
+
+    // Trigger window 'online' wake event -> immediate reconnect with expiresAt: 0.
+    for (const listener of windowListeners.get('online') || []) listener();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(sockets.length, 2, 'wake trigger should immediately open a new socket');
+    assert.equal(useMobileHost.getState().status, 'online');
+    assert.equal(useMobileHost.getState().expiresAt, 0, 'auto-reconnect must use expiresAt: 0');
+
+    // 2. Close code 4009 (Host replaced) must NOT auto-reconnect and must preserve approvedDevices.
+    sockets[1].emit('close', { code: 4009, reason: 'Host replaced' });
+    assert.equal(useMobileHost.getState().status, 'error');
+    assert.match(useMobileHost.getState().error, /another window/i);
+    for (const listener of windowListeners.get('focus') || []) listener();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(sockets.length, 2, 'close code 4009 must not auto-reconnect');
+    const after4009 = JSON.parse(storage.getItem('atris.desktop.mobile-host.v1') || '{}');
+    assert.equal(after4009.approvedDevices.length, 1, '4009 disconnect must preserve persisted approvedDevices');
+
+    // 3. Explicit revokeMobile removes device from persisted approvedDevices and state.
+    revokeMobile('sess-1');
+    const afterRevoke = JSON.parse(storage.getItem('atris.desktop.mobile-host.v1') || '{}');
+    assert.equal(afterRevoke.approvedDevices.length, 0, 'revokeMobile must remove device from persisted approvedDevices');
+    assert.equal(useMobileHost.getState().devices.length, 0, 'revokeMobile must remove device from store state');
+
+    // 4. Explicit openPairingWindow: true sets expiresAt > Date.now() and generates a pairing code.
+    await startMobileHost('owner-token', persisted.relay, { openPairingWindow: true, socketFactory: fakeFactory });
+    assert.equal(useMobileHost.getState().status, 'online');
+    assert.ok(useMobileHost.getState().expiresAt > Date.now(), 'explicit openPairingWindow must set future expiresAt');
+    assert.ok(useMobileHost.getState().code.startsWith('atrisagent:'), 'explicit openPairingWindow must generate pairing code');
+
+    stopMobileHost();
+    assert.equal(windowListeners.get('online')?.size ?? 0, 0, 'stopMobileHost must clean up wake listeners');
+    assert.equal(windowListeners.get('focus')?.size ?? 0, 0, 'stopMobileHost must clean up focus listeners');
   } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
 }
 void main();

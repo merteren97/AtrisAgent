@@ -9,6 +9,7 @@ import { ManualComposer, addManualFiles } from '@/components/manual/manual-compo
 import { ArtifactPreviewDialog, AssistantTurnProcess, findMatchingArtifact } from '@/components/manual/manual-chat-content';
 import { ManualQuestionCard } from '@/components/manual/manual-question';
 import { CodexPermissions } from '@/components/manual/codex-permissions';
+import { MemoryTab } from '@/components/inspector/memory-tab';
 import { ChatQueuePanel } from '@/components/shared/ChatQueuePanel';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
@@ -134,7 +135,40 @@ const PlanningMessageRow = memo(function PlanningMessageRow({
         <MarkdownContent content={text} cwd={workspacePath} workspaceId={workspaceId} planId={planId} onLocalImageLink={images.length ? handleImageLink : undefined} onLocalFileLink={handleFileLink} />
         {galleryImages.length > 0 && <ChatImageGallery images={galleryImages} workspaceId={workspaceId} planId={planId} />}
       </div> : <p className={`whitespace-pre-wrap [overflow-wrap:anywhere] ${message.role === 'user' ? 'text-sm leading-relaxed' : 'text-xs leading-relaxed text-muted-foreground'}`}>{text}</p>)}
-      {!!message.attachmentPaths?.length && <div aria-label="Sent attachments" className={`flex flex-wrap gap-2 ${message.role === 'user' ? 'mt-2' : ''}`}>{message.attachmentPaths.map(path => <button type="button" key={path} onClick={() => onPreviewAttachment(path)} className="flex max-w-full items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-1.5 text-xs text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"><FileText className="h-3 w-3 shrink-0" /><span className="truncate">{path.split('/').pop()}</span></button>)}</div>}
+      {!!message.attachmentPaths?.length && (
+        <div aria-label="Sent attachments" className={`flex flex-wrap gap-2 ${message.role === 'user' ? 'mt-2' : ''}`}>
+          {message.attachmentPaths.map(path => {
+            const isImage = /\.(png|jpe?g|webp|gif|svg)$/i.test(path);
+            if (isImage) {
+              return (
+                <button
+                  type="button"
+                  key={path}
+                  onClick={() => onPreviewAttachment(path)}
+                  aria-label={`Preview ${path.split('/').pop()}`}
+                  title={path}
+                  className="group relative block max-w-[200px] overflow-hidden rounded-lg border border-border bg-card focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <div className="max-h-36 overflow-hidden [&_img]:max-h-36 [&_img]:w-auto [&_img]:object-contain">
+                    <PlanningMedia workspaceId={workspaceId} planId={planId} path={path} />
+                  </div>
+                </button>
+              );
+            }
+            return (
+              <button
+                type="button"
+                key={path}
+                onClick={() => onPreviewAttachment(path)}
+                className="flex max-w-full items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-1.5 text-xs text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <FileText className="h-3 w-3 shrink-0" />
+                <span className="truncate">{path.split('/').pop()}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
       {message.role === 'assistant' && !text && !hasProcess && message.partial && running && <p className="text-xs text-muted-foreground">Preparing document update…</p>}
       {message.role === 'assistant' && proposals.map(proposal => <div key={proposal.id} className="min-w-0 rounded-lg border border-border bg-card p-3">
         <div className="flex items-center gap-2"><FileText className="size-4 shrink-0 text-muted-foreground" /><span className="min-w-0 flex-1 break-all text-xs font-medium">{proposal.path}</span>{proposal.status === 'applied' && <Check className="size-3.5 shrink-0 text-primary" />}</div>
@@ -155,9 +189,11 @@ function samePlanningChatState(a: PlanningChatState | undefined, b: PlanningChat
     && (a.queue?.length || 0) === (b.queue?.length || 0)
     && (a.approvals?.length || 0) === (b.approvals?.length || 0)
     && (a.questions?.length || 0) === (b.questions?.length || 0)
+    && (a.modifiedPaths?.length || 0) === (b.modifiedPaths?.length || 0)
     && (!a.queue?.length || JSON.stringify(a.queue) === JSON.stringify(b.queue))
     && (!a.approvals?.length || JSON.stringify(a.approvals) === JSON.stringify(b.approvals))
-    && (!a.questions?.length || JSON.stringify(a.questions) === JSON.stringify(b.questions));
+    && (!a.questions?.length || JSON.stringify(a.questions) === JSON.stringify(b.questions))
+    && (!a.modifiedPaths?.length || JSON.stringify(a.modifiedPaths) === JSON.stringify(b.modifiedPaths));
 }
 
 /** Keying the session isolates in-flight responses, scroll position, and review dialogs. */
@@ -441,6 +477,8 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
   const [review, setReview] = useState<Review>();
   const [attachmentPreview, setAttachmentPreview] = useState<string>();
   const [openArtifact, setOpenArtifact] = useState<ManualToolArtifact | null>(null);
+  const [memoryOpen, setMemoryOpen] = useState(false);
+  const [dismissedChatErrorKey, setDismissedChatErrorKey] = useState<string>();
   const [draggingFiles, setDraggingFiles] = useState(false);
   const dragDepth = useRef(0);
   const artifactLookup = useRef(0);
@@ -487,9 +525,16 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
       store.acknowledge(key, input); store.clearSentFiles(key, sentFiles);
     }
     if (previous) {
+      const notified = new Set<string>();
       for (const proposal of state.proposals) {
         if (proposal.status === 'applied' && !previous.proposals.some(item => item.id === proposal.id && item.revision === proposal.revision && item.status === 'applied')) {
+          notified.add(proposal.path);
           onChange.current(proposal.path);
+        }
+      }
+      if (state.status === 'complete' && state.modifiedPaths?.length && (previous.turnId !== state.turnId || previous.status !== 'complete')) {
+        for (const modifiedPath of state.modifiedPaths) {
+          if (!notified.has(modifiedPath)) onChange.current(modifiedPath);
         }
       }
     }
@@ -609,6 +654,17 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
     } finally { actionBusy.current = false; if (alive.current) setBusy(false); }
   };
 
+  const retryQueued = async (itemId: string) => {
+    if (actionBusy.current) return;
+    actionBusy.current = true; setBusy(true); setActionError(undefined);
+    try {
+      const state = await request<PlanningChatState>(`${base}/queue/${encodeURIComponent(itemId)}/retry`, {});
+      if (alive.current) accept(state);
+    } catch (error) {
+      if (alive.current) setActionError(errorText(error));
+    } finally { actionBusy.current = false; if (alive.current) setBusy(false); }
+  };
+
   const applyModel = async (next: DiscoveredModel, independent: boolean, level?: string): Promise<boolean> => {
     setActionError(undefined);
     try {
@@ -681,6 +737,10 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
   const controlAgent = { ...conversation, name: planningCliName(conversation.runtimeType) };
   const failed = chat?.status === 'failed' || chat?.status === 'interrupted';
   const retryMessage = failed ? [...(chat?.messages || [])].reverse().find(message => message.role === 'user' && message.turnId === chat?.turnId) : undefined;
+  const updateFailure = Boolean(failed && chat?.error && /document update|atris-plan-update|board update|valid JSON/i.test(chat.error));
+  const chatErrorKey = chat?.error ? `${chat.turnId || ''}:${chat.error}` : undefined;
+  const visibleChatError = chat?.error && chatErrorKey !== dismissedChatErrorKey ? chat.error : undefined;
+  const visibleErrorText = [loadError, actionError, visibleChatError].filter(Boolean).join('\n');
   const tailStart = Math.max(0, (chat?.messages.length ?? 0) - CHAT_HISTORY_PAGE_SIZE);
   const anchorIndex = historyAnchor ? chat?.messages.findIndex(message => message.id === historyAnchor) ?? -1 : -1;
   const historyStart = anchorIndex < 0 ? tailStart : Math.min(anchorIndex, tailStart);
@@ -734,7 +794,7 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
     )}
     <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-4 text-[11px]"><span className="flex min-w-0 items-center gap-2 text-muted-foreground"><span className={`h-1.5 w-1.5 shrink-0 rounded-full ${running ? 'animate-pulse bg-primary' : failed ? 'bg-amber-500' : chat ? 'bg-emerald-500' : 'bg-muted-foreground/50'}`} /><span className="truncate">{planningCliName(conversation.runtimeType)} · Independent context</span></span>{running ? <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-[10px]" disabled={busy} aria-label="Stop response" onClick={() => void stop()}><Square className="mr-1 h-2.5 w-2.5" />Interrupt</Button> : <span className="shrink-0 text-[10px] text-muted-foreground">Plan + board</span>}</div>
     <div className="relative flex min-h-0 flex-1 flex-col">
-    <div ref={scroll.viewport} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain" onScroll={() => {
+    <div ref={scroll.viewport} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain select-text" onScroll={() => {
       scroll.onScroll();
       if (!scroll.following.current && !historyAnchor) setHistoryAnchor(chat?.messages[historyStart]?.id);
     }}>
@@ -770,6 +830,12 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
             onResolveArtifact={resolveArtifact}
           />
         ))}
+        {running && !chat?.questions?.length && !chat?.approvals?.length && (
+          <div role="status" className="flex items-center gap-2 text-xs text-muted-foreground">
+            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-primary" />
+            <span className="truncate">{chat?.activity || 'Thinking…'}</span>
+          </div>
+        )}
       </div>
     </div>
     {scroll.detached && (
@@ -786,8 +852,36 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
     <div className="shrink-0 border-t border-border/70 px-4 pt-2">
       <div className="mx-auto w-full max-w-4xl">
         <div role="status" className="mb-2 flex min-h-4 items-center gap-2 text-[11px] text-muted-foreground">{running ? <><Loader2 className="size-3 shrink-0 animate-spin" /><span className="min-w-0 break-words">{chat?.activity || 'Working on your plan'}</span></> : chat?.status === 'cancelled' ? 'Stopped · partial response kept' : chat?.status === 'complete' ? 'Ready for your next thought' : failed ? 'Response stopped · partial reply kept' : 'Plan, board and research in context'}</div>
-        {retryMessage && <div className="mb-2 flex flex-wrap items-center gap-2"><Button size="sm" variant="outline" className="h-7 text-xs" disabled={busy || !model || Boolean(loadError)} onClick={() => void send(retryMessage)}><RotateCcw className="mr-1.5 size-3" />Retry last message</Button><span className="text-[11px] text-muted-foreground">Uses the current model and saved context.</span></div>}
-        {(loadError || actionError || chat?.error) && <div role="alert" className="mb-2 max-h-28 overflow-y-auto rounded-lg border border-destructive/30 bg-destructive/5 p-2 text-xs leading-relaxed text-destructive [overflow-wrap:anywhere]">{[loadError, actionError, chat?.error].filter(Boolean).join('\n')}</div>}
+        {retryMessage && (
+          <div className="mb-2 flex flex-wrap items-center gap-2">
+            {updateFailure && (
+              <Button
+                size="sm"
+                variant="secondary"
+                className="h-7 text-xs"
+                disabled={busy || !model || Boolean(loadError)}
+                onClick={() => void send(undefined, 'The previous atris-plan-update block was incomplete or invalid, so no document/board changes were applied. Without redoing the research, emit only the corrected, complete ```atris-plan-update JSON block(s) (prefer mode:"patch" for large markdown files and mode:"edits" for board.json) and close every fence cleanly.')}
+              >
+                <Sparkles className="mr-1.5 size-3" />Fix &amp; apply update
+              </Button>
+            )}
+            <Button size="sm" variant="outline" className="h-7 text-xs" disabled={busy || !model || Boolean(loadError)} onClick={() => void send(retryMessage)}><RotateCcw className="mr-1.5 size-3" />Retry last message</Button>
+            <span className="text-[11px] text-muted-foreground">Uses the current model and saved context.</span>
+          </div>
+        )}
+        {visibleErrorText && (
+          <div role="alert" className="mb-2 flex items-start justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/5 p-2 text-xs leading-relaxed text-destructive">
+            <span className="max-h-28 min-w-0 flex-1 overflow-y-auto whitespace-pre-wrap [overflow-wrap:anywhere]">{visibleErrorText}</span>
+            <button
+              type="button"
+              aria-label="Dismiss error"
+              className="shrink-0 rounded p-0.5 text-destructive/70 hover:bg-destructive/10 hover:text-destructive"
+              onClick={() => { setLoadError(undefined); setActionError(undefined); if (chatErrorKey) setDismissedChatErrorKey(chatErrorKey); }}
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
         {!model && <p className="mb-2 text-xs leading-5 text-muted-foreground">This model is unavailable. Choose another verified model using Model & CLI below.</p>}
         {chat?.approvals?.map(approval => <div key={approval.id} className="mb-3 rounded-xl border border-primary/25 bg-primary/5 p-3"><p className="text-xs font-semibold">OpenCode needs your approval</p><p className="mt-2 break-words text-xs leading-5 text-muted-foreground">{approval.description}</p>{approval.command && <pre className="mt-2 overflow-auto rounded-lg bg-background p-2 text-[11px]">{approval.command}</pre>}{approval.error && <p role="alert" className="mt-2 text-xs text-destructive">{approval.error}</p>}<div className="mt-3 flex gap-2"><Button size="sm" variant="outline" disabled={busy || approval.status === 'replying'} onClick={() => void replyApproval(approval.id, approval.turnId, 'deny')}>Deny</Button><Button size="sm" disabled={busy || approval.status === 'replying'} onClick={() => void replyApproval(approval.id, approval.turnId, 'allow')}>Allow once</Button></div></div>)}
         {chat?.questions?.map(question => (
@@ -813,9 +907,10 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
           }))}
           busy={busy}
           onSteer={itemId => void steerQueued(itemId)}
+          onRetry={itemId => void retryQueued(itemId)}
           onCancel={itemId => void cancelQueued(itemId)}
         />
-        <ManualComposer key={conversation.id} surface="planning" agent={controlAgent} agents={conversations} native live={Boolean(chat) && !loadError} pending={busy} sendDisabled={!model} draft={preferences.draft} files={files} onDraft={value => update(key, { draft: value })} onAddFiles={addIncomingFiles} onRemoveFile={file => usePlanningChatStore.getState().updateFiles(key, current => current.filter(item => item !== file))} onSend={() => void send()} onApply={applyModel} autoApprove={conversation.runtimeType === 'opencode' ? { available: Boolean(chat), enabled: conversation.openCodeAutoApprove } : undefined} onAutoApprove={async enabled => { await onPatch({ openCodeAutoApprove: enabled }); }} permissionControl={conversation.runtimeType === 'codex' ? <CodexPermissions agent={controlAgent} live={false} disabled={busy} onApply={applyPermissions} /> : undefined} statusText={running ? 'Working · settings apply next reply' : busy ? 'Saving…' : 'Ready · @ for integrations'} />
+        <ManualComposer key={conversation.id} surface="planning" agent={controlAgent} agents={conversations} native live={Boolean(chat) && !loadError} pending={busy} sendDisabled={!model} draft={preferences.draft} files={files} onDraft={value => update(key, { draft: value })} onAddFiles={addIncomingFiles} onRemoveFile={file => usePlanningChatStore.getState().updateFiles(key, current => current.filter(item => item !== file))} onSend={() => void send()} onMemory={() => setMemoryOpen(true)} onApply={applyModel} autoApprove={conversation.runtimeType === 'opencode' ? { available: Boolean(chat), enabled: conversation.openCodeAutoApprove } : undefined} onAutoApprove={async enabled => { await onPatch({ openCodeAutoApprove: enabled }); }} permissionControl={conversation.runtimeType === 'codex' ? <CodexPermissions agent={controlAgent} live={false} disabled={busy} onApply={applyPermissions} /> : undefined} statusText={running ? 'Working · settings apply next reply' : busy ? 'Saving…' : 'Ready · @ for integrations'} />
       </div>
     </div>
     <Dialog open={!!review} onOpenChange={open => { if (!open && !busy) setReview(undefined); }}>
@@ -830,6 +925,17 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
       </DialogContent>
     </Dialog>
     <Dialog open={Boolean(attachmentPreview)} onOpenChange={open => { if (!open) setAttachmentPreview(undefined); }}><DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-3xl"><DialogHeader><DialogTitle className="break-all text-sm">{attachmentPreview?.split('/').pop()}</DialogTitle><DialogDescription>Saved with this plan.</DialogDescription></DialogHeader>{attachmentPreview && <PlanningMedia workspaceId={workspaceId} planId={planId} path={attachmentPreview} />}</DialogContent></Dialog>
+    <Dialog open={memoryOpen} onOpenChange={setMemoryOpen}>
+      <DialogContent className="flex h-[calc(100vh-3rem)] w-[calc(100vw-3rem)] max-w-none flex-col overflow-hidden rounded-2xl p-0 sm:max-w-none">
+        <DialogHeader className="shrink-0 border-b border-border px-6 py-4">
+          <DialogTitle>Project memory</DialogTitle>
+          <DialogDescription>Saved workspace decisions, architecture notes, and references.</DialogDescription>
+        </DialogHeader>
+        <div className="min-h-0 flex-1 overflow-auto">
+          <MemoryTab />
+        </div>
+      </DialogContent>
+    </Dialog>
     <ArtifactPreviewDialog
       artifact={openArtifact}
       cwd={workspacePath}

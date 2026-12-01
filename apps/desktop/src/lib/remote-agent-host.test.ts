@@ -21,6 +21,44 @@ async function main() {
   inputReady = true;
   assert.equal(await host.deliver(command), 'delivered');
   assert.equal(writes, 1);
+
+  // Non-auto delivery without sendPrompt is unavailable
+  assert.equal(await host.deliver({ ...command, delivery: 'steer' }), 'unavailable');
+
+  // OpenCode v2 / API-driven prompt routing
+  const promptCalls: Array<{ id: string; text: string; delivery: string }> = [];
+  let ptyWrites = 0;
+  let currentRuntime = 'opencode';
+  const hybridHost = createRemoteAgentHost({
+    conversations: async () => [{
+      id: 'chat',
+      workspaceId: 'project',
+      agents: [{ id: 'agent', conversationId: 'chat', runtimeType: currentRuntime }],
+    }],
+    terminalStatus: async () => ({ status: 'closed', inputReady: false }),
+    writeMessage: async () => { ptyWrites++; },
+    sendPrompt: async (id, text, delivery) => {
+      promptCalls.push({ id, text, delivery });
+      return { accepted: true };
+    },
+  });
+
+  // OpenCode runtime uses sendPrompt even with default 'auto' delivery
+  assert.equal(await hybridHost.deliver(command), 'delivered');
+  assert.equal(await hybridHost.deliver({ ...command, delivery: 'queue' }), 'delivered');
+  assert.equal(ptyWrites, 0);
+
+  // Interactive PTY runtime uses sendPrompt when delivery is 'queue' or 'steer'
+  currentRuntime = 'codex';
+  assert.equal(await hybridHost.deliver({ ...command, delivery: 'steer' }), 'delivered');
+  // Interactive PTY runtime falls back to terminalStatus + writeMessage when delivery is 'auto'
+  assert.equal(await hybridHost.deliver(command), 'unavailable');
+
+  assert.deepEqual(promptCalls, [
+    { id: 'agent', text: 'Hello', delivery: 'auto' },
+    { id: 'agent', text: 'Hello', delivery: 'queue' },
+    { id: 'agent', text: 'Hello', delivery: 'steer' },
+  ]);
 }
 
 void main();

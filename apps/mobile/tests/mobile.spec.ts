@@ -144,10 +144,13 @@ test('live camera QR stream pairs desktop automatically', async ({ page, request
 test('closing and reopening mobile app preserves desktop pairing without re-scanning', async ({ context, page, request }) => {
   await context.addInitScript(() => {
     (window as any).__TAURI_INTERNALS__ = {
-      invoke: async (command: string, args?: { token?: string }) => {
+      invoke: async (command: string, args?: { token?: string; pairing?: string }) => {
         if (command === 'load_mobile_token') return localStorage.getItem('__test_native_hub_token');
         if (command === 'save_mobile_token') { localStorage.setItem('__test_native_hub_token', args?.token || ''); return; }
         if (command === 'delete_mobile_token') { localStorage.removeItem('__test_native_hub_token'); return; }
+        if (command === 'load_mobile_pairing') return localStorage.getItem('__test_native_pairing');
+        if (command === 'save_mobile_pairing') { localStorage.setItem('__test_native_pairing', args?.pairing || ''); return; }
+        if (command === 'delete_mobile_pairing') { localStorage.removeItem('__test_native_pairing'); return; }
         throw new Error('Unexpected native call');
       },
     };
@@ -198,6 +201,9 @@ test('native session adapter restores and deletes a secure token without browser
     (window as any).__TAURI_INTERNALS__ = { invoke: async (command: string) => {
       if (command === 'load_mobile_token') return 'saved-test-token';
       if (command === 'delete_mobile_token') { (window as any).__sessionDeleted = true; return; }
+      if (command === 'load_mobile_pairing') return null;
+      if (command === 'save_mobile_pairing') return;
+      if (command === 'delete_mobile_pairing') return;
       throw new Error('Unexpected native call');
     } };
   });
@@ -237,4 +243,24 @@ test('mobile scale is locked during pinch, double tap and input focus', async ({
     document.dispatchEvent(event);
     return event.defaultPrevented;
   })).toBeTruthy();
+});
+
+test('relay drop and desktop restart: mobile shows reconnect banner and automatically recovers without re-pairing', async ({ page, request }) => {
+  const config = await pair(page, request);
+  await chat(page);
+  await expect(page.getByText('Ready to continue the implementation.')).toBeVisible();
+
+  const dropRes = await request.post(`http://127.0.0.1:4191/hosts/${config.id}/drop-host`);
+  expect(dropRes.ok()).toBeTruthy();
+
+  await expect(page.locator('.conn-banner')).toBeVisible({ timeout: 10000 });
+
+  const reconnectRes = await request.post(`http://127.0.0.1:4191/hosts/${config.id}/reconnect-host`);
+  expect(reconnectRes.ok()).toBeTruthy();
+
+  await expect(page.locator('.conn-banner')).toHaveCount(0, { timeout: 15000 });
+  await expect(page.getByText('Ready to continue the implementation.')).toBeVisible({ timeout: 10000 });
+  await page.getByRole('textbox', { name: 'Message Builder' }).fill('Recovered after restart.');
+  await page.getByRole('button', { name: 'Send message' }).click();
+  await expect(page.getByText('The desktop received your message.')).toBeVisible({ timeout: 10000 });
 });

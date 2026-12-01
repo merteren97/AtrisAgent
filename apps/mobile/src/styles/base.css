@@ -1,0 +1,160 @@
+/*
+ * AtrisAgent Mobile Base Styles
+ * Reset, typography, touch-action, iOS zoom prevention, and shell frame.
+ */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  font-family: var(--font-sans);
+  color: var(--fg);
+  background: var(--bg);
+  font-synthesis: none;
+}
+
+html,
+body,
+.app-shell,
+.app-shell * {
+  touch-action: pan-x pan-y;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  overflow-x: hidden;
+}
+
+button,
+textarea,
+input,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible,
+summary:focus-visible,
+a:focus-visible {
+  outline: 2px solid var(--ring-color);
+  outline-offset: 2px;
+}
+
+/* iOS WebKit zooms focused controls with font sizes below 16 CSS pixels. */
+.app-shell input,
+.app-shell textarea,
+.app-shell select {
+  font-size: 16px;
+}
+
+.app-shell {
+  width: 100%;
+  max-width: 560px;
+  min-height: 100dvh;
+  margin: 0 auto;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  overflow-x: hidden;
+  box-shadow: 0 0 80px rgba(0, 0, 0, 0.24);
+}
+
+.dark .app-shell {
+  background:
+    radial-gradient(
+      ellipse 120% 380px at 100% -80px,
+      color-mix(in srgb, hsl(var(--primary)) 16%, transparent) 0%,
+      transparent 72%
+    ),
+    var(--bg);
+}
+
+:root .chat-shell {
+  height: 100dvh;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Flex children must be allowed to shrink for long project and agent names. */
+.page,
+.agent-list,
+.agent-card,
+.agent-card-top,
+.agent-title,
+.workspace-info,
+.workspace-hero > div,
+.header-title,
+.message-content {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.spin {
+  animation: spin 1s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes qr-scan {
+  0%,
+  100% {
+    top: 12%;
+    opacity: 0.55;
+  }
+  50% {
+    top: 86%;
+    opacity: 1;
+  }
+}
+
+@media (min-width: 600px) {
+  body {
+    padding: 20px 0;
+  }
+  .app-shell {
+    min-height: calc(100dvh - 40px);
+    border: 1px solid var(--border-hairline);
+    border-radius: 24px;
+  }
+  :root .chat-shell {
+    height: calc(100dvh - 40px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

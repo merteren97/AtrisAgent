@@ -30,6 +30,26 @@ async function main() {
 
   const unavailable = new RemoteAgentCommands({ deliver: async () => 'unavailable' });
   assert.deepEqual(await unavailable.send(command), { status: 'rejected', reason: 'unavailable' });
+
+  // Delivery mode validation, dedup, and conflict handling
+  const deliveredCommands: Array<{ id: string; delivery?: string }> = [];
+  const deliveryCommands = new RemoteAgentCommands({
+    deliver: async cmd => {
+      deliveredCommands.push({ id: cmd.id, delivery: cmd.delivery });
+      return 'delivered';
+    },
+  });
+  assert.deepEqual(await deliveryCommands.send({ ...command, id: 'del-bad', delivery: 'bogus' }), { status: 'rejected', reason: 'invalid' });
+  assert.deepEqual(await deliveryCommands.send({ ...command, id: 'del-bad', delivery: 123 }), { status: 'rejected', reason: 'invalid' });
+  assert.deepEqual(await deliveryCommands.send({ ...command, id: 'del-steer', delivery: 'steer' }), { status: 'delivered' });
+  assert.deepEqual(await deliveryCommands.send({ ...command, id: 'del-steer', delivery: 'steer' }), { status: 'delivered' });
+  assert.deepEqual(await deliveryCommands.send({ ...command, id: 'del-steer', delivery: 'queue' }), { status: 'rejected', reason: 'conflict' });
+  assert.deepEqual(await deliveryCommands.send({ ...command, id: 'del-steer' }), { status: 'rejected', reason: 'conflict' });
+  assert.deepEqual(await deliveryCommands.send({ ...command, id: 'del-queue', delivery: 'queue' }), { status: 'delivered' });
+  assert.deepEqual(deliveredCommands, [
+    { id: 'del-steer', delivery: 'steer' },
+    { id: 'del-queue', delivery: 'queue' },
+  ]);
 }
 
 void main();
