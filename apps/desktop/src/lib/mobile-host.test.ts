@@ -20,15 +20,21 @@ async function main() {
   (globalThis as any).window.localStorage = storage;
   const agent = { id: 'agent', conversationId: 'conversation', name: 'Codex', catalogId: 'model-a', runtimeType: 'codex', model: 'model-a', accountProfileId: 'account', providerSessionId: 'provider-session', cwd: 'test-workspace', createdAt: '' };
   const conversation = { id: 'conversation', workspaceId: 'workspace', title: 'Task', createdAt: '', agents: [agent] };
+  let workspaceList: Array<{ id: string; name: string }> = [{ id: 'workspace', name: 'Project' }];
+  let activityAt: string | undefined;
+  let missionUpdatedAt: string | undefined;
   const server = http.createServer((req, res) => {
     res.setHeader('Content-Type', 'application/json');
-    if (req.url === '/api/workspaces') { res.end(JSON.stringify([{ id: 'workspace', name: 'Project' }])); return; }
+    if (req.url === '/api/workspaces') { res.end(JSON.stringify(workspaceList)); return; }
     if (req.url === '/api/manual/conversations?workspaceId=workspace') { res.end(JSON.stringify([conversation])); return; }
+    if (req.url?.startsWith('/api/manual/conversations?workspaceId=')) { res.end(JSON.stringify([])); return; }
     if (req.url === '/api/workspaces/workspace/plans') { res.end(JSON.stringify([{ id: 'plan', title: 'Plan', status: 'draft', archivedAt: null }, { id: 'old', title: 'Archived', status: 'ready', archivedAt: '2026-01-01' }])); return; }
-    if (req.url === '/api/missions?workspaceId=workspace') { res.end(JSON.stringify([{ id: 'mission', title: 'Orchestration', status: 'running', description: 'private details' }])); return; }
+    if (req.url?.startsWith('/api/workspaces/') && req.url.endsWith('/plans')) { res.end(JSON.stringify([])); return; }
+    if (req.url === '/api/missions?workspaceId=workspace') { res.end(JSON.stringify([{ id: 'mission', title: 'Orchestration', status: 'running', description: 'private details', ...(missionUpdatedAt ? { updatedAt: missionUpdatedAt } : {}) }])); return; }
+    if (req.url?.startsWith('/api/missions?workspaceId=')) { res.end(JSON.stringify([])); return; }
     if (req.url === '/api/workspaces/workspace/plans/plan/document?path=plan.md') { res.end(JSON.stringify({ content: '# Plan', revision: '1' })); return; }
     if (req.url === '/api/missions/mission') { res.end(JSON.stringify({ mission: { workspaceId: 'workspace', description: 'Mission description' }, tasks: [{ id: 'task', title: 'Test', status: 'running', description: 'Run tests' }] })); return; }
-    if (req.url === '/api/manual/agents/agent/activity') { res.end(JSON.stringify({ state: activity })); return; }
+    if (req.url === '/api/manual/agents/agent/activity') { res.end(JSON.stringify({ state: activity, ...(activityAt ? { at: activityAt } : {}) })); return; }
     if (req.url === '/api/manual/agents/agent/messages') { res.end(JSON.stringify({ messages: [{ id: 'message', role: 'assistant', text: 'Persisted provider history' }] })); return; }
     res.statusCode = 404; res.end('{"error":"Unexpected test route"}');
   });
@@ -177,6 +183,35 @@ async function main() {
     assert.ok(useMobileHost.getState().expiresAt > Date.now(), 'explicit openPairingWindow must set future expiresAt');
     assert.ok(useMobileHost.getState().code.startsWith('atrisagent:'), 'explicit openPairingWindow must generate pairing code');
     assert.equal(storage.getItem('atris.desktop.mobile-host.v1'), null, 'mobile host secret must never be written to localStorage');
+
+    // Desktop workspace ordering, pinned flags, and activity/mission timestamps propagate to mobile.
+    const { useWorkspaceStore } = await import('@/stores/workspace-store');
+    workspaceList = [
+      { id: 'ws-alpha', name: 'Alpha' },
+      { id: 'workspace', name: 'Project' },
+      { id: 'ws-pinned', name: 'Pinned Project' },
+    ];
+    activityAt = '2026-12-08T01:45:00.000Z';
+    missionUpdatedAt = '2026-12-08T01:40:00.000Z';
+    useWorkspaceStore.setState({
+      workspaceOrder: ['ws-pinned', 'workspace', 'ws-alpha'],
+      pinnedWorkspaceIds: ['ws-pinned'],
+    });
+    const orderedProjects = await handleMobileRequest('workspaces', {}) as any[];
+    assert.deepEqual(
+      orderedProjects.map(p => ({ id: p.id, pinned: p.pinned, orderIndex: p.orderIndex })),
+      [
+        { id: 'ws-pinned', pinned: true, orderIndex: 0 },
+        { id: 'workspace', pinned: false, orderIndex: 1 },
+        { id: 'ws-alpha', pinned: false, orderIndex: 2 },
+      ],
+    );
+    assert.equal(orderedProjects[1].agents[0].updatedAt, '2026-12-08T01:45:00.000Z');
+    assert.equal(orderedProjects[1].missions[0].updatedAt, '2026-12-08T01:40:00.000Z');
+    workspaceList = [{ id: 'workspace', name: 'Project' }];
+    activityAt = undefined;
+    missionUpdatedAt = undefined;
+    useWorkspaceStore.setState({ workspaceOrder: [], pinnedWorkspaceIds: [] });
 
     stopMobileHost();
     assert.equal(windowListeners.get('online')?.size ?? 0, 0, 'stopMobileHost must clean up wake listeners');

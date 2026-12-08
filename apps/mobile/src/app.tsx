@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Check,
@@ -80,6 +80,38 @@ function Avatar({ name }: { name: string }) {
       {name.slice(0, 1).toUpperCase()}
     </span>
   );
+}
+
+function orderMobileWorkspaces(list: Workspace[]): Workspace[] {
+  if (list.length <= 1) return list;
+  const indexed = list.map((item, idx) => ({
+    item,
+    idx,
+    order: typeof item.orderIndex === 'number' && Number.isFinite(item.orderIndex) ? item.orderIndex : idx,
+  }));
+  const pinned = indexed.filter((entry) => entry.item.pinned === true);
+  const unpinned = indexed.filter((entry) => entry.item.pinned !== true);
+  const byOrder = (a: (typeof indexed)[number], b: (typeof indexed)[number]) =>
+    a.order !== b.order ? a.order - b.order : a.idx - b.idx;
+  pinned.sort(byOrder);
+  unpinned.sort(byOrder);
+  return [...pinned, ...unpinned].map((entry) => entry.item);
+}
+
+function summarizeWorkspaceActivity(workspace: Workspace) {
+  const working = workspace.agents.filter((a) => a.status === 'working');
+  const waiting = workspace.agents.filter((a) => a.status === 'waiting');
+  const error = workspace.agents.filter((a) => a.status === 'error');
+  const activeAgents = [...working, ...waiting, ...error];
+  const primaryTone: 'working' | 'waiting' | 'error' | null =
+    working.length > 0 ? 'working' : waiting.length > 0 ? 'waiting' : error.length > 0 ? 'error' : null;
+  return {
+    workingCount: working.length,
+    waitingCount: waiting.length,
+    errorCount: error.length,
+    activeAgents,
+    primaryTone,
+  };
 }
 
 export function App() {
@@ -346,6 +378,93 @@ export function App() {
     } finally {
       setModelBusy(false);
     }
+  };
+
+  const orderedWorkspaces = useMemo(() => orderMobileWorkspaces(workspaces), [workspaces]);
+  const filteredWorkspaces = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return orderedWorkspaces;
+    return orderedWorkspaces.filter((item) => item.name.toLowerCase().includes(q));
+  }, [orderedWorkspaces, query]);
+  const pinnedWorkspaces = useMemo(
+    () => filteredWorkspaces.filter((item) => item.pinned === true),
+    [filteredWorkspaces],
+  );
+  const unpinnedWorkspaces = useMemo(
+    () => filteredWorkspaces.filter((item) => item.pinned !== true),
+    [filteredWorkspaces],
+  );
+
+  const renderWorkspaceCard = (item: Workspace) => {
+    const activity = summarizeWorkspaceActivity(item);
+    const hasActive = activity.activeAgents.length > 0;
+    const previewNames = activity.activeAgents
+      .slice(0, 2)
+      .map((a) => a.name)
+      .join(' · ');
+    const extraCount = Math.max(0, activity.activeAgents.length - 2);
+
+    return (
+      <button
+        className={`workspace-card ${item.pinned ? 'workspace-card--pinned' : ''} ${hasActive ? `workspace-card--active workspace-card--${activity.primaryTone}` : ''}`}
+        key={item.id}
+        data-workspace-id={item.id}
+        data-pinned={item.pinned ? 'true' : 'false'}
+        onClick={() => {
+          setWorkspaceId(item.id);
+          setScreen('workspace');
+        }}
+      >
+        <span className={`workspace-icon ${item.pinned ? 'workspace-icon--pinned' : ''}`}>
+          <FolderOpen size={20} />
+          {activity.primaryTone && (
+            <span
+              className={`workspace-icon-live workspace-icon-live--${activity.primaryTone}`}
+              aria-hidden="true"
+            />
+          )}
+        </span>
+        <span className="workspace-info">
+          <span className="workspace-title-row">
+            <strong>{item.name}</strong>
+            {item.pinned && (
+              <span className="workspace-pin-badge" title={t('workspace.pinnedBadge')}>
+                <Pin size={11} aria-hidden="true" />
+                <span>{t('workspace.pinnedBadge')}</span>
+              </span>
+            )}
+          </span>
+          <small>{formatWorkspaceSubtitle(item)}</small>
+          {hasActive && (
+            <span className="workspace-active-row">
+              {activity.workingCount > 0 && (
+                <span className="ws-agent-pill ws-agent-pill--working">
+                  <i aria-hidden="true" />
+                  {t('workspace.workingCount').replace('{n}', String(activity.workingCount))}
+                </span>
+              )}
+              {activity.waitingCount > 0 && (
+                <span className="ws-agent-pill ws-agent-pill--waiting">
+                  <i aria-hidden="true" />
+                  {t('workspace.waitingCount').replace('{n}', String(activity.waitingCount))}
+                </span>
+              )}
+              {activity.errorCount > 0 && (
+                <span className="ws-agent-pill ws-agent-pill--error">
+                  <i aria-hidden="true" />
+                  {t('workspace.errorCount').replace('{n}', String(activity.errorCount))}
+                </span>
+              )}
+              <span className="ws-active-names">
+                {previewNames}
+                {extraCount > 0 ? ` +${extraCount}` : ''}
+              </span>
+            </span>
+          )}
+        </span>
+        <ChevronRight size={18} />
+      </button>
+    );
   };
 
   const formatWorkspaceSubtitle = (item: Workspace) => {
@@ -674,43 +793,41 @@ export function App() {
                     <Sparkles size={17} />
                     <input
                       aria-label="Find a workspace"
-                      placeholder="Find a workspace"
+                      placeholder={t('workspace.findPlaceholder')}
                       value={query}
                       onChange={(event) => setQuery(event.target.value)}
                     />
                   </label>
                   <div className="workspace-list">
-                    {workspaces
-                      .filter((item) => item.name.toLowerCase().includes(query.toLowerCase()))
-                      .map((item) => (
-                        <button
-                          className="workspace-card"
-                          key={item.id}
-                          onClick={() => {
-                            setWorkspaceId(item.id);
-                            setScreen('workspace');
-                          }}
-                        >
-                          <span className="workspace-icon">
-                            <FolderOpen size={20} />
-                          </span>
-                          <span className="workspace-info">
-                            <strong>{item.name}</strong>
-                            <small>{formatWorkspaceSubtitle(item)}</small>
-                          </span>
-                          <ChevronRight size={18} />
-                        </button>
-                      ))}
+                    {pinnedWorkspaces.length > 0 && unpinnedWorkspaces.length > 0 ? (
+                      <>
+                        <div className="workspace-group-label">
+                          <Pin size={12} aria-hidden="true" />
+                          <span>{t('workspace.pinned')}</span>
+                          <span className="workspace-group-count">{pinnedWorkspaces.length}</span>
+                        </div>
+                        {pinnedWorkspaces.map(renderWorkspaceCard)}
+                        <div className="workspace-group-label workspace-group-label--spaced">
+                          <span>{t('workspace.other')}</span>
+                          <span className="workspace-group-count">{unpinnedWorkspaces.length}</span>
+                        </div>
+                        {unpinnedWorkspaces.map(renderWorkspaceCard)}
+                      </>
+                    ) : filteredWorkspaces.length > 0 ? (
+                      filteredWorkspaces.map(renderWorkspaceCard)
+                    ) : query.trim() ? (
+                      <p className="empty-state">{t('workspace.emptySearch')}</p>
+                    ) : null}
                   </div>
                 </>
               ) : screen === 'activity' ? (
                 <>
                   <div className="page-heading">
                     <h1>{t('nav.activity')}</h1>
-                    <p>Live agents, missions, and plans across your desktop workspaces.</p>
+                    <p>{t('activity.subtitle')}</p>
                   </div>
                   <ActivityView
-                    workspaces={workspaces}
+                    workspaces={orderedWorkspaces}
                     onOpenAgent={(wsId, targetAgent) => openAgent(targetAgent, wsId)}
                     onOpenMission={(wsId, targetMission) => openMission(wsId, targetMission)}
                     onOpenPlan={(wsId, targetPlan) => openPlan(wsId, targetPlan)}

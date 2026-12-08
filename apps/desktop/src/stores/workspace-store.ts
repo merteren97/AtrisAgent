@@ -37,11 +37,11 @@ interface WorkspaceState {
   clearError: () => void;
 }
 
-export function orderWorkspaces(
-  workspaces: Workspace[],
+export function orderWorkspaces<T extends { id: string }>(
+  workspaces: T[],
   workspaceOrder: string[],
   pinnedWorkspaceIds: string[],
-): Workspace[] {
+): T[] {
   if (workspaces.length === 0) return [];
 
   const orderIndex = new Map<string, number>();
@@ -57,8 +57,8 @@ export function orderWorkspaces(
   const originalIndex = new Map<string, number>();
   workspaces.forEach((ws, idx) => originalIndex.set(ws.id, idx));
 
-  const pinned: Workspace[] = [];
-  const unpinned: Workspace[] = [];
+  const pinned: T[] = [];
+  const unpinned: T[] = [];
   for (const ws of workspaces) {
     if (pinnedIndex.has(ws.id)) pinned.push(ws);
     else unpinned.push(ws);

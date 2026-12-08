@@ -846,6 +846,7 @@ const server = http.createServer((req, res) => {
             ? [...FULL_CAPABILITIES]
             : [];
       const isFull = requestedCaps.length > 0;
+      const customWorkspaces = Array.isArray(body.workspaces) ? body.workspaces : null;
 
       const pairing = createPairing('ws://127.0.0.1:4190/remote/v1/ws');
       const legacyAgent = {
@@ -895,6 +896,7 @@ const server = http.createServer((req, res) => {
             };
           }
           if (method === 'workspaces') {
+            if (customWorkspaces) return customWorkspaces;
             return fullData
               ? fullData.getWorkspaces()
               : [

@@ -1,7 +1,18 @@
 import { useMemo, useState } from 'react';
-import { ChevronRight, Compass, FileText, FolderOpen, Sparkles } from 'lucide-react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  ChevronRight,
+  CircleAlert,
+  Clock3,
+  Compass,
+  FileText,
+  FolderOpen,
+  Sparkles,
+  WifiOff,
+} from 'lucide-react';
 import type { Agent, AgentStatus, Workspace, WorkspaceItem } from '../api';
-import { useI18n } from '../i18n';
+import { useI18n, type TranslationKey } from '../i18n';
 
 export interface ActivityViewProps {
   workspaces: Workspace[];
@@ -11,44 +22,36 @@ export interface ActivityViewProps {
 }
 
 type ActivityFilter = 'all' | 'waiting' | 'working' | 'missions' | 'plans';
+type ActivityTone = 'working' | 'waiting' | 'error' | 'idle' | 'offline';
 
-type ActivityEntry =
-  | {
-      kind: 'agent';
-      priority: number;
-      workspaceId: string;
-      workspaceName: string;
-      agent: Agent;
-    }
-  | {
-      kind: 'mission';
-      priority: number;
-      workspaceId: string;
-      workspaceName: string;
-      mission: WorkspaceItem;
-    }
-  | {
-      kind: 'plan';
-      priority: number;
-      workspaceId: string;
-      workspaceName: string;
-      plan: WorkspaceItem;
-    };
-
-function getAgentStatusClass(status: AgentStatus): string {
-  if (status === 'waiting') return 'status status-waiting';
-  if (status === 'working') return 'status status-working';
-  if (status === 'error') return 'status status-error';
-  return 'status';
+interface ActivityEntryBase {
+  tier: number;
+  subPriority: number;
+  timestampMs: number;
+  originalIndex: number;
+  workspaceId: string;
+  workspaceName: string;
+  tone: ActivityTone;
 }
 
-function getAgentStatusLabel(status: AgentStatus, needsInputLabel: string): string {
-  if (status === 'waiting') return needsInputLabel;
-  if (status === 'working') return 'Working';
-  if (status === 'idle') return 'Idle';
-  if (status === 'error') return 'Error';
-  if (status === 'offline') return 'Offline';
-  return 'Unknown';
+type ActivityEntry =
+  | (ActivityEntryBase & {
+      kind: 'agent';
+      agent: Agent;
+    })
+  | (ActivityEntryBase & {
+      kind: 'mission';
+      mission: WorkspaceItem;
+    })
+  | (ActivityEntryBase & {
+      kind: 'plan';
+      plan: WorkspaceItem;
+    });
+
+function parseTimestampMs(value?: string): number {
+  if (!value) return 0;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : 0;
 }
 
 function isActiveMissionStatus(status: string): boolean {
@@ -62,8 +65,54 @@ function isActiveMissionStatus(status: string): boolean {
   );
 }
 
+function isFailedStatus(status: string): boolean {
+  const normalized = status.toLowerCase();
+  return normalized === 'failed' || normalized === 'error';
+}
+
+function isCompletedStatus(status: string): boolean {
+  const normalized = status.toLowerCase();
+  return normalized === 'completed' || normalized === 'done' || normalized === 'ready';
+}
+
 function formatItemStatus(status: string): string {
   return status.replace(/[-_]/g, ' ').replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+function getAgentTone(status: AgentStatus): ActivityTone {
+  if (status === 'working') return 'working';
+  if (status === 'waiting') return 'waiting';
+  if (status === 'error') return 'error';
+  if (status === 'offline') return 'offline';
+  return 'idle';
+}
+
+function getAgentStatusLabel(status: AgentStatus, t: (key: TranslationKey) => string): string {
+  if (status === 'waiting') return t('manual.needsInput');
+  if (status === 'working') return t('activity.working');
+  if (status === 'idle') return t('activity.ready');
+  if (status === 'error') return t('activity.error');
+  if (status === 'offline') return t('activity.offline');
+  return t('activity.unknown');
+}
+
+function formatRelativeTime(timestampMs: number, t: (key: TranslationKey) => string): string | null {
+  if (!timestampMs) return null;
+  const diffMs = Math.max(0, Date.now() - timestampMs);
+  const diffMin = Math.floor(diffMs / 60_000);
+  if (diffMin < 1) return t('activity.justNow');
+  if (diffMin < 60) return t('activity.minutesAgo').replace('{n}', String(diffMin));
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours < 24) return t('activity.hoursAgo').replace('{n}', String(diffHours));
+  const diffDays = Math.floor(diffHours / 24);
+  return t('activity.daysAgo').replace('{n}', String(diffDays));
+}
+
+function compareEntries(a: ActivityEntry, b: ActivityEntry): number {
+  if (a.tier !== b.tier) return a.tier - b.tier;
+  if (a.timestampMs !== b.timestampMs) return b.timestampMs - a.timestampMs;
+  if (a.subPriority !== b.subPriority) return a.subPriority - b.subPriority;
+  return a.originalIndex - b.originalIndex;
 }
 
 export function ActivityView({
@@ -76,136 +125,149 @@ export function ActivityView({
   const [filter, setFilter] = useState<ActivityFilter>('all');
 
   const { entries, counts } = useMemo(() => {
-    const waitingAgents: ActivityEntry[] = [];
-    const workingAgents: ActivityEntry[] = [];
-    const otherAgents: ActivityEntry[] = [];
-    const activeMissions: ActivityEntry[] = [];
-    const otherMissions: ActivityEntry[] = [];
-    const plans: ActivityEntry[] = [];
+    const allEntries: ActivityEntry[] = [];
+    let index = 0;
 
     for (const ws of workspaces) {
       for (const agent of ws.agents) {
-        const entry: ActivityEntry = {
+        const timestampMs = parseTimestampMs(agent.lastActivityAt || agent.updatedAt || agent.createdAt);
+        const isLive = agent.status === 'working' || agent.status === 'waiting';
+        const isError = agent.status === 'error';
+        const isOffline = agent.status === 'offline' || agent.status === 'unknown';
+        allEntries.push({
           kind: 'agent',
-          priority:
-            agent.status === 'waiting'
+          tier: isLive ? 0 : isError ? 1 : isOffline ? 3 : 2,
+          subPriority:
+            agent.status === 'working'
               ? 0
-              : agent.status === 'working'
+              : agent.status === 'waiting'
                 ? 1
                 : agent.status === 'error'
-                  ? 4
-                  : 5,
+                  ? 3
+                  : agent.status === 'idle'
+                    ? 6
+                    : 7,
+          timestampMs,
+          originalIndex: index++,
           workspaceId: ws.id,
           workspaceName: ws.name,
+          tone: getAgentTone(agent.status),
           agent,
-        };
-        if (agent.status === 'waiting') waitingAgents.push(entry);
-        else if (agent.status === 'working') workingAgents.push(entry);
-        else otherAgents.push(entry);
+        });
       }
 
       if (ws.missions) {
         for (const mission of ws.missions) {
           const active = isActiveMissionStatus(mission.status);
-          const entry: ActivityEntry = {
+          const failed = isFailedStatus(mission.status);
+          const tone: ActivityTone = active
+            ? mission.status.toLowerCase() === 'waiting'
+              ? 'waiting'
+              : 'working'
+            : failed
+              ? 'error'
+              : 'idle';
+          allEntries.push({
             kind: 'mission',
-            priority: active ? 2 : 3,
+            tier: active ? 0 : failed ? 1 : 2,
+            subPriority: active ? 2 : failed ? 3 : 4,
+            timestampMs: parseTimestampMs(mission.updatedAt),
+            originalIndex: index++,
             workspaceId: ws.id,
             workspaceName: ws.name,
+            tone,
             mission,
-          };
-          if (active) activeMissions.push(entry);
-          else otherMissions.push(entry);
+          });
         }
       }
 
       if (ws.plans) {
         for (const plan of ws.plans) {
-          plans.push({
+          allEntries.push({
             kind: 'plan',
-            priority: 3,
+            tier: 2,
+            subPriority: 5,
+            timestampMs: parseTimestampMs(plan.updatedAt),
+            originalIndex: index++,
             workspaceId: ws.id,
             workspaceName: ws.name,
+            tone: 'idle',
             plan,
           });
         }
       }
     }
 
-    const allOrdered = [
-      ...waitingAgents,
-      ...workingAgents,
-      ...activeMissions,
-      ...otherMissions,
-      ...plans,
-      ...otherAgents,
-    ];
-
-    const missionsCount = activeMissions.length + otherMissions.length;
-    const plansCount = plans.length;
+    const allOrdered = [...allEntries].sort(compareEntries);
+    const waiting = allOrdered.filter((e) => e.kind === 'agent' && e.agent.status === 'waiting');
+    const working = allOrdered.filter((e) => e.kind === 'agent' && e.agent.status === 'working');
+    const missions = allOrdered.filter((e) => e.kind === 'mission');
+    const plans = allOrdered.filter((e) => e.kind === 'plan');
 
     return {
       entries: {
         all: allOrdered,
-        waiting: waitingAgents,
-        working: workingAgents,
-        missions: [...activeMissions, ...otherMissions],
+        waiting,
+        working,
+        missions,
         plans,
       },
       counts: {
         all: allOrdered.length,
-        waiting: waitingAgents.length,
-        working: workingAgents.length,
-        missions: missionsCount,
-        plans: plansCount,
+        waiting: waiting.length,
+        working: working.length,
+        missions: missions.length,
+        plans: plans.length,
       },
     };
   }, [workspaces]);
 
   const visibleEntries = entries[filter];
 
-  const chips: Array<{ id: ActivityFilter; label: string; count: number }> = [
-    { id: 'all', label: 'All', count: counts.all },
-    { id: 'waiting', label: t('manual.needsInput'), count: counts.waiting },
-    { id: 'working', label: 'Working', count: counts.working },
-    { id: 'missions', label: 'Missions', count: counts.missions },
-    { id: 'plans', label: 'Plans', count: counts.plans },
+  const chips: Array<{ id: ActivityFilter; label: string; count: number; tone?: 'working' | 'waiting' }> = [
+    { id: 'all', label: t('activity.all'), count: counts.all },
+    { id: 'working', label: t('activity.working'), count: counts.working, tone: counts.working > 0 ? 'working' : undefined },
+    { id: 'waiting', label: t('manual.needsInput'), count: counts.waiting, tone: counts.waiting > 0 ? 'waiting' : undefined },
+    { id: 'missions', label: t('activity.missions'), count: counts.missions },
+    { id: 'plans', label: t('activity.plans'), count: counts.plans },
   ];
 
+  const renderStatusPill = (tone: ActivityTone, label: string, completed = false) => (
+    <span className={`activity-status-pill activity-status-pill--${tone}`}>
+      {tone === 'working' ? (
+        <span className="activity-dot activity-dot--pulse" aria-hidden="true" />
+      ) : tone === 'waiting' ? (
+        <AlertCircle size={12} aria-hidden="true" />
+      ) : tone === 'error' ? (
+        <CircleAlert size={12} aria-hidden="true" />
+      ) : tone === 'offline' ? (
+        <WifiOff size={12} aria-hidden="true" />
+      ) : completed ? (
+        <CheckCircle2 size={12} aria-hidden="true" />
+      ) : (
+        <span className="activity-dot" aria-hidden="true" />
+      )}
+      <span>{label}</span>
+    </span>
+  );
+
   const renderWorkspaceBadge = (workspaceName: string) => (
-    <span
-      style={{
-        display: 'inline-flex',
-        alignItems: 'center',
-        gap: 4,
-        padding: '2px 8px',
-        borderRadius: 999,
-        border: '1px solid var(--border-hairline)',
-        background: 'var(--muted-bg)',
-        color: 'var(--muted-fg)',
-        fontSize: 11,
-        fontWeight: 600,
-        maxWidth: 160,
-        overflow: 'hidden',
-        textOverflow: 'ellipsis',
-        whiteSpace: 'nowrap',
-      }}
-    >
-      <FolderOpen size={11} style={{ flexShrink: 0 }} />
-      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{workspaceName}</span>
+    <span className="activity-workspace-badge">
+      <FolderOpen size={11} aria-hidden="true" />
+      <span>{workspaceName}</span>
     </span>
   );
 
   const emptyMessage =
     filter === 'waiting'
-      ? 'No agents need input right now.'
+      ? t('activity.emptyWaiting')
       : filter === 'working'
-        ? 'No agents are currently working.'
+        ? t('activity.emptyWorking')
         : filter === 'missions'
-          ? 'No orchestrator missions across your workspaces.'
+          ? t('activity.emptyMissions')
           : filter === 'plans'
-            ? 'No plans across your workspaces.'
-            : 'No activity yet. Open a workspace on desktop to get started.';
+            ? t('activity.emptyPlans')
+            : t('activity.emptyAll');
 
   return (
     <div style={{ display: 'grid', gap: 12 }}>
@@ -214,11 +276,12 @@ export function ActivityView({
           <button
             key={chip.id}
             type="button"
-            className={`filter-chip ${filter === chip.id ? 'is-active' : ''}`}
+            className={`filter-chip ${filter === chip.id ? 'is-active' : ''} ${chip.tone ? `filter-chip--${chip.tone}` : ''}`}
             onClick={() => setFilter(chip.id)}
           >
+            {chip.tone && <span className={`filter-chip-dot filter-chip-dot--${chip.tone}`} aria-hidden="true" />}
             <span>{chip.label}</span>
-            <span style={{ opacity: 0.78, fontVariantNumeric: 'tabular-nums' }}>{chip.count}</span>
+            <span className="filter-chip-count">{chip.count}</span>
           </button>
         ))}
       </div>
@@ -229,34 +292,42 @@ export function ActivityView({
           <span>{emptyMessage}</span>
         </div>
       ) : (
-        <div className="agent-list" style={{ marginTop: 2 }}>
+        <div className="agent-list activity-list" style={{ marginTop: 2 }}>
           {visibleEntries.map((entry) => {
+            const relTime = formatRelativeTime(entry.timestampMs, t);
+
             if (entry.kind === 'agent') {
-              const { agent, workspaceId, workspaceName } = entry;
+              const { agent, workspaceId, workspaceName, tone } = entry;
               return (
                 <button
                   key={`agent-${workspaceId}-${agent.id}`}
                   type="button"
-                  className="agent-card"
-                  style={{ minHeight: 44 }}
+                  className={`agent-card activity-card activity-card--${tone}`}
+                  data-activity-id={`agent-${agent.id}`}
+                  data-activity-tone={tone}
                   onClick={() => onOpenAgent(workspaceId, agent)}
                 >
                   <div className="agent-card-top">
-                    <div className="avatar">{agent.name.slice(0, 2).toUpperCase()}</div>
+                    <div className={`avatar activity-avatar--${tone}`}>
+                      {agent.name.slice(0, 2).toUpperCase()}
+                    </div>
                     <div className="agent-title">
                       <strong>{agent.name}</strong>
                       <span>
                         {agent.runtime} · {agent.model}
                       </span>
                     </div>
+                    {relTime && (
+                      <span className="activity-time">
+                        <Clock3 size={11} aria-hidden="true" />
+                        {relTime}
+                      </span>
+                    )}
                     <ChevronRight size={18} />
                   </div>
-                  <p>{agent.summary || 'Open this conversation to continue your work.'}</p>
+                  <p>{agent.summary || t('activity.openHint')}</p>
                   <div className="agent-card-bottom">
-                    <span className={getAgentStatusClass(agent.status)}>
-                      <i />
-                      {getAgentStatusLabel(agent.status, t('manual.needsInput'))}
-                    </span>
+                    {renderStatusPill(tone, getAgentStatusLabel(agent.status, t), agent.status === 'idle')}
                     {renderWorkspaceBadge(workspaceName)}
                   </div>
                 </button>
@@ -264,44 +335,48 @@ export function ActivityView({
             }
 
             if (entry.kind === 'mission') {
-              const { mission, workspaceId, workspaceName } = entry;
-              const active = isActiveMissionStatus(mission.status);
+              const { mission, workspaceId, workspaceName, tone } = entry;
               return (
                 <button
                   key={`mission-${workspaceId}-${mission.id}`}
                   type="button"
-                  className="agent-card"
-                  style={{ minHeight: 44 }}
+                  className={`agent-card activity-card activity-card--${tone}`}
+                  data-activity-id={`mission-${mission.id}`}
+                  data-activity-tone={tone}
                   onClick={() => onOpenMission(workspaceId, mission)}
                 >
                   <div className="agent-card-top">
-                    <div className="avatar" style={{ color: 'hsl(var(--primary))' }}>
+                    <div className={`avatar activity-avatar--${tone}`}>
                       <Compass size={17} />
                     </div>
                     <div className="agent-title">
                       <strong>{mission.title}</strong>
                       <span>{t('nav.mission')}</span>
                     </div>
+                    {relTime && (
+                      <span className="activity-time">
+                        <Clock3 size={11} aria-hidden="true" />
+                        {relTime}
+                      </span>
+                    )}
                     <ChevronRight size={18} />
                   </div>
                   <div className="agent-card-bottom" style={{ marginTop: 12 }}>
-                    <span className={active ? 'status status-working' : 'status'}>
-                      <i />
-                      {formatItemStatus(mission.status)}
-                    </span>
+                    {renderStatusPill(tone, formatItemStatus(mission.status), isCompletedStatus(mission.status))}
                     {renderWorkspaceBadge(workspaceName)}
                   </div>
                 </button>
               );
             }
 
-            const { plan, workspaceId, workspaceName } = entry;
+            const { plan, workspaceId, workspaceName, tone } = entry;
             return (
               <button
                 key={`plan-${workspaceId}-${plan.id}`}
                 type="button"
-                className="agent-card"
-                style={{ minHeight: 44 }}
+                className={`agent-card activity-card activity-card--${tone}`}
+                data-activity-id={`plan-${plan.id}`}
+                data-activity-tone={tone}
                 onClick={() => onOpenPlan(workspaceId, plan)}
               >
                 <div className="agent-card-top">
@@ -312,13 +387,16 @@ export function ActivityView({
                     <strong>{plan.title}</strong>
                     <span>{t('nav.plan')}</span>
                   </div>
+                  {relTime && (
+                    <span className="activity-time">
+                      <Clock3 size={11} aria-hidden="true" />
+                      {relTime}
+                    </span>
+                  )}
                   <ChevronRight size={18} />
                 </div>
                 <div className="agent-card-bottom" style={{ marginTop: 12 }}>
-                  <span className="status">
-                    <i />
-                    {formatItemStatus(plan.status)}
-                  </span>
+                  {renderStatusPill(tone, formatItemStatus(plan.status), isCompletedStatus(plan.status))}
                   {renderWorkspaceBadge(workspaceName)}
                 </div>
               </button>
