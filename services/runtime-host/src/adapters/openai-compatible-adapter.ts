@@ -255,9 +255,15 @@ function executeReadOnlyTool(workspaceRoot: string, toolName: string, rawArgs: s
         return { ok: false, output: 'read_file requires a non-empty path.' };
       }
       const filePath = resolveContainedPath(workspaceRoot, args.path);
-      const stat = fs.statSync(filePath);
-      if (!stat.isFile()) return { ok: false, output: 'Target is not a regular file.' };
-      const raw = fs.readFileSync(filePath, 'utf8');
+      const fd = fs.openSync(filePath, 'r');
+      let raw: string;
+      try {
+        const stat = fs.fstatSync(fd);
+        if (!stat.isFile()) return { ok: false, output: 'Target is not a regular file.' };
+        raw = fs.readFileSync(fd, 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
       const lines = raw.split(/\r?\n/);
       const start = Math.max(1, Number.isFinite(Number(args.start_line)) ? Number(args.start_line) : 1);
       const end = Math.min(lines.length, Math.max(start, Number.isFinite(Number(args.end_line)) ? Number(args.end_line) : start + 199));
@@ -293,9 +299,15 @@ function executeReadOnlyTool(workspaceRoot: string, toolName: string, rawArgs: s
           } else if (entry.isFile()) {
             scannedFiles += 1;
             try {
-              const stat = fs.statSync(full);
-              if (stat.size > 256 * 1024) continue;
-              const text = fs.readFileSync(full, 'utf8');
+              const fd = fs.openSync(full, 'r');
+              let text: string;
+              try {
+                const stat = fs.fstatSync(fd);
+                if (!stat.isFile() || stat.size > 256 * 1024) continue;
+                text = fs.readFileSync(fd, 'utf8');
+              } finally {
+                fs.closeSync(fd);
+              }
               if (text.includes('\0')) continue;
               const lines = text.split(/\r?\n/);
               const relPath = path.relative(rootReal, full).replace(/\\/g, '/');

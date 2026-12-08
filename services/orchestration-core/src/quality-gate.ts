@@ -9,17 +9,35 @@ export { parseQualityResultEnvelope, type QualityResultEnvelope };
 
 export const MAX_QUALITY_SUMMARY_CHARS = 4_000;
 
-const TRIVIAL_DONE_CHECK_PART_RE = /^\s*(?:true|:|exit(?:\s+0)?|echo\b.*|printf\b.*|test\s+1(?:\s*-eq\s*1)?|\[\s*1\s*\]|\/(?:usr\/)?bin\/true|cmd\s+\/c\s+exit\s+0|powershell(?:\.exe)?\s+.*exit\s+0)\s*;?\s*$/i;
-
 /**
- * Rejects placeholder no-op verification commands (`true`, `echo ok`, `exit 0`)
+ * Linear-time check for placeholder no-op verification commands (`true`, `echo ok`, `exit 0`)
  * that always succeed without exercising any real build, typecheck, or test suite.
  */
+function isTrivialDoneCheckPart(rawPart: string): boolean {
+  let normalized = rawPart.trim().toLowerCase();
+  while (normalized.endsWith(';')) normalized = normalized.slice(0, -1).trimEnd();
+  if (!normalized) return true;
+  const tokens = normalized.split(/\s+/);
+  const head = tokens[0];
+  if (head === 'true' || head === ':' || head === '/bin/true' || head === '/usr/bin/true') {
+    return tokens.length === 1;
+  }
+  if (head === 'echo' || head === 'printf') return true;
+  if (head === 'exit') return tokens.length === 1 || (tokens.length === 2 && tokens[1] === '0');
+  if (head === 'test' && tokens.length === 4 && tokens[1] === '1' && tokens[2] === '-eq' && tokens[3] === '1') return true;
+  if (head === '[' && tokens.length === 3 && tokens[1] === '1' && tokens[2] === ']') return true;
+  if (head === 'cmd' && tokens.length === 4 && tokens[1] === '/c' && tokens[2] === 'exit' && tokens[3] === '0') return true;
+  if ((head === 'powershell' || head === 'powershell.exe') && tokens.length >= 2 && tokens[tokens.length - 2] === 'exit' && tokens[tokens.length - 1] === '0') {
+    return true;
+  }
+  return false;
+}
+
 export function isTrivialDoneCheck(command: string): boolean {
   const trimmed = String(command || '').trim();
   if (!trimmed) return true;
   const parts = trimmed.split(/&&|;|\r?\n/).map((part) => part.trim()).filter(Boolean);
-  return parts.length === 0 || parts.every((part) => TRIVIAL_DONE_CHECK_PART_RE.test(part));
+  return parts.length === 0 || parts.every(isTrivialDoneCheckPart);
 }
 
 export function validateDoneCheckCommand(command: string): { valid: boolean; reason?: string } {
