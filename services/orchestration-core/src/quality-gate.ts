@@ -9,6 +9,31 @@ export { parseQualityResultEnvelope, type QualityResultEnvelope };
 
 export const MAX_QUALITY_SUMMARY_CHARS = 4_000;
 
+const TRIVIAL_DONE_CHECK_PART_RE = /^\s*(?:true|:|exit(?:\s+0)?|echo\b.*|printf\b.*|test\s+1(?:\s*-eq\s*1)?|\[\s*1\s*\]|\/(?:usr\/)?bin\/true|cmd\s+\/c\s+exit\s+0|powershell(?:\.exe)?\s+.*exit\s+0)\s*;?\s*$/i;
+
+/**
+ * Rejects placeholder no-op verification commands (`true`, `echo ok`, `exit 0`)
+ * that always succeed without exercising any real build, typecheck, or test suite.
+ */
+export function isTrivialDoneCheck(command: string): boolean {
+  const trimmed = String(command || '').trim();
+  if (!trimmed) return true;
+  const parts = trimmed.split(/&&|;|\r?\n/).map((part) => part.trim()).filter(Boolean);
+  return parts.length === 0 || parts.every((part) => TRIVIAL_DONE_CHECK_PART_RE.test(part));
+}
+
+export function validateDoneCheckCommand(command: string): { valid: boolean; reason?: string } {
+  const trimmed = String(command || '').trim();
+  if (!trimmed) return { valid: false, reason: 'Verification command is empty.' };
+  if (isTrivialDoneCheck(trimmed)) {
+    return {
+      valid: false,
+      reason: 'Placeholder no-op verification commands (e.g. true, echo, exit 0) are not accepted as deterministic done checks.',
+    };
+  }
+  return { valid: true };
+}
+
 export interface QualityVerdict {
   passed: boolean;
   summary: string;

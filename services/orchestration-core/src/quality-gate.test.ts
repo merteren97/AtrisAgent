@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import {
   inferQualityVerdict,
+  isTrivialDoneCheck,
   parseQualityResultEnvelope,
+  validateDoneCheckCommand,
 } from './quality-gate';
 
 // 1. Strict JSON QualityResultEnvelope extraction (bare, fenced, inline).
@@ -103,4 +105,13 @@ import {
 // Non-quality roles return null.
 assert.equal(inferQualityVerdict('builder', 'Approved.'), null);
 
-console.log('[PASS] quality-gate strict envelope, benign prose, and failure detection tests');
+// Deterministic done-check guard rejects placeholder no-op commands.
+assert.equal(isTrivialDoneCheck(''), true);
+assert.equal(isTrivialDoneCheck('true'), true);
+assert.equal(isTrivialDoneCheck('echo ok && exit 0'), true);
+assert.equal(isTrivialDoneCheck('npm run typecheck'), false);
+assert.equal(isTrivialDoneCheck('pytest -q && echo done'), false);
+assert.equal(validateDoneCheckCommand('exit 0').valid, false);
+assert.equal(validateDoneCheckCommand('npm test -w @atris-agent-code/runtime-host').valid, true);
+
+console.log('[PASS] quality-gate strict envelope, benign prose, failure detection, and done-check guard tests');

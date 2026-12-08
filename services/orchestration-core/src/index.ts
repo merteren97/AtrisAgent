@@ -33,6 +33,8 @@ export {
   inferQualityVerdict,
   hasQualityFailureSignal,
   clearNegatedQualitySignals,
+  isTrivialDoneCheck,
+  validateDoneCheckCommand,
   type QualityResultEnvelope,
   type QualityVerdict,
 } from './quality-gate';

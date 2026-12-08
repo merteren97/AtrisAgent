@@ -489,6 +489,32 @@ function runTests() {
     'buildSupervisorDecisionPrompt passes tier, strengths, and quotaHealth to the supervisor catalog',
   );
 
+  // Prompt-cache stability: static/semi-static prefix above Turn id stays identical across turns.
+  const turnA = buildSupervisorDecisionPrompt({
+    turnId: 'turn-cache-a',
+    userMessage: 'First question',
+    conversationContext: 'Prior summary',
+    workspaceContext: 'Workspace: AtrisAgent',
+    planningResources: { models: [], specialists: [] },
+  });
+  const turnB = buildSupervisorDecisionPrompt({
+    turnId: 'turn-cache-b',
+    userMessage: 'Second question',
+    conversationContext: 'Prior summary',
+    workspaceContext: 'Workspace: AtrisAgent',
+    planningResources: { models: [], specialists: [] },
+  });
+  const prefixA = turnA.slice(0, turnA.indexOf('Turn id: '));
+  const prefixB = turnB.slice(0, turnB.indexOf('Turn id: '));
+  assert(
+    prefixA.length > 0
+      && prefixA === prefixB
+      && prefixA.includes('Live model routes by fixed worker role')
+      && prefixA.includes('Workspace context:')
+      && turnA.indexOf('Turn id: ') > turnA.indexOf('Workspace context:'),
+    'buildSupervisorDecisionPrompt keeps static/semi-static prefix immutable above ephemeral Turn id for prompt caching',
+  );
+
   console.log(`--- Supervisor Turn Policy Tests Complete: ${passed} passed, ${failed} failed ---`);
   if (failed > 0) process.exitCode = 1;
 }

@@ -6,6 +6,7 @@ export const RUNTIME_BRANDS: ReadonlyArray<{ id: RuntimeType; label: string }> =
   { id: 'claude_code', label: 'Claude Code' },
   { id: 'antigravity', label: 'Antigravity CLI' },
   { id: 'opencode', label: 'OpenCode' },
+  { id: 'openai_compatible', label: 'Local / API' },
 ];
 
 type RuntimeBrandIconProps = Omit<SVGProps<SVGSVGElement>, 'children'> & {
@@ -49,6 +50,14 @@ export function RuntimeBrandIcon({ runtimeId, title, ...props }: RuntimeBrandIco
         />
       )}
       {runtimeId === 'opencode' && <path fill="currentColor" d="M16 6H8v12h8V6zm4 16H4V2h16v20z" />}
+      {runtimeId === 'openai_compatible' && (
+        <path
+          fill="currentColor"
+          fillRule="evenodd"
+          clipRule="evenodd"
+          d="M4 5a2 2 0 012-2h12a2 2 0 012 2v4a2 2 0 01-2 2H6a2 2 0 01-2-2V5zm2 0v4h12V5H6zm1 2a1 1 0 102 0 1 1 0 00-2 0zm-3 8a2 2 0 012-2h12a2 2 0 012 2v4a2 2 0 01-2 2H6a2 2 0 01-2-2v-4zm2 0v4h12v-4H6zm1 2a1 1 0 102 0 1 1 0 00-2 0z"
+        />
+      )}
     </svg>
   );
 }

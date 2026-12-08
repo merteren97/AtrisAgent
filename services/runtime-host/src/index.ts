@@ -15,6 +15,13 @@ export {
   type AntigravitySubagentInfo,
 } from './adapters/antigravity-stream';
 export { OpenCodeAdapter } from './adapters/opencode-adapter';
+export {
+  OpenAICompatibleAdapter,
+  OPENAI_COMPATIBLE_PRESETS,
+  normalizeOpenAIBaseUrl,
+  isLocalLoopbackUrl,
+  type OpenAICompatiblePresetSpec,
+} from './adapters/openai-compatible-adapter';
 export { AccountProfileManager } from './account-profile-manager';
 export { ModelCatalogService, inferModelTierAndStrengths } from './model-catalog-service';
 export { Scheduler } from './scheduler';

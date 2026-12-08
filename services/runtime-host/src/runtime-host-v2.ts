@@ -36,9 +36,10 @@ import { CodexAdapter } from './adapters/codex-adapter';
 import { ClaudeCodeAdapter } from './adapters/claude-code-adapter';
 import { AntigravityAdapter } from './adapters/antigravity-adapter';
 import { OpenCodeAdapter } from './adapters/opencode-adapter';
+import { OpenAICompatibleAdapter } from './adapters/openai-compatible-adapter';
 
 const SUPERVISOR_TIMEOUT_MS = 180_000;
-const ADAPTER_IDS: RuntimeType[] = ['codex', 'claude_code', 'antigravity', 'opencode'];
+const ADAPTER_IDS: RuntimeType[] = ['codex', 'claude_code', 'antigravity', 'opencode', 'openai_compatible'];
 const PLANNING_WORKER_ROLES: readonly SupervisorPlanningRole[] = ['researcher', 'builder', 'reviewer', 'qa'];
 const MAX_PROCESS_DELTA_CHARS = 8_000;
 const MAX_PROCESS_RESULT_CHARS = 16_000;
@@ -266,6 +267,7 @@ export class RuntimeHostV2 extends LegacyRuntimeHost {
       case 'claude_code': return new ClaudeCodeAdapter(eventBus);
       case 'antigravity': return new AntigravityAdapter(eventBus);
       case 'opencode': return new OpenCodeAdapter(eventBus);
+      case 'openai_compatible': return new OpenAICompatibleAdapter(eventBus);
       default: throw new Error(`Unsupported supervisor runtime '${runtimeType}'.`);
     }
   }

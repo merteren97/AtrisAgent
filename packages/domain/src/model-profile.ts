@@ -5,6 +5,7 @@ export type CanonicalReasoning = 'none' | 'minimal' | 'low' | 'medium' | 'high' 
 export type ReasoningLevel = CanonicalReasoning;
 export type SpeedClass = 'fast' | 'standard' | 'slow';
 export type ModelRoutingTier = 'fast' | 'balanced' | 'deep';
+export type ModelCostTier = 'free_local' | 'cheap_api' | 'frontier';
 export type ModelStrengthTag =
   | 'code_edit'
   | 'shell_test'
@@ -41,6 +42,10 @@ export interface ModelDescriptor {
   warning?: string;
   tier?: ModelRoutingTier;
   strengths?: ModelStrengthTag[];
+  /** Cost/offload classification used for hybrid token-saving routing. */
+  costTier?: ModelCostTier;
+  /** Whether the model/endpoint has verified native tool-calling support. */
+  supportsToolCalling?: boolean;
 }
 
 export interface TierRouteDefault {

@@ -186,6 +186,66 @@ function run(): void {
   );
   assert(tierRoute.model?.catalogId === 'cat-fast', 'Scheduler respects preferredTier and skips rateLimitedCatalogIds');
 
+  // Role-aware reasoning caps: researcher defaults to low; builder avoids auto-escalating to xhigh.
+  const researcherReasoningModel: ModelDescriptor = {
+    ...zeroConfigModel,
+    catalogId: 'cat-research-reasoning',
+    supportedReasoning: ['low', 'medium', 'high', 'xhigh'],
+    defaultReasoning: 'xhigh',
+  };
+  const researcherRoute = scheduler.resolveRoute(
+    request({ role: 'researcher', requiresWorktree: false }),
+    [zeroConfigProfile],
+    [researcherReasoningModel],
+  );
+  assert(researcherRoute.reasoningLevel === 'low', 'Researcher role defaults to low reasoning instead of burning xhigh tokens');
+
+  const xhighOnlyBuilderModel: ModelDescriptor = {
+    ...zeroConfigModel,
+    catalogId: 'cat-builder-xhigh',
+    supportedReasoning: ['medium', 'xhigh'],
+    defaultReasoning: 'xhigh',
+  };
+  const builderCappedRoute = scheduler.resolveRoute(
+    request({ role: 'builder' }),
+    [zeroConfigProfile],
+    [xhighOnlyBuilderModel],
+  );
+  assert(builderCappedRoute.reasoningLevel === 'medium', 'Builder role avoids auto-escalating to xhigh when medium is available');
+
+  // Hybrid local offload: researcher automatically prefers free_local over frontier when available.
+  const localProfile: AccountProfile = {
+    ...profile('profile-local', 'openai_compatible'),
+    provider: 'local',
+    allowedRoles: ['researcher', 'orchestrator', 'reviewer', 'qa'],
+    capabilitySnapshot: { streaming: true, toolCalling: true, readOnlyInspection: true, localEndpoint: true },
+  };
+  const localModel: ModelDescriptor = {
+    ...model('openai_compatible:profile-local:qwen3-32b', localProfile.id, 'openai_compatible', {
+      providerId: 'local',
+      supportedRoles: ['researcher', 'orchestrator', 'reviewer', 'qa'],
+      supportedReasoning: ['low', 'medium'],
+      tier: 'balanced',
+      costTier: 'free_local',
+    }),
+  };
+  const frontierResearchModel: ModelDescriptor = {
+    ...zeroConfigModel,
+    catalogId: 'cat-frontier-research',
+    tier: 'balanced',
+    costTier: 'frontier',
+  };
+  const hybridScheduler = new Scheduler({ availableAdapters: ['codex', 'claude_code', 'opencode', 'openai_compatible'] });
+  const hybridResearchRoute = hybridScheduler.resolveRoute(
+    request({ role: 'researcher', requiresWorktree: false }),
+    [zeroConfigProfile, localProfile],
+    [frontierResearchModel, localModel],
+  );
+  assert(
+    hybridResearchRoute.model?.catalogId === localModel.catalogId,
+    'Hybrid routing prefers free_local model for read-only researcher tasks',
+  );
+
   console.log('\nScheduler policy tests passed.');
 }
 

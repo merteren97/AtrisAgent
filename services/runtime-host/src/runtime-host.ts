@@ -45,6 +45,7 @@ import { CodexAdapter } from './adapters/codex-adapter';
 import { AntigravityAdapter } from './adapters/antigravity-adapter';
 import { ClaudeCodeAdapter } from './adapters/claude-code-adapter';
 import { OpenCodeAdapter } from './adapters/opencode-adapter';
+import { OpenAICompatibleAdapter } from './adapters/openai-compatible-adapter';
 import { AccountProfileManager } from './account-profile-manager';
 import { ModelCatalogService } from './model-catalog-service';
 import { Scheduler } from './scheduler';
@@ -258,6 +259,7 @@ export class RuntimeHost {
     this.registerAdapter(new AntigravityAdapter(this.eventBus));
     this.registerAdapter(new ClaudeCodeAdapter(this.eventBus));
     this.registerAdapter(new OpenCodeAdapter(this.eventBus));
+    this.registerAdapter(new OpenAICompatibleAdapter(this.eventBus));
     this.scheduler = new Scheduler({ availableAdapters: [...this.adapters.keys()] });
     if (this.eventBus) this.subscribeToEventBus(this.eventBus);
     const interval = this.config.watchdogInterval ?? Math.min(this.sessionTimeoutMs(), 30_000);

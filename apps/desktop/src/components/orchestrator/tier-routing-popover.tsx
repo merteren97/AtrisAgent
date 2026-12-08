@@ -28,6 +28,7 @@ const SHORT_LABELS: Record<RuntimeType, string> = {
   claude_code: 'Claude Code',
   opencode: 'OpenCode',
   antigravity: 'Antigravity',
+  openai_compatible: 'Local / API',
 };
 
 export function TierRoutingPopover({
