@@ -86,7 +86,7 @@ test('QR photo pairs and workspace details open', async ({ page, request }, test
   await page.screenshot({ path: testInfo.outputPath('mission-detail.png'), scale: 'css' });
 });
 
-test('live camera QR stream pairs desktop automatically', async ({ page, request }) => {
+test('live camera QR stream pairs desktop automatically', async ({ page, request }, testInfo) => {
   await login(page);
   const config = await (await request.get('http://127.0.0.1:4191/fixture')).json();
   const qrPage = await page.context().newPage();
@@ -132,6 +132,31 @@ test('live camera QR stream pairs desktop automatically', async ({ page, request
   }, qrDataUrl);
   await page.getByRole('dialog').getByRole('button', { name: 'Connect desktop', exact: true }).click();
   await expect(page.getByTestId('qr-scanner-video')).toBeVisible();
+  // Verify the live camera preview fills the viewfinder cleanly without shifting downward
+  const alignment = await page.evaluate(() => {
+    const viewfinder = document.querySelector('.qr-viewfinder') as HTMLElement | null;
+    const video = document.querySelector('[data-testid="qr-scanner-video"]') as HTMLElement | null;
+    if (!viewfinder || !video) return null;
+    const vfRect = viewfinder.getBoundingClientRect();
+    const vidRect = video.getBoundingClientRect();
+    const style = getComputedStyle(viewfinder);
+    const borderTop = Number.parseFloat(style.borderTopWidth) || 0;
+    const borderLeft = Number.parseFloat(style.borderLeftWidth) || 0;
+    const borderRight = Number.parseFloat(style.borderRightWidth) || 0;
+    const borderBottom = Number.parseFloat(style.borderBottomWidth) || 0;
+    return {
+      topDelta: Math.abs(vidRect.top - (vfRect.top + borderTop)),
+      leftDelta: Math.abs(vidRect.left - (vfRect.left + borderLeft)),
+      widthDelta: Math.abs(vidRect.width - (vfRect.width - borderLeft - borderRight)),
+      heightDelta: Math.abs(vidRect.height - (vfRect.height - borderTop - borderBottom)),
+    };
+  });
+  expect(alignment).not.toBeNull();
+  expect(alignment!.topDelta).toBeLessThanOrEqual(1);
+  expect(alignment!.leftDelta).toBeLessThanOrEqual(1);
+  expect(alignment!.widthDelta).toBeLessThanOrEqual(1);
+  expect(alignment!.heightDelta).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: testInfo.outputPath('qr-live-camera.png'), scale: 'css' });
   await page.evaluate(() => {
     (window as any).__qrReady = true;
   });

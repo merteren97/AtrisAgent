@@ -455,6 +455,390 @@
   gap: 13px;
   padding: 14px;
   min-height: 74px;
+  position: relative;
+}
+
+.workspace-card--pinned {
+  border-color: color-mix(in srgb, hsl(var(--primary)) 34%, hsl(var(--border)));
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, hsl(var(--primary)) 7%, hsl(var(--card))),
+    var(--card-bg) 58%
+  );
+}
+
+.workspace-card--working {
+  border-color: color-mix(in srgb, hsl(var(--success)) 36%, hsl(var(--border)));
+}
+
+.workspace-card--waiting {
+  border-color: color-mix(in srgb, hsl(var(--warning)) 42%, hsl(var(--border)));
+}
+
+.workspace-card--error {
+  border-color: color-mix(in srgb, hsl(var(--destructive)) 40%, hsl(var(--border)));
+}
+
+.workspace-group-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px;
+  color: var(--muted-fg);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+}
+
+.workspace-group-label svg {
+  color: hsl(var(--primary));
+  flex-shrink: 0;
+}
+
+.workspace-group-label--spaced {
+  margin-top: 8px;
+}
+
+.workspace-group-count {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.78;
+}
+
+.workspace-icon {
+  position: relative;
+}
+
+.workspace-icon--pinned {
+  background: color-mix(in srgb, hsl(var(--primary)) 22%, hsl(var(--secondary)));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, hsl(var(--primary)) 35%, transparent);
+}
+
+.workspace-icon-live {
+  position: absolute;
+  right: -2px;
+  top: -2px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 2px solid var(--card-bg);
+}
+
+.workspace-icon-live--working {
+  background: hsl(var(--success));
+  animation: status-pulse 1.8s ease-in-out infinite;
+}
+
+.workspace-icon-live--waiting {
+  background: hsl(var(--warning));
+}
+
+.workspace-icon-live--error {
+  background: hsl(var(--destructive));
+}
+
+.workspace-title-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.workspace-title-row strong {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.workspace-pin-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  color: hsl(var(--primary));
+  background: color-mix(in srgb, hsl(var(--primary)) 14%, transparent);
+  border: 1px solid color-mix(in srgb, hsl(var(--primary)) 30%, transparent);
+}
+
+.workspace-active-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+  min-width: 0;
+}
+
+.ws-agent-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ws-agent-pill i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.ws-agent-pill--working {
+  color: hsl(var(--success));
+  background: color-mix(in srgb, hsl(var(--success)) 14%, transparent);
+  border: 1px solid color-mix(in srgb, hsl(var(--success)) 32%, transparent);
+}
+
+.ws-agent-pill--working i {
+  background: hsl(var(--success));
+  animation: status-pulse 1.8s ease-in-out infinite;
+}
+
+.ws-agent-pill--waiting {
+  color: hsl(var(--warning));
+  background: color-mix(in srgb, hsl(var(--warning)) 14%, transparent);
+  border: 1px solid color-mix(in srgb, hsl(var(--warning)) 34%, transparent);
+}
+
+.ws-agent-pill--waiting i {
+  background: hsl(var(--warning));
+}
+
+.ws-agent-pill--error {
+  color: hsl(var(--destructive));
+  background: color-mix(in srgb, hsl(var(--destructive)) 14%, transparent);
+  border: 1px solid color-mix(in srgb, hsl(var(--destructive)) 34%, transparent);
+}
+
+.ws-agent-pill--error i {
+  background: hsl(var(--destructive));
+}
+
+.ws-active-names {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--muted-fg);
+  font-weight: 500;
+}
+
+/* --- Activity View Cards & Status Pills --- */
+.activity-card {
+  position: relative;
+  overflow: hidden;
+  min-height: 44px;
+}
+
+.activity-card--working {
+  border-color: color-mix(in srgb, hsl(var(--success)) 36%, hsl(var(--border)));
+  box-shadow:
+    inset 3px 0 0 hsl(var(--success)),
+    var(--shadow-card);
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, hsl(var(--success)) 7%, hsl(var(--card))),
+    var(--card-bg) 52%
+  );
+}
+
+.activity-card--waiting {
+  border-color: color-mix(in srgb, hsl(var(--warning)) 42%, hsl(var(--border)));
+  box-shadow:
+    inset 3px 0 0 hsl(var(--warning)),
+    var(--shadow-card);
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, hsl(var(--warning)) 8%, hsl(var(--card))),
+    var(--card-bg) 52%
+  );
+}
+
+.activity-card--error {
+  border-color: color-mix(in srgb, hsl(var(--destructive)) 40%, hsl(var(--border)));
+  box-shadow:
+    inset 3px 0 0 hsl(var(--destructive)),
+    var(--shadow-card);
+}
+
+.activity-card--offline {
+  opacity: 0.78;
+}
+
+.avatar.activity-avatar--working {
+  border-color: color-mix(in srgb, hsl(var(--success)) 50%, hsl(var(--border)));
+  background: color-mix(in srgb, hsl(var(--success)) 16%, hsl(var(--secondary)));
+  color: hsl(var(--success));
+}
+
+.avatar.activity-avatar--waiting {
+  border-color: color-mix(in srgb, hsl(var(--warning)) 52%, hsl(var(--border)));
+  background: color-mix(in srgb, hsl(var(--warning)) 16%, hsl(var(--secondary)));
+  color: hsl(var(--warning));
+}
+
+.avatar.activity-avatar--error {
+  border-color: color-mix(in srgb, hsl(var(--destructive)) 50%, hsl(var(--border)));
+  background: color-mix(in srgb, hsl(var(--destructive)) 16%, hsl(var(--secondary)));
+  color: hsl(var(--destructive));
+}
+
+.activity-time {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted-fg);
+  white-space: nowrap;
+}
+
+.activity-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.2;
+  border: 1px solid var(--border-hairline);
+  background: var(--muted-bg);
+  color: var(--muted-fg);
+}
+
+.activity-status-pill--working {
+  color: hsl(var(--success));
+  background: color-mix(in srgb, hsl(var(--success)) 14%, transparent);
+  border-color: color-mix(in srgb, hsl(var(--success)) 36%, transparent);
+}
+
+.activity-status-pill--waiting {
+  color: hsl(var(--warning));
+  background: color-mix(in srgb, hsl(var(--warning)) 15%, transparent);
+  border-color: color-mix(in srgb, hsl(var(--warning)) 38%, transparent);
+}
+
+.activity-status-pill--error {
+  color: hsl(var(--destructive));
+  background: color-mix(in srgb, hsl(var(--destructive)) 14%, transparent);
+  border-color: color-mix(in srgb, hsl(var(--destructive)) 36%, transparent);
+}
+
+.activity-status-pill--idle {
+  color: var(--fg);
+  background: color-mix(in srgb, var(--muted-bg) 82%, transparent);
+  border-color: var(--border-hairline);
+}
+
+.activity-status-pill--offline {
+  color: var(--muted-fg);
+  background: var(--muted-bg);
+  border-color: var(--border-hairline);
+}
+
+.activity-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.activity-dot--pulse {
+  box-shadow: 0 0 0 3px color-mix(in srgb, hsl(var(--success)) 24%, transparent);
+  animation: status-pulse 1.8s ease-in-out infinite;
+}
+
+.agent-card-bottom > .activity-workspace-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-hairline);
+  background: var(--muted-bg);
+  color: var(--muted-fg);
+  font-size: 11px;
+  font-weight: 600;
+  max-width: 165px;
+  min-width: 0;
+}
+
+.activity-workspace-badge svg {
+  flex-shrink: 0;
+}
+
+.activity-workspace-badge span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Light-mode contrast boost for semantic status pills & avatars */
+:root:not(.dark) .ws-agent-pill--working,
+:root:not(.dark) .activity-status-pill--working,
+:root:not(.dark) .avatar.activity-avatar--working {
+  color: color-mix(in srgb, hsl(var(--success)) 64%, #000);
+}
+
+:root:not(.dark) .ws-agent-pill--waiting,
+:root:not(.dark) .activity-status-pill--waiting,
+:root:not(.dark) .avatar.activity-avatar--waiting {
+  color: color-mix(in srgb, hsl(var(--warning)) 58%, #000);
+}
+
+:root:not(.dark) .ws-agent-pill--error,
+:root:not(.dark) .activity-status-pill--error,
+:root:not(.dark) .avatar.activity-avatar--error {
+  color: color-mix(in srgb, hsl(var(--destructive)) 76%, #000);
+}
+
+.filter-chip-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.filter-chip-dot--working {
+  background: hsl(var(--success));
+}
+
+.filter-chip-dot--waiting {
+  background: hsl(var(--warning));
+}
+
+.filter-chip-count {
+  opacity: 0.78;
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes status-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.55;
+    transform: scale(0.86);
+  }
 }
 
 .workspace-card:hover,
@@ -1405,6 +1789,7 @@
 
 .qr-viewfinder {
   position: relative;
+  display: block;
   width: 100%;
   aspect-ratio: 4 / 3;
   max-height: 240px;
@@ -1412,14 +1797,18 @@
   overflow: hidden;
   background: #0b0e14;
   border: 1px solid var(--border-hairline);
-  display: grid;
-  place-items: center;
 }
 
 .qr-video {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
   object-fit: cover;
+  object-position: center;
   display: block;
   visibility: hidden;
 }

@@ -10,6 +10,7 @@ import { handlePlanningMobileRpc, PLANNING_MUTATING_METHODS, summarizeWorkspaceP
 import type { ManualAgent, ManualConversation, ManualMessage } from '@/stores/manual-store';
 import { useManualStore } from '@/stores/manual-store';
 import { useAccountStore } from '@/stores/account-store';
+import { orderWorkspaces, useWorkspaceStore } from '@/stores/workspace-store';
 import { isTauriRuntime } from './secure-storage';
 
 const MOBILE_CAPABILITIES: MobileCapability[] = [
@@ -162,9 +163,20 @@ async function findAgent(id: string): Promise<{ agent: ManualAgent; workspaceId:
 }
 async function agentView(agent: ManualAgent) {
   const status = await invoke<{ status: string; inputReady?: boolean }>('manual_terminal_snapshot', { id: agent.id, after: 0, statusOnly: true });
-  const activity = status.status === 'open' ? await apiRequest<{ state: string }>(`/manual/agents/${agent.id}/activity`) : { state: 'offline' };
+  const activity = status.status === 'open' ? await apiRequest<{ state: string; at?: string }>(`/manual/agents/${agent.id}/activity`) : { state: 'offline', at: undefined };
   const model = useAccountStore.getState().discoveredModels.find(value => value.catalogId === agent.catalogId);
-  return { id: agent.id, conversationId: agent.conversationId, name: agent.name, model: model?.name || agent.model, modelId: agent.catalogId, reasoning: agent.reasoning, runtime: agent.runtimeType, status: status.status !== 'open' ? 'offline' : status.inputReady === false || activity.state === 'attention' ? 'waiting' : activity.state === 'working' ? 'working' : ['ready', 'completed'].includes(activity.state) ? 'idle' : 'unknown' };
+  const updatedAt = (typeof activity.at === 'string' && activity.at.trim()) || (typeof agent.createdAt === 'string' && agent.createdAt.trim()) || undefined;
+  return {
+    id: agent.id,
+    conversationId: agent.conversationId,
+    name: agent.name,
+    model: model?.name || agent.model,
+    modelId: agent.catalogId,
+    reasoning: agent.reasoning,
+    runtime: agent.runtimeType,
+    status: status.status !== 'open' ? 'offline' : status.inputReady === false || activity.state === 'attention' ? 'waiting' : activity.state === 'working' ? 'working' : ['ready', 'completed'].includes(activity.state) ? 'idle' : 'unknown',
+    ...(updatedAt ? { updatedAt } : {}),
+  };
 }
 
 const AGENT_MUTATING_METHODS = new Set<string>(['send', 'setModel', 'replyQuestion', 'setPermissions', 'setAutoApprove', ...MANUAL_MUTATING_METHODS]);
@@ -189,14 +201,30 @@ export async function handleMobileRequest(method: string, params: Record<string,
 async function executeMobileRequest(method: string, params: Record<string, unknown>): Promise<unknown> {
   if (method === 'session') return { connected: true, desktopName: 'AtrisAgent Desktop', capabilities: MOBILE_CAPABILITIES };
   if (method === 'workspaces') {
-    const workspaces = await apiRequest<Array<{ id: string; name: string }>>('/workspaces');
-    return Promise.all(workspaces.map(async workspace => {
+    const rawWorkspaces = await apiRequest<Array<{ id: string; name: string; path?: string }>>('/workspaces');
+    const { workspaceOrder, pinnedWorkspaceIds } = useWorkspaceStore.getState();
+    const pinnedSet = new Set(pinnedWorkspaceIds);
+    const orderedWorkspaces = orderWorkspaces(rawWorkspaces, workspaceOrder, pinnedWorkspaceIds);
+    return Promise.all(orderedWorkspaces.map(async (workspace, orderIndex) => {
       const conversations = await apiRequest<ManualConversation[]>(`/manual/conversations?workspaceId=${encodeURIComponent(workspace.id)}`);
       const [plans, missions] = await Promise.all([
         summarizeWorkspacePlans(workspace.id, apiRequest).catch(() => null),
-        apiRequest<Array<{ id: string; title: string; status: string }>>(`/missions?workspaceId=${encodeURIComponent(workspace.id)}`).then(items => items.map(({ id, title, status }) => ({ id, title, status }))).catch(() => null),
+        apiRequest<Array<{ id: string; title: string; status: string; updatedAt?: string; createdAt?: string }>>(`/missions?workspaceId=${encodeURIComponent(workspace.id)}`)
+          .then(items => items.map(({ id, title, status, updatedAt, createdAt }) => {
+            const stamp = (typeof updatedAt === 'string' && updatedAt.trim()) || (typeof createdAt === 'string' && createdAt.trim()) || undefined;
+            return { id, title, status, ...(stamp ? { updatedAt: stamp } : {}) };
+          }))
+          .catch(() => null),
       ]);
-      return { id: workspace.id, name: workspace.name, agents: await Promise.all(conversations.flatMap(conversation => conversation.agents).map(agentView)), plans, missions };
+      return {
+        id: workspace.id,
+        name: workspace.name,
+        pinned: pinnedSet.has(workspace.id),
+        orderIndex,
+        agents: await Promise.all(conversations.flatMap(conversation => conversation.agents).map(agentView)),
+        plans,
+        missions,
+      };
     }));
   }
   const planningResult = await handlePlanningMobileRpc(method, params, { apiRequest, required });

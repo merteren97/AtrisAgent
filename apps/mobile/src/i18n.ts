@@ -77,6 +77,38 @@ const EN = {
   'settings.unpair': 'Unpair',
   'settings.pairDesktop': 'Pair desktop',
   'settings.closePanel': 'Close panel',
+
+  // Activity
+  'activity.all': 'All',
+  'activity.working': 'Working',
+  'activity.missions': 'Missions',
+  'activity.plans': 'Plans',
+  'activity.ready': 'Ready',
+  'activity.idle': 'Idle',
+  'activity.error': 'Needs attention',
+  'activity.offline': 'Offline',
+  'activity.unknown': 'Unknown',
+  'activity.justNow': 'Just now',
+  'activity.minutesAgo': '{n}m ago',
+  'activity.hoursAgo': '{n}h ago',
+  'activity.daysAgo': '{n}d ago',
+  'activity.subtitle': 'Most recent active agents, missions, and plans across your desktop workspaces.',
+  'activity.openHint': 'Open this conversation to continue your work.',
+  'activity.emptyAll': 'No activity yet. Open a workspace on desktop to get started.',
+  'activity.emptyWaiting': 'No agents need input right now.',
+  'activity.emptyWorking': 'No agents are currently working.',
+  'activity.emptyMissions': 'No orchestrator missions across your workspaces.',
+  'activity.emptyPlans': 'No plans across your workspaces.',
+
+  // Workspaces
+  'workspace.pinned': 'Pinned',
+  'workspace.other': 'Other workspaces',
+  'workspace.pinnedBadge': 'Pinned',
+  'workspace.workingCount': '{n} working',
+  'workspace.waitingCount': '{n} needs input',
+  'workspace.errorCount': '{n} attention',
+  'workspace.findPlaceholder': 'Find a workspace',
+  'workspace.emptySearch': 'No matching workspaces.',
 } as const;
 
 export type TranslationKey = keyof typeof EN;
@@ -154,6 +186,38 @@ const TR: Record<TranslationKey, string> = {
   'settings.unpair': 'Eşleşmeyi kaldır',
   'settings.pairDesktop': 'Masaüstünü eşle',
   'settings.closePanel': 'Paneli kapat',
+
+  // Activity
+  'activity.all': 'Tümü',
+  'activity.working': 'Çalışıyor',
+  'activity.missions': 'Görevler',
+  'activity.plans': 'Planlar',
+  'activity.ready': 'Hazır',
+  'activity.idle': 'Boşta',
+  'activity.error': 'Dikkat gerekiyor',
+  'activity.offline': 'Çevrimdışı',
+  'activity.unknown': 'Bilinmiyor',
+  'activity.justNow': 'Az önce',
+  'activity.minutesAgo': '{n} dk önce',
+  'activity.hoursAgo': '{n} sa önce',
+  'activity.daysAgo': '{n} g önce',
+  'activity.subtitle': 'Masaüstü çalışma alanlarınızdaki en son çalışan ajanlar, görevler ve planlar.',
+  'activity.openHint': 'Çalışmanıza devam etmek için bu sohbeti açın.',
+  'activity.emptyAll': 'Henüz etkinlik yok. Başlamak için masaüstünde bir çalışma alanı açın.',
+  'activity.emptyWaiting': 'Şu anda yanıt bekleyen ajan yok.',
+  'activity.emptyWorking': 'Şu anda çalışan ajan yok.',
+  'activity.emptyMissions': 'Çalışma alanlarınızda orkestratör görevi yok.',
+  'activity.emptyPlans': 'Çalışma alanlarınızda plan yok.',
+
+  // Workspaces
+  'workspace.pinned': 'Sabitlenenler',
+  'workspace.other': 'Diğer çalışma alanları',
+  'workspace.pinnedBadge': 'Sabitli',
+  'workspace.workingCount': '{n} çalışıyor',
+  'workspace.waitingCount': '{n} yanıt bekliyor',
+  'workspace.errorCount': '{n} dikkat',
+  'workspace.findPlaceholder': 'Çalışma alanı ara',
+  'workspace.emptySearch': 'Eşleşen çalışma alanı bulunamadı.',
 };
 
 const DICTIONARIES: Record<Locale, Record<TranslationKey, string>> = {

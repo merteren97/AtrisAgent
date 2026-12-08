@@ -202,3 +202,173 @@ test('activity filter view filters Needs input, Working, Missions, and Plans acc
   await expect(page.getByRole('button', { name: /Release plan/ })).toBeVisible();
   await expect(page.getByRole('button', { name: /Build project/ })).toHaveCount(0);
 });
+
+test('workspaces respect desktop pinned ordering, show active agent badges, and activity sorts most recent active first', async ({
+  page,
+  request,
+}, testInfo) => {
+  await page.route('https://atrishub.com/api/auth/login', async (route) => {
+    const headers = {
+      'access-control-allow-origin': '*',
+      'access-control-allow-methods': 'POST, OPTIONS',
+      'access-control-allow-headers': 'content-type',
+    };
+    if (route.request().method() === 'OPTIONS') {
+      return route.fulfill({ status: 204, headers });
+    }
+    return route.fulfill({
+      json: { token: 'test-owner', user: { username: 'tester', name: 'Test User' } },
+      headers,
+    });
+  });
+
+  const now = Date.now();
+  const isoAgo = (minutes: number) => new Date(now - minutes * 60_000).toISOString();
+
+  const customWorkspaces = [
+    {
+      id: 'ws-unpinned-older',
+      name: 'Legacy Docs',
+      pinned: false,
+      orderIndex: 2,
+      agents: [
+        {
+          id: 'agent-idle',
+          conversationId: 'c-idle',
+          name: 'DocWriter',
+          runtime: 'codex',
+          model: 'GPT Terra',
+          status: 'idle',
+          summary: 'Finished README refresh.',
+          updatedAt: isoAgo(18),
+        },
+      ],
+      plans: [{ id: 'p-old', title: 'Docs plan', status: 'draft', updatedAt: isoAgo(90) }],
+      missions: [],
+    },
+    {
+      id: 'ws-pinned-second',
+      name: 'AtrisHub',
+      pinned: true,
+      orderIndex: 1,
+      agents: [
+        {
+          id: 'agent-waiting',
+          conversationId: 'c-wait',
+          name: 'Planner',
+          runtime: 'claude',
+          model: 'Claude Sonnet',
+          status: 'waiting',
+          summary: 'Awaiting OAuth callback confirmation.',
+          updatedAt: isoAgo(4),
+        },
+      ],
+      plans: [],
+      missions: [],
+    },
+    {
+      id: 'ws-pinned-first',
+      name: 'AtrisAgent',
+      pinned: true,
+      orderIndex: 0,
+      agents: [
+        {
+          id: 'agent-working-older',
+          conversationId: 'c-work-old',
+          name: 'Builder',
+          runtime: 'opencode',
+          model: 'GPT Terra',
+          status: 'working',
+          summary: 'Compiling Android release assets.',
+          updatedAt: isoAgo(6),
+        },
+        {
+          id: 'agent-working-newest',
+          conversationId: 'c-work-new',
+          name: 'UI Polisher',
+          runtime: 'codex',
+          model: 'Claude Sonnet',
+          status: 'working',
+          summary: 'Refining mobile Activity and Workspaces cards.',
+          updatedAt: isoAgo(0.2),
+        },
+      ],
+      plans: [{ id: 'p-1', title: 'Mobile 0.1.6 Plan', status: 'ready', updatedAt: isoAgo(12) }],
+      missions: [{ id: 'm-1', title: 'Release QA Mission', status: 'running', updatedAt: isoAgo(2) }],
+    },
+  ];
+
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Sign in to AtrisHub' }).click();
+  await page.getByLabel('Email or username').fill('user@example.com');
+  await page.getByLabel('Password').fill('example-password');
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await expect(page.getByRole('dialog', { name: 'Your account' })).toBeVisible();
+
+  const res = await request.post('http://127.0.0.1:4191/fixture', {
+    data: { capabilities: FULL_CAPABILITIES, workspaces: customWorkspaces },
+  });
+  const config = await res.json();
+
+  await page.getByRole('dialog').getByRole('button', { name: 'Connect desktop', exact: true }).click();
+  await page.getByText('Enter pairing code manually').click();
+  await page.getByLabel('Pairing code').fill(config.code);
+  await page.getByRole('dialog').getByRole('button', { name: 'Connect desktop', exact: true }).click();
+  await expect(page.getByText('Approve your phone on desktop', { exact: true })).toBeVisible();
+  await request.get(`http://127.0.0.1:4191/approve?id=${config.id}`);
+  await expect(page.getByText('Test Desktop')).toBeVisible({ timeout: 10000 });
+
+  // 1. Workspaces list matches desktop pinned + orderIndex sorting
+  const wsCards = page.locator('.workspace-card');
+  await expect(wsCards).toHaveCount(3);
+  const wsIds = await wsCards.evaluateAll((els) => els.map((el) => el.getAttribute('data-workspace-id')));
+  expect(wsIds).toEqual(['ws-pinned-first', 'ws-pinned-second', 'ws-unpinned-older']);
+
+  // Pinned badges and active agent indicators directly inside the workspaces list
+  await expect(wsCards.nth(0)).toContainText('Pinned');
+  await expect(wsCards.nth(0)).toContainText('2 working');
+  await expect(wsCards.nth(0)).toContainText('Builder · UI Polisher');
+  await expect(wsCards.nth(1)).toContainText('Pinned');
+  await expect(wsCards.nth(1)).toContainText('1 needs input');
+  await expect(wsCards.nth(1)).toContainText('Planner');
+  await expect(wsCards.nth(2)).not.toContainText('Pinned');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
+
+  await page.screenshot({ path: testInfo.outputPath('workspaces-dark.png'), fullPage: true });
+
+  // 2. Activity view puts the most recently running/active item at the very top
+  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Activity' }).click();
+  const activityCards = page.locator('.activity-card');
+  await expect(activityCards).toHaveCount(7);
+  const activityOrder = await activityCards.evaluateAll((els) =>
+    els.map((el) => el.getAttribute('data-activity-id')),
+  );
+  // Tier 0 (live) sorted by recency desc: agent-working-newest (0.2m) -> mission m-1 (2m) -> agent-waiting (4m) -> agent-working-older (6m)
+  // Tier 2 (non-live) sorted by recency desc: plan p-1 (12m) -> agent-idle (18m) -> plan p-old (90m)
+  expect(activityOrder.slice(0, 4)).toEqual([
+    'agent-agent-working-newest',
+    'mission-m-1',
+    'agent-agent-waiting',
+    'agent-agent-working-older',
+  ]);
+  await expect(activityCards.first().locator('.activity-status-pill--working')).toBeVisible();
+  await expect(activityCards.first()).toContainText('Just now');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
+
+  await page.screenshot({ path: testInfo.outputPath('activity-dark.png'), fullPage: true });
+
+  // 3. Switch to Light theme + Turkish locale to verify parity and zero overflow
+  await page.getByRole('button', { name: 'AtrisHub account' }).click();
+  await page.getByRole('button', { name: 'Light', exact: true }).click();
+  await page.getByRole('button', { name: 'Türkçe', exact: true }).click();
+  await page.getByRole('button', { name: /Close panel|Paneli kapat/ }).click();
+
+  await expect(page.locator('.activity-card').first()).toContainText('Çalışıyor');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
+  await page.screenshot({ path: testInfo.outputPath('activity-light-tr.png'), fullPage: true });
+
+  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Çalışma Alanları' }).click();
+  await expect(page.locator('.workspace-card').first()).toContainText('2 çalışıyor');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
+  await page.screenshot({ path: testInfo.outputPath('workspaces-light-tr.png'), fullPage: true });
+});

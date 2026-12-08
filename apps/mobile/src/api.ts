@@ -33,10 +33,10 @@ export interface WorkspaceItem {
   pinned?: boolean;
   boardSummary?: WorkspacePlanSummary;
 }
-export interface Workspace { id: string; name: string; path?: string; agents: Agent[]; plans?: WorkspaceItem[] | null; missions?: WorkspaceItem[] | null }
+export interface Workspace { id: string; name: string; path?: string; pinned?: boolean; orderIndex?: number; agents: Agent[]; plans?: WorkspaceItem[] | null; missions?: WorkspaceItem[] | null }
 export interface PlanDetail { content: string; truncated: boolean }
 export interface MissionDetail { description: string; tasks: Array<{ id: string; title: string; status: string; description: string }> }
-export interface Agent { id: string; conversationId: string; name: string; model: string; modelId?: string; reasoning?: string; runtime: string; status: AgentStatus; summary?: string }
+export interface Agent { id: string; conversationId: string; name: string; model: string; modelId?: string; reasoning?: string; runtime: string; status: AgentStatus; summary?: string; updatedAt?: string; lastActivityAt?: string; createdAt?: string }
 export interface Message { id: string; role: 'user' | 'assistant' | 'tool'; text: string; time?: string }
 export interface Model { id: string; name: string; runtime: string; reasoning: string[]; available: boolean; selected?: boolean }
 export interface Session { connected: boolean; pendingApproval?: boolean; desktopName?: string; accountName?: string; lastSeen?: string; capabilities?: string[] }
