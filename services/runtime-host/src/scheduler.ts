@@ -19,6 +19,8 @@ export interface ResolveRouteOptions {
   preferredTier?: ModelRoutingTier;
   excludedCatalogIds?: ReadonlySet<string>;
   rateLimitedCatalogIds?: ReadonlySet<string>;
+  /** Prefer free_local / cheap_api routes for worker roles (defaults to true for researcher). */
+  preferLocalOrCheapWorkers?: boolean;
 }
 
 export interface ResolvedRuntimeRoute {
@@ -71,9 +73,14 @@ export class Scheduler {
 
       for (const rawModel of models.filter((item) => item.accountProfileId === profile.id)) {
         const inferred = inferModelTierAndStrengths(rawModel);
-        const model: ModelDescriptor = rawModel.tier && rawModel.strengths?.length
+        const model: ModelDescriptor = rawModel.tier && rawModel.strengths?.length && rawModel.costTier
           ? rawModel
-          : { ...rawModel, tier: rawModel.tier || inferred.tier, strengths: rawModel.strengths?.length ? rawModel.strengths : inferred.strengths };
+          : {
+              ...rawModel,
+              tier: rawModel.tier || inferred.tier,
+              strengths: rawModel.strengths?.length ? rawModel.strengths : inferred.strengths,
+              costTier: rawModel.costTier || inferred.costTier,
+            };
         if (!model.supportedRoles.some((role) => role.toLowerCase() === roleName)) continue;
         if (options.excludedCatalogIds?.has(model.catalogId)) continue;
         if (options.rateLimitedCatalogIds?.has(model.catalogId)) continue;
@@ -134,9 +141,36 @@ export class Scheduler {
         const matched = required.filter((capability) => profile.capabilitySnapshot?.[capability] === true).length;
         score += matched * 3;
         if (matched) reasons.push(`${matched}/${required.length} requested capabilities matched`);
-        if (request.role === 'orchestrator' || request.role === 'reviewer') score += model.supportedReasoning.includes('high') ? 15 : 0;
-        else if (model.supportedReasoning.includes('high')) score += 8;
-        if (model.defaultReasoning === 'high') score += 4;
+        if (request.role === 'orchestrator' || request.role === 'reviewer') {
+          score += model.supportedReasoning.includes('high') ? 15 : 0;
+          if (model.defaultReasoning === 'high') score += 4;
+        } else if (roleName === 'researcher') {
+          if (model.tier === 'fast') {
+            score += 6;
+            reasons.push('fast tier preferred for read-only researcher');
+          }
+          if (options.preferLocalOrCheapWorkers !== false && !options.preferredTier) {
+            if (model.costTier === 'free_local') {
+              score += 14;
+              reasons.push('free local offload preferred for researcher');
+            } else if (model.costTier === 'cheap_api') {
+              score += 8;
+              reasons.push('low-cost API offload preferred for researcher');
+            }
+          }
+        } else {
+          if (model.supportedReasoning.includes('high')) score += 8;
+          if (model.defaultReasoning === 'high') score += 4;
+          if (options.preferLocalOrCheapWorkers === true && !options.preferredTier) {
+            if (model.costTier === 'free_local') {
+              score += 12;
+              reasons.push('hybrid token-saver prefers free local worker');
+            } else if (model.costTier === 'cheap_api') {
+              score += 6;
+              reasons.push('hybrid token-saver prefers low-cost worker');
+            }
+          }
+        }
         if (request.role === 'builder' && ['codex', 'claude_code', 'opencode'].includes(profile.runtimeType)) score += 8;
         if (request.role === 'researcher' && model.inputModalities.includes('image')) score += 3;
 
@@ -215,9 +249,24 @@ export class Scheduler {
 
   private bestReasoning(
     levels: CanonicalReasoning[],
-    _role: AgentRole,
+    role: AgentRole,
     defaultReasoning?: CanonicalReasoning,
   ): CanonicalReasoning | undefined {
+    const normalizedRole = String(role || '').toLowerCase();
+    // Read-only exploration defaults to low/medium reasoning to prevent burning deep-thinking tokens.
+    if (normalizedRole === 'researcher') {
+      const preference: CanonicalReasoning[] = ['low', 'medium', 'high', 'minimal', 'none', 'xhigh', 'max'];
+      return preference.find((level) => levels.includes(level));
+    }
+    // Implementation & QA workers default to high/medium and avoid auto-escalating to xhigh/max overthinking.
+    if (normalizedRole === 'builder' || normalizedRole === 'qa') {
+      if (defaultReasoning && ['high', 'medium'].includes(defaultReasoning) && levels.includes(defaultReasoning)) {
+        return defaultReasoning;
+      }
+      const preference: CanonicalReasoning[] = ['high', 'medium', 'low', 'minimal', 'none', 'xhigh', 'max'];
+      return preference.find((level) => levels.includes(level));
+    }
+    // Orchestrator & Reviewer retain deep reasoning preference.
     if (defaultReasoning && ['high', 'xhigh', 'max'].includes(defaultReasoning) && levels.includes(defaultReasoning)) {
       return defaultReasoning;
     }

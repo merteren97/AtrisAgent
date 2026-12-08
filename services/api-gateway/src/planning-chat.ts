@@ -9,7 +9,7 @@ import type { Application, Request, Response } from 'express';
 import { isRoleAllowedByProfile, type AccountProfile, type ModelDescriptor, type RuntimeType } from '@atris-agent-code/domain';
 import { LocalEventBus, redactSensitiveValue } from '@atris-agent-code/event-bus';
 import {
-  AntigravityAdapter, ClaudeCodeAdapter, CodexAdapter, OpenCodeAdapter,
+  AntigravityAdapter, ClaudeCodeAdapter, CodexAdapter, OpenCodeAdapter, OpenAICompatibleAdapter,
   type BaseRuntimeAdapter, type RuntimeHost, type SpawnAgentOptions,
 } from '@atris-agent-code/runtime-host';
 import {
@@ -553,6 +553,7 @@ function defaultAdapter(runtime: RuntimeType, bus: LocalEventBus): PlanningChatA
     case 'claude_code': return new ClaudeCodeAdapter(bus);
     case 'opencode': return new OpenCodeAdapter(bus);
     case 'antigravity': return new AntigravityAdapter(bus);
+    case 'openai_compatible': return new OpenAICompatibleAdapter(bus);
     default: return fail('This provider does not support headless planning chat.', 422);
   }
 }
@@ -596,7 +597,7 @@ export class PlanningChatController {
             catch { /* The portable journal is sufficient to display legacy history. */ }
           }
           const runtimeType = resolved?.profile.runtimeType || descriptor?.runtimeId || start?.planningChat?.runtimeType;
-          const legacyRuntime: RuntimeType = ['codex', 'opencode', 'claude_code', 'antigravity'].includes(String(runtimeType)) ? runtimeType as RuntimeType : 'codex';
+          const legacyRuntime: RuntimeType = ['codex', 'opencode', 'claude_code', 'antigravity', 'openai_compatible'].includes(String(runtimeType)) ? runtimeType as RuntimeType : 'codex';
           const legacy: PlanningConversation = { id: 'default', title: 'Planning chat', workspaceId: w, planId: p,
             runtimeType: legacyRuntime,
             catalogId, model: descriptor?.runtimeModelId || String(start?.planningChat?.model || ''),

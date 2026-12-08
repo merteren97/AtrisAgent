@@ -394,6 +394,7 @@ export function buildSupervisorDecisionPrompt(context: SupervisorTurnContext): s
       const enriched = model as SupervisorPlanningModel & {
         tier?: ModelRoutingTier;
         strengths?: ModelStrengthTag[];
+        costTier?: string;
         quotaHealth?: unknown;
       };
       return {
@@ -404,6 +405,7 @@ export function buildSupervisorDecisionPrompt(context: SupervisorTurnContext): s
         supportedReasoning: model.supportedReasoning,
         defaultReasoning: model.defaultReasoning,
         ...(enriched.tier ? { tier: enriched.tier } : {}),
+        ...(enriched.costTier ? { costTier: enriched.costTier } : {}),
         ...(Array.isArray(enriched.strengths) && enriched.strengths.length ? { strengths: enriched.strengths } : {}),
         ...(enriched.quotaHealth !== undefined ? { quotaHealth: enriched.quotaHealth } : {}),
       };
@@ -438,7 +440,7 @@ export function buildSupervisorDecisionPrompt(context: SupervisorTurnContext): s
     '- You may give any worker a custom dynamic persona using `displayName`, `specialty`, and `sandboxTier` (`inspect` | `implement` | `verify`) while keeping `role` (`researcher`|`builder`|`reviewer`|`qa`) as the enforced sandbox boundary.',
     '- In `execute` or `plan_only`, you may include tailored `reviewer` or `qa` (`verify`) delegations with `dependsOnDelegationIds` pointing at builder lanes (or at a custom reviewer covering a builder lane); they will be preserved. Any builder lane without an explicit reviewer or QA will automatically receive default verification nodes.',
     '- Choose task model routes only from the live, role-compatible catalog below. For an explicit model requested by the user, choose its exact catalogId when available. Otherwise select the best route for the task. Never invent catalog IDs or account profiles.',
-    '- Keep model selection dynamic per task: use the task objective, required capabilities, specialist constraints and explicit user model instructions. Do not copy the Orchestrator model to workers unless the user requests that.',
+    '- Keep model selection dynamic per task: use the task objective, required capabilities, specialist constraints and explicit user model instructions. Do not copy the Orchestrator model to workers unless the user requests that. For routine read-only researcher tasks, prefer low/medium reasoning and fast, free_local, or cheap_api routes when available instead of burning deep/xhigh frontier tokens.',
     '- Ask for a human routing checkpoint only when live compatible choices have a material unresolved trade-off and no route clearly matches the user’s goals. In that case set needsUserApproval=true, choose and explain the best current recommendation in routePreference, and make response state why the user is being asked. Do not ask for approval for routine, clear route choices.',
     '- Put per-task routing in delegation.routePreference. Put role defaults in workerRoutes; these defaults also route the generated Reviewer and QA tasks. A selected model route is fixed and will be verified again before dispatch.',
     '- Never imply a route is guaranteed before dispatch. User-fixed routes and role policies take precedence where applicable; an unavailable fixed route must fail closed instead of silently switching models.',
@@ -474,13 +476,6 @@ export function buildSupervisorDecisionPrompt(context: SupervisorTurnContext): s
     '  ]',
     '}',
     '',
-    `Turn id: ${context.turnId}`,
-    `Explicit command: ${context.explicitCommand || '(none)'}`,
-    `Explicit target role: ${context.explicitTargetRole || '(none)'}`,
-    `Work mode: ${effectiveWorkMode(context.workMode, context.userMessage, context.explicitCommand)}`,
-    `Team launch: ${context.teamLaunch || 'automatic'}`,
-    attachmentContext(context.attachments),
-    '',
     'Live model routes by fixed worker role (an empty list means scheduler-selected route):',
     JSON.stringify(modelsByRole),
     '',
@@ -502,6 +497,14 @@ export function buildSupervisorDecisionPrompt(context: SupervisorTurnContext): s
     '',
     'Conversation context (oldest to newest, compacted):',
     context.conversationContext || '(no earlier conversation context)',
+    '',
+    // Ephemeral per-turn footer stays at the bottom so the static/semi-static prefix above remains prompt-cacheable.
+    `Turn id: ${context.turnId}`,
+    `Explicit command: ${context.explicitCommand || '(none)'}`,
+    `Explicit target role: ${context.explicitTargetRole || '(none)'}`,
+    `Work mode: ${effectiveWorkMode(context.workMode, context.userMessage, context.explicitCommand)}`,
+    `Team launch: ${context.teamLaunch || 'automatic'}`,
+    attachmentContext(context.attachments),
     '',
     'Current user message:',
     context.userMessage,

@@ -5,30 +5,49 @@ import type {
   AccountProfile,
   RuntimeType,
   ModelRoutingTier,
+  ModelCostTier,
   ModelStrengthTag,
 } from '@atris-agent-code/domain';
 import type { BaseRuntimeAdapter } from './adapters/base-adapter';
 import { getAtrisDataDir, redactSecrets } from './runtime-utils';
 
 export function inferModelTierAndStrengths(
-  model: Pick<ModelDescriptor, 'runtimeId' | 'runtimeModelId' | 'displayName' | 'supportedReasoning' | 'inputModalities' | 'contextWindow' | 'tier' | 'strengths'>,
-): { tier: ModelRoutingTier; strengths: ModelStrengthTag[] } {
+  model: Pick<ModelDescriptor, 'runtimeId' | 'runtimeModelId' | 'displayName' | 'supportedReasoning' | 'inputModalities' | 'contextWindow' | 'tier' | 'strengths' | 'providerId' | 'costTier'>,
+): { tier: ModelRoutingTier; strengths: ModelStrengthTag[]; costTier: ModelCostTier } {
   const idAndName = `${model.runtimeModelId} ${model.displayName}`.toLowerCase();
   const reasoning = model.supportedReasoning || [];
   const modalities = model.inputModalities || [];
 
   let tier: ModelRoutingTier = model.tier || 'balanced';
   if (!model.tier) {
-    if (/(?:^|[-_/\s.])(mini|flash|haiku|nano|lite|fast|20b|4o-mini)(?:$|[-_/\s.])/i.test(idAndName)) {
+    if (/(?:^|[-_/\s.:])(mini|flash|haiku|nano|lite|fast|20b|14b|8b|7b|4b|3b|1\.7b|4o-mini)(?:$|[-_/\s.:])/i.test(idAndName)) {
       tier = 'fast';
     } else if (
-      /(?:^|[-_/\s.])(opus|o1|o3|o4|pro|thinking|deep|reason|codex-max)(?:$|[-_/\s.])/i.test(idAndName)
+      /(?:^|[-_/\s.:])(opus|o1|o3|o4|pro|thinking|deep|reason|codex-max|r1)(?:$|[-_/\s.:])/i.test(idAndName)
       || reasoning.includes('xhigh')
       || reasoning.includes('max')
     ) {
       tier = 'deep';
     } else {
       tier = 'balanced';
+    }
+  }
+
+  let costTier: ModelCostTier = model.costTier || 'frontier';
+  if (!model.costTier) {
+    if (
+      model.providerId === 'local'
+      || /(?:^|[-_/\s.:])(ollama|lmstudio|vllm|sglang|local)(?:$|[-_/\s.:])/i.test(idAndName)
+    ) {
+      costTier = 'free_local';
+    } else if (
+      model.runtimeId === 'openai_compatible'
+      || tier === 'fast'
+      || /(?:deepseek|groq|openrouter|qwen|llama|mistral|devstral|codestral|gemma|phi|mini|flash|haiku|nano|lite)/i.test(idAndName)
+    ) {
+      costTier = 'cheap_api';
+    } else {
+      costTier = 'frontier';
     }
   }
 
@@ -39,7 +58,7 @@ export function inferModelTierAndStrengths(
     const inferred = new Set<ModelStrengthTag>();
     if (
       ['codex', 'claude_code', 'opencode'].includes(model.runtimeId)
-      || /codex|sonnet|opus|coder|qwen|deepseek|gpt-5|claude/i.test(idAndName)
+      || /codex|sonnet|opus|coder|devstral|codestral|qwen|deepseek|gpt-5|claude/i.test(idAndName)
     ) {
       inferred.add('code_edit');
     }
@@ -49,23 +68,23 @@ export function inferModelTierAndStrengths(
     if (
       tier === 'deep'
       || reasoning.some((level) => level === 'high' || level === 'xhigh' || level === 'max')
-      || /thinking|reason|opus|o1|o3|o4|pro\b/i.test(idAndName)
+      || /thinking|reason|opus|o1|o3|o4|r1|pro\b/i.test(idAndName)
     ) {
       inferred.add('deep_reasoning');
     }
-    if ((model.contextWindow && model.contextWindow >= 128_000) || /gemini|claude|sonnet|opus|gpt-4\.1|gpt-5/i.test(idAndName)) {
+    if ((model.contextWindow && model.contextWindow >= 128_000) || /gemini|claude|sonnet|opus|gpt-4\.1|gpt-5|qwen3|qwen4/i.test(idAndName)) {
       inferred.add('long_context');
     }
-    if (modalities.includes('image') || /gemini|gpt-4o|gpt-5|claude|sonnet|opus/i.test(idAndName)) {
+    if (modalities.includes('image') || /gemini|gpt-4o|gpt-5|claude|sonnet|opus|vl\b|vision/i.test(idAndName)) {
       inferred.add('multimodal');
     }
-    if (tier === 'fast' || /flash|mini|haiku|nano|lite|fast/i.test(idAndName)) {
+    if (tier === 'fast' || costTier === 'free_local' || /flash|mini|haiku|nano|lite|fast/i.test(idAndName)) {
       inferred.add('fast_iteration');
     }
     strengths = [...inferred];
   }
 
-  return { tier, strengths };
+  return { tier, strengths, costTier };
 }
 
 const MAX_DISCOVERY_DIAGNOSTIC_CHARS = 1_500;
@@ -107,11 +126,12 @@ export class ModelCatalogService {
       this.cachedCatalog.clear();
       for (const model of list) {
         const documented = model.source === 'documented';
-        const { tier, strengths } = inferModelTierAndStrengths(model);
+        const { tier, strengths, costTier } = inferModelTierAndStrengths(model);
         this.cachedCatalog.set(model.catalogId, {
           ...model,
           tier,
           strengths,
+          costTier,
           // Documented aliases remain documented across restarts. Routes that
           // came from a prior live discovery become cached and unverified.
           source: documented ? 'documented' : 'cached',
@@ -174,8 +194,8 @@ export class ModelCatalogService {
             routeLabel: model.routeLabel || `${adapter.name} · ${profile.profileName}`,
             discoveredAt: model.discoveredAt || new Date().toISOString(),
           };
-          const { tier, strengths } = inferModelTierAndStrengths(baseDescriptor);
-          const descriptor = this.applyRateLimitState({ ...baseDescriptor, tier, strengths });
+          const { tier, strengths, costTier } = inferModelTierAndStrengths(baseDescriptor);
+          const descriptor = this.applyRateLimitState({ ...baseDescriptor, tier, strengths, costTier });
           this.cachedCatalog.set(descriptor.catalogId, descriptor);
         }
       } else {
@@ -216,8 +236,8 @@ export class ModelCatalogService {
         routeLabel: model.routeLabel || `${adapter.name} · ${profile.profileName}`,
         discoveredAt: model.discoveredAt || new Date().toISOString(),
       };
-      const { tier, strengths } = inferModelTierAndStrengths(baseDescriptor);
-      const descriptor = this.applyRateLimitState({ ...baseDescriptor, tier, strengths });
+      const { tier, strengths, costTier } = inferModelTierAndStrengths(baseDescriptor);
+      const descriptor = this.applyRateLimitState({ ...baseDescriptor, tier, strengths, costTier });
       normalized.push(descriptor);
       this.cachedCatalog.set(descriptor.catalogId, descriptor);
     }

@@ -1,5 +1,5 @@
 export type SupervisorPlanningRole = 'researcher' | 'builder' | 'reviewer' | 'qa';
-export type SupervisorPlanningRuntime = 'codex' | 'claude_code' | 'antigravity' | 'opencode';
+export type SupervisorPlanningRuntime = 'codex' | 'claude_code' | 'antigravity' | 'opencode' | 'openai_compatible';
 export type SupervisorPlanningReasoning = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
 export interface SupervisorPlanningRoutePolicy {
