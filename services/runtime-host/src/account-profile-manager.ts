@@ -60,7 +60,15 @@ export class AccountProfileManager {
   }
 
   getProfileDir(runtimeType: RuntimeType, profileId: string): string {
-    const dir = path.join(this.storageDir, runtimeType, profileId);
+    const safeSegment = /^[a-zA-Z0-9_-]+$/;
+    if (!safeSegment.test(runtimeType) || !safeSegment.test(profileId)) {
+      throw new Error('Invalid runtimeType or profileId for profile directory.');
+    }
+    const baseDir = path.resolve(this.storageDir);
+    const dir = path.resolve(baseDir, runtimeType, profileId);
+    if (!dir.startsWith(`${baseDir}${path.sep}`)) {
+      throw new Error('Profile directory escapes storage root.');
+    }
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     }
