@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ChevronRight, RefreshCw, Users } from 'lucide-react';
-import type { MobileMessage, MobileSwarmSummary, MobileSwarmWorker } from '@atris-agent-code/remote';
+import type { MobileMessage, MobileSwarmWorker } from '@atris-agent-code/remote';
 import { api } from '../api';
 import { useI18n } from '../i18n';
 import { MessageBubble } from './MessageBubble';
@@ -12,9 +12,80 @@ export interface SwarmSheetProps {
   onClose: () => void;
 }
 
-type SwarmBoardWithMessages = MobileSwarmSummary & {
-  messages?: Array<{ id?: string; sender?: string; text?: string; time?: string }>;
-};
+interface BoardMessage {
+  id: string;
+  sender: string;
+  text: string;
+  time?: string;
+}
+
+interface SwarmBoardWithMessages {
+  title?: string;
+  active: boolean;
+  workers: MobileSwarmWorker[];
+  messages: BoardMessage[];
+}
+
+const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined);
+const rec = (v: unknown): Record<string, unknown> =>
+  v && typeof v === 'object' ? (v as Record<string, unknown>) : {};
+const STATUSES = ['idle', 'working', 'waiting', 'error', 'stopped'] as const;
+
+function toWorker(raw: unknown, idx: number): MobileSwarmWorker | null {
+  const r = rec(raw);
+  const name = str(r.name) ?? str(r.id) ?? str(r.conversationId);
+  if (!name) return null;
+  const id = str(r.id) ?? str(r.conversationId) ?? name;
+  const status = STATUSES.find((s) => s === r.status) ?? 'idle';
+  void idx;
+  return {
+    id,
+    name,
+    role: str(r.role),
+    model: str(r.model),
+    status,
+    summary: str(r.summary),
+  };
+}
+
+export function normalizeSwarmBoardResponse(raw: unknown): SwarmBoardWithMessages {
+  const r = rec(raw);
+  let source: unknown[] = [];
+  if (Array.isArray(r.workers)) source = r.workers;
+  else {
+    if (Array.isArray(r.members)) source = source.concat(r.members);
+    if (Array.isArray(r.subagents)) source = source.concat(r.subagents);
+  }
+  const seen = new Set<string>();
+  const workers: MobileSwarmWorker[] = [];
+  source.forEach((item, i) => {
+    const w = toWorker(item, i);
+    if (!w || seen.has(w.id)) return;
+    seen.add(w.id);
+    workers.push(w);
+  });
+  const active =
+    typeof r.active === 'boolean'
+      ? r.active
+      : workers.some((w) => w.status === 'working' || w.status === 'waiting');
+  const messages: BoardMessage[] = [];
+  if (Array.isArray(r.messages)) {
+    r.messages.forEach((item, i) => {
+      const m = rec(item);
+      const text = str(m.text) ?? str(m.body) ?? '';
+      const sender = str(m.sender) ?? str(m.author) ?? '';
+      if (!text && !sender) return;
+      const time = m.time ?? m.createdAt;
+      messages.push({
+        id: String(m.id ?? m.seq ?? i),
+        sender,
+        text,
+        time: typeof time === 'string' ? time : undefined,
+      });
+    });
+  }
+  return { title: str(r.title), active, workers, messages };
+}
 
 export function SwarmSheet({ agentId, initialWorkerId, onClose }: SwarmSheetProps) {
   const { t } = useI18n();
@@ -25,25 +96,26 @@ export function SwarmSheet({ agentId, initialWorkerId, onClose }: SwarmSheetProp
   const [workerMessages, setWorkerMessages] = useState<MobileMessage[]>([]);
   const [workerLoading, setWorkerLoading] = useState(false);
   const [workerError, setWorkerError] = useState('');
+  const initialApplied = useRef(false);
 
   const loadBoard = useCallback(async () => {
     setLoading(true);
     setError('');
     try {
       const data = await api.swarmBoard(agentId);
-      setBoard(data as SwarmBoardWithMessages);
-      if (initialWorkerId && !selectedWorker) {
-        const match = data.workers.find((w) => w.id === initialWorkerId);
-        if (match) {
-          setSelectedWorker(match);
-        }
+      const normalized = normalizeSwarmBoardResponse(data);
+      setBoard(normalized);
+      if (initialWorkerId && !initialApplied.current) {
+        initialApplied.current = true;
+        const match = normalized.workers.find((w) => w.id === initialWorkerId);
+        if (match) setSelectedWorker(match);
       }
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Could not load swarm board.');
     } finally {
       setLoading(false);
     }
-  }, [agentId, initialWorkerId, selectedWorker]);
+  }, [agentId, initialWorkerId]);
 
   useEffect(() => {
     void loadBoard();
@@ -57,7 +129,7 @@ export function SwarmSheet({ agentId, initialWorkerId, onClose }: SwarmSheetProp
     void api
       .subagentMessages(agentId, selectedWorker.id)
       .then((msgs) => {
-        if (active) setWorkerMessages(msgs);
+        if (active) setWorkerMessages(Array.isArray(msgs) ? msgs.filter(Boolean) : []);
       })
       .catch((cause) => {
         if (active) {
@@ -72,6 +144,9 @@ export function SwarmSheet({ agentId, initialWorkerId, onClose }: SwarmSheetProp
     };
   }, [agentId, selectedWorker]);
 
+  const workers = board?.workers ?? [];
+  const feed = board?.messages ?? [];
+
   return (
     <Sheet
       title={selectedWorker ? selectedWorker.name : board?.title || t('manual.swarm')}
@@ -79,7 +154,7 @@ export function SwarmSheet({ agentId, initialWorkerId, onClose }: SwarmSheetProp
         selectedWorker
           ? [selectedWorker.role, selectedWorker.model].filter(Boolean).join(' · ')
           : board
-            ? `${board.workers.length} workers · ${board.active ? 'Active' : 'Idle'}`
+            ? `${workers.length} workers · ${board.active ? 'Active' : 'Idle'}`
             : undefined
       }
       onClose={onClose}
@@ -108,8 +183,8 @@ export function SwarmSheet({ agentId, initialWorkerId, onClose }: SwarmSheetProp
           {!workerLoading && !workerError && workerMessages.length === 0 && (
             <p className="empty-state">No messages recorded for this worker yet.</p>
           )}
-          {workerMessages.map((msg) => (
-            <MessageBubble key={msg.id} message={msg} agentName={selectedWorker.name} />
+          {workerMessages.map((msg, idx) => (
+            <MessageBubble key={msg.id ?? idx} message={msg} agentName={selectedWorker.name} />
           ))}
         </div>
       ) : (
@@ -142,14 +217,14 @@ export function SwarmSheet({ agentId, initialWorkerId, onClose }: SwarmSheetProp
               <section>
                 <div className="section-heading" style={{ marginTop: 4 }}>
                   <h2>
-                    Workers <span>{board.workers.length}</span>
+                    Workers <span>{workers.length}</span>
                   </h2>
                 </div>
-                {board.workers.length === 0 ? (
+                {workers.length === 0 ? (
                   <p className="empty-state">No workers in this swarm.</p>
                 ) : (
                   <div className="workspace-items">
-                    {board.workers.map((worker) => (
+                    {workers.map((worker) => (
                       <button
                         type="button"
                         key={worker.id}
@@ -179,16 +254,16 @@ export function SwarmSheet({ agentId, initialWorkerId, onClose }: SwarmSheetProp
                 )}
               </section>
 
-              {board.messages && board.messages.length > 0 && (
+              {feed.length > 0 && (
                 <section>
                   <div className="section-heading" style={{ marginTop: 8 }}>
                     <h2>
-                      Board feed <span>{board.messages.length}</span>
+                      Board feed <span>{feed.length}</span>
                     </h2>
                   </div>
                   <div style={{ display: 'grid', gap: 8 }}>
-                    {board.messages.map((item, idx) => (
-                      <article className="memory-note" key={item.id ?? idx} style={{ marginTop: 0 }}>
+                    {feed.map((item, idx) => (
+                      <article className="memory-note" key={`${item.id}-${idx}`} style={{ marginTop: 0 }}>
                         {item.sender && <strong>{item.sender}</strong>}
                         {item.text && <p style={{ margin: '4px 0 0', fontSize: 12 }}>{item.text}</p>}
                       </article>

@@ -38,10 +38,11 @@ import { ActivityView } from './components/ActivityView';
 import { ChatView } from './components/ChatView';
 import { ConnectionBanner } from './components/ConnectionBanner';
 import { MissionView } from './components/MissionView';
+import { NewConversationScreen, type NewConversationMode } from './components/NewConversationScreen';
 import { PlanningView } from './components/PlanningView';
 import { Sheet } from './components/Sheet';
 
-type AppScreen = 'home' | 'workspace' | 'activity' | 'chat' | 'plan' | 'mission';
+type AppScreen = 'home' | 'workspace' | 'activity' | 'chat' | 'plan' | 'mission' | 'new';
 
 const statusLabel: Record<Agent['status'], string> = {
   working: 'Working',
@@ -127,6 +128,8 @@ export function App() {
   const [selectedPlan, setSelectedPlan] = useState<WorkspaceItem | null>(null);
   const [selectedMission, setSelectedMission] = useState<WorkspaceItem | null>(null);
   const [screen, setScreen] = useState<AppScreen>('home');
+  const [newChatMode, setNewChatMode] = useState<NewConversationMode>('manual');
+  const [newChatReturnScreen, setNewChatReturnScreen] = useState<'home' | 'workspace'>('home');
   const [error, setError] = useState('');
   const [query, setQuery] = useState('');
 
@@ -255,6 +258,19 @@ export function App() {
     setWorkspaceId(projectId);
     setSelectedMission(item);
     setScreen('mission');
+  };
+
+  const openNewConversation = (
+    mode: NewConversationMode = 'manual',
+    targetWorkspaceId?: string,
+    returnTo: 'home' | 'workspace' = 'home',
+  ) => {
+    setNewChatMode(mode);
+    setNewChatReturnScreen(returnTo);
+    if (targetWorkspaceId) {
+      setWorkspaceId(targetWorkspaceId);
+    }
+    setScreen('new');
   };
 
   const handleOpenAgentById = async (targetId: string) => {
@@ -513,6 +529,14 @@ export function App() {
             <h2>
               Orchestrator <span>{project.missions?.length ?? ''}</span>
             </h2>
+            <button
+              type="button"
+              className="section-add"
+              aria-label={`${t('new.open')} (${t('new.mode.orchestrator')})`}
+              onClick={() => openNewConversation('orchestrator', project.id, 'workspace')}
+            >
+              <Plus size={16} />
+            </button>
           </div>
           {project.missions == null ? (
             <p className="empty-state">Unavailable from this desktop.</p>
@@ -540,6 +564,14 @@ export function App() {
             <h2>
               Planning <span>{project.plans?.length ?? ''}</span>
             </h2>
+            <button
+              type="button"
+              className="section-add"
+              aria-label={`${t('new.open')} (${t('new.mode.planning')})`}
+              onClick={() => openNewConversation('planning', project.id, 'workspace')}
+            >
+              <Plus size={16} />
+            </button>
           </div>
           {project.plans == null ? (
             <p className="empty-state">Unavailable from this desktop.</p>
@@ -581,6 +613,7 @@ export function App() {
   );
 
   const isStandaloneScreen =
+    screen === 'new' ||
     (screen === 'chat' && Boolean(agent && workspace)) ||
     (screen === 'plan' && Boolean(selectedPlan && workspace)) ||
     (screen === 'mission' && Boolean(selectedMission && workspace));
@@ -683,6 +716,87 @@ export function App() {
           onReconnect={() => void connectionManager.reconnectNow().then(() => refresh())}
           onBack={() => setScreen('workspace')}
         />
+      ) : screen === 'new' ? (
+        <NewConversationScreen
+          workspaces={orderedWorkspaces}
+          initialWorkspaceId={workspaceId || orderedWorkspaces[0]?.id || ''}
+          initialMode={newChatMode}
+          canCreate={capabilities.includes('createConversation')}
+          onBack={() => setScreen(newChatReturnScreen)}
+          onCreatedManual={(res) => {
+            void (async () => {
+              let nextWorkspaces = workspaces;
+              try {
+                nextWorkspaces = await api.workspaces();
+                setWorkspaces(nextWorkspaces);
+              } catch {
+                /* keep existing workspaces if refresh fails */
+              }
+              const targetWs = nextWorkspaces.find((w) => w.id === res.workspaceId);
+              const matched = targetWs?.agents.find(
+                (a) => a.id === res.agentId || a.conversationId === res.conversationId,
+              );
+              if (!matched) {
+                const synthetic: Agent = {
+                  id: res.agentId,
+                  conversationId: res.conversationId,
+                  name: res.title || 'New session',
+                  model: res.model || '',
+                  runtime: res.runtime || '',
+                  status: 'idle',
+                };
+                setWorkspaces((prev) =>
+                  prev.map((w) =>
+                    w.id === res.workspaceId ? { ...w, agents: [synthetic, ...w.agents] } : w,
+                  ),
+                );
+              }
+              setWorkspaceId(res.workspaceId);
+              setAgentId(matched?.id ?? res.agentId);
+              setScreen('chat');
+            })();
+          }}
+          onCreatedMission={(res) => {
+            void (async () => {
+              let nextWorkspaces = workspaces;
+              try {
+                nextWorkspaces = await api.workspaces();
+                setWorkspaces(nextWorkspaces);
+              } catch {
+                /* keep existing workspaces */
+              }
+              const targetWs = nextWorkspaces.find((w) => w.id === res.workspaceId);
+              const matched = targetWs?.missions?.find((m) => m.id === res.missionId) ?? {
+                id: res.missionId,
+                title: res.title || 'Mission',
+                status: res.status || 'running',
+              };
+              setWorkspaceId(res.workspaceId);
+              setSelectedMission(matched);
+              setScreen('mission');
+            })();
+          }}
+          onCreatedPlan={(res) => {
+            void (async () => {
+              let nextWorkspaces = workspaces;
+              try {
+                nextWorkspaces = await api.workspaces();
+                setWorkspaces(nextWorkspaces);
+              } catch {
+                /* keep existing workspaces */
+              }
+              const targetWs = nextWorkspaces.find((w) => w.id === res.workspaceId);
+              const matched = targetWs?.plans?.find((p) => p.id === res.planId) ?? {
+                id: res.planId,
+                title: res.title,
+                status: 'draft',
+              };
+              setWorkspaceId(res.workspaceId);
+              setSelectedPlan(matched);
+              setScreen('plan');
+            })();
+          }}
+        />
       ) : (
         <>
           <header className="topbar">
@@ -777,6 +891,16 @@ export function App() {
                       </p>
                     </div>
                   </div>
+                  {workspaces.length > 0 && (
+                    <button
+                      type="button"
+                      className="nc-entry"
+                      onClick={() => openNewConversation('manual', orderedWorkspaces[0]?.id, 'home')}
+                    >
+                      <Plus size={18} />
+                      <span>{t('new.open')}</span>
+                    </button>
+                  )}
                   <div className="section-heading">
                     <h2>
                       {t('nav.workspaces')} <span>{workspaces.length}</span>
@@ -850,10 +974,26 @@ export function App() {
                         <p>Continue a conversation, review a plan, or inspect a mission.</p>
                       </div>
                     </div>
+                    <button
+                      type="button"
+                      className="nc-entry"
+                      onClick={() => openNewConversation('manual', workspace.id, 'workspace')}
+                    >
+                      <Plus size={18} />
+                      <span>{t('new.open')}</span>
+                    </button>
                     <div className="section-heading">
                       <h2>
                         Agents <span>{workspace.agents.length}</span>
                       </h2>
+                      <button
+                        type="button"
+                        className="section-add"
+                        aria-label={`${t('new.open')} (${t('new.mode.manual')})`}
+                        onClick={() => openNewConversation('manual', workspace.id, 'workspace')}
+                      >
+                        <Plus size={16} />
+                      </button>
                     </div>
                     {renderWorkspaceDetail(workspace)}
                   </>

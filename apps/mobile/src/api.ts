@@ -5,6 +5,12 @@ import {
   type MobileChangeDiff,
   type MobileChangesSummary,
   type MobileChatSnapshot,
+  type MobileCreateManualResult,
+  type MobileCreateOptionsResult,
+  type MobileCreatePlanResult,
+  type MobileStartMissionResult,
+  type MobileTrustProfile,
+  type MobileWorkMode,
   type MobileMessage,
   type MobileMissionGraph,
   type MobilePlanBoardResponse,
@@ -296,6 +302,29 @@ export const api = {
       ...(delivery ? { delivery } : {}),
     }),
   setModel: (agent: Agent, modelId: string, reasoning?: string) => client.request<Agent>('setModel', { agentId: agent.id, expectedModelId: agent.modelId, modelId, reasoning }),
+
+  // Create-conversation RPC methods (capability: createConversation)
+  createOptions: () => client.request<MobileCreateOptionsResult>('createOptions', {}),
+  createManual: (params: {
+    workspaceId: string;
+    catalogId: string;
+    conversationId?: string;
+    agentId?: string;
+    title?: string;
+    reasoning?: string;
+    isolated?: boolean;
+    initialPrompt?: string;
+  }) => client.request<MobileCreateManualResult>('createManual', params),
+  startMission: (params: {
+    workspaceId: string;
+    request: string;
+    clientMessageId?: string;
+    teamTemplate?: string;
+    trustProfile?: MobileTrustProfile;
+    workMode?: MobileWorkMode;
+  }) => client.request<MobileStartMissionResult>('startMission', params),
+  createPlan: (params: { workspaceId: string; title: string; id?: string; initialPrompt?: string }) =>
+    client.request<MobileCreatePlanResult>('createPlan', params),
 
   // Phase 4 typed remote RPC methods
   chatSnapshot: (agentId: string, options?: { anchor?: string; older?: boolean; limit?: number }) =>
