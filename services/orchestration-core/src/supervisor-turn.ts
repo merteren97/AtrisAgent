@@ -241,8 +241,19 @@ export function normalizeSupervisorDecision(
     return { ...normalized, delegations: normalizeBuilderTargets(delegations, context.userMessage) };
   }
 
-  const researchers = delegations.filter((item) => item.role === 'researcher');
-  if (!delegations.some((item) => item.role === 'builder')) {
+  if (delegations.length === 0) {
+    if (!options?.reusePriorResearch) {
+      delegations = [
+        { id: 'research-1', role: 'researcher', objective: `Inspect the codebase and constraints needed to implement: ${context.userMessage}`, requiredCapabilities: ['research', 'codebase-analysis'] },
+        { id: 'builder-1', role: 'builder', objective: context.userMessage, requiredCapabilities: ['implementation', 'workspace-write'], dependsOnDelegationIds: ['research-1'] },
+      ];
+    } else {
+      delegations = [
+        { id: 'builder-1', role: 'builder', objective: context.userMessage, requiredCapabilities: ['implementation', 'workspace-write'] },
+      ];
+    }
+  } else if (!delegations.some((item) => item.role === 'builder')) {
+    const researchers = delegations.filter((item) => item.role === 'researcher');
     delegations.push({
       id: 'builder-1',
       role: 'builder',
@@ -250,15 +261,6 @@ export function normalizeSupervisorDecision(
       requiredCapabilities: ['implementation', 'workspace-write'],
       dependsOnDelegationIds: researchers.map((item) => item.id),
     });
-  }
-  if (researchers.length === 0 && !options?.reusePriorResearch) {
-    const researchId = delegations.some((item) => item.id === 'research-1') ? 'research-implementation' : 'research-1';
-    delegations = [
-      { id: researchId, role: 'researcher', objective: `Inspect the codebase and constraints needed to implement: ${context.userMessage}`, requiredCapabilities: ['research', 'codebase-analysis'] },
-      ...delegations.map((item) => item.role === 'builder'
-        ? { ...item, dependsOnDelegationIds: [...new Set([...(item.dependsOnDelegationIds || []), researchId])] }
-        : item),
-    ];
   }
   return { ...normalized, delegations: normalizeBuilderTargets(delegations, context.userMessage) };
 }
@@ -487,7 +489,13 @@ export function buildSupervisorDecisionPrompt(context: SupervisorTurnContext): s
     ...(context.routingDefaults && (context.routingDefaults.worker || context.routingDefaults.review)
       ? [
           '',
-          'Tier routing defaults (applied when no explicit per-task or role override is set):',
+          'Tier routing defaults (user-configured subagent model preferences; explicit user selections take precedence over LLM route guesses):',
+          ...(context.routingDefaults.worker?.modelCatalogId?.trim()
+            ? [`- Worker tier (researcher/builder subagents): the user explicitly selected "${context.routingDefaults.worker.modelCatalogId.trim()}"${context.routingDefaults.worker.reasoningLevel ? ` (reasoning: ${context.routingDefaults.worker.reasoningLevel})` : ''}. Plan the appropriate researcher/builder subagent tasks/roles to leverage this model and do NOT override it with unrelated models via routePreference or workerRoutes unless specifically requested.`]
+            : []),
+          ...(context.routingDefaults.review?.modelCatalogId?.trim()
+            ? [`- Review tier (reviewer/qa subagents): the user explicitly selected "${context.routingDefaults.review.modelCatalogId.trim()}"${context.routingDefaults.review.reasoningLevel ? ` (reasoning: ${context.routingDefaults.review.reasoningLevel})` : ''}. Plan the appropriate reviewer/qa subagent tasks/roles to leverage this model and do NOT override it with unrelated models via routePreference or workerRoutes unless specifically requested.`]
+            : []),
           JSON.stringify(context.routingDefaults),
         ]
       : []),
@@ -637,8 +645,21 @@ function resolveTierRouteDefault(
 
   const models = planningResources?.models || [];
   const matched = models.find((candidate) => candidate.catalogId === modelCatalogId
-    && candidate.supportedRoles.includes(role));
-  if (models.length > 0 && !matched) return undefined;
+    && candidate.supportedRoles.includes(role))
+    || models.find((candidate) => candidate.catalogId === modelCatalogId);
+
+  const extendedDefault = tierDefault as TierRouteDefault & {
+    accountProfileId?: string;
+    modelDisplayName?: string;
+    runtimeType?: string;
+    routeLabel?: string;
+  };
+  const catalogParts = modelCatalogId.split(':');
+  const parsedRuntimeType = catalogParts.length >= 3 && catalogParts[0]?.trim() ? catalogParts[0].trim() : undefined;
+  const parsedAccountProfileId = catalogParts.length >= 3 && catalogParts[1]?.trim() ? catalogParts[1].trim() : '';
+  const parsedDisplayName = catalogParts.length >= 3 && catalogParts.slice(2).join(':').trim()
+    ? catalogParts.slice(2).join(':').trim()
+    : modelCatalogId;
 
   const reasoningLevel = tierDefault?.reasoningLevel && (!matched || matched.supportedReasoning.includes(tierDefault.reasoningLevel))
     ? tierDefault.reasoningLevel
@@ -650,16 +671,30 @@ function resolveTierRouteDefault(
       .slice(0, 4)
     : [];
 
-  return {
+  const accountProfileId = matched?.accountProfileId
+    || extendedDefault?.accountProfileId?.trim()
+    || parsedAccountProfileId
+    || '';
+  const modelDisplayName = matched?.displayName
+    || extendedDefault?.modelDisplayName?.trim()
+    || parsedDisplayName
+    || modelCatalogId;
+  const runtimeType = matched?.runtimeId
+    || extendedDefault?.runtimeType?.trim()
+    || parsedRuntimeType;
+
+  const route: TaskRoutePreference & { runtimeType?: string } = {
     modelCatalogId,
-    accountProfileId: matched?.accountProfileId || '',
+    accountProfileId,
     reasoningLevel,
     fallbackCatalogIds,
-    selectionMode: 'prefer',
-    modelDisplayName: matched?.displayName || modelCatalogId,
-    routeLabel: matched?.routeLabel,
+    selectionMode: 'fixed',
+    modelDisplayName,
+    routeLabel: matched?.routeLabel || extendedDefault?.routeLabel,
+    ...(runtimeType ? { runtimeType } : {}),
     reason: effectiveTier === 'verify' ? 'Review tier routing default' : 'Worker tier routing default',
   };
+  return route;
 }
 
 function toStructuredTaskPlan(
@@ -694,9 +729,9 @@ function toStructuredTaskPlan(
       specialty: item.specialty,
       ...(item.displayName ? { displayName: item.displayName } : {}),
       sandboxTier: effectiveSandboxTier,
-      routePreference: item.routePreference
-        || workerRoutes?.[item.role]
-        || resolveTierRouteDefault(item.role, effectiveSandboxTier, options?.routingDefaults, options?.planningResources),
+      routePreference: resolveTierRouteDefault(item.role, effectiveSandboxTier, options?.routingDefaults, options?.planningResources)
+        || item.routePreference
+        || workerRoutes?.[item.role],
     };
   });
 }
@@ -786,8 +821,8 @@ export function decisionToTaskPlan(
           objective: `Review Builder lane "${builder.objective}" against the user request, repository rules, architecture and security constraints.`,
           requiredCapabilities: ['code-review', 'security-review', 'architecture-review'],
           dependsOnDelegationIds: [builder.id],
-          routePreference: decision.workerRoutes?.reviewer
-            || resolveTierRouteDefault('reviewer', 'verify', options?.routingDefaults, options?.planningResources),
+          routePreference: resolveTierRouteDefault('reviewer', 'verify', options?.routingDefaults, options?.planningResources)
+            || decision.workerRoutes?.reviewer,
         });
         reviewerIdsForQa = [reviewerId];
       }
@@ -799,8 +834,8 @@ export function decisionToTaskPlan(
           objective: `Validate the reviewed Builder lane "${builder.objective}" with the safest relevant build, tests, lint and static checks.`,
           requiredCapabilities: ['testing', 'build', 'lint', 'validation'],
           dependsOnDelegationIds: reviewerIdsForQa.length ? reviewerIdsForQa : [builder.id],
-          routePreference: decision.workerRoutes?.qa
-            || resolveTierRouteDefault('qa', 'verify', options?.routingDefaults, options?.planningResources),
+          routePreference: resolveTierRouteDefault('qa', 'verify', options?.routingDefaults, options?.planningResources)
+            || decision.workerRoutes?.qa,
         });
       }
     }

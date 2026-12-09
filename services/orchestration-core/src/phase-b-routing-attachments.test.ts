@@ -120,10 +120,10 @@ async function main() {
   const bld2Task = tieredPlan.find((t) => t.description === 'Build UI');
   const revTasks = tieredPlan.filter((t) => t.role === 'reviewer');
   const qaTasks = tieredPlan.filter((t) => t.role === 'qa');
-  assert.equal(resTask?.routePreference?.modelCatalogId, 'opencode:default:gemini-2.5-pro', 'workerRoutes overrides worker tier default');
-  assert.equal(bld1Task?.routePreference?.modelCatalogId, 'codex:default:gpt-5.4', 'worker tier default injected into builder without override');
+  assert.equal(resTask?.routePreference?.modelCatalogId, 'codex:default:gpt-5.4', 'user worker tier default takes precedence over LLM workerRoutes');
+  assert.equal(bld1Task?.routePreference?.modelCatalogId, 'codex:default:gpt-5.4', 'worker tier default injected into builder');
   assert.equal(bld1Task?.routePreference?.reasoningLevel, 'medium', 'worker tier reasoningLevel preserved');
-  assert.equal(bld2Task?.routePreference?.modelCatalogId, 'antigravity:default:claude-opus-4-6', 'per-task routePreference overrides tier default');
+  assert.equal(bld2Task?.routePreference?.modelCatalogId, 'codex:default:gpt-5.4', 'user worker tier default takes precedence over LLM per-task routePreference');
   assert(revTasks.every((t) => t.routePreference?.modelCatalogId === 'claude_code:default:claude-sonnet-4-6' && t.routePreference?.reasoningLevel === 'high'),
     'review tier default injected into generated reviewer tasks');
   assert(qaTasks.every((t) => t.routePreference?.modelCatalogId === 'claude_code:default:claude-sonnet-4-6'),

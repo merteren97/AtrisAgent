@@ -35,9 +35,27 @@ export function resolveTaskVisualState(
   task: GraphTaskNode,
   agent: GraphAgent | undefined,
   pendingApproval: GraphApproval | undefined,
+  latestAttempt?: GraphAttempt,
 ): NodeVisualStatus {
   if (pendingApproval && pendingApproval.status === 'pending') return 'waiting_approval';
-  const s = (agent?.status || task.status || '').toLowerCase();
+  const taskStatus = (task.status || '').toLowerCase();
+  const attemptStatus = (latestAttempt?.status || '').toLowerCase();
+  const agentStatus = (agent?.status || '').toLowerCase();
+
+  if (taskStatus === 'done' || taskStatus === 'completed' || taskStatus === 'verified' || taskStatus === 'applied') {
+    return 'completed';
+  }
+  if (taskStatus === 'running' || taskStatus === 'claimed' || taskStatus === 'in_progress') {
+    return 'running';
+  }
+  if (attemptStatus === 'running' || attemptStatus === 'in_progress') {
+    return 'running';
+  }
+  if (attemptStatus === 'completed' || attemptStatus === 'done') {
+    return 'completed';
+  }
+
+  const s = agentStatus || taskStatus;
   if (s === 'running' || s === 'claimed' || s === 'in_progress') return 'running';
   if (s === 'waiting' || s === 'waiting_for_approval') return 'waiting_approval';
   if (s === 'done' || s === 'completed') return 'completed';
@@ -201,7 +219,7 @@ export function AgentTaskNode({ data }: NodeProps<AgentTaskFlowNode>) {
   const discoveredModels = useAccountStore((s) => s.discoveredModels);
   const updateTaskRoute = useOrchestrationGraphStore((s) => s.updateTaskRoute);
 
-  const visualStatus = resolveTaskVisualState(task, agent, pendingApproval);
+  const visualStatus = resolveTaskVisualState(task, agent, pendingApproval, latestAttempt);
   const tier = roleToTier(agent?.role || task.assignedRole, agent?.sandboxTier);
   const displayName =
     agent?.displayName ||
@@ -232,9 +250,32 @@ export function AgentTaskNode({ data }: NodeProps<AgentTaskFlowNode>) {
     latestAttempt?.startedAt || agent?.startedAt,
     latestAttempt?.completedAt || agent?.completedAt,
   );
+  const taskStatusLower = (task.status || '').toLowerCase();
+  const attemptStatusLower = (latestAttempt?.status || '').toLowerCase();
+  const isCompletedOrActive =
+    taskStatusLower === 'completed' ||
+    taskStatusLower === 'done' ||
+    taskStatusLower === 'verified' ||
+    taskStatusLower === 'applied' ||
+    taskStatusLower === 'running' ||
+    taskStatusLower === 'claimed' ||
+    taskStatusLower === 'in_progress' ||
+    attemptStatusLower === 'completed' ||
+    attemptStatusLower === 'done' ||
+    attemptStatusLower === 'running' ||
+    attemptStatusLower === 'in_progress';
+  const agentIsStaleFailure =
+    isCompletedOrActive &&
+    (agent?.status === 'failed' ||
+      agent?.status === 'cancelled' ||
+      Boolean(latestAttempt?.agentInstanceId && agent?.id && agent.id !== latestAttempt.agentInstanceId));
+  const safeAgentMessage = agentIsStaleFailure ? undefined : agent?.statusMessage;
+  const safeAttemptError = isCompletedOrActive ? undefined : latestAttempt?.error;
+
   const activityLine =
-    agent?.statusMessage ||
-    latestAttempt?.error ||
+    safeAgentMessage ||
+    (isCompletedOrActive ? latestAttempt?.resultSummary : undefined) ||
+    safeAttemptError ||
     task.description ||
     task.title;
 

@@ -33,6 +33,7 @@ import {
   ORCHESTRATOR_NODE_ID,
   VERIFICATION_GATE_ID,
   buildSchematicGraphStructure,
+  findAgentForTask,
   useOrchestrationGraphStore,
   type CanvasViewMode,
 } from '@/stores/orchestration-graph-store';
@@ -126,9 +127,7 @@ export function SchematicCanvas({ missionId, onSelectScope }: SchematicCanvasPro
     ];
 
     for (const task of structure.activeTasks) {
-      const agent = snapshot.agents.find(
-        (a) => a.id === task.assignedAgentId || a.taskId === task.id,
-      );
+      const agent = findAgentForTask(snapshot.agents, task.id, task.assignedAgentId);
       const latestAttempt = snapshot.attempts
         .filter((a) => a.taskId === task.id)
         .slice(-1)[0];
@@ -188,20 +187,27 @@ export function SchematicCanvas({ missionId, onSelectScope }: SchematicCanvasPro
       const targetTask = taskMap.get(edge.target);
       const sourceTask = taskMap.get(edge.source);
       const targetAgent = targetTask
-        ? snapshot.agents.find((a) => a.id === targetTask.assignedAgentId || a.taskId === targetTask.id)
+        ? findAgentForTask(snapshot.agents, targetTask.id, targetTask.assignedAgentId)
+        : undefined;
+      const targetLatestAttempt = targetTask
+        ? snapshot.attempts.filter((a) => a.taskId === targetTask.id).slice(-1)[0]
         : undefined;
       const targetApproval = targetTask
         ? snapshot.approvals.find((ap) => ap.taskId === targetTask.id && ap.status === 'pending')
         : undefined;
 
       const targetVisual = targetTask
-        ? resolveTaskVisualState(targetTask, targetAgent, targetApproval)
+        ? resolveTaskVisualState(targetTask, targetAgent, targetApproval, targetLatestAttempt)
         : 'idle';
+      const sourceLatestAttempt = sourceTask
+        ? snapshot.attempts.filter((a) => a.taskId === sourceTask.id).slice(-1)[0]
+        : undefined;
       const sourceVisual = sourceTask
         ? resolveTaskVisualState(
             sourceTask,
-            snapshot.agents.find((a) => a.id === sourceTask.assignedAgentId || a.taskId === sourceTask.id),
+            findAgentForTask(snapshot.agents, sourceTask.id, sourceTask.assignedAgentId),
             undefined,
+            sourceLatestAttempt,
           )
         : 'idle';
 
@@ -247,9 +253,9 @@ export function SchematicCanvas({ missionId, onSelectScope }: SchematicCanvasPro
         return;
       }
       const task = snapshot?.tasks.find((t) => t.id === node.id);
-      const agent = snapshot?.agents.find(
-        (a) => a.id === task?.assignedAgentId || a.taskId === node.id,
-      );
+      const agent = snapshot
+        ? findAgentForTask(snapshot.agents, node.id, task?.assignedAgentId)
+        : undefined;
       handleSelectScope({
         taskId: node.id,
         agentId: agent?.id || task?.assignedAgentId || null,

@@ -331,6 +331,15 @@ function executeReadOnlyTool(workspaceRoot: string, toolName: string, rawArgs: s
   }
 }
 
+function formatOpenAICompatibleError(error: unknown): string {
+  const err = error as { message?: string; cause?: { code?: string; message?: string } } | undefined;
+  const parts = [err?.message || String(error), err?.cause?.code, err?.cause?.message].filter(
+    (part): part is string => typeof part === 'string' && Boolean(part.trim()),
+  );
+  const uniqueParts = [...new Set(parts)];
+  return redactSecrets(uniqueParts.join(': ') || 'Unknown OpenAI-compatible runtime error.');
+}
+
 export class OpenAICompatibleAdapter extends BaseRuntimeAdapter {
   readonly id = 'openai_compatible';
   readonly name = 'Local LLM & Custom API';
@@ -339,6 +348,11 @@ export class OpenAICompatibleAdapter extends BaseRuntimeAdapter {
   private profiles = new Map<string, AccountProfile>();
   private authResults = new Map<string, AuthInitiationResult>();
   private activeTurns = new Map<string, ActiveTurnState>();
+  private lastErrorByProfile = new Map<string, string>();
+
+  getLastProfileError(profileId: string): string | undefined {
+    return this.lastErrorByProfile.get(profileId);
+  }
 
   override configureProfile(profile: AccountProfile): void {
     this.profiles.set(profile.id, profile);
@@ -373,8 +387,10 @@ export class OpenAICompatibleAdapter extends BaseRuntimeAdapter {
     profileId: string,
     input: { endpointUrl?: string; apiPreset?: OpenAICompatiblePreset; apiKey?: string },
   ): StoredEndpointConfig {
+    const profile = this.profiles.get(profileId);
     const preset = input.apiPreset && OPENAI_COMPATIBLE_PRESETS[input.apiPreset] ? input.apiPreset : 'custom';
-    const rawUrl = input.endpointUrl?.trim() || OPENAI_COMPATIBLE_PRESETS[preset].defaultBaseUrl;
+    const profileFallbackUrl = !input.apiPreset || profile?.apiPreset === preset ? profile?.endpointUrl?.trim() : '';
+    const rawUrl = input.endpointUrl?.trim() || profileFallbackUrl || OPENAI_COMPATIBLE_PRESETS[preset].defaultBaseUrl;
     const endpointUrl = normalizeOpenAIBaseUrl(rawUrl);
     const dir = this.profileDir(profileId);
     const endpointConfig: StoredEndpointConfig = { endpointUrl, apiPreset: preset };
@@ -404,7 +420,7 @@ export class OpenAICompatibleAdapter extends BaseRuntimeAdapter {
         if (fs.existsSync(endpointPath)) {
           const parsed = JSON.parse(fs.readFileSync(endpointPath, 'utf8')) as StoredEndpointConfig;
           if (!endpointUrl && parsed.endpointUrl) endpointUrl = parsed.endpointUrl;
-          if (parsed.apiPreset && OPENAI_COMPATIBLE_PRESETS[parsed.apiPreset]) apiPreset = parsed.apiPreset;
+          if (!profile?.apiPreset && parsed.apiPreset && OPENAI_COMPATIBLE_PRESETS[parsed.apiPreset]) apiPreset = parsed.apiPreset;
         }
       } catch {
         // Ignore corrupt endpoint file and fall back to profile metadata.
@@ -488,27 +504,32 @@ export class OpenAICompatibleAdapter extends BaseRuntimeAdapter {
       ? options.apiPreset
       : method === 'local_endpoint' ? 'ollama' : 'custom') as OpenAICompatiblePreset;
     const endpointUrl = typeof options.endpointUrl === 'string' ? options.endpointUrl : undefined;
-    const apiKey = typeof options.apiKey === 'string' ? options.apiKey : undefined;
+    const rawSecret = options.apiKey ?? options.secret;
+    const apiKey = typeof rawSecret === 'string' ? rawSecret : undefined;
 
     try {
       this.saveProfileConnection(profileId, { endpointUrl, apiPreset, apiKey });
-      const status = await this.verifyAuthentication(profileId);
+      const models = await this.discoverModels(profileId);
+      this.lastErrorByProfile.delete(profileId);
+      const instructions = models.length === 0
+        ? 'Connected to endpoint, but no models were returned by /models. Ensure a model is loaded.'
+        : `Connected and discovered ${models.length} model${models.length === 1 ? '' : 's'}. Endpoint verified and ready.`;
       const result: AuthInitiationResult = {
         authId,
         method,
-        status: status === 'connected' ? 'completed' : 'failed',
-        instructions: status === 'connected'
-          ? 'Endpoint verified and ready for model discovery.'
-          : 'Endpoint saved, but health/model probe failed. Verify the server is running and credentials are valid.',
+        status: 'completed',
+        instructions,
       };
       this.authResults.set(authId, result);
       return result;
-    } catch (error: any) {
+    } catch (error: unknown) {
+      const message = formatOpenAICompatibleError(error);
+      this.lastErrorByProfile.set(profileId, message);
       const result: AuthInitiationResult = {
         authId,
         method,
         status: 'failed',
-        instructions: redactSecrets(error?.message || String(error)),
+        instructions: message,
       };
       this.authResults.set(authId, result);
       return result;
@@ -529,9 +550,11 @@ export class OpenAICompatibleAdapter extends BaseRuntimeAdapter {
   async verifyAuthentication(profileId?: string): Promise<AccountProfileStatus> {
     if (!profileId) return 'login_required';
     try {
-      const models = await this.discoverModels(profileId);
-      return models.length > 0 ? 'connected' : 'connected';
-    } catch {
+      await this.discoverModels(profileId);
+      this.lastErrorByProfile.delete(profileId);
+      return 'connected';
+    } catch (error: unknown) {
+      this.lastErrorByProfile.set(profileId, formatOpenAICompatibleError(error));
       return 'error';
     }
   }
@@ -937,77 +960,98 @@ export class OpenAICompatibleAdapter extends BaseRuntimeAdapter {
     const decoder = new TextDecoder();
     let buffer = '';
     let fullText = '';
+    let thoughtBuffer = '';
     const toolCallMap = new Map<number, { id: string; name: string; arguments: string }>();
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
+    const flushThought = () => {
+      if (!thoughtBuffer) return;
+      const thought = thoughtBuffer;
+      thoughtBuffer = '';
+      if (!thought.trim()) return;
+      this.emitEvent({
+        id: crypto.randomUUID(),
+        type: 'agent_thought',
+        missionId: turn.missionId,
+        taskId: turn.taskId,
+        agentInstanceId: sessionId,
+        thought,
+        timestamp: new Date().toISOString(),
+      });
+    };
 
-      let newlineIdx = buffer.indexOf('\n');
-      while (newlineIdx !== -1) {
-        const line = buffer.slice(0, newlineIdx).trim();
-        buffer = buffer.slice(newlineIdx + 1);
-        newlineIdx = buffer.indexOf('\n');
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
 
-        if (!line || !line.startsWith('data:')) continue;
-        const data = line.slice(5).trim();
-        if (data === '[DONE]') continue;
+        let newlineIdx = buffer.indexOf('\n');
+        while (newlineIdx !== -1) {
+          const line = buffer.slice(0, newlineIdx).trim();
+          buffer = buffer.slice(newlineIdx + 1);
+          newlineIdx = buffer.indexOf('\n');
 
-        let chunk: any;
-        try {
-          chunk = JSON.parse(data);
-        } catch {
-          continue;
-        }
+          if (!line || !line.startsWith('data:')) continue;
+          const data = line.slice(5).trim();
+          if (data === '[DONE]') {
+            flushThought();
+            continue;
+          }
 
-        if (chunk.usage) {
-          this.recordProviderUsage(sessionId, chunk, { accumulate: true, messageId: chunk.id });
-        }
+          let chunk: any;
+          try {
+            chunk = JSON.parse(data);
+          } catch {
+            continue;
+          }
 
-        const delta = chunk.choices?.[0]?.delta;
-        if (!delta) continue;
+          if (chunk.usage) {
+            this.recordProviderUsage(sessionId, chunk, { accumulate: true, messageId: chunk.id });
+          }
 
-        const reasoningDelta = typeof delta.reasoning_content === 'string'
-          ? delta.reasoning_content
-          : typeof delta.reasoning === 'string'
-            ? delta.reasoning
-            : '';
-        if (reasoningDelta) {
-          this.emitEvent({
-            id: crypto.randomUUID(),
-            type: 'agent_thought',
-            missionId: turn.missionId,
-            taskId: turn.taskId,
-            agentInstanceId: sessionId,
-            thought: reasoningDelta,
-            timestamp: new Date().toISOString(),
-          });
-        }
+          const delta = chunk.choices?.[0]?.delta;
+          if (!delta) continue;
 
-        if (typeof delta.content === 'string' && delta.content) {
-          fullText += delta.content;
-          this.emitEvent({
-            id: crypto.randomUUID(),
-            type: 'text_delta',
-            missionId: turn.missionId,
-            agentInstanceId: sessionId,
-            content: delta.content,
-            timestamp: new Date().toISOString(),
-          });
-        }
+          const reasoningDelta = typeof delta.reasoning_content === 'string'
+            ? delta.reasoning_content
+            : typeof delta.reasoning === 'string'
+              ? delta.reasoning
+              : '';
+          if (reasoningDelta) {
+            thoughtBuffer += reasoningDelta;
+            if (thoughtBuffer.length >= 240 || thoughtBuffer.includes('\n\n')) {
+              flushThought();
+            }
+          }
 
-        if (Array.isArray(delta.tool_calls)) {
-          for (const tc of delta.tool_calls) {
-            const idx = typeof tc.index === 'number' ? tc.index : 0;
-            const current = toolCallMap.get(idx) || { id: tc.id || `call_${idx}`, name: '', arguments: '' };
-            if (tc.id) current.id = tc.id;
-            if (tc.function?.name) current.name += tc.function.name;
-            if (tc.function?.arguments) current.arguments += tc.function.arguments;
-            toolCallMap.set(idx, current);
+          if (typeof delta.content === 'string' && delta.content) {
+            flushThought();
+            fullText += delta.content;
+            this.emitEvent({
+              id: crypto.randomUUID(),
+              type: 'text_delta',
+              missionId: turn.missionId,
+              agentInstanceId: sessionId,
+              content: delta.content,
+              timestamp: new Date().toISOString(),
+            });
+          }
+
+          if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) {
+            flushThought();
+            for (const tc of delta.tool_calls) {
+              const idx = typeof tc.index === 'number' ? tc.index : 0;
+              const current = toolCallMap.get(idx) || { id: tc.id || `call_${idx}`, name: '', arguments: '' };
+              if (tc.id) current.id = tc.id;
+              if (tc.function?.name) current.name += tc.function.name;
+              if (tc.function?.arguments) current.arguments += tc.function.arguments;
+              toolCallMap.set(idx, current);
+            }
           }
         }
       }
+    } finally {
+      flushThought();
     }
 
     const toolCalls = [...toolCallMap.entries()]

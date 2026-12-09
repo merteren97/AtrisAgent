@@ -37,7 +37,7 @@ import { cn } from '@/lib/utils';
 import { useAccountStore } from '@/stores/account-store';
 import { useAgentStore } from '@/stores/agent-store';
 import { useMissionStore, type TimelineItem } from '@/stores/mission-store';
-import { useOrchestrationGraphStore } from '@/stores/orchestration-graph-store';
+import { findAgentForTask, useOrchestrationGraphStore } from '@/stores/orchestration-graph-store';
 import { useWorkspaceStore } from '@/stores/workspace-store';
 
 export type ScopedInspectorSubTab = 'chat' | 'diff' | 'artifacts' | 'console';
@@ -80,10 +80,15 @@ function WorkerScopedChat({
   const [approvalError, setApprovalError] = useState<string | null>(null);
 
   const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId);
-  const graphAgent = snapshot?.agents.find((a) => a.id === agentId)
-    || (taskId ? snapshot?.agents.find((a) => a.taskId === taskId) : undefined);
+  const requestedTask = taskId ? snapshot?.tasks.find((t) => t.id === taskId) : undefined;
+  const graphAgent = snapshot
+    ? (requestedTask
+        ? findAgentForTask(snapshot.agents, requestedTask.id, requestedTask.assignedAgentId)
+          || snapshot.agents.find((a) => a.id === agentId)
+        : snapshot.agents.find((a) => a.id === agentId))
+    : undefined;
   const storeAgent = storeAgents.find((a) => a.id === (graphAgent?.id || agentId));
-  const graphTask = snapshot?.tasks.find((t) => t.id === (taskId || graphAgent?.taskId));
+  const graphTask = requestedTask || snapshot?.tasks.find((t) => t.id === graphAgent?.taskId);
   const latestAttempt = useMemo(() => {
     const targetAgentId = graphAgent?.id || agentId;
     const targetTaskId = graphTask?.id || taskId;
@@ -120,6 +125,36 @@ function WorkerScopedChat({
       return false;
     });
   }, [timeline, effectiveAgentId, graphTask?.id, taskId]);
+
+  const coalescedWorkerItems = useMemo(() => {
+    type CoalescedWorkerEntry =
+      | { kind: 'thought'; id: string; content: string }
+      | { kind: 'text'; id: string; content: string }
+      | { kind: 'item'; item: TimelineItem };
+    const entries: CoalescedWorkerEntry[] = [];
+    for (const item of workerTimeline) {
+      if (item.eventType === 'agent_thought') {
+        const last = entries[entries.length - 1];
+        if (last?.kind === 'thought') {
+          last.content += item.content;
+        } else {
+          entries.push({ kind: 'thought', id: item.id, content: item.content });
+        }
+        continue;
+      }
+      if (item.eventType === 'text_delta') {
+        const last = entries[entries.length - 1];
+        if (last?.kind === 'text') {
+          last.content += item.content;
+        } else {
+          entries.push({ kind: 'text', id: item.id, content: item.content });
+        }
+        continue;
+      }
+      entries.push({ kind: 'item', item });
+    }
+    return entries;
+  }, [workerTimeline]);
 
   const workerDirectives = useMemo(() => {
     if (!effectiveAgentId || !snapshot?.directives?.length) return [];
@@ -266,7 +301,7 @@ function WorkerScopedChat({
             </div>
           )}
 
-          {workerTimeline.length === 0 ? (
+          {coalescedWorkerItems.length === 0 ? (
             <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-border/70 px-4 py-10 text-center text-xs text-muted-foreground">
               <Bot className="mb-2 h-7 w-7 opacity-30" />
               <p>
@@ -276,16 +311,25 @@ function WorkerScopedChat({
               </p>
             </div>
           ) : (
-            workerTimeline.map((item) => {
-              if (item.eventType === 'agent_thought') {
+            coalescedWorkerItems.map((entry) => {
+              if (entry.kind === 'thought') {
                 return (
                   <TurnProcessView
-                    key={item.id}
-                    thinking={item.content}
+                    key={entry.id}
+                    thinking={entry.content}
                     cwd={activeWorkspace?.path}
                   />
                 );
               }
+              if (entry.kind === 'text') {
+                if (!entry.content.trim()) return null;
+                return (
+                  <div key={entry.id} className="rounded-xl border border-border/60 bg-card/70 px-3.5 py-2.5 text-sm">
+                    <MarkdownContent content={entry.content} cwd={activeWorkspace?.path} />
+                  </div>
+                );
+              }
+              const item = entry.item;
               if (item.eventType === 'agent_tool_call' || item.eventType === 'tool_call_started' || item.eventType === 'tool_call_completed') {
                 return (
                   <TurnProcessView
@@ -329,7 +373,9 @@ function WorkerScopedChat({
             </div>
           )}
 
-          {latestAttempt?.error && (
+          {latestAttempt?.error &&
+            !['completed', 'done', 'running'].includes((latestAttempt.status || '').toLowerCase()) &&
+            !['completed', 'done', 'running'].includes((graphTask?.status || '').toLowerCase()) && (
             <div className="rounded-xl border border-destructive/30 bg-destructive/5 p-3 text-xs text-destructive">
               <div className="mb-1 flex items-center gap-1.5 font-semibold">
                 <AlertCircle className="h-3.5 w-3.5" />
@@ -430,9 +476,11 @@ export function ScopedChatInspector({
   const selectedTask = isWorkerScoped
     ? snapshot?.tasks.find((t) => t.id === selectedNodeId)
     : undefined;
-  const selectedGraphAgent = isWorkerScoped
-    ? snapshot?.agents.find((a) => a.id === selectedAgentId)
-      || (selectedTask ? snapshot?.agents.find((a) => a.taskId === selectedTask.id) : undefined)
+  const selectedGraphAgent = isWorkerScoped && snapshot
+    ? (selectedTask
+        ? findAgentForTask(snapshot.agents, selectedTask.id, selectedTask.assignedAgentId)
+          || snapshot.agents.find((a) => a.id === selectedAgentId)
+        : snapshot.agents.find((a) => a.id === selectedAgentId))
     : undefined;
   const selectedStoreAgent = isWorkerScoped
     ? storeAgents.find((a) => a.id === (selectedGraphAgent?.id || selectedAgentId))

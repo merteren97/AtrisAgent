@@ -499,13 +499,22 @@ async function runTests() {
     eventBus.on('*', (event) => { events.push(event); });
     registerSupervisorTurnRunner(async () => JSON.stringify({
       action: 'execute',
-      response: 'Build the requested change.',
-      delegations: [{
-        id: 'builder-lane',
-        role: 'builder',
-        objective: `Implement the lifecycle path without logging ${logSafeMarker}`,
-        requiredCapabilities: ['implementation'],
-      }],
+      response: 'Inspect and build the requested change.',
+      delegations: [
+        {
+          id: 'research-lane',
+          role: 'researcher',
+          objective: 'Inspect the codebase and constraints for the lifecycle path.',
+          requiredCapabilities: ['analysis'],
+        },
+        {
+          id: 'builder-lane',
+          role: 'builder',
+          objective: `Implement the lifecycle path without logging ${logSafeMarker}`,
+          requiredCapabilities: ['implementation'],
+          dependsOnDelegationIds: ['research-lane'],
+        },
+      ],
     }));
 
     const originalInfo = console.info;

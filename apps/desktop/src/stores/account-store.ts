@@ -6,8 +6,9 @@ import type {
   RuntimeStatus,
   ModelDescriptor,
   CanonicalReasoning,
+  OpenAICompatiblePreset,
 } from '@atris-agent-code/domain';
-import { apiRequest, checkApiHealth } from '@/lib/api-client';
+import { ApiError, apiRequest, checkApiHealth } from '@/lib/api-client';
 
 export interface DiscoveredModel {
   id: string;
@@ -69,6 +70,12 @@ interface AccountState {
     allowedRoles?: string[],
     schedulerAuto?: boolean,
     profileMode?: AccountProfile['profileMode'],
+    endpointUrl?: string,
+    apiPreset?: OpenAICompatiblePreset,
+  ) => Promise<AccountProfile>;
+  updateProfile: (
+    profileId: string,
+    updates: Partial<Pick<AccountProfile, 'profileName' | 'allowedRoles' | 'schedulerAuto' | 'endpointUrl' | 'apiPreset'>>,
   ) => Promise<AccountProfile>;
   deleteProfile: (profileId: string) => Promise<void>;
   authenticateProfile: (profileId: string) => Promise<void>;
@@ -139,6 +146,21 @@ function mapModels(models: ModelDescriptor[], accounts: AccountProfile[]): Disco
 function rejectionMessage(result: PromiseSettledResult<unknown>): string | undefined {
   if (result.status !== 'rejected') return undefined;
   return result.reason instanceof Error ? result.reason.message : String(result.reason || 'Unknown error');
+}
+
+function extractApiErrorMessage(error: unknown, fallback: string): string {
+  const details = error instanceof ApiError
+    ? error.details
+    : (typeof error === 'object' && error !== null && 'details' in error ? (error as { details?: unknown }).details : undefined);
+  if (details && typeof details === 'object') {
+    const record = details as Record<string, unknown>;
+    if (typeof record.instructions === 'string' && record.instructions.trim()) return record.instructions.trim();
+    if (typeof record.error === 'string' && record.error.trim()) return record.error.trim();
+    if (typeof record.message === 'string' && record.message.trim()) return record.message.trim();
+  }
+  if (error instanceof Error && error.message.trim()) return error.message;
+  const text = String(error || '').trim();
+  return text || fallback;
 }
 
 export const useAccountStore = create<AccountState>()(persist((set, get) => ({
@@ -221,13 +243,33 @@ export const useAccountStore = create<AccountState>()(persist((set, get) => ({
     }
   },
 
-  addProfile: async (provider, runtimeType, profileName, _configDir, authMethod, allowedRoles, schedulerAuto, profileMode) => {
+  addProfile: async (provider, runtimeType, profileName, _configDir, authMethod, allowedRoles, schedulerAuto, profileMode, endpointUrl, apiPreset) => {
+    const trimmedEndpoint = endpointUrl?.trim();
     const profile = await apiRequest<AccountProfile>('/accounts', {
       method: 'POST',
-      body: JSON.stringify({ provider, runtimeType, profileName, authMethod, allowedRoles, schedulerAuto, profileMode }),
+      body: JSON.stringify({
+        provider,
+        runtimeType,
+        profileName,
+        authMethod,
+        allowedRoles,
+        schedulerAuto,
+        profileMode,
+        ...(trimmedEndpoint ? { endpointUrl: trimmedEndpoint } : {}),
+        ...(apiPreset ? { apiPreset } : {}),
+      }),
     });
     set((state) => ({ accounts: [...state.accounts, profile] }));
     return profile;
+  },
+
+  updateProfile: async (profileId, updates) => {
+    const updated = await apiRequest<AccountProfile>(`/accounts/${profileId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(updates),
+    });
+    set((state) => ({ accounts: state.accounts.map((account) => (account.id === profileId ? updated : account)) }));
+    return updated;
   },
 
   deleteProfile: async (profileId) => {
@@ -245,12 +287,17 @@ export const useAccountStore = create<AccountState>()(persist((set, get) => ({
   },
 
   beginAuthentication: async (profileId, method, options = {}) => {
-    const result = await apiRequest<AuthFlowResult>(`/accounts/${profileId}/auth/begin`, {
-      method: 'POST',
-      body: JSON.stringify({ method, ...options }),
-    });
-    await get().fetchAccounts();
-    return result;
+    try {
+      const result = await apiRequest<AuthFlowResult>(`/accounts/${profileId}/auth/begin`, {
+        method: 'POST',
+        body: JSON.stringify({ method, ...options }),
+      });
+      await get().fetchAccounts();
+      return result;
+    } catch (error: unknown) {
+      await get().fetchAccounts().catch(() => undefined);
+      throw new Error(extractApiErrorMessage(error, 'Authentication could not be started.'));
+    }
   },
 
   pollAuthentication: async (profileId, authId) => {
@@ -290,7 +337,13 @@ export const useAccountStore = create<AccountState>()(persist((set, get) => ({
     const runtime = get().runtimes.find((item) => item.runtimeType === profile.runtimeType);
     const method = profile.authMethod || runtime?.authMethods[0]?.id;
     if (!method) throw new Error('The runtime did not expose an authentication method.');
-    const result = await get().beginAuthentication(profileId, method);
+    const options: Record<string, unknown> = profile.runtimeType === 'openai_compatible'
+      ? {
+          ...(profile.endpointUrl ? { endpointUrl: profile.endpointUrl } : {}),
+          ...(profile.apiPreset ? { apiPreset: profile.apiPreset } : {}),
+        }
+      : {};
+    const result = await get().beginAuthentication(profileId, method, options);
     return { loginUrl: result.url, deviceCode: result.userCode };
   },
 

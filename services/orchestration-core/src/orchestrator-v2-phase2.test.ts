@@ -219,8 +219,9 @@ async function runTests() {
       action: 'execute',
       response: 'İki bağımsız implementasyon kolu oluşturuyorum.',
       delegations: [
-        { id: 'b1', role: 'builder', objective: 'Fix quota cache.', requiredCapabilities: ['implementation'], dependsOnDelegationIds: [] },
-        { id: 'b2', role: 'builder', objective: 'Fix credential resolver.', requiredCapabilities: ['implementation'], dependsOnDelegationIds: [] },
+        { id: 'r1', role: 'researcher', objective: 'Inspect quota cache and credential resolver.', requiredCapabilities: ['analysis'], dependsOnDelegationIds: [] },
+        { id: 'b1', role: 'builder', objective: 'Fix quota cache.', requiredCapabilities: ['implementation'], dependsOnDelegationIds: ['r1'] },
+        { id: 'b2', role: 'builder', objective: 'Fix credential resolver.', requiredCapabilities: ['implementation'], dependsOnDelegationIds: ['r1'] },
       ],
     }));
     const orchestrator = new OrchestratorV2(

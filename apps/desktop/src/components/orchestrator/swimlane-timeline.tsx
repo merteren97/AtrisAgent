@@ -8,6 +8,7 @@ import {
   type NodeVisualStatus,
 } from '@/components/orchestrator/schematic-nodes';
 import {
+  findAgentForTask,
   selectActivePlanTasks,
   type MissionGraphSnapshot,
 } from '@/stores/orchestration-graph-store';
@@ -76,15 +77,13 @@ export function SwimlaneTimeline({
       </div>
 
       {tasks.map((task) => {
-        const agent = agents.find(
-          (a) => a.id === task.assignedAgentId || a.taskId === task.id,
-        );
+        const agent = findAgentForTask(agents, task.id, task.assignedAgentId);
         const taskAttempts = attempts.filter((a) => a.taskId === task.id);
         const latestAttempt = taskAttempts[taskAttempts.length - 1];
         const pendingApproval = approvals.find(
           (ap) => ap.taskId === task.id && ap.status === 'pending',
         );
-        const visualStatus = resolveTaskVisualState(task, agent, pendingApproval);
+        const visualStatus = resolveTaskVisualState(task, agent, pendingApproval, latestAttempt);
         const startMs = Date.parse(
           latestAttempt?.startedAt || agent?.startedAt || task.createdAt,
         );
