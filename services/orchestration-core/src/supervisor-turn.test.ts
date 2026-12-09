@@ -1,5 +1,14 @@
 import { buildSupervisorDecisionPrompt, decisionToTaskPlan, inferExplicitBuilderTarget, isPriorResearchImplementationFollowUp, normalizeSupervisorDecision, parseSupervisorDecision } from './supervisor-turn';
+import { validateAndRepairPlan } from './orchestrator';
+import { OrchestratorV2 } from './orchestrator-v2';
 import type { SupervisorPlanningResources } from '@atris-agent-code/event-bus';
+import { LocalEventBus, registerSupervisorTurnRunner } from '@atris-agent-code/event-bus';
+import type { OrchestratorRoutingDefaults } from '@atris-agent-code/domain';
+import Database from 'better-sqlite3';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
+import * as schema from '@atris-agent-code/database';
+import { migrateDatabase, type AtrisDatabase } from '@atris-agent-code/database';
+import { WorkspaceManager } from '@atris-agent-code/workspace-manager';
 
 function runTests() {
   let passed = 0;
@@ -515,8 +524,281 @@ function runTests() {
     'buildSupervisorDecisionPrompt keeps static/semi-static prefix immutable above ephemeral Turn id for prompt caching',
   );
 
+  // User-configured routingDefaults take precedence over LLM-guessed routePreference/workerRoutes with selectionMode: 'fixed'.
+  const userRoutingDefaults: OrchestratorRoutingDefaults = {
+    worker: { modelCatalogId: 'builder-model', reasoningLevel: 'high', fallbackCatalogIds: [] },
+    review: { modelCatalogId: 'review-model', reasoningLevel: 'medium', fallbackCatalogIds: [] },
+  };
+  const pinnedCatalogResources: SupervisorPlanningResources = {
+    models: [
+      { catalogId: 'builder-model', accountProfileId: 'account-builder', runtimeId: 'codex', runtimeModelId: 'builder-runtime', displayName: 'Builder Model', routeLabel: 'Codex · Work', supportedRoles: ['researcher', 'builder'], supportedReasoning: ['medium', 'high'], defaultReasoning: 'high' },
+      { catalogId: 'review-model', accountProfileId: 'account-review', runtimeId: 'claude_code', runtimeModelId: 'review-runtime', displayName: 'Review Model', routeLabel: 'Claude · Review', supportedRoles: ['reviewer', 'qa'], supportedReasoning: ['medium', 'high'], defaultReasoning: 'medium' },
+      { catalogId: 'llm-guess-model', accountProfileId: 'account-guess', runtimeId: 'opencode', runtimeModelId: 'guess-runtime', displayName: 'LLM Guess Model', routeLabel: 'OpenCode · Guess', supportedRoles: ['researcher', 'builder', 'reviewer', 'qa'], supportedReasoning: ['low', 'medium'], defaultReasoning: 'low' },
+    ],
+    specialists: [],
+  };
+  const llmGuessedDecision = parseSupervisorDecision(JSON.stringify({
+    action: 'execute',
+    workerRoutes: {
+      researcher: { modelCatalogId: 'llm-guess-model', reasoningLevel: 'low' },
+      builder: { modelCatalogId: 'llm-guess-model', reasoningLevel: 'low' },
+      reviewer: { modelCatalogId: 'llm-guess-model', reasoningLevel: 'low' },
+      qa: { modelCatalogId: 'llm-guess-model', reasoningLevel: 'low' },
+    },
+    delegations: [
+      {
+        id: 'res-pinned',
+        role: 'researcher',
+        objective: 'Inspect auth module',
+        requiredCapabilities: ['research'],
+        routePreference: { modelCatalogId: 'llm-guess-model', reasoningLevel: 'low' },
+      },
+      {
+        id: 'bld-pinned',
+        role: 'builder',
+        objective: 'Update auth module',
+        requiredCapabilities: ['implementation'],
+        dependsOnDelegationIds: ['res-pinned'],
+        routePreference: { modelCatalogId: 'llm-guess-model', reasoningLevel: 'low' },
+      },
+      {
+        id: 'rev-pinned',
+        role: 'reviewer',
+        objective: 'Review auth module',
+        requiredCapabilities: ['code-review'],
+        dependsOnDelegationIds: ['bld-pinned'],
+        routePreference: { modelCatalogId: 'llm-guess-model', reasoningLevel: 'low' },
+      },
+    ],
+  }), 'turn-user-pinned', pinnedCatalogResources);
+  const pinnedPlan = llmGuessedDecision
+    ? decisionToTaskPlan(llmGuessedDecision, { routingDefaults: userRoutingDefaults, planningResources: pinnedCatalogResources })
+    : [];
+  const pinnedResearcher = pinnedPlan.find((t) => t.role === 'researcher');
+  const pinnedBuilder = pinnedPlan.find((t) => t.role === 'builder');
+  const pinnedReviewer = pinnedPlan.find((t) => t.role === 'reviewer');
+  const pinnedQa = pinnedPlan.find((t) => t.role === 'qa');
+  assert(
+    pinnedResearcher?.routePreference?.modelCatalogId === 'builder-model'
+      && pinnedResearcher?.routePreference?.selectionMode === 'fixed'
+      && pinnedResearcher?.routePreference?.accountProfileId === 'account-builder'
+      && pinnedBuilder?.routePreference?.modelCatalogId === 'builder-model'
+      && pinnedBuilder?.routePreference?.selectionMode === 'fixed',
+    'user-configured routingDefaults.worker overrides LLM routePreference/workerRoutes with selectionMode fixed',
+  );
+  assert(
+    pinnedReviewer?.routePreference?.modelCatalogId === 'review-model'
+      && pinnedReviewer?.routePreference?.selectionMode === 'fixed'
+      && pinnedReviewer?.routePreference?.accountProfileId === 'account-review'
+      && pinnedQa?.routePreference?.modelCatalogId === 'review-model'
+      && pinnedQa?.routePreference?.selectionMode === 'fixed',
+    'user-configured routingDefaults.review overrides LLM routePreference/workerRoutes with selectionMode fixed',
+  );
+
+  // When routingDefaults is unset (Auto), LLM-picked routePreference/workerRoutes applies.
+  const autoPlan = llmGuessedDecision
+    ? decisionToTaskPlan(llmGuessedDecision, { routingDefaults: {}, planningResources: pinnedCatalogResources })
+    : [];
+  assert(
+    autoPlan.every((task) => task.routePreference?.modelCatalogId === 'llm-guess-model'),
+    'when routingDefaults is unset (Auto), LLM-picked routePreference/workerRoutes still applies',
+  );
+
+  // Empty catalog fallback in resolveTierRouteDefault preserves modelCatalogId, modelDisplayName, runtimeType, accountProfileId, and fixed mode.
+  const emptyCatalogPlan = decisionToTaskPlan({
+    turnId: 'turn-empty-catalog',
+    action: 'execute',
+    delegations: [
+      { id: 'b-empty', role: 'builder', objective: 'Implement change', requiredCapabilities: ['implementation'] },
+    ],
+  }, {
+    routingDefaults: {
+      worker: { modelCatalogId: 'codex:acc-worker:gpt-5.4', reasoningLevel: 'high', fallbackCatalogIds: [] },
+      review: { modelCatalogId: 'claude_code:acc-rev:claude-sonnet-4-6', reasoningLevel: 'medium', fallbackCatalogIds: [] },
+    },
+    planningResources: { models: [], specialists: [] },
+  });
+  const emptyCatalogBuilder = emptyCatalogPlan.find((t) => t.role === 'builder');
+  const emptyCatalogReviewer = emptyCatalogPlan.find((t) => t.role === 'reviewer');
+  assert(
+    emptyCatalogBuilder?.routePreference?.modelCatalogId === 'codex:acc-worker:gpt-5.4'
+      && emptyCatalogBuilder?.routePreference?.selectionMode === 'fixed'
+      && emptyCatalogBuilder?.routePreference?.accountProfileId === 'acc-worker'
+      && emptyCatalogBuilder?.routePreference?.modelDisplayName === 'gpt-5.4'
+      && (emptyCatalogBuilder?.routePreference as any)?.runtimeType === 'codex'
+      && emptyCatalogReviewer?.routePreference?.modelCatalogId === 'claude_code:acc-rev:claude-sonnet-4-6'
+      && emptyCatalogReviewer?.routePreference?.selectionMode === 'fixed',
+    'resolveTierRouteDefault returns fixed route with parsed accountProfileId, modelDisplayName, and runtimeType even when catalog is empty',
+  );
+
+  // Prompt explicitly instructs Orchestrator LLM to respect user-selected worker/review defaults.
+  const pinnedPrompt = buildSupervisorDecisionPrompt({
+    turnId: 'turn-pinned-prompt',
+    userMessage: 'Fix the bug',
+    conversationContext: '',
+    workspaceContext: '',
+    routingDefaults: userRoutingDefaults,
+  });
+  assert(
+    pinnedPrompt.includes('builder-model')
+      && pinnedPrompt.includes('review-model')
+      && pinnedPrompt.includes('do NOT override'),
+    'buildSupervisorDecisionPrompt instructs Orchestrator LLM to leverage user-selected worker/review models without overriding them',
+  );
+
+  // normalizeSupervisorDecision does not force-inject generic research-1 when Orchestrator already planned concrete delegations.
+  const concreteExecute = normalizeSupervisorDecision({
+    turnId: 'turn-concrete-execute',
+    action: 'execute',
+    delegations: [
+      { id: 'build-api', role: 'builder', objective: 'Implement the concrete endpoint', requiredCapabilities: ['implementation'] },
+    ],
+  }, {
+    turnId: 'turn-concrete-execute',
+    userMessage: 'Implement the concrete endpoint.',
+    conversationContext: '',
+    workspaceContext: '',
+  });
+  assert(
+    concreteExecute.action === 'execute'
+      && concreteExecute.delegations?.length === 1
+      && concreteExecute.delegations[0]?.id === 'build-api',
+    'normalizeSupervisorDecision does not force-inject generic research-1 when Orchestrator already provided concrete delegations',
+  );
+
+  // validateAndRepairPlan preserves displayName, sandboxTier, and routePreference with empty accountProfileId.
+  const repairedPlan = validateAndRepairPlan({
+    tasks: [
+      {
+        title: 'Security Audit',
+        description: 'Inspect auth',
+        role: 'researcher',
+        priority: 'high',
+        requiredCapabilities: ['read_file'],
+        displayName: 'Security Auditor',
+        sandboxTier: 'inspect',
+        routePreference: {
+          modelCatalogId: 'custom-model',
+          accountProfileId: '',
+          fallbackCatalogIds: [],
+          selectionMode: 'fixed',
+          modelDisplayName: 'Custom Model',
+        },
+      },
+    ],
+  }, 'Audit auth');
+  assert(
+    repairedPlan.tasks[0]?.displayName === 'Security Auditor'
+      && repairedPlan.tasks[0]?.sandboxTier === 'inspect'
+      && repairedPlan.tasks[0]?.routePreference?.modelCatalogId === 'custom-model',
+    'validateAndRepairPlan preserves displayName, sandboxTier, and routePreference with empty accountProfileId',
+  );
+
   console.log(`--- Supervisor Turn Policy Tests Complete: ${passed} passed, ${failed} failed ---`);
   if (failed > 0) process.exitCode = 1;
 }
 
+async function runOrchestratorIntegrationChecks() {
+  let passed = 0;
+  let failed = 0;
+  const assert = (condition: boolean, message: string) => {
+    if (condition) {
+      passed += 1;
+      console.log(`[PASS] ${message}`);
+    } else {
+      failed += 1;
+      console.error(`[FAIL] ${message}`);
+    }
+  };
+
+  // 1. decideTurn emits agent_error on supervisor LLM failure/invalid JSON fallback
+  {
+    const sqlite = new Database(':memory:');
+    sqlite.exec('PRAGMA foreign_keys = ON;');
+    migrateDatabase(sqlite as any);
+    const db = drizzle(sqlite, { schema }) as unknown as AtrisDatabase;
+    const eventBus = new LocalEventBus();
+    const manager = new WorkspaceManager(db, eventBus);
+    const emitted: any[] = [];
+    eventBus.on('agent_error', (evt) => { emitted.push(evt); });
+
+    const now = new Date().toISOString();
+    sqlite.prepare(`INSERT INTO workspaces (id, name, path, created_at, updated_at) VALUES ('ws-err', 'WS', '/tmp/ws-err', ?, ?)`).run(now, now);
+    sqlite.prepare(`INSERT INTO missions (id, workspace_id, title, status, created_at, updated_at) VALUES ('m-err', 'ws-err', 'Test', 'planning', ?, ?)`).run(now, now);
+
+    registerSupervisorTurnRunner(async () => {
+      throw new Error('Supervisor timed out');
+    });
+    const orch = new OrchestratorV2({ workspacePath: '/tmp/ws-err' }, eventBus, db, manager);
+    await orch.startMission('m-err', 'Answer directly', { turnId: 'turn-err', runId: 'run-err', workMode: 'auto' });
+    assert(
+      emitted.some((evt) => evt.type === 'agent_error' && evt.missionId === 'm-err' && String(evt.error).includes('Supervisor timed out')),
+      'decideTurn emits visible agent_error when Orchestrator LLM turn fails and falls back',
+    );
+    orch.dispose();
+    registerSupervisorTurnRunner(null);
+    sqlite.close();
+  }
+
+  // 2. steerActiveTurn works when lifecycleByMission is missing or stale vs active DB run
+  // 3. Targeted worker directive is marked applied and appended on retryTasks
+  {
+    const sqlite = new Database(':memory:');
+    sqlite.exec('PRAGMA foreign_keys = ON;');
+    migrateDatabase(sqlite as any);
+    const db = drizzle(sqlite, { schema }) as unknown as AtrisDatabase;
+    const eventBus = new LocalEventBus();
+    const manager = new WorkspaceManager(db, eventBus);
+    const taskCreatedEvents: any[] = [];
+    eventBus.on('task_created', (evt) => { taskCreatedEvents.push(evt); });
+
+    const now = new Date().toISOString();
+    const workspacePath = process.cwd();
+    sqlite.prepare(`INSERT INTO workspaces (id, name, path, created_at, updated_at) VALUES ('ws-retry', 'WS', ?, ?, ?)`).run(workspacePath, now, now);
+    sqlite.prepare(`INSERT INTO missions (id, workspace_id, title, status, plan_id, active_run_id, created_at, updated_at) VALUES ('m-retry', 'ws-retry', 'Test', 'running', 'plan-retry', 'run-retry-2', ?, ?)`).run(now, now);
+    sqlite.prepare(`INSERT INTO conversation_turns (id, mission_id, content, delivery, status, created_at) VALUES ('turn-retry-1', 'm-retry', 'First', 'queue', 'completed', ?)`).run(now);
+    sqlite.prepare(`INSERT INTO conversation_turns (id, mission_id, content, delivery, status, created_at) VALUES ('turn-retry-2', 'm-retry', 'Second', 'queue', 'running', ?)`).run(now);
+    sqlite.prepare(`INSERT INTO mission_runs (id, mission_id, turn_id, plan_id, status, started_at) VALUES ('run-retry-2', 'm-retry', 'turn-retry-2', 'plan-retry', 'running', ?)`).run(now);
+    sqlite.prepare(`INSERT INTO tasks (id, mission_id, plan_id, title, description, status, assigned_role, assigned_agent_id, required_capabilities, depends_on, created_at, updated_at)
+      VALUES ('task-retry-1', 'm-retry', 'plan-retry', 'Build feature', 'Original objective', 'rejected', 'builder', 'agent-attempt-1', '[]', '[]', ?, ?)`).run(now, now);
+    sqlite.prepare(`INSERT INTO task_attempts (id, task_id, mission_id, agent_instance_id, attempt_number, status, claimed_at, started_at)
+      VALUES ('attempt-1', 'task-retry-1', 'm-retry', 'agent-attempt-1', 1, 'failed', ?, ?)`).run(now, now);
+    sqlite.prepare(`INSERT INTO turn_directives (id, mission_id, turn_id, target_agent_id, delivery, content, attachment_ids_json, status, created_at)
+      VALUES ('dir-target-1', 'm-retry', 'turn-retry-2', 'agent-attempt-1', 'agent_message', 'dene birdaha', '[]', 'pending', ?)`).run(now);
+
+    const orch = new OrchestratorV2({ workspacePath }, eventBus, db, manager);
+    // Missing lifecycleByMission should still succeed on an active mission
+    const steerResult = await orch.steerActiveTurn({
+      missionId: 'm-retry',
+      targetTurnId: 'turn-retry-2',
+      content: 'Also check edge cases',
+    });
+    assert(Boolean(steerResult.directiveId), 'steerActiveTurn succeeds when lifecycleByMission is missing on an active mission');
+
+    // Retry task should consume targeted pending directive for agent-attempt-1
+    const retried = await orch.retryTasks('m-retry', ['task-retry-1'], {
+      runId: 'run-retry-2',
+      turnId: 'turn-retry-2',
+      planId: 'plan-retry',
+    });
+    const directiveRow = sqlite.prepare('SELECT status, applied_at FROM turn_directives WHERE id = ?').get('dir-target-1') as any;
+    assert(
+      directiveRow?.status === 'applied'
+        && Boolean(directiveRow?.applied_at)
+        && Boolean(retried[0]?.description.includes('User follow-up directive for this retry:'))
+        && Boolean(retried[0]?.description.includes('dene birdaha')),
+      'retryTasks consumes targeted pending turn_directives, marks them applied, and appends follow-up guidance to task description',
+    );
+    orch.dispose();
+    sqlite.close();
+  }
+
+  console.log(`--- Orchestrator V2 Integration Checks Complete: ${passed} passed, ${failed} failed ---`);
+  if (failed > 0) process.exitCode = 1;
+}
+
 runTests();
+runOrchestratorIntegrationChecks().catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});

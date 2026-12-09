@@ -45,7 +45,11 @@ import { CodexAdapter } from './adapters/codex-adapter';
 import { AntigravityAdapter } from './adapters/antigravity-adapter';
 import { ClaudeCodeAdapter } from './adapters/claude-code-adapter';
 import { OpenCodeAdapter } from './adapters/opencode-adapter';
-import { OpenAICompatibleAdapter } from './adapters/openai-compatible-adapter';
+import {
+  OPENAI_COMPATIBLE_PRESETS,
+  OpenAICompatibleAdapter,
+  normalizeOpenAIBaseUrl,
+} from './adapters/openai-compatible-adapter';
 import { AccountProfileManager } from './account-profile-manager';
 import { ModelCatalogService } from './model-catalog-service';
 import { Scheduler } from './scheduler';
@@ -133,14 +137,14 @@ function taskRoutePreferenceFrom(value: unknown): EffectiveRoutingPreference | u
   const record = value as Partial<TaskRoutePreference>;
   const modelCatalogId = typeof record.modelCatalogId === 'string' ? record.modelCatalogId.trim() : '';
   const accountProfileId = typeof record.accountProfileId === 'string' ? record.accountProfileId.trim() : '';
-  if (!modelCatalogId || !accountProfileId) return undefined;
+  if (!modelCatalogId && !accountProfileId) return undefined;
   const selectionMode: RouteSelectionMode = record.selectionMode === 'auto' || record.selectionMode === 'prefer' || record.selectionMode === 'fixed'
     ? record.selectionMode
     : 'fixed';
   const reasoningLevels: CanonicalReasoning[] = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
   return {
-    modelCatalogId,
-    accountProfileId,
+    modelCatalogId: modelCatalogId || undefined,
+    accountProfileId: accountProfileId || undefined,
     reasoningLevel: reasoningLevels.includes(record.reasoningLevel as CanonicalReasoning) ? record.reasoningLevel : undefined,
     fallbackCatalogIds: Array.isArray(record.fallbackCatalogIds)
       ? Array.from(new Set(record.fallbackCatalogIds.filter((id): id is string => typeof id === 'string').map((id) => id.trim()).filter(Boolean))).slice(0, 4)
@@ -832,6 +836,8 @@ export class RuntimeHost {
     schedulerAuto?: boolean;
     authMethod?: string;
     profileMode?: 'isolated' | 'shared_cli';
+    endpointUrl?: string;
+    apiPreset?: AccountProfile['apiPreset'];
   }): Promise<AccountProfile> {
     if (input.runtimeType === 'antigravity') {
       const existing = (await this.profileManager.getProfiles()).find((profile) => profile.runtimeType === 'antigravity');
@@ -839,10 +845,16 @@ export class RuntimeHost {
         throw new Error('Antigravity currently exposes one operating-system keyring profile per user. Remove the existing Antigravity profile before adding another one.');
       }
     }
+    const sanitizedEndpointUrl = typeof input.endpointUrl === 'string' && input.endpointUrl.trim()
+      ? normalizeOpenAIBaseUrl(input.endpointUrl)
+      : undefined;
+    const sanitizedApiPreset = typeof input.apiPreset === 'string' && input.apiPreset in OPENAI_COMPATIBLE_PRESETS
+      ? input.apiPreset
+      : undefined;
     const adapter = this.requireAdapter(input.runtimeType);
     const installation = await adapter.discoverInstallation();
     const capabilities = installation.installed ? await adapter.probeCapabilities() : undefined;
-    return this.profileManager.createProfile({
+    const profile = await this.profileManager.createProfile({
       provider: input.provider || this.defaultProvider(input.runtimeType),
       runtimeType: input.runtimeType,
       profileName: input.profileName,
@@ -859,12 +871,32 @@ export class RuntimeHost {
       capabilitySnapshot: capabilities as unknown as Record<string, boolean> | undefined,
       statusMessage: installation.error,
       profileMode: input.profileMode || (input.runtimeType === 'opencode' && ['existing_cli', 'existing_store'].includes(input.authMethod || '') ? 'shared_cli' : input.runtimeType === 'antigravity' ? 'shared_cli' : 'isolated'),
+      ...(sanitizedEndpointUrl ? { endpointUrl: sanitizedEndpointUrl } : {}),
+      ...(sanitizedApiPreset ? { apiPreset: sanitizedApiPreset } : {}),
     });
+    if (input.runtimeType === 'openai_compatible') {
+      adapter.configureProfile(profile);
+    }
+    return profile;
   }
 
   async beginAuthentication(profileId: string, method: string, options: Record<string, unknown> = {}): Promise<AuthInitiationResult> {
-    const profile = await this.requireProfile(profileId);
+    let profile = await this.requireProfile(profileId);
     const adapter = this.requireAdapter(profile.runtimeType);
+    const endpointUpdates: Partial<AccountProfile> = {};
+    if (typeof options.endpointUrl === 'string' && options.endpointUrl.trim()) {
+      try {
+        endpointUpdates.endpointUrl = normalizeOpenAIBaseUrl(options.endpointUrl);
+      } catch {
+        // Never persist an invalid or credential-bearing URL; adapter.beginAuthentication reports the failure.
+      }
+    }
+    if (typeof options.apiPreset === 'string' && options.apiPreset in OPENAI_COMPATIBLE_PRESETS) {
+      endpointUpdates.apiPreset = options.apiPreset as AccountProfile['apiPreset'];
+    }
+    if (Object.keys(endpointUpdates).length > 0) {
+      profile = await this.profileManager.updateProfile(profileId, endpointUpdates);
+    }
     adapter.configureProfile(profile);
     const result = await adapter.beginAuthentication(method, { ...options, profileId });
     const nextStatus = result.status === 'failed'
@@ -903,6 +935,11 @@ export class RuntimeHost {
       adapter.verifyAuthentication(profileId),
       adapter.probeCapabilities(profileId),
     ]);
+    const adapterWithLastError = adapter as unknown as { getLastProfileError?: (id: string) => string | undefined };
+    const lastProfileError = authStatus === 'error'
+      && typeof adapterWithLastError.getLastProfileError === 'function'
+      ? adapterWithLastError.getLastProfileError(profileId)
+      : undefined;
     const updated = await this.profileManager.updateProfile(profileId, {
       authStatus,
       executablePath: installation.path,
@@ -910,7 +947,7 @@ export class RuntimeHost {
       integrationMode: this.integrationMode(profile.runtimeType, capabilities),
       capabilitySnapshot: capabilities as unknown as Record<string, boolean>,
       lastVerifiedAt: new Date().toISOString(),
-      statusMessage: installation.error,
+      statusMessage: lastProfileError || installation.error,
     });
     if (authStatus === 'connected') await this.refreshModels(profileId).catch(() => []);
     return updated;
@@ -958,7 +995,22 @@ export class RuntimeHost {
       schedulerAuto: updates.schedulerAuto,
       authStatus: updates.authStatus,
     };
-    return this.profileManager.updateProfile(profileId, Object.fromEntries(Object.entries(allowed).filter(([, value]) => value !== undefined)) as Partial<AccountProfile>);
+    const filtered = Object.fromEntries(
+      Object.entries(allowed).filter(([, value]) => value !== undefined),
+    ) as Partial<AccountProfile>;
+    if (updates.endpointUrl !== undefined) {
+      const trimmed = typeof updates.endpointUrl === 'string' ? updates.endpointUrl.trim() : '';
+      filtered.endpointUrl = trimmed ? normalizeOpenAIBaseUrl(trimmed) : undefined;
+    }
+    if (updates.apiPreset !== undefined && typeof updates.apiPreset === 'string' && updates.apiPreset in OPENAI_COMPATIBLE_PRESETS) {
+      filtered.apiPreset = updates.apiPreset;
+    }
+    const updated = await this.profileManager.updateProfile(profileId, filtered);
+    const adapter = this.adapters.get(updated.runtimeType);
+    if (adapter) {
+      adapter.configureProfile(updated);
+    }
+    return updated;
   }
 
   async discoverModels(): Promise<ModelDescriptor[]> {
@@ -1870,13 +1922,16 @@ export class RuntimeHost {
   private defaultProvider(runtimeType: RuntimeType): Provider {
     return runtimeType === 'codex' ? 'openai'
       : runtimeType === 'claude_code' ? 'anthropic'
-        : runtimeType === 'antigravity' ? 'google' : 'opencode';
+        : runtimeType === 'antigravity' ? 'google'
+          : runtimeType === 'openai_compatible' ? ('openai_compatible' as Provider)
+            : 'opencode';
   }
 
   private integrationMode(runtimeType: RuntimeType, capabilities?: Record<string, boolean>): string {
     if (runtimeType === 'codex') return 'App Server + structured exec';
     if (runtimeType === 'claude_code') return 'Structured CLI stream-json';
     if (runtimeType === 'antigravity') return capabilities?.structuredEventStreaming ? 'Print mode stream-json' : 'TUI only (update required)';
+    if (runtimeType === 'openai_compatible') return 'OpenAI-compatible HTTP + SSE';
     return 'Local HTTP server + SSE';
   }
 

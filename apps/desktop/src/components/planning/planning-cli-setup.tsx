@@ -7,7 +7,7 @@ import { useAccountStore, type DiscoveredModel } from '@/stores/account-store';
 import { useSettingsStore } from '@/stores/settings-store';
 import type { RuntimeType } from '@atris-agent-code/domain';
 
-export const planningCliName = (runtime: string) => ({ codex: 'Codex', opencode: 'OpenCode', antigravity: 'Antigravity', claude_code: 'Claude Code' }[runtime] || runtime);
+export const planningCliName = (runtime: string) => ({ codex: 'Codex', opencode: 'OpenCode', antigravity: 'Antigravity', claude_code: 'Claude Code', openai_compatible: 'Local / API' }[runtime] || runtime);
 export function PlanningCliSetup({ onCreate, onCancel, initialRuntime = 'codex' }: { onCreate: (model: DiscoveredModel, reasoning?: string) => Promise<void>; onCancel?: () => void; initialRuntime?: RuntimeType }) {
   const models = useAccountStore(state => state.discoveredModels);
   const [runtime, setRuntime] = useState<RuntimeType>(initialRuntime);

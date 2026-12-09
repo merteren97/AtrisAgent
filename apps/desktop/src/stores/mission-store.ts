@@ -137,6 +137,8 @@ export interface StartMissionOptions extends OrchestratorRequestOptions {
   routeScope?: 'mission' | 'role' | 'subagents';
   /** Explicit named profile IDs by fixed role; omitted roles use durable defaults. */
   agentProfileIds?: Partial<Record<AgentRole, string>>;
+  /** Client correlation ID preserved across durable queue/steer commands. */
+  clientMessageId?: string;
   command?: string;
   automationSettings?: { fileWrite: boolean | null; gitCommit: boolean | null; packageInstall: boolean | null };
 }
@@ -268,8 +270,40 @@ function textStreamIdentity(item: TimelineItem): string | undefined {
 
 function adjacentTimelineSequences(previous: TimelineItem, next: TimelineItem): boolean {
   const previousSequence = metadataNumber(previous.metadata, 'sequence');
-  const nextSequence = metadataNumber(next.metadata, 'sequence');
+  const nextSequence = metadataNumber(next.metadata, 'streamStartSequence') ?? metadataNumber(next.metadata, 'sequence');
   return previousSequence === undefined || nextSequence === undefined || nextSequence === previousSequence + 1;
+}
+
+function isReconciledQueuedEvent(item: TimelineItem, restoredTimeline: TimelineItem[]): boolean {
+  if (!item.id.startsWith('queued-event-')) return false;
+  const queueId = metadataString(item.metadata, 'queueId');
+  const clientMessageId = metadataString(item.metadata, 'clientMessageId') || queueId;
+  const turnId = metadataString(item.metadata, 'turnId') || metadataString(item.metadata, 'commandId');
+  const optimisticAt = metadataNumber(item.metadata, 'optimisticAt');
+
+  return restoredTimeline.some((restored) => {
+    const isMatchingTurnEvent =
+      restored.eventType === 'turn_queued'
+      || restored.eventType === 'turn_steered'
+      || restored.eventType === 'turn_started'
+      || restored.eventType === 'turn_cancelled'
+      || restored.type === 'user_message';
+    if (!isMatchingTurnEvent) return false;
+
+    const restoredClientId = metadataString(restored.metadata, 'clientMessageId') || metadataString(restored.metadata, 'queueId');
+    if (clientMessageId && (restoredClientId === clientMessageId || restored.id === clientMessageId)) return true;
+
+    const restoredTurnId = metadataString(restored.metadata, 'turnId') || metadataString(restored.metadata, 'commandId');
+    if (turnId && restoredTurnId === turnId) return true;
+
+    if (restored.eventType === item.eventType) {
+      if (optimisticAt === undefined) return true;
+      const restoredTs = metadataString(restored.metadata, 'timestamp');
+      const parsedTs = restoredTs ? Date.parse(restoredTs) : Number.NaN;
+      if (!Number.isNaN(parsedTs) && parsedTs >= optimisticAt - 5_000) return true;
+    }
+    return false;
+  });
 }
 
 function mergeStreamMetadata(
@@ -1054,6 +1088,7 @@ export const useMissionStore = create<MissionState>((set, get) => ({
         const restoredIds = new Set(restoredTimeline.map((item) => item.id));
         const liveOnlyItems = current.timeline.filter((item) => (
           (!restoredIds.has(item.id) || hasUnpersistedStreamFragment(item, persistedEventIds, persistedMaxSequence))
+          && !isReconciledQueuedEvent(item, restoredTimeline)
           && (item.type !== 'user_message' || !restoredTimeline.some((restored) => sameUserTurn(item, restored)))
           && (item.type !== 'user_message'
             || item.metadata?.queued === true
@@ -1073,7 +1108,7 @@ export const useMissionStore = create<MissionState>((set, get) => ({
           }
           const start = metadataNumber(item.metadata, 'streamStartSequence');
           const end = metadataNumber(item.metadata, 'streamEndSequence');
-          if ((item.eventType === 'text_delta' || item.eventType === 'process_output_delta')
+          if ((item.eventType === 'text_delta' || item.eventType === 'process_output_delta' || item.eventType === 'agent_thought')
             && start !== undefined && end !== undefined && start <= end) {
             liveReplacementSequenceRanges.push({ eventType: item.eventType, start, end });
           }
@@ -1306,6 +1341,7 @@ export const useMissionStore = create<MissionState>((set, get) => ({
         queued: delivery !== 'stop_and_replan',
         starting: delivery === 'stop_and_replan',
         queueId,
+        clientMessageId: queueId,
         targetRole: options?.targetRole,
         routeRole: options?.routeRole,
         routeScope: options?.routeScope,
@@ -1320,11 +1356,11 @@ export const useMissionStore = create<MissionState>((set, get) => ({
     const queuedCard: TimelineItem = {
       id: `queued-event-${queueId}`,
       type: 'event',
-        content: delivery === 'queue' ? 'Queued for the next conversation turn.' : delivery === 'steer' ? 'Queued as priority guidance for the next orchestrator turn.' : 'Stopping and replanning with this request.',
+      content: delivery === 'queue' ? 'Queued for the next conversation turn.' : delivery === 'steer' ? 'Queued as priority guidance for the next orchestrator turn.' : 'Stopping and replanning with this request.',
       timestamp: nowLabel(),
-       eventType: delivery === 'queue' ? 'turn_queued' : 'turn_steered',
+      eventType: delivery === 'queue' ? 'turn_queued' : 'turn_steered',
       agentRole: 'orchestrator',
-      metadata: { queueId },
+      metadata: { queueId, clientMessageId: queueId, optimisticAt: Date.now() },
     };
     set((state) => ({
       error: null,
@@ -1343,7 +1379,7 @@ export const useMissionStore = create<MissionState>((set, get) => ({
       const durable = await apiRequest<Record<string, any>>(`/missions/${missionId}/messages`, {
         method: 'POST',
         headers: { 'Idempotency-Key': queueId },
-        body: JSON.stringify({ content: trimmed, delivery, options: buildMissionCommandOptions(safeOptions) }),
+        body: JSON.stringify({ content: trimmed, delivery, options: buildMissionCommandOptions(safeOptions, queueId) }),
       });
       const turnId = String(durable.turnId || durable.turn?.id || durable.commandId || durable.command?.id || durable.id || queueId);
       const durableRefs = normalizeAttachmentRefs(durable.attachments ?? durable.turn?.attachments ?? durable.turn?.options?.attachments ?? durable.options?.attachments);
@@ -1443,20 +1479,52 @@ export const useMissionStore = create<MissionState>((set, get) => ({
         return { ...missionPatch, timeline: boundTimeline(timeline) };
       }
     }
-    if (turnId && item.eventType?.startsWith('turn_')) {
+    if (item.eventType?.startsWith('turn_') && (turnId || metadataString(item.metadata, 'clientMessageId') || item.eventType === 'turn_queued' || item.eventType === 'turn_steered')) {
       const clientMessageId = metadataString(item.metadata, 'clientMessageId');
       const reconciled = state.timeline.map((entry) => {
         const entryTurnId = metadataString(entry.metadata, 'turnId') || metadataString(entry.metadata, 'commandId');
-        if (entryTurnId !== turnId && entry.metadata?.queueId !== turnId && entry.metadata?.queueId !== clientMessageId) return entry;
+        const matchesTurn = Boolean(turnId && (entryTurnId === turnId || entry.metadata?.queueId === turnId));
+        const matchesClient = Boolean(clientMessageId && (entry.metadata?.queueId === clientMessageId || entry.metadata?.clientMessageId === clientMessageId));
+        if (!matchesTurn && !matchesClient) return entry;
         if (entry.type === 'user_message') return {
           ...entry,
-          metadata: { ...entry.metadata, queued: item.eventType === 'turn_queued', starting: item.eventType === 'turn_started', cancelled: item.eventType === 'turn_cancelled', turnId },
+          metadata: {
+            ...entry.metadata,
+            queued: item.eventType === 'turn_queued',
+            starting: item.eventType === 'turn_started',
+            cancelled: item.eventType === 'turn_cancelled',
+            ...(turnId ? { turnId } : {}),
+          },
         };
         return entry;
       });
+      if (item.eventType === 'turn_queued' || item.eventType === 'turn_steered') {
+        const now = Date.now();
+        let optimisticEventIndex = reconciled.findIndex((entry) => {
+          if (!entry.id.startsWith('queued-event-')) return false;
+          const entryTurnId = metadataString(entry.metadata, 'turnId') || metadataString(entry.metadata, 'commandId');
+          const matchesTurn = Boolean(turnId && (entryTurnId === turnId || entry.metadata?.queueId === turnId));
+          const matchesClient = Boolean(clientMessageId && (entry.metadata?.queueId === clientMessageId || entry.metadata?.clientMessageId === clientMessageId));
+          return matchesTurn || matchesClient;
+        });
+        if (optimisticEventIndex < 0) {
+          optimisticEventIndex = reconciled.findIndex((entry) => {
+            if (!entry.id.startsWith('queued-event-') || entry.eventType !== item.eventType) return false;
+            const optimisticAt = metadataNumber(entry.metadata, 'optimisticAt');
+            return optimisticAt === undefined || now - optimisticAt < 60_000;
+          });
+        }
+        if (optimisticEventIndex >= 0) {
+          const existing = reconciled[optimisticEventIndex]!;
+          reconciled[optimisticEventIndex] = {
+            ...item,
+            metadata: compactTimelineMetadata({ ...existing.metadata, ...item.metadata, durable: true }),
+          };
+        }
+      }
       const queuedTurns = item.eventType === 'turn_queued'
         ? state.queuedTurns
-        : state.queuedTurns.filter((turn) => turn.turnId !== turnId && turn.id !== turnId);
+        : state.queuedTurns.filter((turn) => (turnId ? turn.turnId !== turnId && turn.id !== turnId : true) && (!clientMessageId || turn.id !== clientMessageId));
       if (reconciled.some((entry) => entry.id === item.id)) return { ...missionPatch, timeline: boundTimeline(reconciled), queuedTurns };
       return { ...missionPatch, timeline: boundTimeline(reconcileApprovalTimeline([...reconciled, item])), queuedTurns };
     }
@@ -1496,10 +1564,10 @@ export const useMissionStore = create<MissionState>((set, get) => ({
         };
       }
     }
-    if (item.eventType === 'text_delta') {
+    if (item.eventType === 'text_delta' || item.eventType === 'agent_thought') {
       const previous = state.timeline[state.timeline.length - 1];
       const streamIdentity = textStreamIdentity(item);
-      if (previous?.eventType === 'text_delta'
+      if (previous?.eventType === item.eventType
         && streamIdentity
         && textStreamIdentity(previous) === streamIdentity
         && adjacentTimelineSequences(previous, item)) {
@@ -1543,21 +1611,30 @@ export const useMissionStore = create<MissionState>((set, get) => ({
         const cancelledQueueIds = new Set(state.queuedTurns
           .filter((turn) => turn.missionId === id)
           .map((turn) => turn.id));
+        const isActiveTarget = state.activeMissionId === id;
         return {
-          missions: state.missions.map((item) => item.id === id ? mission : item),
+          missions: state.missions.map((item) => item.id === id ? { ...item, ...mission, status: mission.status || 'cancelled' } : item),
           queuedTurns: state.queuedTurns.filter((turn) => turn.missionId !== id),
           ...(state.pendingMissionStart?.missionId === id ? { pendingMissionStart: null } : {}),
           timeline: state.timeline.map((item) => {
+            const itemMissionId = metadataString(item.metadata, 'missionId');
+            if (itemMissionId ? itemMissionId !== id : !isActiveTarget) return item;
             const queueId = typeof item.metadata?.queueId === 'string' ? item.metadata.queueId : undefined;
-            if (!queueId || !cancelledQueueIds.has(queueId)) return item;
+            const isOptimisticPending = Boolean(
+              (queueId && cancelledQueueIds.has(queueId))
+              || item.metadata?.queued === true
+              || item.metadata?.starting === true
+              || item.id.startsWith('queued-event-'),
+            );
+            if (!isOptimisticPending) return item;
             if (item.type === 'user_message') {
-              return { ...item, metadata: { ...item.metadata, queued: false, cancelled: true } };
+              return { ...item, metadata: { ...item.metadata, queued: false, starting: false, cancelled: true } };
             }
             return {
               ...item,
               eventType: 'turn_cancelled',
               content: 'Queued turn cancelled with the mission.',
-              metadata: { ...item.metadata, queued: false, cancelled: true },
+              metadata: { ...item.metadata, queued: false, starting: false, cancelled: true },
             };
           }),
         };
@@ -1589,12 +1666,14 @@ export const useMissionStore = create<MissionState>((set, get) => ({
 }));
 
 /** Use the same explicit transport whitelist for starts and durable commands. */
-export function buildMissionCommandOptions(options?: StartMissionOptions): Record<string, unknown> | undefined {
-  if (!options) return undefined;
-  const { request: _request, title: _title, workspaceId: _workspace, clientMessageId: _client,
-    ...serialized } = buildMissionRequestBody('', undefined, options);
+export function buildMissionCommandOptions(options?: StartMissionOptions, clientMessageId?: string): Record<string, unknown> | undefined {
+  const resolvedClientMessageId = clientMessageId ?? options?.clientMessageId;
+  if (!options && !resolvedClientMessageId) return undefined;
+  const { request: _request, title: _title, workspaceId: _workspace,
+    ...serialized } = buildMissionRequestBody('', undefined, options, resolvedClientMessageId);
+  if (resolvedClientMessageId === undefined) delete serialized.clientMessageId;
   // Legacy follow-ups without a policy selection inherit the mission policy.
-  if (!options.executionMode && !options.trustMode) {
+  if (!options?.executionMode && !options?.trustMode) {
     delete serialized.executionMode;
     delete serialized.automationOverrides;
   }

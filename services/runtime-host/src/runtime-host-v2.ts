@@ -22,7 +22,7 @@ import type {
   AgentRole,
   AgentProfileScopeType,
 } from '@atris-agent-code/domain';
-import { mergeAgentProfiles } from '@atris-agent-code/domain';
+import { isRoleAllowedByProfile, mergeAgentProfiles } from '@atris-agent-code/domain';
 import type { WorkspaceManager } from '@atris-agent-code/workspace-manager';
 import {
   RuntimeHost as LegacyRuntimeHost,
@@ -337,6 +337,7 @@ export class RuntimeHostV2 extends LegacyRuntimeHost {
 
     const accountProfiles = (await this.getAccountProfileManager().getProfiles())
       .filter((profile) => profile.authStatus === 'connected');
+    const profilesById = new Map(accountProfiles.map((profile) => [profile.id, profile]));
     const connectedIds = new Set(accountProfiles.map((profile) => profile.id));
     const catalog = this.getModelCatalogService();
     let catalogModels = catalog.getCachedCatalog().filter((model) => connectedIds.has(model.accountProfileId));
@@ -351,17 +352,22 @@ export class RuntimeHostV2 extends LegacyRuntimeHost {
         && model.availability === 'available'
         && model.source !== 'cached'
         && model.hidden !== true)
-      .map((model) => ({
-        catalogId: model.catalogId,
-        accountProfileId: model.accountProfileId,
-        runtimeId: model.runtimeId,
-        runtimeModelId: model.runtimeModelId,
-        displayName: model.displayName,
-        routeLabel: model.routeLabel,
-        supportedRoles: model.supportedRoles.filter(isPlanningWorkerRole),
-        supportedReasoning: model.supportedReasoning,
-        defaultReasoning: model.defaultReasoning,
-      }))
+      .map((model) => {
+        const ownerProfile = profilesById.get(model.accountProfileId);
+        return {
+          catalogId: model.catalogId,
+          accountProfileId: model.accountProfileId,
+          runtimeId: model.runtimeId,
+          runtimeModelId: model.runtimeModelId,
+          displayName: model.displayName,
+          routeLabel: model.routeLabel,
+          supportedRoles: model.supportedRoles
+            .filter(isPlanningWorkerRole)
+            .filter((role) => !ownerProfile || isRoleAllowedByProfile(ownerProfile, role)),
+          supportedReasoning: model.supportedReasoning,
+          defaultReasoning: model.defaultReasoning,
+        };
+      })
       .filter((model) => model.supportedRoles.length > 0);
 
     return { models, specialists: [...specialistsById.values()], defaultSpecialists, requestedProfileIds: requestedProfiles };

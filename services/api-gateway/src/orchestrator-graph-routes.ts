@@ -100,6 +100,11 @@ export interface OrchestratorGraphRoutesDeps {
   isDeletionFenced: (targetType: 'workspace' | 'mission', targetId: string) => boolean;
   turnDto: (turn: any, command?: any) => Record<string, unknown>;
   safeGetRuntimeCapabilities: () => Record<string, RuntimeAdapterCapabilities>;
+  orchestrator?: {
+    retryTasks?: (missionId: string, taskIds: string[], context: { runId: string; turnId: string; planId: string }) => Promise<unknown>;
+    retryTask?: (taskId: string) => Promise<unknown>;
+  };
+  retryMissionTasks?: (missionId: string, taskIds?: string[]) => Promise<unknown>;
 }
 
 export function installOrchestratorGraphRoutes(
@@ -115,6 +120,8 @@ export function installOrchestratorGraphRoutes(
     isDeletionFenced,
     turnDto,
     safeGetRuntimeCapabilities,
+    orchestrator,
+    retryMissionTasks,
   } = deps;
 
   const graphRouteRateLimiter = rateLimit({
@@ -197,9 +204,46 @@ export function installOrchestratorGraphRoutes(
         reason = 'No active live input transport for this agent; persisted as pending directive.';
       }
 
+      let retriedTaskId: string | undefined;
       if (deliveredLive) {
         const appliedAt = new Date().toISOString();
         sqlite.prepare("UPDATE turn_directives SET status = 'applied', applied_at = ? WHERE id = ?").run(appliedAt, directiveId);
+      } else if (agent.task_id) {
+        const targetTask = await workspaceManager.getTask(String(agent.task_id));
+        if (targetTask && ['failed', 'blocked'].includes(String(targetTask.status))) {
+          try {
+            let retried = false;
+            if (['failed', 'blocked'].includes(String(mission.status)) && typeof retryMissionTasks === 'function') {
+              await retryMissionTasks(missionId, [targetTask.id]);
+              retried = true;
+            } else if (typeof orchestrator?.retryTasks === 'function' && mission.activeRunId && (mission.planId || targetTask.planId)) {
+              const activeRunRow = sqlite.prepare('SELECT turn_id FROM mission_runs WHERE id = ? AND mission_id = ?')
+                .get(mission.activeRunId, missionId) as { turn_id: string | null } | undefined;
+              await orchestrator.retryTasks(missionId, [targetTask.id], {
+                runId: mission.activeRunId,
+                turnId: activeRunRow?.turn_id || turnId || crypto.randomUUID(),
+                planId: mission.planId || targetTask.planId!,
+              });
+              retried = true;
+            } else if (typeof orchestrator?.retryTask === 'function') {
+              await orchestrator.retryTask(targetTask.id);
+              retried = true;
+            } else if (typeof orchestrator?.retryTasks === 'function') {
+              await orchestrator.retryTasks(missionId, [targetTask.id], {
+                runId: mission.activeRunId || crypto.randomUUID(),
+                turnId: turnId || crypto.randomUUID(),
+                planId: mission.planId || targetTask.planId || '',
+              });
+              retried = true;
+            }
+            if (retried) {
+              retriedTaskId = targetTask.id;
+              reason = `Task '${targetTask.id}' was '${targetTask.status}'; persisted pending directive and triggered task retry.`;
+            }
+          } catch (retryErr: any) {
+            reason = `${reason ? `${reason} ` : ''}Auto-retry failed: ${retryErr?.message || String(retryErr)}`;
+          }
+        }
       }
 
       const row = sqlite.prepare('SELECT * FROM turn_directives WHERE id = ?').get(directiveId) as any;
@@ -217,9 +261,12 @@ export function installOrchestratorGraphRoutes(
       };
 
       res.status(deliveredLive ? 200 : 202).json({
+        ok: true,
         directive,
+        status: row.status,
         deliveredLive,
         effectiveDelivery,
+        ...(retriedTaskId ? { retriedTaskId } : {}),
         ...(reason ? { reason } : {}),
       });
     } catch (error: any) {

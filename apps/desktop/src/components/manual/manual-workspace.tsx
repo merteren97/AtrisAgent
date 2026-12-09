@@ -37,7 +37,7 @@ const EMPTY_QUEUED: ManualQueuedPrompt[] = [];
 const OPTIMISTIC_BUSY_MS = 4500;
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 const supportsChat = (kind?: string) => ['claude_code', 'codex', 'opencode', 'antigravity'].includes(kind || '');
-const cliName = (kind: string) => ({ claude_code: 'Claude Code', codex: 'Codex', opencode: 'OpenCode', antigravity: 'Antigravity' }[kind] || kind);
+const cliName = (kind: string) => ({ claude_code: 'Claude Code', codex: 'Codex', opencode: 'OpenCode', antigravity: 'Antigravity', openai_compatible: 'Local / API' }[kind] || kind);
 const selectStyle = 'h-9 w-full min-w-0 rounded-md border border-input bg-background px-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
 
 export { ConversationChoice } from '@/components/layout/workspace-home';
@@ -84,10 +84,10 @@ function ManualAgentSetup({ conversationId, onClose, onCreated }: { conversation
       <p className="mt-3 max-w-2xl text-sm leading-6 text-muted-foreground">Each agent has its own context and terminal. Switch between Chat and Code, work side by side, and close agents only when you decide.</p>
       <form className="mt-6 space-y-6" onSubmit={e => { e.preventDefault(); void submit(); }}>
         <fieldset><legend className="mb-3 text-sm font-medium">1. Choose an AI provider</legend>
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
             {RUNTIME_BRANDS.map(provider => {
               const count = models.filter(model => model.runtimeType === provider.id && model.available).length;
-              return <label key={provider.id} className={`relative flex cursor-pointer flex-col rounded-2xl border p-4 transition-colors focus-within:ring-2 focus-within:ring-ring ${runtime === provider.id ? 'border-primary bg-primary/5 shadow-sm' : 'border-border bg-card hover:border-primary/40 hover:bg-accent/30'}`}>
+              return <label key={provider.id} className={`relative flex min-w-0 cursor-pointer flex-col rounded-2xl border p-4 transition-colors focus-within:ring-2 focus-within:ring-ring ${runtime === provider.id ? 'border-primary bg-primary/5 shadow-sm' : 'border-border bg-card hover:border-primary/40 hover:bg-accent/30'}`}>
                 <input type="radio" name="provider" value={provider.id} checked={runtime === provider.id} onChange={() => { setRuntime(provider.id); setCatalogId(''); setReasoning(undefined); }} className="absolute right-4 top-4 h-4 w-4 accent-primary" />
                 <RuntimeBrandIcon runtimeId={provider.id} className="mb-5 h-8 w-8 text-foreground" />
                 <span className="text-sm font-semibold">{cliName(provider.id)}</span>

@@ -6,6 +6,7 @@ import {
   shortModelLabel,
 } from '@/components/orchestrator/schematic-nodes';
 import {
+  findAgentForTask,
   selectActivePlanTasks,
   type GraphTaskNode,
   type MissionGraphSnapshot,
@@ -32,13 +33,14 @@ function classifyTaskColumn(
   task: GraphTaskNode,
   snapshot: MissionGraphSnapshot,
 ): PipelineColumnId {
-  const agent = snapshot.agents.find(
-    (a) => a.id === task.assignedAgentId || a.taskId === task.id,
-  );
+  const agent = findAgentForTask(snapshot.agents, task.id, task.assignedAgentId);
+  const latestAttempt = snapshot.attempts
+    .filter((a) => a.taskId === task.id)
+    .slice(-1)[0];
   const pendingApproval = snapshot.approvals.find(
     (ap) => ap.taskId === task.id && ap.status === 'pending',
   );
-  const visual = resolveTaskVisualState(task, agent, pendingApproval);
+  const visual = resolveTaskVisualState(task, agent, pendingApproval, latestAttempt);
 
   if (visual === 'waiting_approval') return 'approval';
   if (visual === 'completed' || visual === 'failed') return 'done';
@@ -97,12 +99,13 @@ export function DependencyPipeline({
                   </div>
                 ) : (
                   items.map((task) => {
-                    const agent = snapshot.agents.find(
-                      (a) => a.id === task.assignedAgentId || a.taskId === task.id,
-                    );
+                    const agent = findAgentForTask(snapshot.agents, task.id, task.assignedAgentId);
                     const latestAttempt = snapshot.attempts
                       .filter((a) => a.taskId === task.id)
                       .slice(-1)[0];
+                    const pendingApproval = snapshot.approvals.find(
+                      (ap) => ap.taskId === task.id && ap.status === 'pending',
+                    );
                     const modelName =
                       (task.routePreference?.modelDisplayName as string | undefined) ||
                       latestAttempt?.routeModelCatalogId ||
@@ -114,9 +117,13 @@ export function DependencyPipeline({
                     );
                     const tier = roleToTier(agent?.role || task.assignedRole, agent?.sandboxTier);
                     const isSelected = selectedNodeId === task.id;
-                    const isFailed = ['failed', 'rejected', 'revision_requested', 'cancelled'].includes(
-                      (agent?.status || task.status || '').toLowerCase(),
-                    );
+                    const visualStatus = resolveTaskVisualState(task, agent, pendingApproval, latestAttempt);
+                    const isFailed = visualStatus === 'failed';
+                    const safeStatusMessage =
+                      (visualStatus === 'completed' || visualStatus === 'running') &&
+                      (agent?.status === 'failed' || agent?.status === 'cancelled')
+                        ? undefined
+                        : agent?.statusMessage;
 
                     return (
                       <button
@@ -146,7 +153,7 @@ export function DependencyPipeline({
                           </span>
                         </div>
                         <p className="mt-1 truncate text-[10px] text-muted-foreground">
-                          {agent?.statusMessage || task.description || task.status}
+                          {safeStatusMessage || task.description || task.status}
                         </p>
                         <div className="mt-2 flex items-center justify-between text-[10px] text-muted-foreground">
                           <span className="inline-flex items-center gap-1 truncate">

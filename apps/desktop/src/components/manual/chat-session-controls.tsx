@@ -8,7 +8,7 @@ import { useAccountStore, type DiscoveredModel } from '@/stores/account-store';
 import type { ManualAgent } from '@/stores/manual-store';
 
 const defaultEffort = (model?: DiscoveredModel) => model?.defaultReasoning || model?.supportedReasoning?.[0];
-const providerLabel = (id: string) => ({ claude_code: 'Claude Code', codex: 'Codex', opencode: 'OpenCode', antigravity: 'Antigravity' } as Record<string, string>)[id] || id;
+const providerLabel = (id: string) => ({ claude_code: 'Claude Code', codex: 'Codex', opencode: 'OpenCode', antigravity: 'Antigravity', openai_compatible: 'Local / API' } as Record<string, string>)[id] || id;
 const pickDefaultModel = (items: DiscoveredModel[], preferredCatalogId?: string) =>
   items.find(model => model.catalogId === preferredCatalogId)
   || items.find(model => model.available && model.availability === 'available' && model.supportedReasoning?.length)

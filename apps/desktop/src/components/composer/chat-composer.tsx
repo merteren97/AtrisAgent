@@ -9,6 +9,7 @@ import {
   Send,
   Settings2,
   Sparkles,
+  Square,
   Terminal,
   X,
   Zap,
@@ -121,6 +122,7 @@ export function ChatComposer() {
   const integrations = useConnectedIntegrationMentions(picker === 'mention');
   const [integrationNotice, setIntegrationNotice] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [cancelling, setCancelling] = useState(false);
   const { missions, loading, pendingMissionStart, composerInput, setComposerInput, queuedTurns, error } = useMissionStore();
   const { discoveredModels, runtimes, serviceOnline } = useAccountStore();
 
@@ -262,6 +264,19 @@ export function ChatComposer() {
     setMessage(message.replace(/^\/\w*$/, `/${command} `));
     setPicker(null);
     textareaRef.current?.focus();
+  };
+
+  const handleStopMission = async () => {
+    if (!missionId || cancelling) return;
+    setCancelling(true);
+    setLocalError(null);
+    try {
+      await useMissionStore.getState().stopMission(missionId);
+    } catch (cause) {
+      setLocalError(cause instanceof Error ? cause.message : 'Mission cancellation failed.');
+    } finally {
+      setCancelling(false);
+    }
   };
 
   const keyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -487,6 +502,25 @@ export function ChatComposer() {
             </div>
             <div className="flex min-w-0 items-center gap-1">
               <OrchestratorModelSelector />
+              {busy && missionId && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  aria-label="Stop mission"
+                  title="Stop / Cancel Run"
+                  disabled={cancelling}
+                  onClick={() => void handleStopMission()}
+                  className="h-8 gap-1.5 px-2.5 text-xs font-medium text-destructive hover:bg-destructive/10 hover:text-destructive"
+                >
+                  {cancelling ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Square className="h-3 w-3 fill-current" />
+                  )}
+                  <span>{cancelling ? 'Stopping…' : 'Stop'}</span>
+                </Button>
+              )}
               <Button
                 type="button"
                 size="icon"

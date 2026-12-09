@@ -6,7 +6,7 @@ import { useManualStore } from '@/stores/manual-store';
 import { Button } from '@/components/ui/button';
 import { Loader2, Plus, X } from 'lucide-react';
 
-const cliName = (kind: string) => ({ claude_code: 'Claude Code', codex: 'Codex', opencode: 'OpenCode', antigravity: 'Antigravity' }[kind] || kind);
+const cliName = (kind: string) => ({ claude_code: 'Claude Code', codex: 'Codex', opencode: 'OpenCode', antigravity: 'Antigravity', openai_compatible: 'Local / API' }[kind] || kind);
 
 export interface ManualAgentSwitcherProps {
   agents: ManualAgent[];

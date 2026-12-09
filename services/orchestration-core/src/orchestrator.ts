@@ -196,7 +196,7 @@ function parseTaskRoutePreference(value: unknown): TaskRoutePreference | undefin
   const accountProfileId = typeof record.accountProfileId === 'string' ? record.accountProfileId.trim() : '';
   const modelDisplayName = typeof record.modelDisplayName === 'string' ? record.modelDisplayName.trim() : '';
   const selectionMode = record.selectionMode;
-  if (!modelCatalogId || !accountProfileId || !modelDisplayName
+  if (!modelCatalogId || !modelDisplayName
     || (selectionMode !== 'auto' && selectionMode !== 'prefer' && selectionMode !== 'fixed')) return undefined;
   const reasoningLevels = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
   const reasoningLevel = typeof record.reasoningLevel === 'string' && reasoningLevels.includes(record.reasoningLevel)
@@ -209,7 +209,8 @@ function parseTaskRoutePreference(value: unknown): TaskRoutePreference | undefin
         .filter(Boolean)))
       .slice(0, 4)
     : [];
-  return {
+  const runtimeType = typeof record.runtimeType === 'string' ? record.runtimeType.trim() : '';
+  const parsed: TaskRoutePreference & { runtimeType?: string } = {
     modelCatalogId,
     accountProfileId,
     reasoningLevel,
@@ -218,7 +219,9 @@ function parseTaskRoutePreference(value: unknown): TaskRoutePreference | undefin
     modelDisplayName: modelDisplayName.slice(0, 160),
     routeLabel: typeof record.routeLabel === 'string' ? record.routeLabel.trim().slice(0, 160) : undefined,
     reason: typeof record.reason === 'string' ? record.reason.trim().slice(0, 300) : undefined,
+    ...(runtimeType ? { runtimeType } : {}),
   };
+  return parsed;
 }
 
 /**
@@ -291,6 +294,14 @@ export function validateAndRepairPlan(rawPlan: any, userRequest: string): Struct
         dependsOnIndices = [index - 1];
       }
 
+      const displayName = typeof task?.displayName === 'string' && task.displayName.trim()
+        ? task.displayName.trim().slice(0, 80)
+        : undefined;
+      const rawSandboxTier = typeof task?.sandboxTier === 'string' ? task.sandboxTier.trim().toLowerCase() : '';
+      const sandboxTier: SandboxTier | undefined = rawSandboxTier === 'inspect' || rawSandboxTier === 'implement' || rawSandboxTier === 'verify'
+        ? rawSandboxTier
+        : undefined;
+
       return {
         title,
         description,
@@ -301,6 +312,8 @@ export function validateAndRepairPlan(rawPlan: any, userRequest: string): Struct
         targetDescriptor: role === 'builder' ? parseBuilderTargetDescriptor(task?.targetDescriptor) : undefined,
         agentProfileId: typeof task?.agentProfileId === 'string' && task.agentProfileId.trim() ? task.agentProfileId.trim() : undefined,
         specialty: typeof task?.specialty === 'string' && task.specialty.trim() ? task.specialty.trim().slice(0, 100) : undefined,
+        ...(displayName ? { displayName } : {}),
+        ...(sandboxTier ? { sandboxTier } : {}),
         routePreference: parseTaskRoutePreference(task?.routePreference),
       };
     });
@@ -342,6 +355,7 @@ export class Orchestrator {
   private applyTaskChanges?: OrchestratorConfig['applyTaskChanges'];
   protected readonly planAttachments = new Map<string, ProviderAttachment[]>();
   protected readonly taskPersonas = new Map<string, { displayName?: string; sandboxTier?: SandboxTier; planId?: string }>();
+  protected readonly missionActiveRunIds = new Map<string, string>();
 
   /** Seed retry state recovered from durable task-attempt history. */
   protected seedTaskRetryCount(taskId: string, retryCount: number): void {
@@ -527,12 +541,18 @@ export class Orchestrator {
     summary: string;
     tasksCompleted: number;
     totalTasks: number;
+    runId?: string;
   }): void {
     const missionId = params.missionId ?? this.config.missionId ?? '';
+    const runId = params.runId
+      || this.missionActiveRunIds.get(missionId)
+      || this.inMemoryMissions.get(missionId)?.activeRunId
+      || undefined;
     this.emitEvent({
       id: crypto.randomUUID(),
       type: 'mission_completed',
       missionId,
+      ...(runId ? { runId } : {}),
       summary: params.summary,
       tasksCompleted: params.tasksCompleted,
       totalTasks: params.totalTasks,
@@ -544,12 +564,18 @@ export class Orchestrator {
     missionId?: string;
     reason: string;
     failedTaskId?: string | null;
+    runId?: string;
   }): void {
     const missionId = params.missionId ?? this.config.missionId ?? '';
+    const runId = params.runId
+      || this.missionActiveRunIds.get(missionId)
+      || this.inMemoryMissions.get(missionId)?.activeRunId
+      || undefined;
     this.emitEvent({
       id: crypto.randomUUID(),
       type: 'mission_failed',
       missionId,
+      ...(runId ? { runId } : {}),
       reason: params.reason,
       failedTaskId: params.failedTaskId ?? null,
       timestamp: new Date().toISOString(),
@@ -640,6 +666,13 @@ export class Orchestrator {
     }).join('; ');
     const reason = `Plan ${planId || 'unknown'} has no active or dispatchable tasks and no dependency-free root tasks. Dependency graph is blocked: ${blockers}.`;
 
+    const existingMission = this.workspaceManager
+      ? await this.workspaceManager.getMission(missionId).catch(() => null)
+      : this.inMemoryMissions.get(missionId);
+    if (existingMission?.activeRunId) {
+      this.missionActiveRunIds.set(missionId, existingMission.activeRunId);
+    }
+
     if (this.workspaceManager) {
       await this.workspaceManager.updateMission(missionId, { status: 'failed', completedAt: now });
     }
@@ -662,8 +695,18 @@ export class Orchestrator {
       ? await this.workspaceManager.getMission(missionId)
       : this.inMemoryMissions.get(missionId);
     if (!mission || TERMINAL_MISSION_STATUSES.has(String(mission.status))) return;
+    if (mission.activeRunId) {
+      this.missionActiveRunIds.set(missionId, mission.activeRunId);
+    }
 
     const now = new Date().toISOString();
+    const existingMission = this.workspaceManager
+      ? await this.workspaceManager.getMission(missionId).catch(() => null)
+      : this.inMemoryMissions.get(missionId);
+    if (existingMission?.activeRunId) {
+      this.missionActiveRunIds.set(missionId, existingMission.activeRunId);
+    }
+
     if (this.workspaceManager) {
       await this.workspaceManager.updateMission(missionId, { status: 'failed', completedAt: now });
     }
@@ -715,6 +758,9 @@ export class Orchestrator {
     // may observe the same already-persisted state. Do not emit duplicate
     // failure events in that case.
     if (mission && (TERMINAL_MISSION_STATUSES.has(String(mission.status)) || mission.status === status)) return;
+    if (mission?.activeRunId) {
+      this.missionActiveRunIds.set(params.missionId, mission.activeRunId);
+    }
 
     if (params.taskId) {
       try {
@@ -826,6 +872,7 @@ export class Orchestrator {
       teamLaunch?: import('@atris-agent-code/domain').TeamLaunch;
       previewOnly?: boolean;
       attachments?: ProviderAttachment[];
+      runId?: string;
     }
   ): Promise<{
     missionId: string;
@@ -837,6 +884,9 @@ export class Orchestrator {
     let currentExecutionMode = this.config.executionMode ?? 'balanced';
     let currentAutomationPolicy: any = null;
     let previousPlanId: string | null = null;
+    if (options?.runId) {
+      this.missionActiveRunIds.set(missionId, options.runId);
+    }
 
     // 1. STATE: Draft/Terminal -> Planning
     if (this.workspaceManager) {
@@ -853,6 +903,9 @@ export class Orchestrator {
         });
       } else {
         previousPlanId = existingMission.planId ?? null;
+        if (existingMission.activeRunId && !options?.runId) {
+          this.missionActiveRunIds.set(missionId, existingMission.activeRunId);
+        }
         currentExecutionMode = (existingMission.executionMode as ExecutionMode) || currentExecutionMode;
         currentAutomationPolicy = existingMission.automationPolicy || null;
         await this.workspaceManager.updateMission(missionId, { status: 'planning', completedAt: null });
@@ -1441,6 +1494,10 @@ export class Orchestrator {
 
     if (allTasks.length === 0) {
       await this.assertTaskCompletionCurrent(event);
+      if (this.workspaceManager && !this.missionActiveRunIds.has(missionId)) {
+        const activeMission = await this.workspaceManager.getMission(missionId).catch(() => null);
+        if (activeMission?.activeRunId) this.missionActiveRunIds.set(missionId, activeMission.activeRunId);
+      }
       this.emitMissionCompleted({
         missionId,
         summary: `Task ${taskId} completed successfully`,
@@ -1461,6 +1518,9 @@ export class Orchestrator {
         ? await this.workspaceManager.getMission(missionId)
         : this.inMemoryMissions.get(missionId);
       if (mission && TERMINAL_MISSION_STATUSES.has(String(mission.status))) return;
+      if (mission?.activeRunId) {
+        this.missionActiveRunIds.set(missionId, mission.activeRunId);
+      }
       const executionMode = (mission?.executionMode || this.config.executionMode || 'balanced') as ExecutionMode;
       const automationPolicy = mission?.automationPolicy as any;
       const reviewerDone = allTasks.some((task) => task.assignedRole === 'reviewer' && task.status === 'done');
@@ -1487,10 +1547,12 @@ export class Orchestrator {
 
       if (!reviewerDone || !qaDone) {
         if (this.workspaceManager) await this.workspaceManager.updateMission(missionId, { status: 'blocked' });
+        const runId = mission?.activeRunId || this.missionActiveRunIds.get(missionId) || undefined;
         this.emitEvent({
           id: crypto.randomUUID(),
           type: 'mission_failed',
           missionId,
+          ...(runId ? { runId } : {}),
           reason: 'Quality gate is incomplete. A dedicated Reviewer and all configured QA tasks must complete before changes can be applied.',
           failedTaskId: taskId,
           timestamp: now,
@@ -1651,6 +1713,10 @@ export class Orchestrator {
     if (cachedMission) {
       this.inMemoryMissions.set(missionId, { ...cachedMission, status: 'failed', updatedAt: now });
     }
+    if (this.workspaceManager) {
+      const mission = await this.workspaceManager.getMission(missionId).catch(() => null);
+      if (mission?.activeRunId) this.missionActiveRunIds.set(missionId, mission.activeRunId);
+    }
 
     this.emitMissionFailed({
       missionId,
@@ -1679,6 +1745,8 @@ export class Orchestrator {
       console.warn(`[Orchestrator] Task ${taskId} exceeded max revision attempts (${this.maxTaskRetries}). Failing mission.`);
 
       if (this.workspaceManager) {
+        const mission = await this.workspaceManager.getMission(missionId).catch(() => null);
+        if (mission?.activeRunId) this.missionActiveRunIds.set(missionId, mission.activeRunId);
         await this.workspaceManager.updateTask(taskId, { status: 'rejected' });
         await this.workspaceManager.updateMission(missionId, { status: 'failed' });
       }
@@ -1752,6 +1820,9 @@ export class Orchestrator {
     }
 
     const mission = await this.workspaceManager.getMission(missionId);
+    if (mission?.activeRunId) {
+      this.missionActiveRunIds.set(missionId, mission.activeRunId);
+    }
     if ((options?.expectedPlanId && options.expectedPlanId !== mission?.planId)
       || (options?.expectedRunId && options.expectedRunId !== mission?.activeRunId)) {
       throw new Error('The approval no longer belongs to the current plan/run.');
@@ -1844,6 +1915,9 @@ export class Orchestrator {
   async selectCandidate(missionId: string, selectedTaskId: string, reason: string): Promise<void> {
     if (!this.workspaceManager) throw new Error('Candidate selection requires a WorkspaceManager.');
     const mission = await this.workspaceManager.getMission(missionId);
+    if (mission?.activeRunId) {
+      this.missionActiveRunIds.set(missionId, mission.activeRunId);
+    }
     if (!mission) throw new Error(`Mission '${missionId}' was not found.`);
     if (TERMINAL_MISSION_STATUSES.has(String(mission.status))) throw new Error(`Mission '${missionId}' is already ${mission.status}.`);
     if (mission.executionMode !== 'candidate') throw new Error('Candidate selection is only valid for missions in Candidate mode.');

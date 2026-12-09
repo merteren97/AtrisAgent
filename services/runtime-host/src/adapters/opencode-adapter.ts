@@ -113,6 +113,12 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
   private questionDeliveries = new Set<string>();
   private profileModes = new Map<string, 'isolated' | 'shared_cli'>();
   private reusableSessions = new Map<string, { serverKey: string; profileId: string; cwd: string }>();
+  private reasoningBuffers = new Map<string, {
+    buffer: string;
+    lastPartId?: string;
+    lastSnapshot?: string;
+    timer?: ReturnType<typeof setTimeout>;
+  }>();
 
   override isSessionAlive(sessionId: string): boolean {
     const context = this.sessionContext.get(sessionId);
@@ -1130,6 +1136,7 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
     const type = event.type || effectiveEnvelope.type;
     const timestamp = new Date().toISOString();
     if (type === 'question.asked') {
+      this.flushReasoningBuffer(sessionId);
       // Global streams may contain other sessions; questions require an explicit session match.
       if (relatedSessionId !== context.runtimeSessionId || typeof properties.id !== 'string') return;
       const questions = normalizeOpenCodeQuestions(properties.questions);
@@ -1167,9 +1174,15 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
       if (relatedSessionId !== context.runtimeSessionId) return;
       const part = properties.part || {};
       const text = properties.delta || part.text;
-      if (part.type === 'text' && text) this.emitEvent({ id: crypto.randomUUID(), type: 'text_delta', missionId: context.missionId, agentInstanceId: sessionId, content: text, timestamp });
-      if (part.type === 'reasoning' && text) this.emitEvent({ id: crypto.randomUUID(), type: 'agent_thought', missionId: context.missionId, taskId: context.taskId, agentInstanceId: sessionId, thought: text, timestamp });
+      if (part.type === 'text' && text) {
+        this.flushReasoningBuffer(sessionId);
+        this.emitEvent({ id: crypto.randomUUID(), type: 'text_delta', missionId: context.missionId, agentInstanceId: sessionId, content: text, timestamp });
+      }
+      if (part.type === 'reasoning') {
+        this.appendReasoningDelta(sessionId, part, typeof properties.delta === 'string' ? properties.delta : undefined);
+      }
       if (part.type === 'tool') {
+        this.flushReasoningBuffer(sessionId);
         const correlation = openCodeCorrelationFields(part, properties);
         if (part.state?.status === 'running') this.emitEvent({ id: crypto.randomUUID(), type: 'tool_call_started', missionId: context.missionId, agentInstanceId: sessionId, toolName: part.tool || 'tool', args: part.state?.input || {}, ...correlation, timestamp });
         if (['completed', 'error'].includes(part.state?.status)) this.emitEvent({ id: crypto.randomUUID(), type: 'tool_call_completed', missionId: context.missionId, agentInstanceId: sessionId, toolName: part.tool || 'tool', result: JSON.stringify(part.state?.output || part.state?.error || ''), success: part.state?.status === 'completed', ...correlation, timestamp });
@@ -1181,6 +1194,7 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
       this.recordProviderUsage(sessionId, info, { accumulate: true, messageId });
     } else if (type === 'permission.updated' || type === 'permission.asked') {
       if (relatedSessionId !== context.runtimeSessionId) return;
+      this.flushReasoningBuffer(sessionId);
       const permission = properties.permission || properties;
       const input = permission.input || permission.metadata || {};
       this.emitEvent({
@@ -1199,6 +1213,7 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
       });
     } else if (type === 'session.idle') {
       if (relatedSessionId !== context.runtimeSessionId) return;
+      this.flushReasoningBuffer(sessionId);
       if (this.isAwaitingUser(sessionId)) return;
       this.recordProviderUsage(sessionId, properties);
       this.emitEvent({ id: crypto.randomUUID(), type: 'task_completed', missionId: context.missionId, taskId: context.taskId, agentInstanceId: sessionId, result: 'OpenCode session completed', timestamp });
@@ -1207,12 +1222,113 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
       this.cleanupSession(sessionId);
     } else if (type === 'session.error') {
       if (relatedSessionId !== context.runtimeSessionId) return;
+      this.flushReasoningBuffer(sessionId);
       this.emitFailure(sessionId, properties.error?.message || properties.error || 'OpenCode session failed');
       this.cleanupSession(sessionId);
     }
   }
 
+  private appendReasoningDelta(sessionId: string, part: Record<string, any>, delta?: string): void {
+    let entry = this.reasoningBuffers.get(sessionId);
+    if (!entry) {
+      entry = { buffer: '' };
+      this.reasoningBuffers.set(sessionId, entry);
+    }
+
+    const partId = typeof part.id === 'string' ? part.id : undefined;
+    const partText = typeof part.text === 'string' ? part.text : '';
+    let increment = '';
+
+    if (delta) {
+      increment = delta;
+      if (partText) {
+        entry.lastPartId = partId;
+        entry.lastSnapshot = partText;
+      }
+    } else if (partText) {
+      if (partId && entry.lastPartId && partId !== entry.lastPartId) {
+        entry.lastSnapshot = '';
+      }
+      entry.lastPartId = partId;
+      const prev = entry.lastSnapshot || '';
+      if (prev && partText.startsWith(prev)) {
+        increment = partText.slice(prev.length);
+      } else if (partText !== prev) {
+        increment = partText;
+      }
+      entry.lastSnapshot = partText;
+    }
+
+    if (!increment) return;
+    entry.buffer += increment;
+
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = undefined;
+    }
+
+    if (entry.buffer.includes('\n\n')) {
+      this.flushReasoningBuffer(sessionId);
+      return;
+    }
+
+    if (entry.buffer.length >= 300) {
+      const boundaryMatch = entry.buffer.match(/^([\s\S]{200,}?(?:[.!?]\s|\s))([\s\S]*)$/);
+      if (boundaryMatch) {
+        const prefix = boundaryMatch[1];
+        const remainder = boundaryMatch[2];
+        entry.buffer = prefix;
+        this.flushReasoningBuffer(sessionId);
+        entry.buffer = remainder;
+      } else if (entry.buffer.length >= 500) {
+        this.flushReasoningBuffer(sessionId);
+        return;
+      }
+    }
+
+    if (entry.buffer) {
+      entry.timer = setTimeout(() => {
+        this.flushReasoningBuffer(sessionId);
+      }, 300);
+      entry.timer.unref?.();
+    }
+  }
+
+  private flushReasoningBuffer(sessionId: string): void {
+    const entry = this.reasoningBuffers.get(sessionId);
+    if (!entry) return;
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = undefined;
+    }
+    const thought = entry.buffer;
+    entry.buffer = '';
+    if (!thought.trim() || this.isSessionCancelled(sessionId)) return;
+    const context = this.sessionContext.get(sessionId);
+    if (!context) return;
+    this.emitEvent({
+      id: crypto.randomUUID(),
+      type: 'agent_thought',
+      missionId: context.missionId,
+      taskId: context.taskId,
+      agentInstanceId: sessionId,
+      thought,
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  private clearReasoningBuffer(sessionId: string): void {
+    const entry = this.reasoningBuffers.get(sessionId);
+    if (!entry) return;
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = undefined;
+    }
+    this.reasoningBuffers.delete(sessionId);
+  }
+
   private cleanupSession(sessionId: string): void {
+    this.clearReasoningBuffer(sessionId);
     const context = this.sessionContext.get(sessionId);
     for (const [key, question] of this.pendingQuestions) {
       if (question.agentInstanceId !== sessionId) continue;

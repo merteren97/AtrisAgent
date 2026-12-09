@@ -15,6 +15,7 @@ let unsubscribeMission: (() => void) | null = null;
 const highestSequenceByMission = new Map<string, number>();
 const refreshedPlanByMission = new Map<string, string>();
 const TEXT_DELTA_BATCH_MS = 50;
+const THOUGHT_DELTA_BATCH_MS = 120;
 
 type PendingTextDelta = {
   key: string;
@@ -29,7 +30,20 @@ type PendingTextDelta = {
   timer: ReturnType<typeof setTimeout>;
 };
 
+type PendingThoughtDelta = {
+  key: string;
+  eventData: any;
+  content: string;
+  agentRole: string;
+  eventIds: string[];
+  eventIdsTruncated: boolean;
+  startSequence?: number;
+  endSequence?: number;
+  timer: ReturnType<typeof setTimeout>;
+};
+
 const pendingTextDeltas: PendingTextDelta[] = [];
+const pendingThoughtDeltas = new Map<string, PendingThoughtDelta>();
 const MAX_BATCH_EVENT_IDS = 64;
 
 function timestampLabel(value?: string): string {
@@ -63,6 +77,17 @@ function streamKey(eventData: any, sourceRole: string): string {
   return `${eventData.missionId}:${agentId}:${responseId}`;
 }
 
+function thoughtStreamKey(eventData: any, agentRole: string): string {
+  const agentId = optionalString(eventData.agentInstanceId) || agentRole;
+  const taskId = optionalString(eventData.taskId) || optionalString(eventData.turnId) || 'default';
+  return `${eventData.missionId}:${agentId}:${taskId}`;
+}
+
+function streamAgentPrefix(eventData: any): string | undefined {
+  const agentId = optionalString(eventData.agentInstanceId);
+  return agentId ? `${eventData.missionId}:${agentId}:` : undefined;
+}
+
 function projectStreamEventData(eventData: any): any {
   const projected = { ...eventData };
   // Keep streamed text in TimelineItem.content only. Holding it in the queued
@@ -72,7 +97,10 @@ function projectStreamEventData(eventData: any): any {
   return projected;
 }
 
-function appendBatchEventId(pending: PendingTextDelta, eventData: any): void {
+function appendBatchEventId(
+  pending: Pick<PendingTextDelta, 'eventIds' | 'eventIdsTruncated'>,
+  eventData: any,
+): void {
   const id = optionalString(eventData.id);
   if (!id || pending.eventIds.includes(id)) return;
   if (pending.eventIds.length < MAX_BATCH_EVENT_IDS) {
@@ -112,10 +140,74 @@ function flushTextDelta(pending: PendingTextDelta): void {
 }
 
 /** Flushes queued stream fragments before an ordered non-text event is applied. */
-export function flushPendingTextDeltas(missionId?: string): void {
+export function flushPendingTextDeltas(missionId?: string, streamOrAgentPrefix?: string): void {
   for (const pending of [...pendingTextDeltas]) {
-    if (!missionId || pending.eventData.missionId === missionId) flushTextDelta(pending);
+    if (missionId && pending.eventData.missionId !== missionId) continue;
+    if (streamOrAgentPrefix && pending.key !== streamOrAgentPrefix && !pending.key.startsWith(streamOrAgentPrefix)) continue;
+    flushTextDelta(pending);
   }
+}
+
+function flushThoughtDelta(pending: PendingThoughtDelta): void {
+  clearTimeout(pending.timer);
+  if (pendingThoughtDeltas.get(pending.key) === pending) {
+    pendingThoughtDeltas.delete(pending.key);
+  }
+  const store = useMissionStore.getState();
+  if (!store.activeMissionId || pending.eventData.missionId !== store.activeMissionId) return;
+  append(pending.eventData, pending.content, {
+    type: 'event',
+    eventType: 'agent_thought',
+    agentRole: pending.agentRole,
+    metadata: {
+      streamKey: pending.key,
+      streamEventIds: pending.eventIds,
+      ...(pending.eventIdsTruncated ? { streamEventIdsTruncated: true } : {}),
+      ...(pending.startSequence !== undefined ? { streamStartSequence: pending.startSequence } : {}),
+      ...(pending.endSequence !== undefined ? { streamEndSequence: pending.endSequence, sequence: pending.endSequence } : {}),
+    },
+  });
+  if (pending.eventData.agentInstanceId) {
+    useAgentStore.getState().patchAgent(pending.eventData.agentInstanceId, { lastActivityAt: pending.eventData.timestamp });
+  }
+}
+
+/** Flushes queued thought fragments before an ordered non-thought event is applied. */
+export function flushPendingThoughtDeltas(missionId?: string, streamOrAgentPrefix?: string): void {
+  for (const pending of [...pendingThoughtDeltas.values()]) {
+    if (missionId && pending.eventData.missionId !== missionId) continue;
+    if (streamOrAgentPrefix && pending.key !== streamOrAgentPrefix && !pending.key.startsWith(streamOrAgentPrefix)) continue;
+    flushThoughtDelta(pending);
+  }
+}
+
+function queueThoughtDelta(eventData: any, content: string, agentRole: string): void {
+  if (!content) {
+    if (eventData.agentInstanceId) useAgentStore.getState().patchAgent(eventData.agentInstanceId, { lastActivityAt: eventData.timestamp });
+    return;
+  }
+  const key = thoughtStreamKey(eventData, agentRole);
+  const existing = pendingThoughtDeltas.get(key);
+  if (existing) {
+    existing.content = boundStreamContent(existing.content + content);
+    existing.eventData = { ...existing.eventData, ...projectStreamEventData(eventData), id: existing.eventData.id };
+    existing.endSequence = typeof eventData.sequence === 'number' ? eventData.sequence : existing.endSequence;
+    appendBatchEventId(existing, eventData);
+    return;
+  }
+  let pending!: PendingThoughtDelta;
+  pending = {
+    key,
+    eventData: projectStreamEventData(eventData),
+    content: boundStreamContent(content),
+    agentRole,
+    eventIds: optionalString(eventData.id) ? [eventData.id] : [],
+    eventIdsTruncated: false,
+    startSequence: typeof eventData.sequence === 'number' ? eventData.sequence : undefined,
+    endSequence: typeof eventData.sequence === 'number' ? eventData.sequence : undefined,
+    timer: setTimeout(() => flushThoughtDelta(pending), THOUGHT_DELTA_BATCH_MS),
+  };
+  pendingThoughtDeltas.set(key, pending);
 }
 
 function queueTextDelta(eventData: any, content: string, agentRole: string, orchestratorOutput: boolean): void {
@@ -176,8 +268,20 @@ export function handleIncomingEvent(eventData: any): void {
       return;
     }
   }
-  if (eventData.type !== 'text_delta') flushPendingTextDeltas(eventData.missionId);
   const agents = useAgentStore.getState();
+  if (eventData.type !== 'text_delta' && eventData.type !== 'agent_thought') {
+    flushPendingTextDeltas(eventData.missionId);
+    flushPendingThoughtDeltas(eventData.missionId);
+  } else if (eventData.type === 'agent_thought') {
+    const targetPrefix = streamAgentPrefix(eventData)
+      || streamKey(eventData, eventData.agentRole || eventData.role || 'agent');
+    flushPendingTextDeltas(eventData.missionId, targetPrefix);
+  } else if (eventData.type === 'text_delta') {
+    const sourceAgent = agents.agents.find((agent) => agent.id === eventData.agentInstanceId);
+    const sourceRole = sourceAgent?.role || eventData.agentRole || eventData.role || 'agent';
+    const targetPrefix = streamAgentPrefix(eventData) || thoughtStreamKey(eventData, sourceRole);
+    flushPendingThoughtDeltas(eventData.missionId, targetPrefix);
+  }
   const isCancelledExecution = (): boolean => {
     const missionCancelled = missions.missions.find((mission) => mission.id === eventData.missionId)?.status === 'cancelled';
     const taskCancelled = eventData.taskId
@@ -410,11 +514,21 @@ export function handleIncomingEvent(eventData: any): void {
       append(eventData, `Context compacted${eventData.beforeTokens && eventData.afterTokens ? `: ${eventData.beforeTokens} → ${eventData.afterTokens} tokens` : '.'}`, { agentRole: eventData.role || 'agent' });
       break;
 
-    case 'agent_thought':
+    case 'agent_thought': {
       if (isCancelledExecution()) break;
-      append(eventData, eventData.thought || 'Agent is reasoning.', { agentRole: eventData.agentRole || 'agent' });
+      const thoughtRole = eventData.agentRole || eventData.role || 'agent';
+      if (typeof eventData.thought === 'string' && eventData.thought.length > 0) {
+        queueThoughtDelta(eventData, eventData.thought, thoughtRole);
+        if (eventData.missionId) {
+          useOrchestrationGraphStore.getState().applyMissionEvent(eventData.missionId, eventData);
+        }
+        recordSequence(eventData);
+        return;
+      }
+      append(eventData, 'Agent is reasoning.', { agentRole: thoughtRole });
       if (eventData.agentInstanceId) agents.patchAgent(eventData.agentInstanceId, { lastActivityAt: eventData.timestamp });
       break;
+    }
 
     case 'text_delta': {
       if (isCancelledExecution()) break;
@@ -748,6 +862,7 @@ export function initEventListener(): () => void {
     }
     if (state.activeMissionId === previous.activeMissionId) return;
     flushPendingTextDeltas(previous.activeMissionId || undefined);
+    flushPendingThoughtDeltas(previous.activeMissionId || undefined);
     streamAbortController?.abort();
     if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
     reconnectTimer = null;
@@ -756,6 +871,7 @@ export function initEventListener(): () => void {
   void connectSse();
   return () => {
     flushPendingTextDeltas();
+    flushPendingThoughtDeltas();
     transportActive = false;
     streamAbortController?.abort();
     streamAbortController = null;

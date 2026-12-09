@@ -197,6 +197,22 @@ export interface SchematicGraphStructure {
   structuralKey: string;
 }
 
+export function findAgentForTask(
+  agents: GraphAgent[],
+  taskId?: string | null,
+  assignedAgentId?: string | null,
+): GraphAgent | undefined {
+  if (assignedAgentId) {
+    const assigned = agents.find((a) => a.id === assignedAgentId);
+    if (assigned) return assigned;
+  }
+  if (!taskId) return undefined;
+  for (let i = agents.length - 1; i >= 0; i -= 1) {
+    if (agents[i]?.taskId === taskId) return agents[i];
+  }
+  return undefined;
+}
+
 export function selectActivePlanTasks(snapshot: MissionGraphSnapshot): GraphTaskNode[] {
   return snapshot.activePlanId
     ? snapshot.tasks.filter((task) => task.planId === snapshot.activePlanId)
@@ -237,7 +253,7 @@ export function buildSchematicGraphStructure(
   }
 
   const builderTasks = activeTasks.filter((task) => {
-    const agent = snapshot.agents.find((a) => a.id === task.assignedAgentId || a.taskId === task.id);
+    const agent = findAgentForTask(snapshot.agents, task.id, task.assignedAgentId);
     return (agent?.role || task.assignedRole) === 'builder';
   });
 
@@ -300,7 +316,11 @@ const HYDRATE_REFRESH_EVENTS = new Set([
   'stream_gap',
   'plan_generated',
   'plan_revised',
+  'task_assigned',
+  'task_completed',
+  'task_failed',
   'agent_spawned',
+  'agent_completed',
   'approval_requested',
   'approval_responded',
 ]);
@@ -435,10 +455,18 @@ export const useOrchestrationGraphStore = create<OrchestrationGraphState>((set, 
             errorByMission: { ...state.errorByMission, [missionId]: null },
           };
         }
+        const selectedTask = state.selectedNodeId
+          ? snapshot.tasks.find((t) => t.id === state.selectedNodeId)
+          : undefined;
+        const nextSelectedAgentId =
+          selectedTask?.assignedAgentId && selectedTask.assignedAgentId !== state.selectedAgentId
+            ? selectedTask.assignedAgentId
+            : state.selectedAgentId;
         return {
           snapshotsByMission: { ...state.snapshotsByMission, [missionId]: snapshot },
           loadingByMission: { ...state.loadingByMission, [missionId]: false },
           errorByMission: { ...state.errorByMission, [missionId]: null },
+          ...(nextSelectedAgentId !== state.selectedAgentId ? { selectedAgentId: nextSelectedAgentId } : {}),
         };
       });
     } catch (error) {
@@ -487,6 +515,9 @@ export const useOrchestrationGraphStore = create<OrchestrationGraphState>((set, 
         break;
       case 'mission_failed':
         nextMission = { ...nextMission, status: 'failed', updatedAt: timestamp };
+        break;
+      case 'mission_cancelled':
+        nextMission = { ...nextMission, status: 'cancelled', updatedAt: timestamp };
         break;
       case 'task_created': {
         const taskId = str(event.taskId);
@@ -726,20 +757,32 @@ export const useOrchestrationGraphStore = create<OrchestrationGraphState>((set, 
       ? eventSeq
       : currentSnapshot.sequence;
 
-    set((state) => ({
-      snapshotsByMission: {
-        ...state.snapshotsByMission,
-        [missionId]: {
-          ...currentSnapshot,
-          sequence: nextSequence,
-          mission: nextMission,
-          tasks: nextTasks,
-          agents: nextAgents,
-          approvals: nextApprovals,
-          directives: nextDirectives,
+    const nextSnapshot: MissionGraphSnapshot = {
+      ...currentSnapshot,
+      sequence: nextSequence,
+      mission: nextMission,
+      tasks: nextTasks,
+      agents: nextAgents,
+      approvals: nextApprovals,
+      directives: nextDirectives,
+    };
+
+    set((state) => {
+      const selectedTask = state.selectedNodeId
+        ? nextSnapshot.tasks.find((t) => t.id === state.selectedNodeId)
+        : undefined;
+      const nextSelectedAgentId =
+        selectedTask?.assignedAgentId && selectedTask.assignedAgentId !== state.selectedAgentId
+          ? selectedTask.assignedAgentId
+          : state.selectedAgentId;
+      return {
+        snapshotsByMission: {
+          ...state.snapshotsByMission,
+          [missionId]: nextSnapshot,
         },
-      },
-    }));
+        ...(nextSelectedAgentId !== state.selectedAgentId ? { selectedAgentId: nextSelectedAgentId } : {}),
+      };
+    });
   },
 
   selectNode: (nodeId, agentId = null) => {

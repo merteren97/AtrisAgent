@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, isNull } from 'drizzle-orm';
 import {
   conversationTurns,
   artifacts,
@@ -562,6 +562,10 @@ export class OrchestratorV2 extends LegacyOrchestrator {
     }
     const readyIds = new Set(ready.map((task) => task.id));
     for (const id of resumable) {
+      const targetTask = planTasks.find((task) => task.id === id);
+      if (targetTask) {
+        await this.consumeTargetedDirectivesForTaskRetry(missionId, targetTask);
+      }
       await manager.updateTask(id, { completedAt: null, ...(readyIds.has(id) ? {} : { status: 'planned', assignedAgentId: null }) });
     }
     const retried: TaskSelect[] = [];
@@ -572,17 +576,62 @@ export class OrchestratorV2 extends LegacyOrchestrator {
     return retried;
   }
 
+  private async consumeTargetedDirectivesForTaskRetry(missionId: string, task: TaskSelect): Promise<TaskSelect> {
+    if (!this.v2Db || !this.v2WorkspaceManager) return task;
+    const candidateAgentIds = new Set<string>();
+    if (task.assignedAgentId) candidateAgentIds.add(task.assignedAgentId);
+    const attemptRows = await this.v2Db
+      .select({ agentInstanceId: taskAttempts.agentInstanceId })
+      .from(taskAttempts)
+      .where(eq(taskAttempts.taskId, task.id));
+    for (const row of attemptRows) {
+      if (row.agentInstanceId) candidateAgentIds.add(row.agentInstanceId);
+    }
+    if (candidateAgentIds.size === 0) return task;
+
+    const matched = await this.v2Db
+      .select()
+      .from(turnDirectives)
+      .where(and(
+        eq(turnDirectives.missionId, missionId),
+        eq(turnDirectives.status, 'pending'),
+        isNotNull(turnDirectives.targetAgentId),
+        inArray(turnDirectives.targetAgentId, [...candidateAgentIds]),
+      ));
+    if (matched.length === 0) return task;
+
+    matched.sort((left, right) => left.createdAt.localeCompare(right.createdAt));
+    const now = new Date().toISOString();
+    await this.v2Db
+      .update(turnDirectives)
+      .set({ status: 'applied', appliedAt: now })
+      .where(and(
+        inArray(turnDirectives.id, matched.map((row) => row.id)),
+        eq(turnDirectives.status, 'pending'),
+      ));
+
+    const directiveSection = `User follow-up directive for this retry:\n${matched.map((row) => row.content).join('\n\n')}`;
+    const updatedDescription = task.description?.trim()
+      ? `${task.description.trimEnd()}\n\n${directiveSection}`
+      : directiveSection;
+    return this.v2WorkspaceManager.updateTask(task.id, { description: updatedDescription });
+  }
+
   override async assignTask(taskId: string, agentRole?: AgentRole): Promise<TaskSelect> {
-    const task = this.v2WorkspaceManager ? await this.v2WorkspaceManager.getTask(taskId) : null;
+    let task = this.v2WorkspaceManager ? await this.v2WorkspaceManager.getTask(taskId) : null;
     const lifecycle = task ? this.lifecycleByMission.get(task.missionId) : undefined;
     try {
       if (task) {
         const policy = await this.requestPolicyForPlan(task.missionId, task.planId);
         const mission = await this.v2WorkspaceManager!.getMission(task.missionId);
+        if (mission?.activeRunId) {
+          this.missionActiveRunIds.set(task.missionId, mission.activeRunId);
+        }
         if (mission?.planId && task.planId !== mission.planId) throw new Error('Cannot dispatch a task from a superseded plan.');
         if (policy?.workMode === 'plan') throw new Error('Plan work mode forbids all worker dispatch. Start a new execution turn.');
         if (policy?.workMode === 'research' && (agentRole || task.assignedRole) !== 'researcher') throw new Error('Research work mode forbids non-research worker dispatch.');
         if (policy?.teamLaunch === 'confirm' && mission?.status === 'waiting_for_approval') throw new Error('Team launch is awaiting plan approval.');
+        task = await this.consumeTargetedDirectivesForTaskRetry(task.missionId, task);
       }
       if (lifecycle?.runId && this.cancelledRunIds.has(lifecycle.runId)) {
         throw new Error('The orchestration run was cancelled.');
@@ -631,7 +680,7 @@ export class OrchestratorV2 extends LegacyOrchestrator {
     }
   }
 
-  override emitMissionCompleted(params: { missionId?: string; summary: string; tasksCompleted: number; totalTasks: number }): void {
+  override emitMissionCompleted(params: { missionId?: string; summary: string; tasksCompleted: number; totalTasks: number; runId?: string }): void {
     const missionId = params.missionId || '';
     if (this.deferredCompletionMissions.has(missionId)) {
       this.deferredCompletions.set(missionId, {
@@ -649,16 +698,19 @@ export class OrchestratorV2 extends LegacyOrchestrator {
       return;
     }
     const lifecycle = this.lifecycleByMission.get(missionId);
+    const runId = params.runId || lifecycle?.runId || this.missionActiveRunIds.get(missionId) || undefined;
     this.v2EventBus?.emit({ id: crypto.randomUUID(), type: 'mission_completed', missionId, ...lifecycle,
+      ...(runId ? { runId } : {}),
       summary: params.summary, tasksCompleted: params.tasksCompleted, totalTasks: params.totalTasks, timestamp: new Date().toISOString() });
     this.evictTerminalMissionState(missionId);
   }
 
   private emitDurableCompletion(params: { missionId: string; planId: string; summary: string;
-    tasksCompleted: number; totalTasks: number }): void {
+    tasksCompleted: number; totalTasks: number; runId?: string }): void {
     const lifecycle = this.lifecycleByMission.get(params.missionId);
+    const runId = params.runId || lifecycle?.runId || this.missionActiveRunIds.get(params.missionId) || undefined;
     this.v2EventBus?.emit({ id: `mission-completed:${params.missionId}:${params.planId}`, type: 'mission_completed',
-      missionId: params.missionId, ...lifecycle, summary: params.summary, tasksCompleted: params.tasksCompleted,
+      missionId: params.missionId, ...lifecycle, ...(runId ? { runId } : {}), summary: params.summary, tasksCompleted: params.tasksCompleted,
       totalTasks: params.totalTasks, timestamp: new Date().toISOString() });
   }
 
@@ -735,7 +787,11 @@ export class OrchestratorV2 extends LegacyOrchestrator {
       this.trace('completion-suppressed-before-event', { missionId: params.missionId, planId: params.planId });
       return;
     }
-    this.emitDurableCompletion(params);
+    const activeMission = this.v2WorkspaceManager
+      ? await this.v2WorkspaceManager.getMission(params.missionId).catch(() => null)
+      : null;
+    const resolvedRunId = existing?.runId || lifecycle?.runId || activeMission?.activeRunId || this.missionActiveRunIds.get(params.missionId) || undefined;
+    this.emitDurableCompletion({ ...params, ...(resolvedRunId ? { runId: resolvedRunId } : {}) });
     if (this.v2Db) await this.v2Db.update(missionCompletions).set({ status: 'completed', completedAt: new Date().toISOString() })
       .where(and(
         eq(missionCompletions.missionId, params.missionId),
@@ -836,10 +892,12 @@ export class OrchestratorV2 extends LegacyOrchestrator {
     }
   }
 
-  override emitMissionFailed(params: { missionId?: string; reason: string; failedTaskId?: string | null }): void {
+  override emitMissionFailed(params: { missionId?: string; reason: string; failedTaskId?: string | null; runId?: string }): void {
     const missionId = params.missionId || '';
     const lifecycle = this.lifecycleByMission.get(missionId);
+    const runId = params.runId || lifecycle?.runId || this.missionActiveRunIds.get(missionId) || undefined;
     this.v2EventBus?.emit({ id: crypto.randomUUID(), type: 'mission_failed', missionId, ...lifecycle,
+      ...(runId ? { runId } : {}),
       reason: params.reason, failedTaskId: params.failedTaskId ?? null, timestamp: new Date().toISOString() });
     this.evictTerminalMissionState(missionId);
   }
@@ -862,12 +920,49 @@ export class OrchestratorV2 extends LegacyOrchestrator {
     directiveId?: string;
   }): Promise<{ boundary: 'future_tasks' | 'synthesis'; directiveId: string }> {
     return this.enqueueMission(params.missionId, async () => {
-      const lifecycle = this.lifecycleByMission.get(params.missionId);
-      if (!lifecycle?.turnId || lifecycle.turnId !== params.targetTurnId) throw new Error('The active turn changed before steering could be applied.');
       const manager = this.v2WorkspaceManager;
       if (!manager) throw new Error('Durable orchestration is unavailable.');
       const mission = await manager.getMission(params.missionId);
       if (!mission || TERMINAL_MISSION_STATUSES.has(String(mission.status))) throw new Error('The active turn has already finished.');
+
+      const lifecycle = this.lifecycleByMission.get(params.missionId);
+      let activeDbRun: { id: string; turnId: string | null } | undefined;
+      if (this.v2Db) {
+        const runs = await this.v2Db
+          .select({ id: missionRuns.id, turnId: missionRuns.turnId, startedAt: missionRuns.startedAt })
+          .from(missionRuns)
+          .where(and(eq(missionRuns.missionId, params.missionId), inArray(missionRuns.status, ['starting', 'running'])));
+        runs.sort((a, b) => (b.startedAt || '').localeCompare(a.startedAt || ''));
+        activeDbRun = runs.find((run) => run.turnId === params.targetTurnId) || runs[0];
+      }
+
+      if (!lifecycle?.turnId) {
+        if (activeDbRun?.turnId && activeDbRun.turnId !== params.targetTurnId) {
+          this.setMissionLifecycle(params.missionId, {
+            turnId: activeDbRun.turnId,
+            runId: activeDbRun.id,
+          });
+        } else {
+          this.setMissionLifecycle(params.missionId, {
+            turnId: params.targetTurnId,
+            runId: activeDbRun?.id || mission.activeRunId || undefined,
+          });
+        }
+      } else if (lifecycle.turnId !== params.targetTurnId) {
+        if (activeDbRun?.turnId === params.targetTurnId) {
+          this.setMissionLifecycle(params.missionId, {
+            turnId: params.targetTurnId,
+            runId: activeDbRun.id,
+          });
+        } else if (!this.v2Db) {
+          throw new Error('The active turn changed before steering could be applied.');
+        } else {
+          this.setMissionLifecycle(params.missionId, {
+            turnId: activeDbRun?.turnId || lifecycle.turnId,
+            runId: activeDbRun?.id || lifecycle.runId || mission.activeRunId || undefined,
+          });
+        }
+      }
       const directiveId = params.directiveId || crypto.randomUUID();
       const now = new Date().toISOString();
       const tasks = (await manager.listTasks(params.missionId)).filter((task) => task.planId === mission.planId);
@@ -1113,12 +1208,35 @@ export class OrchestratorV2 extends LegacyOrchestrator {
           };
         }
         this.trace('supervisor-invalid-json', { missionId, turnId, rawLength: raw.length });
+        this.emitEvent({
+          id: crypto.randomUUID(),
+          type: 'agent_error',
+          missionId,
+          turnId,
+          runId: options?.runId,
+          taskId: `supervisor:${turnId}`,
+          agentProfileId: supervisorProfileId,
+          error: 'Orchestrator LLM returned invalid decision JSON; falling back to deterministic planning.',
+          timestamp: new Date().toISOString(),
+        });
       } catch (error) {
         if (error instanceof Error && error.message === 'Supervisor turn cancelled.') throw error;
+        const errorMessage = String(redactSensitiveValue(error instanceof Error ? error.message : String(error)));
         this.trace('supervisor-runtime-fallback', {
           missionId,
           turnId,
-          error: error instanceof Error ? error.message : String(error),
+          error: errorMessage,
+        });
+        this.emitEvent({
+          id: crypto.randomUUID(),
+          type: 'agent_error',
+          missionId,
+          turnId,
+          runId: options?.runId,
+          taskId: `supervisor:${turnId}`,
+          agentProfileId: supervisorProfileId,
+          error: `Orchestrator LLM turn failed (${errorMessage}); falling back to deterministic planning.`,
+          timestamp: new Date().toISOString(),
         });
       }
     }
@@ -1176,18 +1294,25 @@ export class OrchestratorV2 extends LegacyOrchestrator {
     hasPriorConversation: boolean;
     agentProfileIds?: Partial<Record<AgentRole, string>>;
     options?: StartMissionOptionsV2;
+    planningResources?: SupervisorPlanningResources;
   }): Promise<{
     missionId: string;
     planId: string;
     tasks: TaskSelect[];
     structuredPlan: StructuredPlan;
   }> {
+    const routingDefaults = params.options?.routingDefaults
+      ?? (this.v2GetRoutingDefaults ? await Promise.resolve(this.v2GetRoutingDefaults()).catch(() => undefined) : undefined);
+    const planningResources = params.planningResources
+      ?? await getSupervisorPlanningResources(params.missionId, params.agentProfileIds).catch(() => undefined);
     const manager = this.v2WorkspaceManager;
     if (!manager) {
       return super.startMission(params.missionId, params.request, {
         command: 'plan',
         agentProfileIds: params.agentProfileIds,
-        rawModelPlanOutput: JSON.stringify({ tasks: decisionToTaskPlan(params.decision) }),
+        rawModelPlanOutput: JSON.stringify({
+          tasks: decisionToTaskPlan(params.decision, { routingDefaults, planningResources }),
+        }),
       });
     }
 
@@ -1197,10 +1322,8 @@ export class OrchestratorV2 extends LegacyOrchestrator {
       this.planAttachments.set(planId, params.options.attachments);
     }
     this.trackMissionPlan(params.missionId, planId);
-    const routingDefaults = params.options?.routingDefaults
-      ?? (this.v2GetRoutingDefaults ? await Promise.resolve(this.v2GetRoutingDefaults()).catch(() => undefined) : undefined);
     const fileContext = attachmentContext(params.options?.attachments);
-    const taskSpecs = decisionToTaskPlan(params.decision, { routingDefaults }).map((task) => ({ ...task,
+    const taskSpecs = decisionToTaskPlan(params.decision, { routingDefaults, planningResources }).map((task) => ({ ...task,
       description: [task.description, fileContext].filter(Boolean).join('\n\n'),
     }));
     const structuredPlan: StructuredPlan = {
@@ -1438,6 +1561,7 @@ export class OrchestratorV2 extends LegacyOrchestrator {
           hasPriorConversation,
           agentProfileIds: options?.agentProfileIds,
           options,
+          planningResources: turnContext.planningResources,
         });
       } catch (error) {
         if (!this.isRunFenceError(error)) {
@@ -1674,6 +1798,7 @@ export class OrchestratorV2 extends LegacyOrchestrator {
     }
     this.emitMissionFailed({
       missionId: event.missionId,
+      runId: event.runId || this.lifecycleByMission.get(event.missionId)?.runId,
       reason: `${task.assignedRole === 'reviewer' ? 'Reviewer' : 'QA'} quality gate failed: ${verdict.summary}`,
       failedTaskId: task.id,
     });
@@ -2516,6 +2641,9 @@ export class OrchestratorV2 extends LegacyOrchestrator {
     if (!mission) {
       this.trace('mission-missing', { missionId });
       return;
+    }
+    if (mission.activeRunId) {
+      this.missionActiveRunIds.set(missionId, mission.activeRunId);
     }
     if (TERMINAL_MISSION_STATUSES.has(String(mission.status))) {
       this.trace('terminal-mission-skip', { missionId, status: mission.status });

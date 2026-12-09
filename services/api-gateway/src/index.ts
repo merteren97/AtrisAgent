@@ -530,7 +530,7 @@ const PROFILE_ROUTE_POLICY_KEYS = [
 ] as const;
 const PROFILE_SELECTION_MODES = new Set(['auto', 'prefer', 'fixed']);
 const PROFILE_REASONING_LEVELS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
-const PROFILE_RUNTIME_TYPES = new Set(['codex', 'claude_code', 'antigravity', 'opencode']);
+const PROFILE_RUNTIME_TYPES = new Set(['codex', 'claude_code', 'antigravity', 'opencode', 'openai_compatible']);
 const PROFILE_SCOPE_TYPES = new Set(['global', 'workspace', 'team_template']);
 
 function isRecord(value: unknown): value is Record<string, any> {
@@ -1531,20 +1531,22 @@ async function createQueuedMissionStart(params: {
 
 eventBus.on('*', (event) => {
   if (event.type !== 'mission_completed' && event.type !== 'mission_failed') return;
-  if (!event.runId) return;
   const completedAt = event.timestamp;
   const shouldDrain = sqlite.transaction(() => {
-    const run = sqlite.prepare("SELECT turn_id, command_id FROM mission_runs WHERE id = ? AND mission_id = ? AND status IN ('starting', 'running', 'stopping')")
-      .get(event.runId, event.missionId) as { turn_id: string | null; command_id: string | null } | undefined;
-    if (!run) return false;
+    const run = event.runId
+      ? (sqlite.prepare("SELECT id, turn_id, command_id FROM mission_runs WHERE id = ? AND mission_id = ? AND status IN ('starting', 'running', 'stopping')")
+          .get(event.runId, event.missionId) as { id: string; turn_id: string | null; command_id: string | null } | undefined)
+      : (sqlite.prepare("SELECT id, turn_id, command_id FROM mission_runs WHERE mission_id = ? AND status IN ('starting', 'running', 'stopping') ORDER BY started_at DESC LIMIT 1")
+          .get(event.missionId) as { id: string; turn_id: string | null; command_id: string | null } | undefined);
+    if (!run) return !event.runId;
     const terminalStatus = event.type === 'mission_completed' ? 'completed' : 'failed';
-    if (run.command_id) sqlite.prepare('UPDATE mission_commands SET status = ?, processed_at = ? WHERE id = ? AND status = \'processing\'')
+    if (run.command_id) sqlite.prepare("UPDATE mission_commands SET status = ?, processed_at = ? WHERE id = ? AND status = 'processing'")
       .run(terminalStatus, completedAt, run.command_id);
     sqlite.prepare("UPDATE mission_runs SET status = ?, completed_at = ? WHERE id = ?")
-      .run(terminalStatus, completedAt, event.runId);
+      .run(terminalStatus, completedAt, run.id);
     if (run.turn_id) sqlite.prepare('UPDATE conversation_turns SET status = ?, completed_at = ? WHERE id = ?')
       .run(terminalStatus, completedAt, run.turn_id);
-    sqlite.prepare('UPDATE missions SET active_run_id = NULL WHERE id = ? AND active_run_id = ?').run(event.missionId, event.runId);
+    sqlite.prepare('UPDATE missions SET active_run_id = NULL WHERE id = ? AND active_run_id = ?').run(event.missionId, run.id);
     return true;
   })();
   if (shouldDrain) setImmediate(() => void drainMissionCommands(event.missionId));
@@ -1842,7 +1844,37 @@ app.post('/api/missions/:id/messages', async (req: Request, res: Response) => {
     }
     const requestedDelivery = delivery;
     const idempotencyKey = typeof req.header('Idempotency-Key') === 'string' ? req.header('Idempotency-Key')!.trim() : '';
-    const active = ACTIVE_MISSION_STATUSES.has(String(mission.status));
+    const staleCleanupStatuses = new Set(['blocked', 'failed', 'completed', 'cancelled', 'ready', 'draft']);
+    const hasInMemoryRun = missionTurnOperations.has(missionId)
+      || Boolean((orchestrator as any).lifecycleByMission?.has?.(missionId));
+    let cleanedStaleRun = false;
+    if (staleCleanupStatuses.has(String(mission.status)) && !hasInMemoryRun) {
+      const staleRuns = sqlite.prepare("SELECT id, turn_id, command_id FROM mission_runs WHERE mission_id = ? AND status IN ('starting', 'running', 'stopping')")
+        .all(missionId) as Array<{ id: string; turn_id: string | null; command_id: string | null }>;
+      if (staleRuns.length > 0) {
+        const staleClosedAt = new Date().toISOString();
+        const staleTerminalStatus = mission.status === 'completed' || mission.status === 'cancelled' ? String(mission.status) : 'failed';
+        sqlite.transaction(() => {
+          for (const staleRun of staleRuns) {
+            sqlite.prepare("UPDATE mission_runs SET status = ?, completed_at = COALESCE(completed_at, ?), error = COALESCE(error, 'Cleaned up stale orphaned run') WHERE id = ? AND status IN ('starting', 'running', 'stopping')")
+              .run(staleTerminalStatus, staleClosedAt, staleRun.id);
+            if (staleRun.turn_id) {
+              sqlite.prepare("UPDATE conversation_turns SET status = ?, completed_at = COALESCE(completed_at, ?) WHERE id = ? AND status IN ('starting', 'running')")
+                .run(staleTerminalStatus, staleClosedAt, staleRun.turn_id);
+            }
+            if (staleRun.command_id) {
+              sqlite.prepare("UPDATE mission_commands SET status = ?, processed_at = COALESCE(processed_at, ?) WHERE id = ? AND status = 'processing'")
+                .run(staleTerminalStatus, staleClosedAt, staleRun.command_id);
+            }
+            sqlite.prepare('UPDATE missions SET active_run_id = NULL WHERE id = ? AND active_run_id = ?').run(missionId, staleRun.id);
+          }
+        })();
+        cleanedStaleRun = true;
+      }
+    }
+    const hasDbActiveRun = Boolean(sqlite.prepare("SELECT id FROM mission_runs WHERE mission_id = ? AND status IN ('starting', 'running', 'stopping') LIMIT 1").get(missionId));
+    const active = ACTIVE_MISSION_STATUSES.has(String(mission.status))
+      && (String(mission.status) !== 'ready' || hasDbActiveRun || hasInMemoryRun);
     const turnId = crypto.randomUUID();
     const commandId = crypto.randomUUID();
     const now = new Date().toISOString();
@@ -1850,6 +1882,10 @@ app.post('/api/missions/:id/messages', async (req: Request, res: Response) => {
       return void res.status(400).json({ code: 'INVALID_AUTOMATION_POLICY', error: 'options must be an object.' });
     }
     const requestedOptions = isRecord(req.body?.options) ? { ...req.body.options } : {};
+    const clientMessageId = (typeof req.body?.clientMessageId === 'string' && req.body.clientMessageId.trim())
+      || (typeof requestedOptions.clientMessageId === 'string' && requestedOptions.clientMessageId.trim())
+      || idempotencyKey
+      || undefined;
     if (delivery === 'stop_and_replan' && requestedOptions.attachmentIds === undefined) {
       const previous = sqlite.prepare(`SELECT t.options FROM conversation_turns t JOIN mission_runs r ON r.turn_id = t.id
         WHERE r.mission_id = ? ORDER BY r.started_at DESC LIMIT 1`).get(missionId) as { options: string } | undefined;
@@ -1860,6 +1896,7 @@ app.post('/api/missions/:id/messages', async (req: Request, res: Response) => {
       ...requestedOptions,
       modelCatalogId: requestedOptions.modelCatalogId || requestedOptions.model || undefined,
       agentProfileIds,
+      ...(clientMessageId ? { clientMessageId } : {}),
     }, mission.workspaceId);
     delete turnOptions.model;
     if (hasExplicitAutomationPolicy(turnOptions)) normalizeAutomationPolicy(turnOptions);
@@ -1929,13 +1966,15 @@ app.post('/api/missions/:id/messages', async (req: Request, res: Response) => {
           .run(directiveId, missionId, activeRun?.turn_id || turnId, content, JSON.stringify(turnOptions.attachmentIds || []), now);
       }
     })();
-    emitTurnEvent({ id: crypto.randomUUID(), type: 'turn_queued', missionId, turnId, content,
-      delivery: delivery as any, priorityPending, clientMessageId: idempotencyKey || undefined, timestamp: now });
+    if (!(priorityPending && activeRun)) {
+      emitTurnEvent({ id: crypto.randomUUID(), type: 'turn_queued', missionId, turnId, content,
+        delivery: delivery as any, priorityPending, clientMessageId, timestamp: now });
+    }
     if (priorityPending && activeRun) {
       sqlite.prepare("UPDATE mission_commands SET status = 'processing', claimed_at = ?, attempt_count = attempt_count + 1 WHERE id = ? AND status = 'pending'")
         .run(now, commandId);
       emitTurnEvent({ id: crypto.randomUUID(), type: 'user_message', missionId, turnId,
-        clientMessageId: idempotencyKey || undefined, content, timestamp: now });
+        clientMessageId, content, timestamp: now });
       try {
         const applied = await orchestrator.steerActiveTurn({
           missionId,
@@ -1950,7 +1989,7 @@ app.post('/api/missions/:id/messages', async (req: Request, res: Response) => {
           sqlite.prepare("UPDATE conversation_turns SET status = 'completed', started_at = ?, completed_at = ? WHERE id = ?").run(appliedAt, appliedAt, turnId);
         })();
         emitTurnEvent({ id: crypto.randomUUID(), type: 'turn_steered', missionId, turnId, runId: activeRun.id,
-          targetTurnId: activeRun.turn_id, content, disposition: applied.boundary === 'future_tasks' ? 'applied_future_tasks' : 'applied_synthesis', timestamp: appliedAt });
+          targetTurnId: activeRun.turn_id, clientMessageId, content, disposition: applied.boundary === 'future_tasks' ? 'applied_future_tasks' : 'applied_synthesis', timestamp: appliedAt });
       } catch (error: any) {
         sqlite.transaction(() => {
           sqlite.prepare("UPDATE mission_commands SET status = 'failed', processed_at = ?, error = ? WHERE id = ?").run(new Date().toISOString(), error?.message || String(error), commandId);
@@ -2007,7 +2046,7 @@ app.post('/api/missions/:id/messages', async (req: Request, res: Response) => {
         missionId, turnId: activeTurn.id, reason: 'Stopped for replanning', timestamp: cancelledAt });
       await workspaceManager.updateMission(missionId, { status: 'ready', completedAt: null });
       void drainMissionCommands(missionId);
-    } else if (!active) {
+    } else if (!active || cleanedStaleRun) {
       void drainMissionCommands(missionId);
     }
     res.status(202).json({
@@ -2032,6 +2071,11 @@ app.post('/api/missions/:id/messages', async (req: Request, res: Response) => {
         const requested = resolveTurnAttachments(req.body?.options && typeof req.body.options === 'object' ? { ...req.body.options } : {}, mission!.workspaceId);
         requested.modelCatalogId = requested.modelCatalogId || requested.model || undefined;
         delete requested.model;
+        const conflictingClientMessageId = (typeof req.body?.clientMessageId === 'string' && req.body.clientMessageId.trim())
+          || (typeof requested.clientMessageId === 'string' && requested.clientMessageId.trim())
+          || key
+          || undefined;
+        if (conflictingClientMessageId) requested.clientMessageId = conflictingClientMessageId;
         if (existing.request_hash && existing.request_hash !== turnRequestHash(missionId, content, requestedDelivery, requested)) {
           return void res.status(409).json({ code: 'IDEMPOTENCY_KEY_REUSED', error: 'Idempotency key was already used for a different message.' });
         }
@@ -2056,6 +2100,8 @@ installOrchestratorGraphRoutes(app, {
   isDeletionFenced,
   turnDto,
   safeGetRuntimeCapabilities,
+  orchestrator,
+  retryMissionTasks: (missionId, taskIds) => trackMissionTurn(missionId, () => retryMissionTasksWithDurability(missionId, taskIds)),
 });
 
 app.post('/api/missions/:id/start', async (req: Request, res: Response) => {
@@ -2284,9 +2330,19 @@ app.get('/api/accounts', async (_req, res) => {
 
 app.post('/api/accounts', async (req, res) => {
   try {
-    const { runtimeType, provider, profileName, allowedRoles, schedulerAuto, authMethod, profileMode } = req.body;
+    const { runtimeType, provider, profileName, allowedRoles, schedulerAuto, authMethod, profileMode, endpointUrl, apiPreset } = req.body;
     if (!runtimeType || !profileName) return void res.status(400).json({ error: 'runtimeType and profileName are required' });
-    const profile = await runtimeHost.createAccountProfile({ runtimeType, provider, profileName, allowedRoles, schedulerAuto, authMethod, profileMode });
+    const profile = await runtimeHost.createAccountProfile({
+      runtimeType,
+      provider,
+      profileName,
+      allowedRoles,
+      schedulerAuto,
+      authMethod,
+      profileMode,
+      ...(endpointUrl !== undefined ? { endpointUrl } : {}),
+      ...(apiPreset !== undefined ? { apiPreset } : {}),
+    } as Parameters<typeof runtimeHost.createAccountProfile>[0]);
     res.status(201).json(profile);
   } catch (error: any) {
     res.status(400).json({ error: error?.message || 'Failed to create account profile' });
@@ -2294,7 +2350,15 @@ app.post('/api/accounts', async (req, res) => {
 });
 
 app.patch('/api/accounts/:id', async (req, res) => {
-  try { res.json(await runtimeHost.updateAccount(req.params.id, req.body || {})); }
+  try {
+    const body = req.body || {};
+    const { endpointUrl, apiPreset } = body;
+    res.json(await runtimeHost.updateAccount(req.params.id, {
+      ...body,
+      ...(endpointUrl !== undefined ? { endpointUrl } : {}),
+      ...(apiPreset !== undefined ? { apiPreset } : {}),
+    }));
+  }
   catch (error: any) { res.status(404).json({ error: error?.message || 'Failed to update account profile' }); }
 });
 
@@ -2313,7 +2377,10 @@ app.post('/api/accounts/:id/auth/begin', async (req, res) => {
     const { method, ...options } = req.body || {};
     if (!method) return void res.status(400).json({ error: 'method is required' });
     const result = await runtimeHost.beginAuthentication(req.params.id, method, options);
-    res.status(result.status === 'failed' ? 400 : 202).json(result);
+    if (result.status === 'failed') {
+      return void res.status(400).json({ ...result, error: result.instructions || 'Authentication failed.' });
+    }
+    res.status(202).json(result);
   } catch (error: any) {
     res.status(400).json({ error: error?.message || 'Failed to start authentication' });
   }
@@ -3029,6 +3096,13 @@ app.post('/api/missions/:id/cancel', async (req, res) => {
   try {
     const mission = await workspaceManager.getMission(req.params.id);
     if (!mission) return void res.status(404).json({ error: 'Mission not found' });
+    const activeRuns = sqlite.prepare("SELECT id FROM mission_runs WHERE mission_id = ? AND status IN ('starting', 'running', 'stopping')")
+      .all(req.params.id) as Array<{ id: string }>;
+    const cancelRun = (orchestrator as any).cancelRun;
+    if (typeof cancelRun === 'function') {
+      for (const run of activeRuns) await cancelRun.call(orchestrator, req.params.id, run.id);
+      if (activeRuns.length === 0) await cancelRun.call(orchestrator, req.params.id);
+    }
     await runtimeHost.stopMission(req.params.id);
     await workspaceManager.cancelMissionTasks(req.params.id);
     const cancelledAt = new Date().toISOString();

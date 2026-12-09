@@ -123,9 +123,9 @@ export async function apiRequestWithHeaders<T>(pathname: string, init: ApiReques
     if (!suppressUnauthorized && token && getAuthToken() === token
       && headers.get('Authorization') === `Bearer ${token}`
       && isAccountSessionRejection(response.status, payload)) notifyUnauthorized();
-    const message = payload && typeof payload === 'object' && 'error' in payload
-      ? String((payload as { error: unknown }).error)
-      : `Request failed with ${response.status}`;
+    const errorRecord = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : null;
+    const rawMessage = errorRecord?.error || errorRecord?.instructions || errorRecord?.message;
+    const message = rawMessage ? String(rawMessage) : `Request failed with ${response.status}`;
     throw new ApiError(message, response.status, payload);
   }
   return { data: payload as T, headers: response.headers, status: response.status };
