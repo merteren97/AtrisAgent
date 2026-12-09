@@ -9,6 +9,7 @@ const FULL_CAPABILITIES = [
   'planningBoard',
   'planChat',
   'planHandoff',
+  'createConversation',
 ];
 
 async function loginAndPairFull(page: Page, request: APIRequestContext) {
@@ -107,13 +108,16 @@ test('manual mode rich parsing, inline question, inbox steer, swarm sheet, and c
   await queueBar.getByRole('button', { name: 'Steer now' }).click();
   await expect(queueBar).toHaveCount(0);
 
-  // Swarm Sheet: worker roster + subagent messages
+  // Swarm Sheet: worker roster + subagent messages + All workers back navigation
   await page.getByRole('button', { name: 'Swarm', exact: true }).click();
   const swarmDialog = page.getByRole('dialog');
   await expect(swarmDialog).toContainText('ui-auditor');
   await expect(swarmDialog).toContainText('e2e-runner');
   await swarmDialog.getByRole('button', { name: /ui-auditor/ }).click();
   await expect(swarmDialog).toContainText('Zero horizontal overflow detected.');
+  await swarmDialog.getByRole('button', { name: 'All workers' }).click();
+  await expect(swarmDialog).toContainText('e2e-runner');
+  await expect(swarmDialog).toContainText('Touch targets look good.');
   await swarmDialog.getByRole('button', { name: 'Close panel' }).click();
   await expect(page.getByRole('dialog')).toHaveCount(0);
 
@@ -371,4 +375,58 @@ test('workspaces respect desktop pinned ordering, show active agent badges, and 
   await expect(page.locator('.workspace-card').first()).toContainText('2 çalışıyor');
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
   await page.screenshot({ path: testInfo.outputPath('workspaces-light-tr.png'), fullPage: true });
+});
+
+test('new conversation flow creates Manual, Orchestrator, and Planning sessions and enforces >= 16px inputs', async ({
+  page,
+  request,
+}) => {
+  await loginAndPairFull(page, request);
+
+  // 1. Open New Conversation from Home and start a Manual session
+  await page.getByRole('button', { name: 'New conversation' }).click();
+  await expect(page.getByRole('heading', { name: 'New conversation' })).toBeVisible();
+  await expect(page.getByRole('radio', { name: /Manual/ })).toHaveAttribute('aria-checked', 'true');
+  await expect(page.locator('#nc-model')).toHaveValue('model-1');
+
+  // Verify >= 16px font-size on inputs/selects/textareas and no horizontal overflow
+  await page.getByRole('button', { name: 'Options' }).click();
+  const fontSizes = await page.locator('.nc-screen input, .nc-screen textarea, .nc-screen select').evaluateAll((els) =>
+    els.map((el) => parseFloat(getComputedStyle(el).fontSize)),
+  );
+  expect(fontSizes.length).toBeGreaterThan(0);
+  for (const size of fontSizes) {
+    expect(size).toBeGreaterThanOrEqual(16);
+  }
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
+
+  await page.getByLabel('Session title').fill('Mobile Bugfix');
+  await page.getByLabel('First message').fill('Inspect the mobile header spacing.');
+  await page.getByRole('button', { name: 'Start Manual Session' }).click();
+
+  await expect(page.getByText('Inspect the mobile header spacing.')).toBeVisible();
+  await expect(page.locator('.chat-header')).toContainText('Mobile Bugfix');
+
+  // 2. Back to Workspace -> quick + on Orchestrator -> start Mission
+  await page.getByRole('button', { name: /Back/i }).click();
+  await page.getByRole('button', { name: 'New conversation (Orchestrator)' }).click();
+  await expect(page.getByRole('radio', { name: /Orchestrator/ })).toHaveAttribute('aria-checked', 'true');
+  const goalFontSize = await page.locator('#nc-goal').evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
+  expect(goalFontSize).toBeGreaterThanOrEqual(16);
+
+  await page.getByLabel('Goal').fill('Ship mobile new conversation flow');
+  await page.getByRole('button', { name: 'Start Orchestrator Mission' }).click();
+  await expect(page.locator('.chat-header')).toContainText('Ship mobile new conversation flow');
+
+  // 3. Back to Workspace -> quick + on Planning -> create Plan
+  await page.getByRole('button', { name: /Back/i }).click();
+  await page.getByRole('button', { name: 'New conversation (Planning)' }).click();
+  await expect(page.getByRole('radio', { name: /Planning/ })).toHaveAttribute('aria-checked', 'true');
+  const planTitleFontSize = await page.locator('#nc-plan-title').evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
+  expect(planTitleFontSize).toBeGreaterThanOrEqual(16);
+
+  await page.getByLabel('Plan title').fill('Q3 Mobile Roadmap');
+  await page.getByLabel('Initial idea').fill('Focus on quick session creation.');
+  await page.getByRole('button', { name: 'Create Plan' }).click();
+  await expect(page.locator('.chat-header')).toContainText('Q3 Mobile Roadmap');
 });

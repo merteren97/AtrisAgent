@@ -6,7 +6,8 @@ export type MobileCapability =
   | 'missionGraph'
   | 'planningBoard'
   | 'planChat'
-  | 'planHandoff';
+  | 'planHandoff'
+  | 'createConversation';
 
 export interface MobileToolItem {
   id: string;
@@ -443,4 +444,79 @@ export function budgetJsonArray<T>(
     truncated: lo < items.length,
     byteLength,
   };
+}
+
+export type MobileTrustProfile = 'ask' | 'review' | 'auto';
+export type MobileWorkMode = 'auto' | 'research' | 'plan' | 'execute';
+
+export interface MobileCreateRuntimeOption {
+  id: string;
+  label: string;
+  available: boolean;
+  connected: boolean;
+  reason?: string;
+}
+
+export interface MobileCreateModelOption {
+  id: string;
+  name: string;
+  runtime: string;
+  available: boolean;
+  reasoning: string[];
+  defaultReasoning?: string;
+}
+
+export interface MobileTeamTemplateOption {
+  id: string;
+  name: string;
+  description?: string;
+}
+
+export interface MobileCreateOptionsResult {
+  runtimes: MobileCreateRuntimeOption[];
+  models: MobileCreateModelOption[];
+  teamTemplates: MobileTeamTemplateOption[];
+  trustModes: MobileTrustProfile[];
+  workModes: MobileWorkMode[];
+  defaults: {
+    runtime?: string;
+    modelId?: string;
+    teamTemplate?: string;
+    trustProfile: MobileTrustProfile;
+    workMode: MobileWorkMode;
+  };
+}
+
+export interface MobileCreateManualResult {
+  workspaceId: string;
+  conversationId: string;
+  agentId: string;
+  title?: string;
+  model?: string;
+  runtime?: string;
+  /** Only present when an initialPrompt was supplied; false = chat exists but the first prompt was not delivered. */
+  initialPromptSent?: boolean;
+}
+
+export interface MobileStartMissionResult {
+  workspaceId: string;
+  missionId: string;
+  planId?: string;
+  title?: string;
+  status?: string;
+}
+
+export interface MobileCreatePlanResult {
+  workspaceId: string;
+  planId: string;
+  title: string;
+  chatStarted?: boolean;
+}
+
+export function isMobileTrustProfile(value: unknown): value is MobileTrustProfile {
+  return value === 'ask' || value === 'review' || value === 'auto';
+}
+
+export function isMobileWorkMode(value: unknown): value is MobileWorkMode {
+  return value === 'auto' || value === 'research' || value === 'plan' || value === 'execute';
 }

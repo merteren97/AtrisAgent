@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { utf8ByteLength } from '@atris-agent-code/remote';
 import type { ManualAgent } from '@/stores/manual-store';
+import { CREATE_MUTATING_METHODS, handleCreateMobileRpc, type CreateRpcDeps } from './mobile-rpc-create';
 import { handleManualMobileRpc, MANUAL_MUTATING_METHODS, type ManualRpcDeps } from './mobile-rpc-manual';
 import { handleOrchestratorMobileRpc, ORCHESTRATOR_MUTATING_METHODS, type OrchestratorRpcDeps } from './mobile-rpc-orchestrator';
 
@@ -317,9 +318,148 @@ async function testOrchestratorRpc() {
   assert.deepEqual(fallbackLimits, { handled: true, result: { unavailable: true } });
 }
 
+async function testSwarmBoardWorkers() {
+  const make = (swarm: unknown): ManualRpcDeps => ({
+    required,
+    findAgent: async () => ({ agent: sampleAgent, workspaceId: 'ws-1' }),
+    apiRequest: async <T>(path: string): Promise<T> => {
+      if (path.includes('/swarm/board')) return { messages: [], totalCount: 0, hasMore: false } as T;
+      return { swarm } as T;
+    },
+  });
+  const run = async (swarm: unknown) => {
+    const res = await handleManualMobileRpc('swarmBoard', { agentId: 'agent-1' }, make(swarm));
+    assert.equal(res.handled, true);
+    return (res as { result: any }).result;
+  };
+  const active = await run({
+    title: 'S', totalBoardCount: 0, latestBoardSeq: 0,
+    members: [
+      { name: 'lead', conversationId: 'c-1', role: 'coordinator', state: 'waiting', task: 'Plan' },
+      { name: 'w1', conversationId: 'c-2', role: 'worker', state: 'killed', model: 'gpt' },
+    ],
+    subagents: [
+      { conversationId: 'c-2', role: 'worker', state: 'alive' },
+      { conversationId: 'c-3', role: 'explore', typeName: 'Explorer', state: 'stopped' },
+    ],
+  });
+  assert.equal(active.active, true);
+  assert.equal(active.workers.length, 3);
+  assert.deepEqual(active.workers[0], { id: 'c-1', name: 'lead', status: 'waiting', role: 'coordinator', summary: 'Plan' });
+  assert.equal(active.workers[1].status, 'stopped');
+  assert.equal(active.workers[2].name, 'Explorer');
+  assert.equal(active.members.length, 2);
+  assert.ok(Array.isArray(active.subagents));
+  const idle = await run({ members: [{ name: 'w', conversationId: 'c-9', role: 'worker', state: 'stopped' }], subagents: [] });
+  assert.equal(idle.active, false);
+  const none = await run(undefined);
+  assert.deepEqual([none.workers, none.active], [[], false]);
+}
+
+async function testCreateRpc() {
+  const U1 = '11111111-1111-4111-8111-111111111111';
+  const U2 = '22222222-2222-4222-8222-222222222222';
+  const calls: Array<{ path: string; method: string; body?: any; headers?: any }> = [];
+  let launchFails = false;
+  let terminals = 0;
+  const prompts: string[] = [];
+  const deps: CreateRpcDeps = {
+    required,
+    randomUUID: () => '33333333-3333-4333-8333-333333333333',
+    startTerminal: async () => { if (launchFails) throw new Error('spawn failed'); terminals++; },
+    sendManualPrompt: async ({ text }) => { prompts.push(text); },
+    apiRequest: async <T>(path: string, init?: RequestInit): Promise<T> => {
+      calls.push({ path, method: init?.method || 'GET', body: init?.body ? JSON.parse(String(init.body)) : undefined, headers: init?.headers });
+      if (path === '/workspaces') return [{ id: 'ws-1', path: 'C:/secret/path' }] as T;
+      if (path === '/runtimes') return [
+        { runtimeType: 'codex', name: 'Codex', installation: { installed: true, path: 'C:/secret/codex.exe' } },
+        { runtimeType: 'opencode', name: 'OpenCode', installation: { installed: false, error: 'C:/secret missing' } },
+      ] as T;
+      if (path === '/models') return [
+        { catalogId: 'm-1', displayName: 'GPT', runtimeId: 'codex', availability: 'available', supportedReasoning: ['low', 'high'], defaultReasoning: 'low' },
+        { catalogId: 'm-2', displayName: 'Off', runtimeId: 'opencode', availability: 'unavailable', supportedReasoning: [] },
+      ] as T;
+      if (path === '/team-templates') return [{ id: 't-1', name: 'Default', description: 'd', isDefault: true, roles: [{ secret: 1 }] }] as T;
+      if (path === '/manual/conversations' && init?.method === 'POST') return { id: U1 } as T;
+      if (path.endsWith('/agents')) return { id: U2, model: 'gpt', runtimeType: 'codex' } as T;
+      if (path.endsWith('/launch')) return {} as T;
+      if (path === '/missions/start') return { missionId: 'mis-1', status: 'starting' } as T;
+      if (path === '/workspaces/ws-1/plans') return { id: U1, title: 'Plan A' } as T;
+      if (path.endsWith('/chat')) return { catalogId: 'm-1' } as T;
+      return {} as T;
+    },
+  };
+  const call = async (method: string, params: Record<string, unknown>) => {
+    const res = await handleCreateMobileRpc(method, params, deps);
+    assert.equal(res.handled, true);
+    return (res as { result: any }).result;
+  };
+  assert.deepEqual(await handleCreateMobileRpc('other', {}, deps), { handled: false });
+  assert.deepEqual([...CREATE_MUTATING_METHODS], ['createManual', 'startMission', 'createPlan']);
+
+  const options = await call('createOptions', {});
+  assert.equal(options.runtimes.length, 2);
+  assert.deepEqual(options.runtimes[0], { id: 'codex', label: 'Codex', available: true, connected: true });
+  assert.equal(options.runtimes[1].available, false);
+  assert.equal(options.defaults.modelId, 'm-1');
+  assert.equal(options.defaults.teamTemplate, 't-1');
+  assert.deepEqual(options.teamTemplates, [{ id: 't-1', name: 'Default', description: 'd' }]);
+  assert.ok(!JSON.stringify(options).includes('secret'));
+
+  // createManual happy path
+  const manual = await call('createManual', { workspaceId: 'ws-1', catalogId: 'm-1', conversationId: U1, agentId: U2, title: ' Hi ', reasoning: 'high', initialPrompt: 'go' });
+  assert.equal(manual.conversationId, U1);
+  assert.equal(manual.agentId, U2);
+  assert.equal(manual.initialPromptSent, true);
+  assert.equal(terminals, 1);
+  assert.deepEqual(prompts, ['go']);
+  assert.equal(calls.find(c => c.path === '/manual/conversations')?.body.title, 'Hi');
+  await assert.rejects(() => call('createManual', { workspaceId: 'nope', catalogId: 'm-1' }), /Workspace/);
+  await assert.rejects(() => call('createManual', { workspaceId: 'ws-1', catalogId: 'm-2' }), /unavailable/);
+  await assert.rejects(() => call('createManual', { workspaceId: 'ws-1', catalogId: 'm-1', conversationId: 'bad' }), /Invalid conversation id/);
+  await assert.rejects(() => call('createManual', { workspaceId: 'ws-1', catalogId: 'm-1', reasoning: 'ultra' }), /reasoning/);
+  await assert.rejects(() => call('createManual', { workspaceId: 'ws-1', catalogId: 'm-1', title: 'x'.repeat(500) }), /too long/);
+  // launch failure rolls back
+  launchFails = true;
+  calls.length = 0;
+  await assert.rejects(() => call('createManual', { workspaceId: 'ws-1', catalogId: 'm-1', conversationId: U1 }), /spawn failed/);
+  assert.ok(calls.some(c => c.method === 'DELETE' && c.path === `/manual/conversations/${U1}`));
+  launchFails = false;
+
+  // startMission
+  calls.length = 0;
+  const mission = await call('startMission', { workspaceId: 'ws-1', request: ' Build it ', clientMessageId: 'cm-1', trustProfile: 'auto', workMode: 'plan', teamTemplate: 't-1' });
+  assert.deepEqual(mission, { workspaceId: 'ws-1', missionId: 'mis-1', title: 'Build it', status: 'starting' });
+  const start = calls.find(c => c.path === '/missions/start')!;
+  assert.deepEqual(start.headers, { 'Idempotency-Key': 'cm-1' });
+  assert.equal(start.body.executionMode, 'autonomous');
+  assert.equal(start.body.workMode, 'plan');
+  await assert.rejects(() => call('startMission', { workspaceId: 'ws-1', request: '   ' }), /required/);
+  await assert.rejects(() => call('startMission', { workspaceId: 'ws-1', request: 'x', trustProfile: 'yolo' }), /trust/);
+  await assert.rejects(() => call('startMission', { workspaceId: 'ws-1', request: 'x', workMode: 'fly' }), /work mode/);
+
+  // createPlan
+  calls.length = 0;
+  const plan = await call('createPlan', { workspaceId: 'ws-1', title: 'Plan A', id: U1, initialPrompt: 'outline' });
+  assert.deepEqual(plan, { workspaceId: 'ws-1', planId: U1, title: 'Plan A', chatStarted: true });
+  assert.ok(calls.some(c => c.path === `/planning/ws-1/plans/${U1}/chat/messages` && c.body.catalogId === 'm-1'));
+  await assert.rejects(() => call('createPlan', { workspaceId: 'ws-1', title: '' }), /required/);
+  await assert.rejects(() => call('createPlan', { workspaceId: 'ws-1', title: 'T', id: 'x' }), /plan id/);
+  const noChat = await handleCreateMobileRpc('createPlan', { workspaceId: 'ws-1', title: 'T', initialPrompt: 'p' }, {
+    ...deps, apiRequest: async <T>(path: string, init?: RequestInit): Promise<T> => {
+      if (path.includes('/chat')) throw new Error('down');
+      return deps.apiRequest<T>(path, init);
+    },
+  });
+  assert.equal((noChat as { result: any }).result.chatStarted, false);
+}
+
 async function main() {
   await testManualRpc();
   await testOrchestratorRpc();
+  await testSwarmBoardWorkers();
+  await testCreateRpc();
+  console.log('mobile-rpc-modes tests passed');
 }
 
 void main();

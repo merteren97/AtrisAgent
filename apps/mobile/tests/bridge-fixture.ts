@@ -28,6 +28,7 @@ export const FULL_CAPABILITIES = [
   'planningBoard',
   'planChat',
   'planHandoff',
+  'createConversation',
 ] as const;
 
 interface HostState {
@@ -498,6 +499,45 @@ function createFullCapabilityData() {
     ],
   };
 
+  const createModelsCatalog = [
+    {
+      id: 'model-1',
+      name: 'GPT Terra',
+      runtime: 'opencode',
+      available: true,
+      reasoning: ['medium', 'high'],
+      defaultReasoning: 'high',
+    },
+    {
+      id: 'model-2',
+      name: 'Claude Sonnet',
+      runtime: 'codex',
+      available: true,
+      reasoning: ['low', 'medium', 'high'],
+      defaultReasoning: 'medium',
+    },
+  ];
+  const plansList: Array<{
+    id: string;
+    title: string;
+    status: string;
+    pinned?: boolean;
+    boardSummary?: ReturnType<typeof computeBoardSummary>;
+  }> = [
+    {
+      id: 'p1',
+      title: 'Release plan',
+      status: 'in_progress',
+      pinned: true,
+      boardSummary: computeBoardSummary(),
+    },
+  ];
+  const missionsList: Array<{ id: string; title: string; status: string }> = [
+    { id: 'o1', title: 'Build project', status: 'running' },
+  ];
+  const createdChatMessages = new Map<string, typeof snapshotMessages>();
+  let createCounter = 0;
+
   return {
     agents,
     getWorkspaces: () => [
@@ -505,16 +545,8 @@ function createFullCapabilityData() {
         id: 'w1',
         name: 'AtrisAgent',
         agents,
-        plans: [
-          {
-            id: 'p1',
-            title: 'Release plan',
-            status: 'in_progress',
-            pinned: true,
-            boardSummary: computeBoardSummary(),
-          },
-        ],
-        missions: [{ id: 'o1', title: 'Build project', status: 'running' }],
+        plans: plansList,
+        missions: missionsList,
       },
     ],
     bumpPlanRevision: () => {
@@ -522,13 +554,104 @@ function createFullCapabilityData() {
       return getPlanRevision();
     },
     handleRpc: async (method: string, params: Record<string, unknown>, commands: RemoteAgentCommands) => {
+      if (method === 'createOptions') {
+        return {
+          runtimes: [
+            { id: 'opencode', label: 'OpenCode', available: true, connected: true },
+            { id: 'codex', label: 'Codex', available: true, connected: true },
+            { id: 'claude-code', label: 'Claude Code', available: false, connected: false },
+          ],
+          models: createModelsCatalog,
+          teamTemplates: [{ id: 'full-stack', name: 'Full Stack Team', description: 'Planner + Builder + QA' }],
+          trustModes: ['ask', 'review', 'auto'],
+          workModes: ['auto', 'research', 'plan', 'execute'],
+          defaults: {
+            runtime: 'opencode',
+            modelId: 'model-1',
+            teamTemplate: 'full-stack',
+            trustProfile: 'review',
+            workMode: 'auto',
+          },
+        };
+      }
+      if (method === 'createManual') {
+        createCounter += 1;
+        const workspaceId = String(params.workspaceId || 'w1');
+        const catalogId = String(params.catalogId || 'model-1');
+        const model = createModelsCatalog.find((m) => m.id === catalogId) ?? createModelsCatalog[0];
+        const agentId = String(params.agentId || `a-new-${createCounter}`);
+        const conversationId = String(params.conversationId || `c-new-${createCounter}`);
+        const title = typeof params.title === 'string' && params.title.trim() ? params.title.trim() : `Session ${createCounter}`;
+        const initialPrompt = typeof params.initialPrompt === 'string' && params.initialPrompt.trim() ? params.initialPrompt.trim() : undefined;
+        agents.push({
+          id: agentId,
+          conversationId,
+          name: title,
+          runtime: model.runtime,
+          model: model.name,
+          modelId: model.id,
+          reasoning: typeof params.reasoning === 'string' ? params.reasoning : model.defaultReasoning,
+          status: 'idle',
+          summary: initialPrompt || 'New manual session.',
+        });
+        createdChatMessages.set(
+          agentId,
+          initialPrompt
+            ? [{ id: `m-init-${createCounter}`, role: 'user', text: initialPrompt, createdAt: new Date().toISOString() }]
+            : [],
+        );
+        return {
+          workspaceId,
+          conversationId,
+          agentId,
+          title,
+          model: model.name,
+          runtime: model.runtime,
+          ...(initialPrompt ? { initialPromptSent: true } : {}),
+        };
+      }
+      if (method === 'startMission') {
+        createCounter += 1;
+        const workspaceId = String(params.workspaceId || 'w1');
+        const request = String(params.request || '').trim();
+        const missionId = `o-new-${createCounter}`;
+        const title = request.slice(0, 48) || `Mission ${createCounter}`;
+        missionsList.push({ id: missionId, title, status: 'running' });
+        return { workspaceId, missionId, title, status: 'running' };
+      }
+      if (method === 'createPlan') {
+        createCounter += 1;
+        const workspaceId = String(params.workspaceId || 'w1');
+        const title = String(params.title || '').trim() || `Plan ${createCounter}`;
+        const planId = String(params.id || `p-new-${createCounter}`);
+        plansList.push({ id: planId, title, status: 'draft', boardSummary: computeBoardSummary() });
+        return { workspaceId, planId, title, chatStarted: Boolean(params.initialPrompt) };
+      }
       if (method === 'chatSnapshot') {
+        const reqAgentId = String(params.agentId || 'a1');
+        const createdMsgs = createdChatMessages.get(reqAgentId);
+        if (createdMsgs) {
+          const createdAgent = agents.find((a) => a.id === reqAgentId);
+          return {
+            conversationId: createdAgent?.conversationId ?? 'c-new',
+            workspaceId: 'w1',
+            agentId: reqAgentId,
+            title: createdAgent?.name ?? 'New session',
+            status: 'idle',
+            truncated: false,
+            capabilities: [...FULL_CAPABILITIES],
+            steer: { canQueue: true, canSteer: true, canInterrupt: true, supportsDeliveryMode: true },
+            inbox: [],
+            swarm: { active: false, workers: [] },
+            messages: createdMsgs,
+          };
+        }
         const limit = typeof params.limit === 'number' ? params.limit : 40;
         const allMsgs = limit > 40 ? [...olderMessages, ...snapshotMessages] : snapshotMessages;
         return {
           conversationId: 'c1',
           workspaceId: 'w1',
-          agentId: String(params.agentId || 'a1'),
+          agentId: reqAgentId,
           title: 'Builder',
           status: 'idle',
           truncated: limit <= 40,
@@ -560,9 +683,10 @@ function createFullCapabilityData() {
       }
       if (method === 'swarmBoard') {
         return {
+          agentId: String(params.agentId || 'a1'),
           title: 'Mobile QA Swarm',
-          active: true,
-          workers: swarmWorkers,
+          members: swarmWorkers,
+          subagents: [],
           messages: [
             { id: 'bm-1', sender: 'ui-auditor', text: 'Touch targets look good.', time: '15:11' },
           ],
@@ -592,6 +716,16 @@ function createFullCapabilityData() {
         return { ok: true };
       }
       if (method === 'missionGraph') {
+        const reqMissionId = String(params.missionId || 'o1');
+        const createdMission = missionsList.find((m) => m.id === reqMissionId && m.id !== 'o1');
+        if (createdMission) {
+          return {
+            ...missionState,
+            missionId: createdMission.id,
+            title: createdMission.title,
+            status: createdMission.status,
+          };
+        }
         return missionState;
       }
       if (method === 'missionSend') {
@@ -620,10 +754,13 @@ function createFullCapabilityData() {
         return { ok: true };
       }
       if (method === 'planBoard') {
+        const reqPlanId = String(params.planId || 'p1');
+        const createdPlan = plansList.find((p) => p.id === reqPlanId && p.id !== 'p1');
+        const planTitle = createdPlan?.title ?? 'Release plan';
         return {
           board: {
-            id: 'p1',
-            title: 'Release plan',
+            id: reqPlanId,
+            title: planTitle,
             workspaceId: 'w1',
             sections: boardSections,
           },
@@ -632,8 +769,8 @@ function createFullCapabilityData() {
             sections: boardSections.map((s) => ({ id: s.id, title: s.title, level: 2 })),
           },
           summary: {
-            id: 'p1',
-            title: 'Release plan',
+            id: reqPlanId,
+            title: planTitle,
             workspaceId: 'w1',
             ...computeBoardSummary(),
           },

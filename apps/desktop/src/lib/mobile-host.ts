@@ -4,6 +4,7 @@ import { createPairing, encodePairing, RemoteHost, type DeviceConnection, type M
 import { apiRequest } from './api-client';
 import { RemoteAgentCommands } from './remote-agent-commands';
 import { createRemoteAgentHost } from './remote-agent-host';
+import { CREATE_MUTATING_METHODS, handleCreateMobileRpc } from './mobile-rpc-create';
 import { handleManualMobileRpc, MANUAL_MUTATING_METHODS } from './mobile-rpc-manual';
 import { handleOrchestratorMobileRpc, ORCHESTRATOR_MUTATING_METHODS } from './mobile-rpc-orchestrator';
 import { handlePlanningMobileRpc, PLANNING_MUTATING_METHODS, summarizeWorkspacePlans } from './mobile-rpc-planning';
@@ -22,6 +23,7 @@ const MOBILE_CAPABILITIES: MobileCapability[] = [
   'planningBoard',
   'planChat',
   'planHandoff',
+  'createConversation',
 ];
 
 const defaultRelay = import.meta.env?.VITE_ATRIS_RELAY_URL || 'wss://agent.atrishub.com/remote/v1/ws';
@@ -182,8 +184,13 @@ async function agentView(agent: ManualAgent) {
 const AGENT_MUTATING_METHODS = new Set<string>(['send', 'setModel', 'replyQuestion', 'setPermissions', 'setAutoApprove', ...MANUAL_MUTATING_METHODS]);
 const PLANNING_MUTATING_SET = new Set<string>(PLANNING_MUTATING_METHODS);
 const ORCHESTRATOR_MUTATING_SET = new Set<string>(ORCHESTRATOR_MUTATING_METHODS);
+const CREATE_MUTATING_SET = new Set<string>(CREATE_MUTATING_METHODS);
 
 function mutationLockKey(method: string, params: Record<string, unknown>): string {
+  if (CREATE_MUTATING_SET.has(method)) {
+    const clientId = [params.clientMessageId, params.clientId, params.id, params.conversationId].find(value => typeof value === 'string' && value) as string | undefined;
+    return `create:${method}:${required(params.workspaceId)}:${clientId ? clientId.slice(0, 200) : 'new'}`;
+  }
   if (AGENT_MUTATING_METHODS.has(method)) return `agent:${required(params.agentId)}`;
   if (PLANNING_MUTATING_SET.has(method)) return `plan:${required(params.workspaceId)}:${required(params.planId)}`;
   if (ORCHESTRATOR_MUTATING_SET.has(method)) return `mission:${required(params.missionId)}`;
@@ -231,6 +238,22 @@ async function executeMobileRequest(method: string, params: Record<string, unkno
   if (planningResult.handled) return planningResult.result;
   const orchestratorResult = await handleOrchestratorMobileRpc(method, params, { apiRequest, required });
   if (orchestratorResult.handled) return orchestratorResult.result;
+  const createResult = await handleCreateMobileRpc(method, params, {
+    apiRequest,
+    required,
+    startTerminal: request => invoke('manual_terminal_start', { request }),
+    sendManualPrompt: async ({ id, workspaceId, conversationId, agentId, text }) => {
+      await commands.send({ id, workspaceId, conversationId, agentId, text });
+      await useManualStore.getState().refresh(workspaceId);
+    },
+  });
+  if (createResult.handled) {
+    if (method === 'createManual') {
+      const workspaceId = (createResult.result as { workspaceId: string }).workspaceId;
+      await useManualStore.getState().refresh(workspaceId).catch(() => {});
+    }
+    return createResult.result;
+  }
   const manualResult = await handleManualMobileRpc(method, params, { apiRequest, findAgent, required });
   if (manualResult.handled) return manualResult.result;
   if (method === 'planDetail') {

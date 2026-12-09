@@ -8,6 +8,7 @@ import {
   type MobileChangeFile,
   type MobileChangesSummary,
   type MobileMessage,
+  type MobileSwarmWorker,
   type MobileToolItem,
 } from '@atris-agent-code/remote';
 import type {
@@ -154,6 +155,50 @@ function fitMessagesToBudget(
   };
 }
 
+function clip(value: unknown, max: number): string | undefined {
+  return typeof value === 'string' && value.trim() ? truncateUtf8(stripAnsi(value.trim()), max).text : undefined;
+}
+
+export function mapSwarmWorkers(swarm: ManualSwarmSummary | undefined | null): MobileSwarmWorker[] {
+  if (!swarm) return [];
+  const workers = new Map<string, MobileSwarmWorker>();
+  for (const member of Array.isArray(swarm.members) ? swarm.members : []) {
+    if (!member || typeof member !== 'object') continue;
+    const id = clip(member.conversationId, 200) ?? clip(member.name, 200);
+    if (!id || workers.has(id)) continue;
+    const status: MobileSwarmWorker['status'] = member.state === 'working' ? 'working'
+      : member.state === 'waiting' ? 'waiting'
+        : member.state === 'stopped' || member.state === 'killed' ? 'stopped' : 'idle';
+    const role = clip(member.role, 60);
+    const model = clip(member.model, 120);
+    const summary = clip(member.task ?? member.threadTitle, 300);
+    workers.set(id, {
+      id,
+      name: clip(member.name, 120) ?? id,
+      status,
+      ...(role ? { role } : {}),
+      ...(model ? { model } : {}),
+      ...(summary ? { summary } : {}),
+    });
+  }
+  for (const sub of Array.isArray(swarm.subagents) ? swarm.subagents : []) {
+    if (!sub || typeof sub !== 'object') continue;
+    const id = clip(sub.conversationId, 200);
+    if (!id || workers.has(id)) continue;
+    const status: MobileSwarmWorker['status'] = sub.state === 'alive' ? 'working' : sub.state === 'stopped' ? 'stopped' : 'idle';
+    const role = clip(sub.role, 60);
+    const model = clip(sub.model, 120);
+    workers.set(id, {
+      id,
+      name: clip(sub.typeName, 120) ?? role ?? id,
+      status,
+      ...(role ? { role } : {}),
+      ...(model ? { model } : {}),
+    });
+  }
+  return [...workers.values()];
+}
+
 function mapChangeStatus(status: unknown): MobileChangeFile['status'] {
   if (status === 'added' || status === 'modified' || status === 'deleted' || status === 'renamed' || status === 'untracked') {
     return status;
@@ -262,8 +307,11 @@ export async function handleManualMobileRpc(
     ]);
 
     const swarm = chatMeta?.swarm;
+    const workers = mapSwarmWorkers(swarm);
     const envelope = {
       agentId: agent.id,
+      workers,
+      active: workers.some(worker => worker.status === 'working' || worker.status === 'waiting'),
       ...(swarm ? {
         title: swarm.title,
         goal: swarm.goal,
