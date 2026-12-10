@@ -112,6 +112,7 @@ export class ManualConversationStore {
     sqlite.exec(`CREATE TABLE IF NOT EXISTS manual_conversations (
       id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
       title TEXT NOT NULL, created_at TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS idx_manual_conversations_workspace_created ON manual_conversations(workspace_id, created_at);
       CREATE TABLE IF NOT EXISTS manual_agent_sessions (
       id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES manual_conversations(id) ON DELETE CASCADE,
       record TEXT NOT NULL);
@@ -127,7 +128,22 @@ export class ManualConversationStore {
   }
   list(workspaceId: string): ManualConversation[] {
     const rows = this.sqlite.prepare('SELECT id, workspace_id AS workspaceId, title, created_at AS createdAt FROM manual_conversations WHERE workspace_id = ? ORDER BY created_at DESC').all(workspaceId) as Omit<ManualConversation, 'agents'>[];
-    return rows.map(row => ({ ...row, agents: (this.sqlite.prepare('SELECT record FROM manual_agent_sessions WHERE conversation_id = ? ORDER BY rowid').all(row.id) as {record: string}[]).map(a => JSON.parse(a.record)) }));
+    if (!rows.length) return [];
+    const agentsByConversation = new Map<string, ManualAgent[]>();
+    const agentRows = this.sqlite.prepare(`SELECT a.conversation_id AS conversationId, a.record
+      FROM manual_agent_sessions a
+      JOIN manual_conversations c ON c.id = a.conversation_id
+      WHERE c.workspace_id = ?
+      ORDER BY a.rowid`).all(workspaceId) as Array<{ conversationId: string; record: string }>;
+    for (const row of agentRows) {
+      let list = agentsByConversation.get(row.conversationId);
+      if (!list) {
+        list = [];
+        agentsByConversation.set(row.conversationId, list);
+      }
+      list.push(JSON.parse(row.record) as ManualAgent);
+    }
+    return rows.map(row => ({ ...row, agents: agentsByConversation.get(row.id) || [] }));
   }
   listAllConversations(workspaceId?: string): Array<ManualConversation & { workspaceName: string }> {
     const sql = workspaceId
@@ -450,28 +466,38 @@ export class ManualConversationStore {
     return Boolean((agent.autoName && !agent.nameSourceId) || this.sqlite.prepare('SELECT 1 FROM manual_automatic_titles WHERE conversation_id = ? AND source_id IS NULL').get(agent.conversationId));
   }
   syncTitles(id: string, messages: ManualMessage[]): ManualNamingUpdate {
-    return this.sqlite.transaction(() => {
-      const agent = this.agent(id);
-      const automatic = this.sqlite.prepare('SELECT source_id FROM manual_automatic_titles WHERE conversation_id = ?').get(agent.conversationId) as {source_id: string | null} | undefined;
-      const pending = (agent.autoName && !agent.nameSourceId) || (automatic && !automatic.source_id);
-      const candidate = pending ? messages.filter(message => message.role === 'user' && !message.id.endsWith(':answer')).map(message => ({ id: message.id, title: manualContentTitle(message.text) })).find(message => message.title) : undefined;
-      if (candidate?.title) {
-        if (agent.autoName && !agent.nameSourceId) {
-          const names = new Set((this.sqlite.prepare('SELECT record FROM manual_agent_sessions WHERE conversation_id = ? AND id != ?').all(agent.conversationId, id) as {record: string}[]).map(row => (JSON.parse(row.record) as ManualAgent).name));
-          let name = candidate.title;
-          for (let index = 2; names.has(name); index++) name = `${candidate.title} (${index})`;
-          agent.name = name;
-          agent.nameSourceId = candidate.id;
-          this.sqlite.prepare('UPDATE manual_agent_sessions SET record = ? WHERE id = ?').run(JSON.stringify(agent), id);
-        }
-        if (automatic && !automatic.source_id) {
-          this.sqlite.prepare('UPDATE manual_conversations SET title = ? WHERE id = ?').run(candidate.title, agent.conversationId);
-          this.sqlite.prepare('UPDATE manual_automatic_titles SET source_id = ? WHERE conversation_id = ?').run(`${id}:${candidate.id}`, agent.conversationId);
-          automatic.source_id = candidate.id;
-        }
-      }
+    const agent = this.agent(id);
+    const automatic = this.sqlite.prepare('SELECT source_id FROM manual_automatic_titles WHERE conversation_id = ?').get(agent.conversationId) as {source_id: string | null} | undefined;
+    const pending = (agent.autoName && !agent.nameSourceId) || (automatic && !automatic.source_id);
+    if (!pending) {
       const title = automatic?.source_id ? (this.sqlite.prepare('SELECT title FROM manual_conversations WHERE id = ?').get(agent.conversationId) as {title: string}).title : undefined;
       return { conversationId: agent.conversationId, agentId: id, agentName: agent.nameSourceId ? agent.name : undefined, conversationTitle: title };
+    }
+    const candidate = messages.filter(message => message.role === 'user' && !message.id.endsWith(':answer')).map(message => ({ id: message.id, title: manualContentTitle(message.text) })).find(message => message.title);
+    if (!candidate?.title) {
+      const title = automatic?.source_id ? (this.sqlite.prepare('SELECT title FROM manual_conversations WHERE id = ?').get(agent.conversationId) as {title: string}).title : undefined;
+      return { conversationId: agent.conversationId, agentId: id, agentName: agent.nameSourceId ? agent.name : undefined, conversationTitle: title };
+    }
+    const candidateTitle = candidate.title;
+    const candidateId = candidate.id;
+    return this.sqlite.transaction(() => {
+      const freshAgent = this.agent(id);
+      const freshAutomatic = this.sqlite.prepare('SELECT source_id FROM manual_automatic_titles WHERE conversation_id = ?').get(freshAgent.conversationId) as {source_id: string | null} | undefined;
+      if (freshAgent.autoName && !freshAgent.nameSourceId) {
+        const names = new Set((this.sqlite.prepare('SELECT record FROM manual_agent_sessions WHERE conversation_id = ? AND id != ?').all(freshAgent.conversationId, id) as {record: string}[]).map(row => (JSON.parse(row.record) as ManualAgent).name));
+        let name = candidateTitle;
+        for (let index = 2; names.has(name); index++) name = `${candidateTitle} (${index})`;
+        freshAgent.name = name;
+        freshAgent.nameSourceId = candidateId;
+        this.sqlite.prepare('UPDATE manual_agent_sessions SET record = ? WHERE id = ?').run(JSON.stringify(freshAgent), id);
+      }
+      if (freshAutomatic && !freshAutomatic.source_id) {
+        this.sqlite.prepare('UPDATE manual_conversations SET title = ? WHERE id = ?').run(candidateTitle, freshAgent.conversationId);
+        this.sqlite.prepare('UPDATE manual_automatic_titles SET source_id = ? WHERE conversation_id = ?').run(`${id}:${candidateId}`, freshAgent.conversationId);
+        freshAutomatic.source_id = candidateId;
+      }
+      const title = freshAutomatic?.source_id ? (this.sqlite.prepare('SELECT title FROM manual_conversations WHERE id = ?').get(freshAgent.conversationId) as {title: string}).title : undefined;
+      return { conversationId: freshAgent.conversationId, agentId: id, agentName: freshAgent.nameSourceId ? freshAgent.name : undefined, conversationTitle: title };
     })();
   }
   updateModel(id: string, expectedCatalogId: string, catalogId: string, model: string, reasoning?: string): ManualAgent {

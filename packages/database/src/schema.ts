@@ -1,4 +1,4 @@
-import { sqliteTable, text, integer, real, primaryKey, uniqueIndex } from 'drizzle-orm/sqlite-core';
+import { sqliteTable, text, integer, real, primaryKey, uniqueIndex, index } from 'drizzle-orm/sqlite-core';
 import { sql } from 'drizzle-orm';
 import type {
   MissionStatus,
@@ -46,7 +46,9 @@ export const missions = sqliteTable('missions', {
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),
   completedAt: text('completed_at'),
-});
+}, (table) => ({
+  workspaceUpdated: index('idx_missions_workspace_updated').on(table.workspaceId, table.updatedAt),
+}));
 
 export const missionEvents = sqliteTable('mission_events', {
   id: text('id').primaryKey(),
@@ -62,6 +64,7 @@ export const missionEvents = sqliteTable('mission_events', {
   createdAt: text('created_at').notNull(),
 }, (table) => ({
   missionSequence: uniqueIndex('idx_mission_events_mission_sequence').on(table.missionId, table.sequence),
+  missionTypeSequence: index('idx_mission_events_mission_type_sequence').on(table.missionId, table.type, table.sequence),
 }));
 
 export const events = missionEvents;
@@ -79,7 +82,9 @@ export const conversationTurns = sqliteTable('conversation_turns', {
   createdAt: text('created_at').notNull(),
   startedAt: text('started_at'),
   completedAt: text('completed_at'),
-});
+}, (table) => ({
+  missionCreated: index('idx_conversation_turns_mission_created').on(table.missionId, table.createdAt),
+}));
 
 export const missionRuns = sqliteTable('mission_runs', {
   id: text('id').primaryKey(),
@@ -92,7 +97,9 @@ export const missionRuns = sqliteTable('mission_runs', {
   completedAt: text('completed_at'),
   error: text('error'),
   heartbeatAt: text('heartbeat_at'),
-});
+}, (table) => ({
+  missionStarted: index('idx_mission_runs_mission_started').on(table.missionId, table.startedAt),
+}));
 
 export const missionCommands = sqliteTable('mission_commands', {
   id: text('id').primaryKey(),
@@ -192,6 +199,7 @@ export const taskAttempts = sqliteTable('task_attempts', {
   reviewPack: text('review_pack', { mode: 'json' }).$type<Record<string, unknown>>(),
 }, (table) => ({
   taskAttemptNumber: uniqueIndex('idx_task_attempts_task_number').on(table.taskId, table.attemptNumber),
+  mission: index('idx_task_attempts_mission').on(table.missionId),
 }));
 
 export const accountProfiles = sqliteTable('account_profiles', {
@@ -310,7 +318,9 @@ export const teamRoles = sqliteTable('team_roles', {
   accountProfileId: text('account_profile_id').default(''),
   defaultCapabilities: text('default_capabilities', { mode: 'json' }).$type<string[]>().notNull(),
   accessLevel: text('access_level').notNull().default('read'),
-});
+}, (table) => ({
+  templateRole: index('idx_team_roles_template_role').on(table.templateId, table.role),
+}));
 
 /**
  * Reusable profile bindings for global, workspace and team-template scopes. The
@@ -429,7 +439,9 @@ export const usageSnapshots = sqliteTable('usage_snapshots', {
   cost: integer('cost'),
   currency: text('currency').default('USD'),
   recordedAt: text('recorded_at').notNull(),
-});
+}, (table) => ({
+  mission: index('idx_usage_snapshots_mission').on(table.missionId),
+}));
 
 export const runtimeTelemetry = sqliteTable('runtime_telemetry', {
   id: text('id').primaryKey(),

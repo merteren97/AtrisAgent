@@ -460,6 +460,7 @@ impl ManualTerminals {
         self.stopping.store(true, Ordering::SeqCst);
         let slots = self.sessions.lock().map(|mut sessions| sessions.drain().map(|(_, slot)| slot).collect::<Vec<_>>()).unwrap_or_default();
         for slot in slots { if let Ok(mut value) = slot.terminal.lock() { if let Some(terminal) = value.as_mut() { let _ = close(terminal); } } }
+        prune_stale_staged_attachments(&std::env::temp_dir(), std::time::Duration::from_secs(24 * 60 * 60));
     }
 }
 #[derive(Deserialize)]
@@ -884,9 +885,38 @@ pub async fn manual_stage_attachment(state: State<'_, ManualTerminals>, id: Stri
         Ok(path.to_string_lossy().into_owned())
     }).await.map_err(|e| e.to_string())?
 }
+fn prune_stale_staged_attachments(temp_root: &Path, max_age: std::time::Duration) {
+    let root = temp_root.join("atris-agent-attachments");
+    let Ok(entries) = std::fs::read_dir(&root) else { return; };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Ok(files) = std::fs::read_dir(&path) {
+            for file in files.flatten() {
+                let file_path = file.path();
+                let is_stale = file.metadata()
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|modified| now.duration_since(modified).ok())
+                    .map(|age| age >= max_age)
+                    .unwrap_or(false);
+                if is_stale {
+                    let _ = std::fs::remove_file(&file_path);
+                }
+            }
+            if std::fs::read_dir(&path).map(|mut iter| iter.next().is_none()).unwrap_or(false) {
+                let _ = std::fs::remove_dir(&path);
+            }
+        }
+    }
+}
+
 #[tauri::command]
-pub async fn manual_attachment_preview(id: String, path: String) -> Result<Vec<u8>, String> {
-    tauri::async_runtime::spawn_blocking(move || read_staged_image(&std::env::temp_dir(), &id, &path)).await.map_err(|e| e.to_string())?
+pub async fn manual_attachment_preview(id: String, path: String) -> Result<tauri::ipc::Response, String> {
+    let bytes = tauri::async_runtime::spawn_blocking(move || read_staged_image(&std::env::temp_dir(), &id, &path))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 // Keep an inherited explicit TUI configuration local to the native process.

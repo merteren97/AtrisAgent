@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -931,7 +931,7 @@ function renderBlocks(blocks: Block[], prefix: string, options: InlineOptions): 
   });
 }
 
-export function MarkdownContent({
+export const MarkdownContent = memo(function MarkdownContent({
   content,
   className,
   cwd,
@@ -954,4 +954,4 @@ export function MarkdownContent({
       {renderBlocks(blocks, 'block', options)}
     </div>
   );
-}
+});

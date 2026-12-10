@@ -63,7 +63,9 @@ fn updater(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
         .timeout(Duration::from_secs(UPDATE_TIMEOUT_SECONDS))
         .on_before_exit(move || {
             // Windows installers terminate the application as part of the update
-            // flow. Shut the managed sidecar down before that hard process exit.
+            // flow. Shut the managed sidecar and manual PTY sessions down before
+            // that hard process exit.
+            shutdown_app.state::<crate::manual_terminal::ManualTerminals>().shutdown();
             shutdown_app.state::<crate::runtime::RuntimeState>().shutdown();
         })
         .build()

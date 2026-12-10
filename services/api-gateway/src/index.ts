@@ -98,6 +98,9 @@ const sqlite = new Database(dbPath);
 sqlite.exec(`
   PRAGMA foreign_keys = ON;
   PRAGMA journal_mode = WAL;
+  PRAGMA synchronous = NORMAL;
+  PRAGMA temp_store = MEMORY;
+  PRAGMA cache_size = -64000;
   PRAGMA busy_timeout = 5000;
 `);
 migrateDatabase(sqlite as any);
@@ -244,19 +247,72 @@ eventBus.on('mission_failed', event => {
   }).catch(() => {});
 });
 
+const SAFE_EVENT_METADATA_KEYS = new Set([
+  'id',
+  'missionId',
+  'taskId',
+  'agentInstanceId',
+  'type',
+  'timestamp',
+  'sequence',
+  'schemaVersion',
+]);
+const GATEWAY_SECRET_HINT = /[:=]|\b(?:sk-|ghp_|gho_|xox[baprs]-)/;
+
 function redactEventValue(value: unknown): unknown {
   if (typeof value === 'string') {
+    if (value.length < 12 || !GATEWAY_SECRET_HINT.test(value)) return value;
     return value
       .replace(/Authorization:\s*(?:Bearer|Basic)\s+[^\s"'\r\n]+/gi, 'Authorization: [REDACTED]')
       .replace(/\b(?:sk-|ghp_|gho_|xox[baprs]-)[A-Za-z0-9_.-]{12,}\b/g, '[REDACTED_SECRET]')
       .replace(/(api[_-]?key|secret|token|password)\s*[:=]\s*["']?[^\s"']{8,}["']?/gi, '$1=[REDACTED]');
   }
-  if (Array.isArray(value)) return value.map(redactEventValue);
+  if (Array.isArray(value)) {
+    let changed = false;
+    const output = new Array(value.length);
+    for (let i = 0; i < value.length; i += 1) {
+      const item = value[i];
+      const next = redactEventValue(item);
+      if (next !== item) changed = true;
+      output[i] = next;
+    }
+    return changed ? output : value;
+  }
   if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, item]) => [key, redactEventValue(item)]));
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record);
+    let output: Record<string, unknown> | null = null;
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i];
+      const item = record[key];
+      if (SAFE_EVENT_METADATA_KEYS.has(key) && (typeof item !== 'object' || item === null)) {
+        if (output) output[key] = item;
+        continue;
+      }
+      const next = redactEventValue(item);
+      if (next !== item) {
+        if (!output) {
+          output = {};
+          for (let j = 0; j < i; j += 1) output[keys[j]] = record[keys[j]];
+        }
+      }
+      if (output) output[key] = next;
+    }
+    return output ?? value;
   }
   return value;
 }
+
+// Hoisted prepared statements for the mission_events persistence hot path.
+const stmtSelectMaxMissionSequence = sqlite.prepare(
+  'SELECT COALESCE(MAX(sequence), 0) AS sequence FROM mission_events WHERE mission_id = ?',
+);
+const stmtSelectEventById = sqlite.prepare(
+  'SELECT payload FROM mission_events WHERE id = ?',
+);
+const stmtInsertMissionEvent = sqlite.prepare(`INSERT OR IGNORE INTO mission_events
+  (id, mission_id, task_id, agent_instance_id, type, payload, sequence, schema_version, created_at)
+  VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`);
 
 // Cache per-mission event sequence counters in memory to avoid a MAX(sequence) query per delta.
 const MAX_SEQUENCE_CACHE_ENTRIES = 2_000;
@@ -274,8 +330,7 @@ function recordMissionSequence(missionId: string, sequence: number): void {
 function nextMissionSequence(missionId: string): number {
   let current = missionSequenceCounters.get(missionId);
   if (current === undefined) {
-    current = Number((sqlite.prepare('SELECT COALESCE(MAX(sequence), 0) AS sequence FROM mission_events WHERE mission_id = ?')
-      .get(missionId) as { sequence: number }).sequence);
+    current = Number((stmtSelectMaxMissionSequence.get(missionId) as { sequence: number }).sequence);
     recordMissionSequence(missionId, current);
   }
   return current + 1;
@@ -316,14 +371,17 @@ eventBus.on('*', (event: AgentEvent) => {
   }
   try {
     const persisted = sqlite.transaction(() => {
-      const duplicate = sqlite.prepare('SELECT payload FROM mission_events WHERE id = ?').get(event.id) as { payload: string } | undefined;
+      const duplicate = stmtSelectEventById.get(event.id) as { payload: string } | undefined;
       if (duplicate) return JSON.parse(duplicate.payload) as AgentEvent;
       const sequence = nextMissionSequence(event.missionId!);
       const enriched = { ...payload, sequence, schemaVersion: 1 } as unknown as AgentEvent;
-      sqlite.prepare(`INSERT INTO mission_events
-        (id, mission_id, task_id, agent_instance_id, type, payload, sequence, schema_version, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`)
-        .run(event.id, event.missionId, taskId, agentInstanceId, event.type, JSON.stringify(enriched), sequence, event.timestamp);
+      const info = stmtInsertMissionEvent.run(
+        event.id, event.missionId, taskId, agentInstanceId, event.type, JSON.stringify(enriched), sequence, event.timestamp,
+      );
+      if (info.changes === 0) {
+        const existing = stmtSelectEventById.get(event.id) as { payload: string } | undefined;
+        if (existing) return JSON.parse(existing.payload) as AgentEvent;
+      }
       recordMissionSequence(event.missionId!, sequence);
       return enriched;
     })();
@@ -1707,7 +1765,17 @@ app.post('/api/missions', async (req: Request, res: Response) => {
 app.get('/api/missions', async (req: Request, res: Response) => {
   try {
     const missions = await workspaceManager.listMissions(req.query.workspaceId as string | undefined);
-    res.json(missions.map((mission) => ({ ...mission, ...deletionStateForMission(mission.id, mission.workspaceId) })));
+    const incompleteDeletions = deletionStore.listIncomplete();
+    const missionDeletions = new Map<string, DeletionOperation>();
+    const workspaceDeletions = new Map<string, DeletionOperation>();
+    for (const op of incompleteDeletions) {
+      if (op.targetType === 'mission') missionDeletions.set(op.targetId, op);
+      else if (op.targetType === 'workspace') workspaceDeletions.set(op.targetId, op);
+    }
+    res.json(missions.map((mission) => ({
+      ...mission,
+      ...formatDeletionState(missionDeletions.get(mission.id) || workspaceDeletions.get(mission.workspaceId)),
+    })));
   }
   catch (error: any) { res.status(500).json({ error: error?.message || 'Failed to list missions' }); }
 });
@@ -3011,11 +3079,35 @@ app.delete('/api/execution-policies/:scopeType/:scopeId', async (req, res) => {
 
 app.get('/api/missions/:id/events', async (req, res) => {
   try {
-    const cursor = cursorFromQuery(req.query);
     const requestedLimit = Number(req.query.limit);
     const limit = Number.isFinite(requestedLimit) && requestedLimit > 0
       ? Math.min(500, Math.floor(requestedLimit))
       : 200;
+    const isTail = req.query.tail === 'true' || req.query.tail === '1';
+    const beforeSequenceRaw = req.query.beforeSequence;
+    const beforeSequence = typeof beforeSequenceRaw === 'string' && beforeSequenceRaw.trim() !== ''
+      ? Number(beforeSequenceRaw)
+      : undefined;
+
+    if (isTail || (beforeSequence !== undefined && Number.isFinite(beforeSequence))) {
+      const rows = (beforeSequence !== undefined && Number.isFinite(beforeSequence)
+        ? sqlite.prepare(`SELECT id, payload, sequence, schema_version FROM mission_events
+            WHERE mission_id = ? AND sequence < ? ORDER BY sequence DESC LIMIT ?`)
+            .all(req.params.id, Math.floor(beforeSequence), limit + 1)
+        : sqlite.prepare(`SELECT id, payload, sequence, schema_version FROM mission_events
+            WHERE mission_id = ? ORDER BY sequence DESC LIMIT ?`)
+            .all(req.params.id, limit + 1)) as Array<{ id: string; payload: string; sequence: number; schema_version: number }>;
+      const hasMore = rows.length > limit;
+      const visibleRows = (hasMore ? rows.slice(0, limit) : rows).reverse();
+      res.setHeader('X-Has-More', String(hasMore));
+      if (hasMore && visibleRows.length > 0) {
+        res.setHeader('X-Earliest-Sequence', String(visibleRows[0].sequence));
+      }
+      res.json(visibleRows.map((row) => ({ ...JSON.parse(row.payload), sequence: row.sequence, schemaVersion: row.schema_version || 1 })));
+      return;
+    }
+
+    const cursor = cursorFromQuery(req.query);
     const rows = sqlite.prepare(`SELECT id, payload, sequence, schema_version FROM mission_events
       WHERE mission_id = ? AND sequence > ? ORDER BY sequence LIMIT ?`)
       .all(req.params.id, cursor.sequence, limit + 1) as Array<{ id: string; payload: string; sequence: number; schema_version: number }>;
@@ -3288,9 +3380,7 @@ function waitForDeletionExecutions(): Promise<void> {
   return Promise.allSettled([...activeDeletionExecutions.values()]).then(() => undefined);
 }
 
-function deletionStateForMission(missionId: string, workspaceId: string): { deletionState?: Record<string, unknown> } {
-  const operation = deletionStore.get('mission', missionId)
-    || deletionStore.get('workspace', workspaceId);
+function formatDeletionState(operation: DeletionOperation | null | undefined): { deletionState?: Record<string, unknown> } {
   if (!operation || operation.status === 'completed') return {};
   return {
     deletionState: {
@@ -3301,6 +3391,12 @@ function deletionStateForMission(missionId: string, workspaceId: string): { dele
       error: operation.error,
     },
   };
+}
+
+function deletionStateForMission(missionId: string, workspaceId: string): { deletionState?: Record<string, unknown> } {
+  const operation = deletionStore.get('mission', missionId)
+    || deletionStore.get('workspace', workspaceId);
+  return formatDeletionState(operation);
 }
 
 function sendDeletionOutcome(res: Response, operation: DeletionOperation): void {
@@ -3426,6 +3522,23 @@ app.post('/api/approvals/:id/decide', async (req, res) => {
   }
 });
 
+interface SerializedAgentEvent {
+  event: AgentEvent;
+  json: string;
+  bytes: number;
+}
+
+const serializedEventCache = new WeakMap<AgentEvent, { json: string; bytes: number }>();
+function serializeEventForStream(event: AgentEvent): SerializedAgentEvent {
+  let cached = serializedEventCache.get(event);
+  if (!cached) {
+    const json = JSON.stringify(event);
+    cached = { json, bytes: Buffer.byteLength(json, 'utf8') };
+    serializedEventCache.set(event, cached);
+  }
+  return { event, json: cached.json, bytes: cached.bytes };
+}
+
 app.get('/api/events/stream', localApiRateLimiter, (req: Request, res: Response) => {
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
@@ -3436,17 +3549,18 @@ app.get('/api/events/stream', localApiRateLimiter, (req: Request, res: Response)
   let replaying = Boolean(missionId);
   let highWaterSequence = 0;
   let closed = false;
-  const queue = new BoundedEventQueue<AgentEvent>({
+  const queue = new BoundedEventQueue<SerializedAgentEvent>({
     maxItems: 2_000,
     maxBytes: 8 * 1024 * 1024,
-    sizeOf: (event) => Buffer.byteLength(JSON.stringify(event), 'utf8'),
+    sizeOf: (entry) => entry.bytes,
   });
-  const writeEvent = (event: AgentEvent): boolean => {
+  const writeEvent = (event: AgentEvent, preSerializedJson?: string): boolean => {
     if (missionId && event.missionId !== missionId) return true;
     const sequence = Number(event.sequence || 0);
     if (missionId && sequence && sequence <= lastSequence) return true;
     if (sequence) lastSequence = sequence;
-    return res.write(`id: ${sequence || event.id}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+    const json = preSerializedJson ?? serializeEventForStream(event).json;
+    return res.write(`id: ${sequence || event.id}\nevent: ${event.type}\ndata: ${json}\n\n`);
   };
   const flush = () => {
     if (closed || res.writableEnded || res.writableNeedDrain || replaying) return;
@@ -3456,14 +3570,14 @@ app.get('/api/events/stream', localApiRateLimiter, (req: Request, res: Response)
     }
     while (!res.writableNeedDrain && queue.length > 0) {
       const next = queue.dequeue(1)[0];
-      if (next) writeEvent(next);
+      if (next) writeEvent(next.event, next.json);
     }
     if (!res.writableNeedDrain && queue.length > 0) setImmediate(flush);
   };
   const enqueue = (event: AgentEvent) => {
     if (missionId && event.missionId !== missionId) return;
     if (replaying && Number(event.sequence || 0) <= highWaterSequence) return;
-    queue.enqueue(event);
+    queue.enqueue(serializeEventForStream(event));
     flush();
   };
   const unsubscribe = eventBus.on('*', (event: AgentEvent) => {
@@ -3626,10 +3740,10 @@ server.on('upgrade', async (request, socket, head) => {
 
 wss.on('connection', (ws: WebSocket) => {
   console.log('[API-Gateway] WebSocket client connected');
-  const queue = new BoundedEventQueue<AgentEvent>({
+  const queue = new BoundedEventQueue<SerializedAgentEvent>({
     maxItems: 2_000,
     maxBytes: 8 * 1024 * 1024,
-    sizeOf: (event) => Buffer.byteLength(JSON.stringify(event), 'utf8'),
+    sizeOf: (entry) => entry.bytes,
   });
   const MAX_BUFFERED_BYTES = 1 * 1024 * 1024;
   let closed = false;
@@ -3656,13 +3770,13 @@ wss.on('connection', (ws: WebSocket) => {
       ws.send(JSON.stringify({ type: 'stream_gap', dropped }));
     }
     while (queue.length > 0 && ws.bufferedAmount <= MAX_BUFFERED_BYTES) {
-      const event = queue.dequeue(1)[0];
-      if (event) ws.send(JSON.stringify(event));
+      const entry = queue.dequeue(1)[0];
+      if (entry) ws.send(entry.json);
     }
     if (queue.length > 0) setTimeout(flush, 25);
   };
   const unsubscribe = eventBus.on('*', (event: AgentEvent) => {
-    queue.enqueue(event);
+    queue.enqueue(serializeEventForStream(event));
     flush();
   });
   ws.on('close', () => {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import { useTheme } from 'next-themes';
 import {
   AlertTriangle,
@@ -202,7 +202,7 @@ function MermaidCanvas({
   );
 }
 
-export function MermaidBlock({ code, isComplete = true }: MermaidBlockProps) {
+export const MermaidBlock = memo(function MermaidBlock({ code, isComplete = true }: MermaidBlockProps) {
   const { resolvedTheme } = useTheme();
   const colorPalette = useSettingsStore(s => s.colorPalette);
   const mode: MermaidThemeMode = resolvedTheme === 'light' ? 'light' : 'dark';
@@ -570,4 +570,4 @@ export function MermaidBlock({ code, isComplete = true }: MermaidBlockProps) {
       </Dialog>
     </>
   );
-}
+});

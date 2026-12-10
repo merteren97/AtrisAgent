@@ -8,24 +8,43 @@ type UnchangedSnapshot = { revision: string; messages?: never };
 type HistoryStatus = { loading?: boolean; pageError?: boolean; connectionError?: string };
 const EMPTY_MESSAGES: ManualMessage[] = [];
 const EMPTY_QUESTIONS: ManualQuestion[] = [];
+const MAX_MANUAL_HISTORY_CACHE = 20;
+const manualHistoryCache = new Map<string, ChatSnapshot>();
+
+function touchManualHistoryCache(agentId: string, snapshot: ChatSnapshot): void {
+  manualHistoryCache.delete(agentId);
+  manualHistoryCache.set(agentId, snapshot);
+  if (manualHistoryCache.size > MAX_MANUAL_HISTORY_CACHE) {
+    const oldest = manualHistoryCache.keys().next().value;
+    if (oldest !== undefined) manualHistoryCache.delete(oldest);
+  }
+}
 
 export function useManualChatHistory(agentId: string | undefined, conversationId: string | undefined,
   following: RefObject<boolean>, preservePosition: () => void) {
-  const [state, setState] = useState<{ agentId: string; snapshot: ChatSnapshot }>();
+  const [state, setState] = useState<{ agentId: string; snapshot: ChatSnapshot } | undefined>(() => {
+    if (!agentId) return undefined;
+    const cached = manualHistoryCache.get(agentId);
+    return cached ? { agentId, snapshot: cached } : undefined;
+  });
   const [status, setStatus] = useState<HistoryStatus & { agentId: string }>();
   const load = useRef<() => void>(undefined);
-  const snapshot = state?.agentId === agentId ? state?.snapshot : undefined;
+  const snapshot = state?.agentId === agentId
+    ? state?.snapshot
+    : (agentId ? manualHistoryCache.get(agentId) : undefined);
   const currentStatus = status?.agentId === agentId ? status : undefined;
 
   useEffect(() => {
-    setState(undefined);
+    const cached = agentId ? manualHistoryCache.get(agentId) : undefined;
+    if (agentId && cached) touchManualHistoryCache(agentId, cached);
+    setState(agentId && cached ? { agentId, snapshot: cached } : undefined);
     setStatus(undefined);
     if (!agentId || !conversationId) return;
     const abort = new AbortController();
     const { signal } = abort;
     const base = `/manual/agents/${encodeURIComponent(agentId)}/messages`;
     let timer: ReturnType<typeof setTimeout>;
-    let current: ChatSnapshot | undefined;
+    let current: ChatSnapshot | undefined = cached;
     let polling = false;
     let queuedOlder = false;
     let loadingOlder = false;
@@ -60,6 +79,7 @@ export function useManualChatHistory(agentId: string | undefined, conversationId
             expanded = true;
           }
           current = result;
+          touchManualHistoryCache(agentId, result);
           setState({ agentId, snapshot: result });
           useManualStore.getState().applyNaming(result.naming);
         }

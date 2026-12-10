@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   AlertTriangle,
   AtSign,
@@ -123,8 +124,20 @@ export function ChatComposer() {
   const [integrationNotice, setIntegrationNotice] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const [cancelling, setCancelling] = useState(false);
-  const { missions, loading, pendingMissionStart, composerInput, setComposerInput, queuedTurns, error } = useMissionStore();
-  const { discoveredModels, runtimes, serviceOnline } = useAccountStore();
+  const { missions, loading, pendingMissionStart, composerInput, setComposerInput, queuedTurns, error } = useMissionStore(useShallow((state) => ({
+    missions: state.missions,
+    loading: state.loading,
+    pendingMissionStart: state.pendingMissionStart,
+    composerInput: state.composerInput,
+    setComposerInput: state.setComposerInput,
+    queuedTurns: state.queuedTurns,
+    error: state.error,
+  })));
+  const { discoveredModels, runtimes, serviceOnline } = useAccountStore(useShallow((state) => ({
+    discoveredModels: state.discoveredModels,
+    runtimes: state.runtimes,
+    serviceOnline: state.serviceOnline,
+  })));
 
   const mission = missions.find((item) => item.id === missionId);
   const busy = Boolean(mission && !TERMINAL.has(mission.status));

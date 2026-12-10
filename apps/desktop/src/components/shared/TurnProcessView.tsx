@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
@@ -256,7 +256,7 @@ export function SwarmCoordinationGroup({ tools }: { tools: SharedToolItem[] }) {
   );
 }
 
-export function TurnProcessView<TArtifact extends SharedToolArtifact = SharedToolArtifact>({
+function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolArtifact>({
   thinking,
   thinkingTokens,
   tools,
@@ -414,3 +414,5 @@ export function TurnProcessView<TArtifact extends SharedToolArtifact = SharedToo
     </div>
   );
 }
+
+export const TurnProcessView = memo(TurnProcessViewInner) as typeof TurnProcessViewInner;

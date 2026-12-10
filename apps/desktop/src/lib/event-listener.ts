@@ -330,7 +330,7 @@ export function handleIncomingEvent(eventData: any): void {
       });
       if (eventData.missionId && eventData.planId && refreshedPlanByMission.get(eventData.missionId) !== eventData.planId) {
         refreshedPlanByMission.set(eventData.missionId, eventData.planId);
-        void missions.fetchMissionState(eventData.missionId);
+        void missions.refreshMissionMetadata(eventData.missionId);
       }
       break;
 
@@ -631,7 +631,7 @@ export function handleIncomingEvent(eventData: any): void {
       append(eventData, `Task completed: ${eventData.taskId}`, { agentRole: eventData.agentRole || 'builder' });
       if (eventData.taskId) missions.patchTask(eventData.taskId, { status: 'done' });
       if (eventData.agentInstanceId) agents.patchAgent(eventData.agentInstanceId, { status: 'completed', progress: 100, lastActivityAt: eventData.timestamp });
-      void missions.fetchMissionState(eventData.missionId);
+      void missions.refreshMissionMetadata(eventData.missionId);
       break;
 
     case 'task_failed': {
@@ -649,7 +649,7 @@ export function handleIncomingEvent(eventData: any): void {
       if (eventData.agentInstanceId) agents.patchAgent(eventData.agentInstanceId, {
         status: 'failed', statusMessage: eventData.error || 'Execution failed', completedAt: eventData.timestamp, lastActivityAt: eventData.timestamp,
       });
-      void missions.fetchMissionState(eventData.missionId);
+      void missions.refreshMissionMetadata(eventData.missionId);
       break;
     }
 

@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { Check, FileText, History, ImagePlus, Loader2, Maximize2, Minimize2, MoreHorizontal, Plus, RefreshCw, RotateCcw, Sparkles, Square, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -36,6 +36,56 @@ type Review = { proposal: PlanningChatProposal; document?: { content: string; re
 const suggestions = ['Create a plan and organize its board from the project context', 'Update the board from this plan and research', 'Find risks and open questions'];
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 const EMPTY_FILES: File[] = [];
+const MESSAGE_ROW_STYLE: CSSProperties = { contentVisibility: 'auto', containIntrinsicSize: 'auto 120px' };
+const MAX_PLANNING_CHAT_CACHE = 15;
+const planningChatCache = new Map<string, PlanningChatState>();
+
+function getCachedPlanningChat(cacheKey: string): PlanningChatState | undefined {
+  return planningChatCache.get(cacheKey);
+}
+
+function touchCachedPlanningChat(cacheKey: string, state: PlanningChatState): void {
+  planningChatCache.delete(cacheKey);
+  planningChatCache.set(cacheKey, state);
+  if (planningChatCache.size > MAX_PLANNING_CHAT_CACHE) {
+    const oldest = planningChatCache.keys().next().value;
+    if (oldest !== undefined) planningChatCache.delete(oldest);
+  }
+}
+
+function shareUnchangedMessages(
+  previous: PlanningChatMessage[] | undefined,
+  next: PlanningChatMessage[],
+): PlanningChatMessage[] {
+  if (!previous?.length || !next.length) return next;
+  const prevById = new Map<string, PlanningChatMessage>();
+  for (const msg of previous) prevById.set(msg.id, msg);
+  let reusedAny = false;
+  const merged = next.map((msg) => {
+    const prev = prevById.get(msg.id);
+    if (
+      prev
+      && prev.role === msg.role
+      && prev.content === msg.content
+      && prev.partial === msg.partial
+      && prev.turnId === msg.turnId
+      && prev.thinking === msg.thinking
+      && prev.thinkingTokens === msg.thinkingTokens
+      && (prev.tools?.length || 0) === (msg.tools?.length || 0)
+      && (prev.attachmentPaths?.length || 0) === (msg.attachmentPaths?.length || 0)
+      && (!prev.tools?.length || JSON.stringify(prev.tools) === JSON.stringify(msg.tools))
+      && (!prev.attachmentPaths?.length || JSON.stringify(prev.attachmentPaths) === JSON.stringify(msg.attachmentPaths))
+    ) {
+      reusedAny = true;
+      return prev;
+    }
+    return msg;
+  });
+  if (reusedAny && merged.length === previous.length && merged.every((m, i) => m === previous[i])) {
+    return previous;
+  }
+  return reusedAny ? merged : next;
+}
 
 function boardEditReview(version: PlanningBoardVersion, content: string): string {
   const nodes = new Map(flattenBoard(version.board.sections).map(({ section, item }) => [
@@ -127,7 +177,7 @@ const PlanningMessageRow = memo(function PlanningMessageRow({
   );
   void allTools;
   return (
-    <article data-chat-message className={message.role === 'user' ? 'ml-auto max-w-[90%] rounded-xl bg-secondary px-4 py-3' : `min-w-0 space-y-2${showAuthor ? '' : ' !mt-3'}`}>
+    <article data-chat-message style={MESSAGE_ROW_STYLE} className={message.role === 'user' ? 'ml-auto max-w-[90%] rounded-xl bg-secondary px-4 py-3' : `min-w-0 space-y-2${showAuthor ? '' : ' !mt-3'}`}>
       {showAuthor && <p className={`text-[11px] font-medium text-muted-foreground ${message.role === 'user' ? 'mb-2' : ''}`}>{message.role === 'user' ? 'You' : message.role === 'assistant' ? 'Assistant' : 'Activity'}{message.partial && running && message.turnId === activeTurnId ? ' · Writing' : ''}</p>}
       {hasProcess && <AssistantTurnProcess thinking={message.thinking} thinkingTokens={message.thinkingTokens} tools={message.tools} cwd={workspacePath} openArtifact={openArtifact} onOpenArtifact={onOpenArtifact} />}
       {text && (message.role === 'assistant' ? <div className="min-w-0 text-sm leading-relaxed [overflow-wrap:anywhere] [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_table]:block [&_table]:max-w-full [&_table]:overflow-x-auto">
@@ -469,7 +519,7 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
   const model = availableModels.find(item => item.catalogId === conversation.catalogId);
   const reasoning = conversation.reasoning;
   const files = usePlanningChatStore(state => state.files[key] || EMPTY_FILES);
-  const [chat, setChat] = useState<PlanningChatState>();
+  const [chat, setChat] = useState<PlanningChatState | undefined>(() => getCachedPlanningChat(key));
   const [loadError, setLoadError] = useState<string>();
   const [actionError, setActionError] = useState<string>();
   const [busy, setBusy] = useState(false);
@@ -488,7 +538,7 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
   const actionBusy = useRef(false);
   const reviewLoad = useRef(0);
   const controllers = useRef(new Set<AbortController>());
-  const latest = useRef<PlanningChatState | undefined>(undefined);
+  const latest = useRef<PlanningChatState | undefined>(getCachedPlanningChat(key));
   const onChange = useRef(onDocumentChange);
   onChange.current = onDocumentChange;
   const base = `/planning/${encodeURIComponent(workspaceId)}/plans/${encodeURIComponent(planId)}/chat/conversations/${encodeURIComponent(conversation.id)}`;
@@ -513,8 +563,11 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
       return;
     }
     const previous = latest.current;
-    latest.current = state;
-    setChat(state);
+    const sharedMessages = shareUnchangedMessages(previous?.messages, state.messages);
+    const nextState = sharedMessages === state.messages ? state : { ...state, messages: sharedMessages };
+    latest.current = nextState;
+    touchCachedPlanningChat(key, nextState);
+    setChat(nextState);
     setLoadError(undefined);
     const store = usePlanningChatStore.getState();
     for (const input of store.plans[key]?.attempts || []) {
@@ -561,8 +614,17 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
       polling = true;
       pollController = new AbortController();
       try {
-        const state = await apiRequest<PlanningChatState>(base, { signal: pollController.signal, cache: 'no-store' });
-        if (!disposed) accept(state);
+        const pollUrl = latest.current?.revision !== undefined
+          ? `${base}?known=${encodeURIComponent(String(latest.current.revision))}`
+          : base;
+        const response = await apiRequest<PlanningChatState | { unchanged: true; revision: number }>(pollUrl, { signal: pollController.signal, cache: 'no-store' });
+        if (!disposed) {
+          if (response && 'unchanged' in response && response.unchanged) {
+            setLoadError(undefined);
+          } else {
+            accept(response as PlanningChatState);
+          }
+        }
       } catch (error) {
         if (!disposed && !pollController.signal.aborted) setLoadError(errorText(error));
       } finally {

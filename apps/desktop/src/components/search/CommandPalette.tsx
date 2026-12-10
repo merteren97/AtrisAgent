@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   Activity,
   BookOpen,
@@ -46,9 +47,21 @@ function modeLabel(mode: ActivityMode): string {
 }
 
 export function CommandPalette() {
-  const { commandPaletteOpen, setCommandPaletteOpen, setActiveView } = useSettingsStore();
-  const { workspaces, workspaceOrder, pinnedWorkspaceIds, setActiveWorkspace } = useWorkspaceStore();
-  const { missions, setActiveMission } = useMissionStore();
+  const { commandPaletteOpen, setCommandPaletteOpen, setActiveView } = useSettingsStore(useShallow((state) => ({
+    commandPaletteOpen: state.commandPaletteOpen,
+    setCommandPaletteOpen: state.setCommandPaletteOpen,
+    setActiveView: state.setActiveView,
+  })));
+  const { workspaces, workspaceOrder, pinnedWorkspaceIds, setActiveWorkspace } = useWorkspaceStore(useShallow((state) => ({
+    workspaces: state.workspaces,
+    workspaceOrder: state.workspaceOrder,
+    pinnedWorkspaceIds: state.pinnedWorkspaceIds,
+    setActiveWorkspace: state.setActiveWorkspace,
+  })));
+  const { missions, setActiveMission } = useMissionStore(useShallow((state) => ({
+    missions: state.missions,
+    setActiveMission: state.setActiveMission,
+  })));
   const activityItems = useActivityStore((state) => state.items);
 
   const [query, setQuery] = useState('');

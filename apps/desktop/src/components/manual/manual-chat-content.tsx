@@ -83,11 +83,11 @@ function SentAttachment({ attachment, agentId }: { attachment: Attachment; agent
   useEffect(() => {
     if (!image) return;
     let active = true; let objectUrl: string | undefined;
-    void invoke<number[]>('manual_attachment_preview', { id: agentId, path: attachment.path }).then(bytes => {
+    void invoke<ArrayBuffer>('manual_attachment_preview', { id: agentId, path: attachment.path }).then(bytes => {
       if (!active) return;
       const extension = attachment.name.split('.').pop()?.toLowerCase();
       const mime = extension === 'jpg' ? 'jpeg' : extension;
-      objectUrl = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: `image/${mime}` }));
+      objectUrl = URL.createObjectURL(new Blob([bytes], { type: `image/${mime}` }));
       setUrl(objectUrl);
     }).catch(() => {});
     return () => { active = false; if (objectUrl) URL.revokeObjectURL(objectUrl); };

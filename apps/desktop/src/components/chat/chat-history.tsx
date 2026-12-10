@@ -6,12 +6,13 @@ import { t, useLanguageStore } from '@/stores/language-store';
 export const CHAT_HISTORY_PAGE_SIZE = 30;
 
 /** Keep the same message and pixel offset when history is prepended. */
-export function useChatHistoryScroll(scope?: string) {
+export function useChatHistoryScroll(scope?: string, scrollTrigger?: unknown) {
   const viewport = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const following = useRef(true);
   const anchor = useRef<{ element: HTMLElement; top: number } | null>(null);
   const [detached, setDetached] = useState(false);
+  const [preserveVersion, setPreserveVersion] = useState(0);
 
   const lastScrollHeight = useRef(0);
 
@@ -23,6 +24,13 @@ export function useChatHistoryScroll(scope?: string) {
     const node = viewport.current;
     if (!node || !content.current) return;
     const observer = new ResizeObserver(() => {
+      const saved = anchor.current;
+      if (saved && node.contains(saved.element)) {
+        anchor.current = null;
+        node.scrollTop += saved.element.getBoundingClientRect().top - saved.top;
+        lastScrollHeight.current = node.scrollHeight;
+        return;
+      }
       if (following.current) {
         lastScrollHeight.current = node.scrollHeight;
         node.scrollTop = node.scrollHeight;
@@ -36,16 +44,16 @@ export function useChatHistoryScroll(scope?: string) {
   useLayoutEffect(() => {
     const node = viewport.current;
     const saved = anchor.current;
-    anchor.current = null;
     if (!node) return;
     if (saved && node.contains(saved.element)) {
+      anchor.current = null;
       node.scrollTop += saved.element.getBoundingClientRect().top - saved.top;
       lastScrollHeight.current = node.scrollHeight;
     } else if (following.current && node.scrollHeight !== lastScrollHeight.current) {
       lastScrollHeight.current = node.scrollHeight;
       node.scrollTop = node.scrollHeight;
     }
-  });
+  }, [scope, preserveVersion, scrollTrigger]);
 
   const preservePosition = useCallback(() => {
     const node = viewport.current;
@@ -56,20 +64,21 @@ export function useChatHistoryScroll(scope?: string) {
     if (element) anchor.current = { element, top: element.getBoundingClientRect().top };
     following.current = false;
     setDetached(true);
+    setPreserveVersion(version => version + 1);
   }, []);
 
-  const onScroll = () => {
+  const onScroll = useCallback(() => {
     const node = viewport.current;
     if (!node) return;
     following.current = node.scrollHeight - node.scrollTop - node.clientHeight < 64;
     setDetached(!following.current);
-  };
-  const jumpToLatest = () => {
+  }, []);
+  const jumpToLatest = useCallback(() => {
     following.current = true;
     setDetached(false);
     const node = viewport.current;
     if (node) node.scrollTop = node.scrollHeight;
-  };
+  }, []);
 
   return { viewport, content, following, detached, onScroll, preservePosition, jumpToLatest };
 }

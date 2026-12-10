@@ -528,10 +528,20 @@ function outlineFromMarkdown(content: string): PlanningBoardOutlineSection[] {
 }
 
 export class PlanningStore {
+  private static readonly MAX_CACHE_ENTRIES = 50;
   readonly maxAssetBytes: number;
   private readonly planDirCache = new Map<string, string>();
   private readonly messageCache = new Map<string, { mtimeMs: number; size: number; messages: PlanningMessage[]; ids: Set<string> }>();
   private readonly boardCache = new Map<string, { mtimeMs: number; size: number; version: PlanningBoardVersion }>();
+  private setLruCache<V>(cache: Map<string, V>, key: string, value: V): void {
+    cache.delete(key);
+    while (cache.size >= PlanningStore.MAX_CACHE_ENTRIES) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+    cache.set(key, value);
+  }
   constructor(private readonly resolveWorkspace: (id: string) => { id: string; path: string } | undefined, options: { maxAssetBytes?: number } = {}) {
     this.maxAssetBytes = Math.min(options.maxAssetBytes ?? MAX_PLANNING_ASSET_BYTES, MAX_PLANNING_ASSET_BYTES);
     if (!Number.isSafeInteger(this.maxAssetBytes) || this.maxAssetBytes < 1) fail('Invalid asset size limit.');
@@ -665,6 +675,8 @@ export class PlanningStore {
       const cached = this.boardCache.get(manifestPath);
       if (cached && manifestStat.isFile() && !manifestStat.isSymbolicLink()
         && cached.mtimeMs === manifestStat.mtimeMs && cached.size === manifestStat.size) {
+        this.boardCache.delete(manifestPath);
+        this.boardCache.set(manifestPath, cached);
         return structuredClone(cached.version);
       }
     } catch {
@@ -681,11 +693,7 @@ export class PlanningStore {
       && (sec.items ?? []).every(it => typeof it.bodyPath === 'string' && /-[a-f0-9]{64}\.md$/.test(it.bodyPath))
       && (!sec.children || allContentAddressed(sec.children)));
     if (manifestStat && manifestStat.isFile() && !manifestStat.isSymbolicLink() && allContentAddressed(raw.sections)) {
-      if (this.boardCache.size >= 64) {
-        const oldest = this.boardCache.keys().next().value;
-        if (oldest !== undefined) this.boardCache.delete(oldest);
-      }
-      this.boardCache.set(manifestPath, { mtimeMs: manifestStat.mtimeMs, size: manifestStat.size, version: structuredClone(version) });
+      this.setLruCache(this.boardCache, manifestPath, { mtimeMs: manifestStat.mtimeMs, size: manifestStat.size, version: structuredClone(version) });
     }
     return version;
   }
@@ -875,6 +883,8 @@ export class PlanningStore {
     if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) fail('Unsafe planning file.', 409);
     const cached = this.messageCache.get(filename);
     if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      this.messageCache.delete(filename);
+      this.messageCache.set(filename, cached);
       return cached.messages.slice();
     }
     const source = text(readBytes(root, 'chat/messages.jsonl', MAX_CHAT_BYTES));
@@ -882,11 +892,7 @@ export class PlanningStore {
       const result = source.split('\n').filter(Boolean).map((line) => JSON.parse(line) as PlanningMessage);
       const ids = new Set<string>();
       for (const message of result) { this.validateMessage(message); if (ids.has(message.id)) fail('Duplicate chat message ID.', 409); ids.add(message.id); }
-      if (this.messageCache.size >= 64) {
-        const oldest = this.messageCache.keys().next().value;
-        if (oldest !== undefined) this.messageCache.delete(oldest);
-      }
-      this.messageCache.set(filename, { mtimeMs: stat.mtimeMs, size: stat.size, messages: result, ids });
+      this.setLruCache(this.messageCache, filename, { mtimeMs: stat.mtimeMs, size: stat.size, messages: result, ids });
       return result.slice();
     } catch (error) {
       this.messageCache.delete(filename);
@@ -982,7 +988,10 @@ export class PlanningStore {
     const filename = contained(root, 'chat/messages.jsonl', true);
     const exists = fs.existsSync(filename);
     const messages = exists ? this.readMessages(workspaceId, planId) : [];
-    const existing = messages.find((entry) => entry.id === message.id);
+    const cachedBefore = exists ? this.messageCache.get(filename) : undefined;
+    const existing = cachedBefore && !cachedBefore.ids.has(message.id)
+      ? undefined
+      : messages.find((entry) => entry.id === message.id);
     if (existing) {
       if ((Object.keys(normalized) as Array<keyof PlanningMessage>).some((key) => key === 'planningChat' ? JSON.stringify(existing[key]) !== JSON.stringify(normalized[key]) : existing[key] !== normalized[key])
         || existing.turnId !== normalized.turnId || existing.catalogId !== normalized.catalogId
@@ -995,7 +1004,7 @@ export class PlanningStore {
       if (lineBytes > MAX_CHAT_BYTES) fail('Chat log exceeds 16 MiB.', 413);
       atomic(root, 'chat/messages.jsonl', line);
       const stat = fs.lstatSync(filename);
-      this.messageCache.set(filename, { mtimeMs: stat.mtimeMs, size: stat.size, messages: [normalized], ids: new Set([normalized.id]) });
+      this.setLruCache(this.messageCache, filename, { mtimeMs: stat.mtimeMs, size: stat.size, messages: [normalized], ids: new Set([normalized.id]) });
       return normalized;
     }
     const beforeStat = fs.lstatSync(filename);

@@ -5,7 +5,7 @@ export interface SQLiteMigrationDatabase {
   transaction<T extends (...args: any[]) => any>(fn: T): T;
 }
 
-export const DATABASE_SCHEMA_VERSION = 28;
+export const DATABASE_SCHEMA_VERSION = 29;
 
 const createPlanningWorkspaceLinks = `
   CREATE TABLE IF NOT EXISTS planning_workspace_links (
@@ -36,6 +36,33 @@ function hasColumn(sqlite: SQLiteMigrationDatabase, table: string, column: strin
 
 function hasTable(sqlite: SQLiteMigrationDatabase, table: string): boolean {
   return sqlite.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").all(table).length > 0;
+}
+
+function ensurePerformanceIndexes(sqlite: SQLiteMigrationDatabase): void {
+  if (hasTable(sqlite, 'missions') && hasColumn(sqlite, 'missions', 'workspace_id') && hasColumn(sqlite, 'missions', 'updated_at')) {
+    sqlite.exec('CREATE INDEX IF NOT EXISTS idx_missions_workspace_updated ON missions(workspace_id, updated_at)');
+  }
+  if (hasTable(sqlite, 'mission_events') && hasColumn(sqlite, 'mission_events', 'mission_id') && hasColumn(sqlite, 'mission_events', 'type') && hasColumn(sqlite, 'mission_events', 'sequence')) {
+    sqlite.exec('CREATE INDEX IF NOT EXISTS idx_mission_events_mission_type_sequence ON mission_events(mission_id, type, sequence)');
+  }
+  if (hasTable(sqlite, 'manual_conversations') && hasColumn(sqlite, 'manual_conversations', 'workspace_id') && hasColumn(sqlite, 'manual_conversations', 'created_at')) {
+    sqlite.exec('CREATE INDEX IF NOT EXISTS idx_manual_conversations_workspace_created ON manual_conversations(workspace_id, created_at)');
+  }
+  if (hasTable(sqlite, 'conversation_turns') && hasColumn(sqlite, 'conversation_turns', 'mission_id') && hasColumn(sqlite, 'conversation_turns', 'created_at')) {
+    sqlite.exec('CREATE INDEX IF NOT EXISTS idx_conversation_turns_mission_created ON conversation_turns(mission_id, created_at)');
+  }
+  if (hasTable(sqlite, 'mission_runs') && hasColumn(sqlite, 'mission_runs', 'mission_id') && hasColumn(sqlite, 'mission_runs', 'started_at')) {
+    sqlite.exec('CREATE INDEX IF NOT EXISTS idx_mission_runs_mission_started ON mission_runs(mission_id, started_at)');
+  }
+  if (hasTable(sqlite, 'task_attempts') && hasColumn(sqlite, 'task_attempts', 'mission_id')) {
+    sqlite.exec('CREATE INDEX IF NOT EXISTS idx_task_attempts_mission ON task_attempts(mission_id)');
+  }
+  if (hasTable(sqlite, 'usage_snapshots') && hasColumn(sqlite, 'usage_snapshots', 'mission_id')) {
+    sqlite.exec('CREATE INDEX IF NOT EXISTS idx_usage_snapshots_mission ON usage_snapshots(mission_id)');
+  }
+  if (hasTable(sqlite, 'team_roles') && hasColumn(sqlite, 'team_roles', 'template_id') && hasColumn(sqlite, 'team_roles', 'role')) {
+    sqlite.exec('CREATE INDEX IF NOT EXISTS idx_team_roles_template_role ON team_roles(template_id, role)');
+  }
 }
 
 /**
@@ -298,6 +325,7 @@ function ensureBaseSchema(sqlite: SQLiteMigrationDatabase): void {
       updated_at TEXT NOT NULL
     );
   `);
+  ensurePerformanceIndexes(sqlite);
 }
 
 export function migrateDatabase(sqlite: SQLiteMigrationDatabase): void {
@@ -940,5 +968,10 @@ export function migrateDatabase(sqlite: SQLiteMigrationDatabase): void {
       }
     }
     sqlite.exec('PRAGMA user_version = 28');
+  })();
+  current = Number(sqlite.pragma('user_version', { simple: true }) || 0);
+  if (current < 29) sqlite.transaction(() => {
+    ensurePerformanceIndexes(sqlite);
+    sqlite.exec('PRAGMA user_version = 29');
   })();
 }

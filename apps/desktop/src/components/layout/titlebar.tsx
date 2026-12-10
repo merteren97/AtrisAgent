@@ -1,5 +1,6 @@
-import { useEffect, useState, type MouseEvent } from 'react';
+import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { useShallow } from 'zustand/react/shallow';
 import { Layers3, Square, RotateCcw, Minus, X, Maximize } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -30,10 +31,13 @@ function getErrorMessage(error: unknown): string {
 }
 
 export function Titlebar() {
-  const { setActiveView, activeView, openInspector } = useSettingsStore();
+  const { setActiveView, activeView, openInspector } = useSettingsStore(
+    useShallow((s) => ({ setActiveView: s.setActiveView, activeView: s.activeView, openInspector: s.openInspector }))
+  );
   const [feedback, setFeedback] = useState<string | null>(null);
   const [pendingAction, setPendingAction] = useState<'stop' | 'retry' | null>(null);
-  useLanguageStore();
+  const feedbackTimerRef = useRef<number | null>(null);
+  useLanguageStore((s) => s.language);
 
   const {
     missions,
@@ -44,10 +48,23 @@ export function Titlebar() {
     retryMission,
     clearActiveMission,
     setComposerInput,
-  } = useMissionStore();
-  const { workspaces, activeWorkspaceId } = useWorkspaceStore();
-  const manual = useManualStore();
-  const activeMission = manual.mode === 'orchestrator' ? missions.find((mission) => mission.id === activeMissionId) : undefined;
+  } = useMissionStore(
+    useShallow((s) => ({
+      missions: s.missions,
+      activeMissionId: s.activeMissionId,
+      activeTasks: s.activeTasks,
+      hydratedMissionId: s.hydratedMissionId,
+      stopMission: s.stopMission,
+      retryMission: s.retryMission,
+      clearActiveMission: s.clearActiveMission,
+      setComposerInput: s.setComposerInput,
+    }))
+  );
+  const { workspaces, activeWorkspaceId } = useWorkspaceStore(
+    useShallow((s) => ({ workspaces: s.workspaces, activeWorkspaceId: s.activeWorkspaceId }))
+  );
+  const manualMode = useManualStore((s) => s.mode);
+  const activeMission = manualMode === 'orchestrator' ? missions.find((mission) => mission.id === activeMissionId) : undefined;
   const activeWorkspace = workspaces.find((workspace) => workspace.id === activeWorkspaceId);
   const showMissionControls = activeView === 'chat' && Boolean(activeMission);
   const canStop = Boolean(activeMission && isMissionCancellable(activeMission.status));
@@ -59,13 +76,26 @@ export function Titlebar() {
       : activeView === 'integrations' ? 'Integrations'
         : activeView === 'accounts' ? 'Accounts'
           : activeView === 'settings' ? 'Settings'
-            : manual.mode === 'choose' ? 'Workspace overview' : manual.mode === 'manual' ? 'Manual workspace' : manual.mode === 'planning' ? 'Planning workspace' : activeMission?.title || 'New orchestrated conversation';
+            : manualMode === 'choose' ? 'Workspace overview' : manualMode === 'manual' ? 'Manual workspace' : manualMode === 'planning' ? 'Planning workspace' : activeMission?.title || 'New orchestrated conversation';
+
+  useEffect(() => () => {
+    if (feedbackTimerRef.current !== null) {
+      window.clearTimeout(feedbackTimerRef.current);
+      feedbackTimerRef.current = null;
+    }
+  }, []);
 
   const reportWindowError = (action: WindowAction, error: unknown) => {
     const details = getErrorMessage(error);
     console.error(`[Titlebar] ${action} failed: ${details}`, error);
     setFeedback(`${action}: ${details}`);
-    window.setTimeout(() => setFeedback(null), 5_000);
+    if (feedbackTimerRef.current !== null) {
+      window.clearTimeout(feedbackTimerRef.current);
+    }
+    feedbackTimerRef.current = window.setTimeout(() => {
+      feedbackTimerRef.current = null;
+      setFeedback(null);
+    }, 5_000);
   };
 
   const runWindowAction = async (action: WindowAction): Promise<void> => {

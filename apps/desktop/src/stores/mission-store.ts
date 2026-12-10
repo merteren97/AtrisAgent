@@ -210,6 +210,7 @@ interface MissionState {
   pendingMissionStart: PendingMissionStart | null;
   fetchMissions: (workspaceId?: string) => Promise<void>;
   fetchMissionState: (missionId: string) => Promise<void>;
+  refreshMissionMetadata: (missionId: string) => Promise<void>;
   refreshMission: (missionId: string) => Promise<Mission>;
   renameMission: (id: string, title: string) => Promise<void>;
   fetchCommandQueue: (workspaceId: string) => Promise<void>;
@@ -240,6 +241,38 @@ const CONTINUABLE_CONVERSATION_STATUSES = new Set<MissionStatus>(['completed', '
 let commandQueueRequestId = 0;
 let missionListRequestId = 0;
 const missionStateRequestIds = new Map<string, number>();
+
+interface CachedMissionSnapshot {
+  timeline: TimelineItem[];
+  activeTasks: TaskItem[];
+  hydratedMissionId: string | null;
+}
+
+const MAX_MISSION_CACHE_ENTRIES = 15;
+const missionCache = new Map<string, CachedMissionSnapshot>();
+
+function getCachedMissionSnapshot(missionId: string): CachedMissionSnapshot | undefined {
+  const entry = missionCache.get(missionId);
+  if (!entry) return undefined;
+  missionCache.delete(missionId);
+  missionCache.set(missionId, entry);
+  return entry;
+}
+
+function cacheMissionSnapshot(missionId: string, snapshot: CachedMissionSnapshot): void {
+  missionCache.delete(missionId);
+  missionCache.set(missionId, snapshot);
+  if (missionCache.size > MAX_MISSION_CACHE_ENTRIES) {
+    const oldest = missionCache.keys().next().value;
+    if (oldest !== undefined) missionCache.delete(oldest);
+  }
+}
+
+function evictMissionSnapshot(missionId: string): void {
+  missionCache.delete(missionId);
+}
+
+let defaultFetchMissionState: ((missionId: string) => Promise<void>) | null = null;
 
 const MAX_TERMINAL_DELETION_TRACKING = 64;
 /** Keep durable history on the server while bounding the live desktop projection. */
@@ -460,6 +493,7 @@ function reconcileConversationDeletion(id: string, result: ConversationDeletionR
 
   // Fence snapshots started before deletion so they cannot restore a removed row.
   missionStateRequestIds.set(id, (missionStateRequestIds.get(id) || 0) + 1);
+  evictMissionSnapshot(id);
   const workspaceId = currentMission?.workspaceId || trackedWorkspaceId;
   if (workspaceId) useWorkspaceStore.getState().forgetMission(workspaceId, id);
   useAgentStore.getState().clearMissionAgents(id);
@@ -617,22 +651,40 @@ export function projectMissionStatusFromEvent(
   return next;
 }
 
-/** Load the complete durable event history through the cursor contract. */
-export async function fetchMissionEvents(missionId: string): Promise<Array<Record<string, any>>> {
+function extractEventsPayload(data: unknown): Array<Record<string, any>> {
+  if (Array.isArray(data)) return data as Array<Record<string, any>>;
+  if (isRecord(data) && Array.isArray(data.events)) return data.events as Array<Record<string, any>>;
+  return [];
+}
+
+/** Load durable event history (tail-first single page when `tail` is true, or full cursor replay). */
+export async function fetchMissionEvents(
+  missionId: string,
+  options?: { tail?: boolean; limit?: number },
+): Promise<Array<Record<string, any>>> {
+  const limit = String(options?.limit ?? 500);
+  if (options?.tail) {
+    const query = new URLSearchParams({ limit, tail: 'true' });
+    const response = await apiRequestWithHeaders<Array<Record<string, any>> | { events: Array<Record<string, any>> }>(
+      `/missions/${missionId}/events?${query.toString()}`,
+    );
+    return extractEventsPayload(response.data);
+  }
   const events: Array<Record<string, any>> = [];
   const seenCursors = new Set<string>();
   let cursor: string | undefined;
   for (let page = 0; page < 100; page += 1) {
-    const query = new URLSearchParams({ limit: '500' });
+    const query = new URLSearchParams({ limit });
     if (cursor) query.set('cursor', cursor);
-    const response = await apiRequestWithHeaders<Array<Record<string, any>>>(
+    const response = await apiRequestWithHeaders<Array<Record<string, any>> | { events: Array<Record<string, any>> }>(
       `/missions/${missionId}/events?${query.toString()}`,
     );
-    events.push(...response.data);
+    const pageEvents = extractEventsPayload(response.data);
+    events.push(...pageEvents);
     const next = response.headers.get('X-Next-Cursor') || undefined;
     const hasMore = response.headers.get('X-Has-More') === 'true';
     if (hasMore && !next) throw new Error('Mission event history has more pages, but the next cursor was not exposed.');
-    if (!next || response.data.length === 0) break;
+    if (!next || pageEvents.length === 0) break;
     if (seenCursors.has(next)) throw new Error('Mission event cursor repeated during hydration.');
     seenCursors.add(next);
     cursor = next;
@@ -804,6 +856,12 @@ function approvalResolutionFor(item: TimelineItem): ApprovalResolution | undefin
 
 function approvalIdFor(item: TimelineItem): string | undefined {
   return metadataString(item.metadata, 'approvalId');
+}
+
+function isApprovalTimelineItem(item: TimelineItem): boolean {
+  return item.eventType === 'approval_requested'
+    || item.eventType === 'approval_responded'
+    || Boolean(approvalIdFor(item));
 }
 
 /** Links approval requests to persisted decisions without dropping either event from history. */
@@ -1031,11 +1089,13 @@ export const useMissionStore = create<MissionState>((set, get) => ({
     const requestId = (missionStateRequestIds.get(missionId) || 0) + 1;
     missionStateRequestIds.set(missionId, requestId);
     const taskSnapshotAtRequest = get().activeTasks;
-    if (get().activeMissionId === missionId) set({ missionStateLoading: true, missionStateError: null });
+    const isActive = get().activeMissionId === missionId;
+    const hasCachedPaint = isActive && (get().hydratedMissionId === missionId || get().timeline.length > 0);
+    if (isActive) set({ missionStateLoading: !hasCachedPaint, missionStateError: null });
     try {
       const [state, events] = await Promise.all([
         apiRequest<{ mission?: Mission & { description?: string }; tasks?: TaskItem[] }>(`/missions/${missionId}`),
-        fetchMissionEvents(missionId),
+        fetchMissionEvents(missionId, { tail: true, limit: 500 }),
       ]);
 
       // Selecting another conversation starts a newer request. Do not let a
@@ -1116,22 +1176,28 @@ export const useMissionStore = create<MissionState>((set, get) => ({
         const activePlanId = state.mission?.planId;
         const snapshotTasks = (state.tasks || []).filter((task) => !activePlanId || !task.planId || task.planId === activePlanId);
         const activeTasks = mergeLiveTaskSnapshot(snapshotTasks, current.activeTasks, taskSnapshotAtRequest, activePlanId);
+        const nextTimeline = boundTimeline(reconcileApprovalTimeline([
+          ...restoredTimeline.filter((item) => {
+            if (liveReplacementIds.has(item.id) || liveReplacementEventIds.has(item.id)) return false;
+            const sequence = metadataNumber(item.metadata, 'sequence');
+            return !liveReplacementSequenceRanges.some((range) => (
+              item.eventType === range.eventType
+                && sequence !== undefined
+                && sequence >= range.start
+                && sequence <= range.end
+            ));
+          }),
+          ...liveOnlyItems,
+        ]));
+        cacheMissionSnapshot(missionId, {
+          timeline: nextTimeline,
+          activeTasks,
+          hydratedMissionId: missionId,
+        });
         return {
           missions,
           activeTasks,
-          timeline: boundTimeline(reconcileApprovalTimeline([
-            ...restoredTimeline.filter((item) => {
-              if (liveReplacementIds.has(item.id) || liveReplacementEventIds.has(item.id)) return false;
-              const sequence = metadataNumber(item.metadata, 'sequence');
-              return !liveReplacementSequenceRanges.some((range) => (
-                item.eventType === range.eventType
-                  && sequence !== undefined
-                  && sequence >= range.start
-                  && sequence <= range.end
-              ));
-            }),
-            ...liveOnlyItems,
-          ])),
+          timeline: nextTimeline,
           hydratedMissionId: missionId,
           missionStateLoading: false,
           missionStateError: null,
@@ -1147,6 +1213,43 @@ export const useMissionStore = create<MissionState>((set, get) => ({
           error: error?.message || 'Failed to load mission state.',
         });
       }
+    }
+  },
+
+  refreshMissionMetadata: async (missionId) => {
+    if (defaultFetchMissionState && get().fetchMissionState !== defaultFetchMissionState) {
+      await get().fetchMissionState(missionId);
+      return;
+    }
+    const taskSnapshotAtRequest = get().activeTasks;
+    try {
+      const state = await apiRequest<{ mission?: Mission & { description?: string }; tasks?: TaskItem[] }>(`/missions/${missionId}`);
+      set((current) => {
+        const confirmedDeleted = isConfirmedDeletion(current.deletionTracking[missionId]?.result);
+        const missions = confirmedDeleted
+          ? current.missions.filter((mission) => mission.id !== missionId)
+          : state.mission
+            ? current.missions.some((mission) => mission.id === missionId)
+              ? current.missions.map((mission) => mission.id === missionId
+                ? { ...mission, ...state.mission!, ...(mission.deletionState ? { deletionState: mission.deletionState } : {}) }
+                : mission)
+              : [state.mission!, ...current.missions]
+            : current.missions;
+        if (confirmedDeleted || current.activeMissionId !== missionId) return { missions };
+        const activePlanId = state.mission?.planId;
+        const snapshotTasks = (state.tasks || []).filter((task) => !activePlanId || !task.planId || task.planId === activePlanId);
+        const activeTasks = mergeLiveTaskSnapshot(snapshotTasks, current.activeTasks, taskSnapshotAtRequest, activePlanId);
+        if (current.hydratedMissionId === missionId || missionCache.has(missionId)) {
+          cacheMissionSnapshot(missionId, {
+            timeline: current.timeline,
+            activeTasks,
+            hydratedMissionId: current.hydratedMissionId,
+          });
+        }
+        return { missions, activeTasks };
+      });
+    } catch {
+      // Lightweight background metadata refresh; keep live projection intact on transient errors.
     }
   },
 
@@ -1426,20 +1529,47 @@ export const useMissionStore = create<MissionState>((set, get) => ({
   setActiveMission: (id, navigate = true) => {
     if (!id) return;
     if (navigate) useManualStore.getState().setMode('orchestrator');
-    const sameMission = get().activeMissionId === id;
-    if (!sameMission) useAgentStore.getState().setSelectedAgent(null);
+    const prev = get();
+    const sameMission = prev.activeMissionId === id;
+    if (!sameMission) {
+      if (prev.activeMissionId && (prev.hydratedMissionId === prev.activeMissionId || prev.timeline.length > 0)) {
+        cacheMissionSnapshot(prev.activeMissionId, {
+          timeline: prev.timeline,
+          activeTasks: prev.activeTasks,
+          hydratedMissionId: prev.hydratedMissionId,
+        });
+      }
+      useAgentStore.getState().setSelectedAgent(null);
+      const cached = getCachedMissionSnapshot(id);
+      if (cached) {
+        set({
+          activeMissionId: id,
+          error: null,
+          missionStateError: null,
+          missionStateLoading: false,
+          pendingMissionStart: null,
+          timeline: cached.timeline,
+          activeTasks: cached.activeTasks,
+          hydratedMissionId: cached.hydratedMissionId,
+        });
+        void get().fetchMissionState(id);
+        return;
+      }
+    }
     set({
       activeMissionId: id,
       error: null,
       missionStateError: null,
-      missionStateLoading: !sameMission || get().hydratedMissionId !== id,
+      missionStateLoading: !sameMission || prev.hydratedMissionId !== id,
       pendingMissionStart: null,
       ...(sameMission ? {} : { timeline: [], activeTasks: [], hydratedMissionId: null }),
     });
-    if (!sameMission || get().hydratedMissionId !== id) void get().fetchMissionState(id);
+    if (!sameMission || prev.hydratedMissionId !== id) void get().fetchMissionState(id);
   },
 
   clearActiveMission: () => {
+    const currentId = get().activeMissionId;
+    if (currentId) evictMissionSnapshot(currentId);
     useAgentStore.getState().setSelectedAgent(null);
     set({ activeMissionId: null, hydratedMissionId: null, timeline: [], activeTasks: [], missionStateLoading: false, missionStateError: null, pendingMissionStart: null });
   },
@@ -1526,7 +1656,12 @@ export const useMissionStore = create<MissionState>((set, get) => ({
         ? state.queuedTurns
         : state.queuedTurns.filter((turn) => (turnId ? turn.turnId !== turnId && turn.id !== turnId : true) && (!clientMessageId || turn.id !== clientMessageId));
       if (reconciled.some((entry) => entry.id === item.id)) return { ...missionPatch, timeline: boundTimeline(reconciled), queuedTurns };
-      return { ...missionPatch, timeline: boundTimeline(reconcileApprovalTimeline([...reconciled, item])), queuedTurns };
+      const appended = [...reconciled, item];
+      return {
+        ...missionPatch,
+        timeline: boundTimeline(isApprovalTimelineItem(item) ? reconcileApprovalTimeline(appended) : appended),
+        queuedTurns,
+      };
     }
     const toolCallId = metadataString(item.metadata, 'toolCallId');
     if (toolCallId && item.eventType === 'tool_call_completed') {
@@ -1587,7 +1722,14 @@ export const useMissionStore = create<MissionState>((set, get) => ({
     }
     return state.timeline.some((entry) => entry.id === item.id)
       ? missionPatch && Object.keys(missionPatch).length > 0 ? missionPatch : state
-      : { ...missionPatch, timeline: boundTimeline(reconcileApprovalTimeline([...state.timeline, item])) };
+      : {
+        ...missionPatch,
+        timeline: boundTimeline(
+          isApprovalTimelineItem(item)
+            ? reconcileApprovalTimeline([...state.timeline, item])
+            : [...state.timeline, item],
+        ),
+      };
     });
     if (item.eventType?.startsWith('turn_')) {
       const state = get();
@@ -1664,6 +1806,8 @@ export const useMissionStore = create<MissionState>((set, get) => ({
     }
   },
 }));
+
+defaultFetchMissionState = useMissionStore.getState().fetchMissionState;
 
 /** Use the same explicit transport whitelist for starts and durable commands. */
 export function buildMissionCommandOptions(options?: StartMissionOptions, clientMessageId?: string): Record<string, unknown> | undefined {

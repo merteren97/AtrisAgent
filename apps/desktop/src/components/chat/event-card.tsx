@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { memo, useState, type ReactNode } from 'react';
 import {
   AlertTriangle,
   Award,
@@ -49,7 +49,7 @@ function asNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
 
-export function EventCard({ eventType, content, timestamp, agentRole, metadata = {} }: EventCardProps) {
+export const EventCard = memo(function EventCard({ eventType, content, timestamp, agentRole, metadata = {} }: EventCardProps) {
   const [decision, setDecision] = useState<'approved' | 'rejected' | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -321,7 +321,7 @@ export function EventCard({ eventType, content, timestamp, agentRole, metadata =
       </div>
     </div>
   );
-}
+});
 
 function Card({ children, accent, border, background }: { children: ReactNode; accent: string; border: string; background: string }) {
   return (

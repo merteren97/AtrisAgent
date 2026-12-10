@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow';
 import { Badge } from '@/components/ui/badge';
 import { missionStatusLabel, projectMissionError, projectMissionLifecycle } from '@/lib/mission-display';
 import { useMissionStore } from '@/stores/mission-store';
@@ -13,7 +14,17 @@ const TRANSPORT_LABEL = {
 } as const;
 
 export function MissionStateStrip() {
-  const { missions, activeMissionId, activeTasks, commandQueue, transportStatus, transportError, error, timeline, pendingMissionStart } = useMissionStore();
+  const { missions, activeMissionId, activeTasks, commandQueue, transportStatus, transportError, error, timeline, pendingMissionStart } = useMissionStore(useShallow((state) => ({
+    missions: state.missions,
+    activeMissionId: state.activeMissionId,
+    activeTasks: state.activeTasks,
+    commandQueue: state.commandQueue,
+    transportStatus: state.transportStatus,
+    transportError: state.transportError,
+    error: state.error,
+    timeline: state.timeline,
+    pendingMissionStart: state.pendingMissionStart,
+  })));
   const serviceOnline = useAccountStore((state) => state.serviceOnline);
   const serviceError = useAccountStore((state) => state.error);
   const mission = missions.find((item) => item.id === activeMissionId);
