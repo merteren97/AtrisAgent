@@ -47,47 +47,57 @@ export function useManualActivityMonitor() {
   const ids = Object.values(conversations).flat().flatMap(c => c.agents.map(a => a.id)).sort().join(',');
   useEffect(() => {
     if (!ids || !isTauriRuntime()) return;
-    let disposed = false; let timer: ReturnType<typeof setTimeout>;
+    let disposed = false;
+    let inFlight = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     async function poll() {
       clearTimeout(timer);
-      if (disposed) return;
+      timer = undefined;
+      if (disposed || inFlight) return;
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      const agentIds = ids.split(',');
-      const updates: Record<string, AgentActivity> = {};
-      for (let start = 0; start < agentIds.length && !disposed; start += 4) {
-        await Promise.all(agentIds.slice(start, start + 4).map(async id => {
-          const epoch = useManualActivity.getState().launched[id];
-          try {
-            const snapshot = await invoke<TerminalSnapshot>('manual_terminal_snapshot', { id, after: 0, statusOnly: true });
-            const activity: { state: string; at?: string; naming?: ManualNamingUpdate } = snapshot.status === 'open' ? await apiRequest<{ state: string; at?: string; naming?: ManualNamingUpdate }>(`/manual/agents/${id}/activity`).catch(() => ({ state: 'unknown', at: undefined })) : { state: 'unknown', at: undefined };
-            if (disposed || epoch !== useManualActivity.getState().launched[id] || !Object.values(useManualStore.getState().conversations).flat().some(c => c.agents.some(a => a.id === id))) return;
-            useManualStore.getState().applyNaming(activity.naming);
-            const verified = activity.at && Date.parse(activity.at) >= (epoch || 0) && Date.parse(activity.at) <= Date.now() + 5000;
-            updates[id] = { lifecycle: snapshot.status, state: verified ? activity.state : 'unknown', at: verified ? activity.at : undefined, checkedAt: Date.now() };
-          } catch {
-            if (!disposed && Object.values(useManualStore.getState().conversations).flat().some(c => c.agents.some(a => a.id === id))) {
-              updates[id] = { lifecycle: 'disconnected', state: 'unknown', checkedAt: Date.now() };
+      inFlight = true;
+      try {
+        const agentIds = ids.split(',');
+        const updates: Record<string, AgentActivity> = {};
+        for (let start = 0; start < agentIds.length && !disposed; start += 4) {
+          await Promise.all(agentIds.slice(start, start + 4).map(async id => {
+            const epoch = useManualActivity.getState().launched[id];
+            try {
+              const snapshot = await invoke<TerminalSnapshot>('manual_terminal_snapshot', { id, after: 0, statusOnly: true });
+              const activity: { state: string; at?: string; naming?: ManualNamingUpdate } = snapshot.status === 'open' ? await apiRequest<{ state: string; at?: string; naming?: ManualNamingUpdate }>(`/manual/agents/${id}/activity`).catch(() => ({ state: 'unknown', at: undefined })) : { state: 'unknown', at: undefined };
+              if (disposed || epoch !== useManualActivity.getState().launched[id] || !Object.values(useManualStore.getState().conversations).flat().some(c => c.agents.some(a => a.id === id))) return;
+              useManualStore.getState().applyNaming(activity.naming);
+              const verified = activity.at && Date.parse(activity.at) >= (epoch || 0) && Date.parse(activity.at) <= Date.now() + 5000;
+              updates[id] = { lifecycle: snapshot.status, state: verified ? activity.state : 'unknown', at: verified ? activity.at : undefined, checkedAt: Date.now() };
+            } catch {
+              if (!disposed && Object.values(useManualStore.getState().conversations).flat().some(c => c.agents.some(a => a.id === id))) {
+                updates[id] = { lifecycle: 'disconnected', state: 'unknown', checkedAt: Date.now() };
+              }
             }
-          }
-        }));
-      }
-      if (!disposed && Object.keys(updates).length) {
-        useManualActivity.setState(state => {
-          let changed = false;
-          const next = { ...state.agents };
-          for (const [id, entry] of Object.entries(updates)) {
-            const prev = state.agents[id];
-            const meaningful = !prev || prev.lifecycle !== entry.lifecycle || prev.state !== entry.state || prev.at !== entry.at;
-            const stale = !prev || entry.checkedAt - prev.checkedAt >= 8000;
-            if (meaningful || stale) {
-              next[id] = entry;
-              changed = true;
+          }));
+        }
+        if (!disposed && Object.keys(updates).length) {
+          useManualActivity.setState(state => {
+            let changed = false;
+            const next = { ...state.agents };
+            for (const [id, entry] of Object.entries(updates)) {
+              const prev = state.agents[id];
+              const meaningful = !prev || prev.lifecycle !== entry.lifecycle || prev.state !== entry.state || prev.at !== entry.at;
+              const stale = !prev || entry.checkedAt - prev.checkedAt >= 8000;
+              if (meaningful || stale) {
+                next[id] = entry;
+                changed = true;
+              }
             }
-          }
-          return changed ? { agents: next } : state;
-        });
+            return changed ? { agents: next } : state;
+          });
+        }
+      } finally {
+        inFlight = false;
+        if (!disposed && (typeof document === 'undefined' || document.visibilityState !== 'hidden')) {
+          timer = setTimeout(poll, 3000);
+        }
       }
-      if (!disposed) timer = setTimeout(poll, 3000);
     }
     const onVisibility = () => {
       if (document.visibilityState === 'visible') void poll();

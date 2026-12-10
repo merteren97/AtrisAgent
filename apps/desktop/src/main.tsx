@@ -16,7 +16,7 @@ function RuntimeLoadingView() {
     <main className="flex min-h-screen items-center justify-center bg-background text-muted-foreground">
       <div className="flex items-center gap-2 text-sm" role="status" aria-live="polite">
         <span className="h-2 w-2 animate-pulse rounded-full bg-primary" aria-hidden="true" />
-        Starting the local AtrisAgent runtimeâ€¦
+        Starting the local AtrisAgent runtime…
       </div>
     </main>
   );

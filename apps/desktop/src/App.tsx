@@ -5,7 +5,6 @@ import { AppShell } from '@/components/layout/app-shell';
 import { Sidebar } from '@/components/layout/sidebar';
 import { Titlebar } from '@/components/layout/titlebar';
 import { MissionStateStrip } from '@/components/mission/mission-state-strip';
-import { LiveProcesses } from '@/components/processes/live-processes';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { OnboardingModal } from '@/components/onboarding/OnboardingModal';
 import { initEventListener, reconnectEventListener } from '@/lib/event-listener';
@@ -41,6 +40,7 @@ const ManualWorkspace = lazy(() => import('@/components/manual/manual-workspace'
 const ConversationChoice = lazy(() => import('@/components/layout/workspace-home').then(module => ({ default: module.ConversationChoice })));
 const PlanningWorkspace = lazy(() => import('@/components/planning/planning-workspace').then(module => ({ default: module.PlanningWorkspace })));
 const OrchestratorWorkspace = lazy(() => import('@/components/orchestrator/orchestrator-workspace').then(module => ({ default: module.OrchestratorWorkspace })));
+const LiveProcesses = lazy(() => import('@/components/processes/live-processes').then((module) => ({ default: module.LiveProcesses })));
 
 function ViewLoading() {
   return <div className="flex min-h-0 flex-1 items-center justify-center text-sm text-muted-foreground" role="status" aria-live="polite"><Loader2 className="mr-2 h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />Loading view…</div>;
@@ -59,6 +59,7 @@ function AuthLoadingView() {
 
 function WorkspaceApp() {
   const { shellState, session, error, isLoggingIn, isLoggingOut, login, logout, retry } = useAuthSession();
+  const userId = session.user?.id ?? null;
   const fetchWorkspaces = useWorkspaceStore((state) => state.fetchWorkspaces);
   const fetchMissions = useMissionStore((state) => state.fetchMissions);
   const fetchCommandQueue = useMissionStore((state) => state.fetchCommandQueue);
@@ -83,17 +84,23 @@ function WorkspaceApp() {
 
   useEffect(() => {
     if (shellState !== 'workspace') return undefined;
+    let disposed = false;
     const disposeEvents = initEventListener();
     const disposeDeletions = startConversationDeletionMonitor();
-    void (async () => {
-      await fetchWorkspaces();
-      const workspaceId = useWorkspaceStore.getState().activeWorkspaceId;
-      await fetchMissions(workspaceId || undefined);
-      if (workspaceId) await fetchCommandQueue(workspaceId);
-      await useAccountStore.getState().fetchAccounts({ refreshModels: true });
-    })();
-    return () => { disposeEvents(); disposeDeletions(); };
-  }, [fetchCommandQueue, fetchWorkspaces, fetchMissions, shellState, session.token]);
+    void Promise.allSettled([
+      (async () => {
+        await fetchWorkspaces();
+        if (disposed) return;
+        const workspaceId = useWorkspaceStore.getState().activeWorkspaceId;
+        await Promise.allSettled([
+          fetchMissions(workspaceId || undefined),
+          workspaceId ? fetchCommandQueue(workspaceId) : Promise.resolve(),
+        ]);
+      })(),
+      useAccountStore.getState().fetchAccounts({ refreshModels: true }),
+    ]);
+    return () => { disposed = true; disposeEvents(); disposeDeletions(); };
+  }, [fetchCommandQueue, fetchWorkspaces, fetchMissions, shellState, userId]);
 
   useEffect(() => {
     if (shellState !== 'workspace') return undefined;
@@ -152,7 +159,7 @@ function WorkspaceApp() {
       disposed = true;
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, [fetchMissions, fetchWorkspaces, shellState, session.token]);
+  }, [fetchMissions, fetchWorkspaces, shellState, userId]);
 
   if (shellState === 'checking') return <AuthLoadingView />;
   if (shellState === 'signed-out') return <LoginView error={error} isLoading={isLoggingIn} onLogin={login} />;

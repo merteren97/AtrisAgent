@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import type { Approval } from '@atris-agent-code/domain';
 import { AlertCircle, Check, ChevronRight, Circle, Loader2, UsersRound } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -9,7 +10,12 @@ import { useSettingsStore } from '@/stores/settings-store';
 import { useQuestionStore } from './question-store';
 
 export function OrchestratorWorkCard() {
-  const { activeMissionId, missions, activeTasks, fetchMissionState } = useMissionStore();
+  const { activeMissionId, missions, activeTasks, fetchMissionState } = useMissionStore(useShallow((state) => ({
+    activeMissionId: state.activeMissionId,
+    missions: state.missions,
+    activeTasks: state.activeTasks,
+    fetchMissionState: state.fetchMissionState,
+  })));
   const agents = useAgentStore(state => state.agents);
   const questions = useQuestionStore(state => activeMissionId ? state.byMission[activeMissionId] : undefined);
   const [approval, setApproval] = useState<Approval | null>(null);

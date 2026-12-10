@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from 'react';
+import { memo, useId, useMemo, useState } from 'react';
 import { CheckCircle2, ChevronDown, ChevronRight, CircleDotDashed, CircleHelp, TerminalSquare, TriangleAlert, XCircle } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -132,7 +132,7 @@ function detailEntries(metadata?: Record<string, unknown>): Array<[string, strin
   });
 }
 
-export function ActivityGroup({ items }: ActivityGroupProps) {
+export const ActivityGroup = memo(function ActivityGroup({ items }: ActivityGroupProps) {
   const [expanded, setExpanded] = useState(false);
   const detailsId = useId();
   const roles = [...new Set(items.flatMap((item) => {
@@ -244,4 +244,4 @@ export function ActivityGroup({ items }: ActivityGroupProps) {
       </div>
     </div>
   );
-}
+});

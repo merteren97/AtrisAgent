@@ -42,6 +42,7 @@ import { Badge } from '@/components/ui/badge';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { NavigationRowActions } from './navigation-row-actions';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { createPortal } from 'react-dom';
 import { ConversationDeleteDialog } from '../history/ConversationDeleteDialog';
 import { orderWorkspaces, useWorkspaceStore } from '../../stores/workspace-store';
@@ -217,7 +218,16 @@ export function Sidebar() {
     select: useManualStore.getState().select,
     refresh: useManualStore.getState().refresh,
   };
-  const planning = usePlanningStore();
+  const planning = usePlanningStore(useShallow((state) => ({
+    groups: state.groups,
+    plans: state.plans,
+    activeByWorkspace: state.activeByWorkspace,
+    errors: state.errors,
+    toggleGroup: state.toggleGroup,
+    select: state.select,
+    setCreating: state.setCreating,
+    refresh: state.refresh,
+  })));
   const manualActivity = useManualActivity(state => state.agents);
   const { theme, resolvedTheme, setTheme } = useTheme();
   useManualActivityMonitor();
@@ -265,8 +275,28 @@ export function Sidebar() {
     loading: workspacesLoading,
     error: workspaceError,
     fetchWorkspaces,
-  } = useWorkspaceStore();
-  const { missions, activeMissionId, fetchMissions, setActiveMission, clearActiveMission, setComposerInput } = useMissionStore();
+  } = useWorkspaceStore(useShallow((state) => ({
+    workspaces: state.workspaces,
+    workspaceOrder: state.workspaceOrder,
+    pinnedWorkspaceIds: state.pinnedWorkspaceIds,
+    activeWorkspaceId: state.activeWorkspaceId,
+    setActiveWorkspace: state.setActiveWorkspace,
+    togglePinWorkspace: state.togglePinWorkspace,
+    moveWorkspace: state.moveWorkspace,
+    stepWorkspace: state.stepWorkspace,
+    rememberMission: state.rememberMission,
+    loading: state.loading,
+    error: state.error,
+    fetchWorkspaces: state.fetchWorkspaces,
+  })));
+  const { missions, activeMissionId, fetchMissions, setActiveMission, clearActiveMission, setComposerInput } = useMissionStore(useShallow((state) => ({
+    missions: state.missions,
+    activeMissionId: state.activeMissionId,
+    fetchMissions: state.fetchMissions,
+    setActiveMission: state.setActiveMission,
+    clearActiveMission: state.clearActiveMission,
+    setComposerInput: state.setComposerInput,
+  })));
   const agents = useAgentStore((state) => state.agents);
   const selectedAgentId = useAgentStore((state) => state.selectedAgentId);
   const setSelectedAgent = useAgentStore((state) => state.setSelectedAgent);
@@ -283,7 +313,18 @@ export function Sidebar() {
     setColorPalette,
     setCommandPaletteOpen,
     openInspector,
-  } = useSettingsStore();
+  } = useSettingsStore(useShallow((state) => ({
+    activeView: state.activeView,
+    setActiveView: state.setActiveView,
+    sidebarCollapsed: state.sidebarCollapsed,
+    toggleSidebar: state.toggleSidebar,
+    sidebarWidth: state.sidebarWidth,
+    setSidebarWidth: state.setSidebarWidth,
+    colorPalette: state.colorPalette,
+    setColorPalette: state.setColorPalette,
+    setCommandPaletteOpen: state.setCommandPaletteOpen,
+    openInspector: state.openInspector,
+  })));
 
   useEffect(() => {
     if (sidebarCollapsed) return;

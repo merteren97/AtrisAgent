@@ -47,8 +47,8 @@ struct WorkspaceInspection {
     project_types: Vec<String>,
 }
 
-fn main_window(app: &tauri::AppHandle) -> Result<tauri::WebviewWindow, String> {
-    app.get_webview_window("main")
+fn main_window(app: &tauri::AppHandle) -> Result<tauri::Window, String> {
+    app.get_window("main")
         .ok_or_else(|| "Main window was not found".to_string())
 }
 
@@ -339,7 +339,7 @@ pub fn run() {
     // restores and focuses the existing main window, including when hidden in tray.
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-        if let Some(window) = app.get_webview_window("main") {
+        if let Some(window) = app.get_window("main") {
             let _ = window.unminimize();
             let _ = window.show();
             let _ = window.set_focus();
@@ -372,10 +372,24 @@ pub fn run() {
                     }
                 })?;
             }
-            let state = app.state::<runtime::RuntimeState>();
-            if let Err(error) = state.start(&app.handle()) {
-                state.shutdown();
-                state.set_error(error);
+            #[cfg(debug_assertions)]
+            {
+                let state = app.state::<runtime::RuntimeState>();
+                if let Err(error) = state.start(&app.handle()) {
+                    state.shutdown();
+                    state.set_error(error);
+                }
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                let startup_app = app.handle().clone();
+                std::thread::spawn(move || {
+                    let state = startup_app.state::<runtime::RuntimeState>();
+                    if let Err(error) = state.start(&startup_app) {
+                        state.shutdown();
+                        state.set_error(error);
+                    }
+                });
             }
             Ok(())
         })

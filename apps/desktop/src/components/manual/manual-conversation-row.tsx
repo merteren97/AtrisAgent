@@ -1,15 +1,58 @@
-import { useEffect, useState } from 'react';
+import { useSyncExternalStore } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { Check, Circle, Loader2, AlertCircle } from 'lucide-react';
 import { NavigationRowActions } from '@/components/layout/navigation-row-actions';
-import { type ManualConversation } from '@/stores/manual-store';
-import { activityNotice, conversationActivity, useManualActivity } from './manual-activity';
-import { useManualStore } from '@/stores/manual-store';
+import { type ManualConversation, useManualStore } from '@/stores/manual-store';
+import { activityNotice, conversationActivity, type AgentActivity, useManualActivity } from './manual-activity';
+
+let sharedClockNow = Date.now();
+let sharedClockTimer: ReturnType<typeof setInterval> | null = null;
+const sharedClockListeners = new Set<() => void>();
+
+function subscribeSharedClock(listener: () => void): () => void {
+  sharedClockListeners.add(listener);
+  if (sharedClockTimer === null) {
+    sharedClockNow = Date.now();
+    sharedClockTimer = setInterval(() => {
+      sharedClockNow = Date.now();
+      sharedClockListeners.forEach(notify => notify());
+    }, 10000);
+  }
+  return () => {
+    sharedClockListeners.delete(listener);
+    if (sharedClockListeners.size === 0 && sharedClockTimer !== null) {
+      clearInterval(sharedClockTimer);
+      sharedClockTimer = null;
+    }
+  };
+}
+
+function getSharedClockSnapshot(): number {
+  return sharedClockNow;
+}
 
 export function ManualConversationRow({ conversation, active, onSelect, onRename, onDelete }: { conversation: ManualConversation; active: boolean; onSelect: () => void; onRename: () => void; onDelete: () => void }) {
-  const observations = useManualActivity(state => state.agents);
-  const acknowledged = useManualStore(state => state.acknowledgedActivity);
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 10000); return () => clearInterval(timer); }, []);
+  const observations = useManualActivity(
+    useShallow(state => {
+      const subset: Record<string, AgentActivity> = {};
+      for (const agent of conversation.agents) {
+        const entry = state.agents[agent.id];
+        if (entry) subset[agent.id] = entry;
+      }
+      return subset;
+    }),
+  );
+  const acknowledged = useManualStore(
+    useShallow(state => {
+      const subset: Record<string, string> = {};
+      for (const agent of conversation.agents) {
+        const entry = state.acknowledgedActivity[agent.id];
+        if (entry) subset[agent.id] = entry;
+      }
+      return subset;
+    }),
+  );
+  const now = useSyncExternalStore(subscribeSharedClock, getSharedClockSnapshot, getSharedClockSnapshot);
   const status = conversationActivity(conversation.agents, observations, now);
   const notices = conversation.agents.map(agent => activityNotice(observations[agent.id], acknowledged[agent.id], now));
   const questions = notices.filter(kind => kind === 'attention').length;

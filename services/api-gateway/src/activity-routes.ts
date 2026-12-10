@@ -948,9 +948,14 @@ export async function buildActivitySummary(
   };
 }
 
+const ACTIVITY_SUMMARY_CACHE_TTL_MS = 1_500;
+
 export function installActivityRoutes(app: Application, deps: ActivityRoutesDependencies): void {
   const { sqlite, manualConversationStore, planningStore, planningChat, isDeletionFenced, onManualConversationRemoved } = deps;
   ensureActivityTables(sqlite);
+
+  const summaryCache = new Map<string, { expiresAt: number; value: ActivitySummaryResponse }>();
+  const inFlightSummary = new Map<string, Promise<ActivitySummaryResponse>>();
 
   app.get('/api/activity/summary', async (req: Request, res: Response) => {
     try {
@@ -958,7 +963,35 @@ export function installActivityRoutes(app: Application, deps: ActivityRoutesDepe
         typeof req.query.workspaceId === 'string' && req.query.workspaceId.trim()
           ? req.query.workspaceId.trim()
           : undefined;
-      const summary = await buildActivitySummary(deps, workspaceId);
+      const cacheKey = workspaceId ?? '__all__';
+      const now = Date.now();
+      const cached = summaryCache.get(cacheKey);
+      if (cached && cached.expiresAt > now) {
+        return void res.json(cached.value);
+      }
+      let pending = inFlightSummary.get(cacheKey);
+      if (!pending) {
+        pending = buildActivitySummary(deps, workspaceId)
+          .then((value) => {
+            if (summaryCache.size >= 64) {
+              const cutoff = Date.now();
+              for (const [k, entry] of summaryCache) {
+                if (entry.expiresAt <= cutoff) summaryCache.delete(k);
+              }
+              if (summaryCache.size >= 64) {
+                const oldest = summaryCache.keys().next().value;
+                if (oldest !== undefined) summaryCache.delete(oldest);
+              }
+            }
+            summaryCache.set(cacheKey, { expiresAt: Date.now() + ACTIVITY_SUMMARY_CACHE_TTL_MS, value });
+            return value;
+          })
+          .finally(() => {
+            inFlightSummary.delete(cacheKey);
+          });
+        inFlightSummary.set(cacheKey, pending);
+      }
+      const summary = await pending;
       res.json(summary);
     } catch (error: any) {
       res.status(error?.status || error?.statusCode || 500).json({
@@ -1016,6 +1049,7 @@ export function installActivityRoutes(app: Application, deps: ActivityRoutesDepe
           nowIso,
         );
 
+      summaryCache.clear();
       res.json({
         ok: true,
         itemKey,
@@ -1045,6 +1079,7 @@ export function installActivityRoutes(app: Application, deps: ActivityRoutesDepe
           return void res.status(400).json({ error: 'conversationId is required for manual rename.' });
         }
         const updated = manualConversationStore.rename(target.conversationId, title);
+        summaryCache.clear();
         return void res.json({ ok: true, target, title: updated.title });
       }
 
@@ -1065,6 +1100,7 @@ export function installActivityRoutes(app: Application, deps: ActivityRoutesDepe
         sqlite
           .prepare('UPDATE missions SET title = ?, updated_at = ? WHERE id = ?')
           .run(title, nowIso, target.missionId);
+        summaryCache.clear();
         return void res.json({ ok: true, target, title });
       }
 
@@ -1082,9 +1118,11 @@ export function installActivityRoutes(app: Application, deps: ActivityRoutesDepe
             target.conversationId,
             { title },
           );
+          summaryCache.clear();
           return void res.json({ ok: true, target, title: updated.title });
         }
         const updatedPlan = planningStore.update(target.workspaceId, target.planId, { title });
+        summaryCache.clear();
         return void res.json({ ok: true, target, title: updatedPlan.title });
       }
 
@@ -1261,6 +1299,7 @@ export function installActivityRoutes(app: Application, deps: ActivityRoutesDepe
         }
       }
 
+      summaryCache.clear();
       res.json({ clearedCount });
     } catch (error: any) {
       res.status(error?.status || error?.statusCode || 500).json({

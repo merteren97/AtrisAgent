@@ -1792,7 +1792,16 @@ export function installPlanningChatRoutes(app: Application, options: PlanningCha
   app.post(`${ROOT}/conversations`, route(async (req, res, w, p) => res.json(await controller.createConversation(w, p, req.body))));
   const conversation = (req: Request, w: string, p: string) => controller.conversation(w, p, required(req.params.conversationId, 'conversation ID'));
   const thread = `${ROOT}/conversations/:conversationId`;
-  app.get(thread, route((req, res, w, p) => res.json(conversation(req, w, p).get(w, p))));
+  app.get(thread, route((req, res, w, p) => {
+    const state = conversation(req, w, p).get(w, p);
+    const known = typeof req.query.known === 'string' && req.query.known.trim() !== ''
+      ? Number(req.query.known)
+      : undefined;
+    if (known !== undefined && Number.isFinite(known) && known === state.revision) {
+      return res.json({ revision: state.revision, unchanged: true });
+    }
+    return res.json(state);
+  }));
   app.patch(thread, route(async (req, res, w, p) => res.json(await controller.updateConversation(w, p, required(req.params.conversationId, 'conversation ID'), req.body))));
   app.post(`${thread}/messages`, route(async (req, res, w, p) => res.status(202).json(await conversation(req, w, p).send(w, p, req.body, true))));
   app.delete(`${thread}/queue/:itemId`, route((req, res, w, p) => res.json(conversation(req, w, p).removeQueued(w, p, required(req.params.itemId, 'queued item ID', 128)))));

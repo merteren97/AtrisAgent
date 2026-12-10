@@ -130,10 +130,10 @@ assert.equal((emptyDb.prepare("SELECT count(*) AS count FROM pragma_table_info('
 assert.equal((emptyDb.prepare("SELECT count(*) AS count FROM sqlite_master WHERE type = 'index' AND name = 'idx_planning_workspace_links_local_plan'").get() as { count: number }).count, 1);
 emptyDb.exec('DROP TABLE planning_share_outbox; PRAGMA user_version = 25');
 assert.doesNotThrow(() => migrateDatabase(emptyDb as any));
-assert.equal(emptyDb.pragma('user_version', { simple: true }), 28);
+assert.equal(emptyDb.pragma('user_version', { simple: true }), DATABASE_SCHEMA_VERSION);
 emptyDb.exec('DROP TABLE planning_workspace_links; PRAGMA user_version = 26');
 migrateDatabase(emptyDb as any);
-assert.equal(emptyDb.pragma('user_version', { simple: true }), 28);
+assert.equal(emptyDb.pragma('user_version', { simple: true }), DATABASE_SCHEMA_VERSION);
 assert.equal((emptyDb.prepare("SELECT count(*) AS count FROM pragma_table_info('planning_workspace_links') WHERE pk > 0").get() as { count: number }).count, 3);
 assert.equal((emptyDb.prepare("SELECT count(*) AS count FROM pragma_table_info('planning_share_outbox') WHERE pk > 0").get() as { count: number }).count, 2);
 assert.equal(emptyDb.pragma('user_version', { simple: true }), DATABASE_SCHEMA_VERSION);
@@ -164,7 +164,7 @@ v27Db.exec(`
   PRAGMA user_version = 27;
 `);
 migrateDatabase(v27Db as any);
-assert.equal(v27Db.pragma('user_version', { simple: true }), 28);
+assert.equal(v27Db.pragma('user_version', { simple: true }), DATABASE_SCHEMA_VERSION);
 assert.equal((v27Db.prepare("SELECT count(*) AS count FROM pragma_table_info('planning_workspace_links') WHERE name = 'local_plan_id'").get() as { count: number }).count, 1);
 assert.equal((v27Db.prepare("SELECT count(*) AS count FROM pragma_table_info('planning_share_outbox') WHERE name = 'dispatched'").get() as { count: number }).count, 1);
 assert.equal((v27Db.prepare("SELECT dispatched FROM planning_share_outbox WHERE user_id = 'u1' AND plan_id = 'shared-1'").get() as { dispatched: number }).dispatched, 0);
@@ -190,6 +190,18 @@ assert.equal((emptyDb.prepare(
 assert.equal((emptyDb.prepare(
   "SELECT COUNT(*) AS count FROM pragma_table_info('orchestrator_settings') WHERE name IN ('key', 'value_json', 'updated_at')",
 ).get() as { count: number }).count, 3);
+const expectedPerfIndexes = [
+  'idx_missions_workspace_updated',
+  'idx_mission_events_mission_type_sequence',
+  'idx_conversation_turns_mission_created',
+  'idx_mission_runs_mission_started',
+  'idx_task_attempts_mission',
+  'idx_usage_snapshots_mission',
+  'idx_team_roles_template_role',
+];
+assert.equal((emptyDb.prepare(
+  `SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'index' AND name IN (${expectedPerfIndexes.map(() => '?').join(', ')})`,
+).get(...expectedPerfIndexes) as { count: number }).count, expectedPerfIndexes.length);
 emptyDb.close();
 
 console.log('[PASS] migrations preserve data, backfill stable sequences, enforce uniqueness, and are idempotent');

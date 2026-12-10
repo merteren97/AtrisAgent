@@ -60,7 +60,7 @@ impl CloseBehaviorState {
 
 fn show_main_window(app: &AppHandle) -> Result<(), String> {
     let window = app
-        .get_webview_window("main")
+        .get_window("main")
         .ok_or_else(|| "Main window was not found".to_string())?;
     window.unminimize().map_err(|error| error.to_string())?;
     window.show().map_err(|error| error.to_string())?;
@@ -71,7 +71,7 @@ pub fn close_main_window(app: &AppHandle, state: &CloseBehaviorState) -> Result<
     if app.state::<crate::manual_terminal::ManualTerminals>().has_live_sessions() {
         #[cfg(desktop)]
         if let Some(tray) = app.tray_by_id(TRAY_ID) { tray.set_visible(true).map_err(|e| e.to_string())?; }
-        return app.get_webview_window("main").ok_or("Main window was not found")?.hide().map_err(|e| e.to_string());
+        return app.get_window("main").ok_or("Main window was not found")?.hide().map_err(|e| e.to_string());
     }
     match state.get()? {
         CloseBehavior::Quit => {
@@ -80,7 +80,7 @@ pub fn close_main_window(app: &AppHandle, state: &CloseBehaviorState) -> Result<
         }
         CloseBehavior::Tray => {
             let window = app
-                .get_webview_window("main")
+                .get_window("main")
                 .ok_or_else(|| "Main window was not found".to_string())?;
             window.hide().map_err(|error| error.to_string())
         }

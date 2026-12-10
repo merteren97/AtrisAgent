@@ -19,7 +19,25 @@ export interface TerminalSnapshot {
 const engines = new Map<string, ReturnType<typeof createEngine>>();
 const VISIBLE_POLL_MS = 120;
 const PARKED_POLL_MS = 600;
-const INACTIVE_POLL_MS = 1500;
+const MAX_PARKED_INACTIVE_ENGINES = 12;
+
+function evictIdleParkedEngines(excludeId?: string) {
+  const parkedInactive: { id: string; lastUsedAt: number }[] = [];
+  for (const [id, engine] of engines) {
+    if (engine.isParked() && engine.isInactive()) {
+      parkedInactive.push({ id, lastUsedAt: engine.getLastUsedAt() });
+    }
+  }
+  if (parkedInactive.length <= MAX_PARKED_INACTIVE_ENGINES) return;
+  parkedInactive.sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+  let excess = parkedInactive.length - MAX_PARKED_INACTIVE_ENGINES;
+  for (const candidate of parkedInactive) {
+    if (excess <= 0) break;
+    if (candidate.id === excludeId) continue;
+    disposeManualTerminal(candidate.id);
+    excess -= 1;
+  }
+}
 
 function createEngine(id: string) {
   const container = document.createElement('div');
@@ -35,6 +53,7 @@ function createEngine(id: string) {
     windowsPty: /Windows/i.test(navigator.userAgent) ? { backend: 'conpty' } : undefined });
   const fit = new FitAddon(); terminal.loadAddon(fit); terminal.open(container);
   let disposed = false; let after = 0; let status = 'disconnected'; let size = ''; let epoch = 0; let inputReady: boolean | null | undefined = undefined;
+  let lastUsedAt = Date.now();
   let error: string | null = null; let timer: ReturnType<typeof setTimeout> | undefined;
   let pollingEpoch: number | undefined;
   let writes = Promise.resolve();
@@ -72,6 +91,7 @@ function createEngine(id: string) {
     if (snapshot.columns && snapshot.rows) size = snapshot.columns+':'+snapshot.rows;
     after = snapshot.sequence;
     update(status === 'open' ? null : 'Agent '+status+'. Use Open agent to reconnect.');
+    if (container.parentElement === parking && status !== 'open') evictIdleParkedEngines(id);
   };
   const resize = () => {
     if (frame || disposed || container.parentElement === parking) return;
@@ -115,8 +135,8 @@ function createEngine(id: string) {
   const clearPollTimer = () => { clearTimeout(timer); timer = undefined; };
   const schedulePoll = () => {
     clearPollTimer();
-    if (status === 'closed' || status === 'exited') return;
-    const delay = status !== 'open' ? INACTIVE_POLL_MS : (container.parentElement === parking && inputReady !== false) ? PARKED_POLL_MS : VISIBLE_POLL_MS;
+    if (status === 'closed' || status === 'exited' || status === 'disconnected') return;
+    const delay = (container.parentElement === parking && inputReady !== false) ? PARKED_POLL_MS : VISIBLE_POLL_MS;
     timer = setTimeout(() => void poll(), delay);
   };
   const poll = async () => {
@@ -142,8 +162,12 @@ function createEngine(id: string) {
   void poll();
   void document.fonts?.ready.then(() => resize());
   return { terminal, container, resize,
+    isParked: () => container.parentElement === parking,
+    isInactive: () => status !== 'open',
+    getLastUsedAt: () => lastUsedAt,
     attach(root: HTMLElement) {
       if (disposed) return;
+      lastUsedAt = Date.now();
       const wasParked = container.parentElement === parking;
       root.appendChild(container);
       if (wasParked) void poll();
@@ -151,12 +175,15 @@ function createEngine(id: string) {
     },
     park() {
       if (disposed || container.parentElement === parking) return;
+      lastUsedAt = Date.now();
       parking.style.width = `${container.clientWidth || 960}px`;
       parking.style.height = `${container.clientHeight || 600}px`;
       parking.appendChild(container);
       if (timer !== undefined) schedulePoll();
+      if (status !== 'open') evictIdleParkedEngines(id);
     },
     restart() {
+      lastUsedAt = Date.now();
       epoch += 1; after = 0; status = 'disconnected'; size = ''; inputReady = undefined; clearPollTimer();
       const restartEpoch = epoch;
       void enqueue(() => { if (!disposed && restartEpoch === epoch) { outputFrames.reset(); terminal.reset(); update(null); } });
@@ -169,8 +196,13 @@ function createEngine(id: string) {
 
 export function ensureManualTerminal(id: string, restart = false) {
   let engine = engines.get(id);
-  if (!engine) { engine = createEngine(id); engines.set(id, engine); }
-  else if (restart) engine.restart();
+  if (!engine) {
+    engine = createEngine(id);
+    engines.set(id, engine);
+    evictIdleParkedEngines(id);
+  } else if (restart) {
+    engine.restart();
+  }
   return engine;
 }
 

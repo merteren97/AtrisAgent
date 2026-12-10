@@ -35,6 +35,30 @@ function errorMessage(error: unknown, fallback: string): string {
   return fallback;
 }
 
+function shallowEqualObject(a: object | null | undefined, b: object | null | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const keysA = Object.keys(a) as (keyof typeof a)[];
+  const keysB = Object.keys(b) as (keyof typeof b)[];
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(b, key) || a[key] !== b[key]) return false;
+  }
+  return true;
+}
+
+function isSameSessionPayload(
+  current: SessionSnapshot,
+  latest: Pick<SessionSnapshot, 'user' | 'membership' | 'entitlement' | 'appAccess'>,
+): boolean {
+  return (
+    shallowEqualObject(current.user, latest.user)
+    && shallowEqualObject(current.membership, latest.membership)
+    && shallowEqualObject(current.entitlement, latest.entitlement)
+    && shallowEqualObject(current.appAccess, latest.appAccess)
+  );
+}
+
 export function AuthSessionProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<SessionSnapshot>(signedOutSession);
   const [isCheckingSession, setIsCheckingSession] = useState(true);
@@ -53,12 +77,14 @@ export function AuthSessionProvider({ children }: { children: ReactNode }) {
       try {
         const latest = await apiRequest<Pick<SessionSnapshot, 'user' | 'membership' | 'entitlement' | 'appAccess'>>('/auth/me', { method: 'GET', suppressUnauthorized: true });
         if (disposed) return;
-        setSession(current => current.token === token ? { ...current, ...latest } : current);
+        setSession(current => {
+          if (current.token !== token || isSameSessionPayload(current, latest)) return current;
+          return { ...current, ...latest };
+        });
         if (latest.appAccess?.allowed) await apiRequest('/auth/activity', { method: 'POST', suppressUnauthorized: true });
       } catch (cause) { if (!disposed) setError(errorMessage(cause, 'Application access could not be refreshed.')); }
       finally { busy = false; }
     };
-    void tick();
     const timer = setInterval(tick, 60000);
     return () => { disposed = true; clearInterval(timer); };
   }, [session.token, session.status, session.remembered]);

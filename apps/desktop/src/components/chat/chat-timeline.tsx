@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type UIEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type UIEvent } from 'react';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Button } from '@/components/ui/button';
 import { MessageCard } from './message-card';
@@ -37,6 +37,7 @@ const COMPACT_EVENT_TYPES = new Set([
 ]);
 const TOOL_CALL_EVENT_TYPES = new Set(['agent_tool_call', 'tool_call_started', 'tool_call_completed']);
 const BOTTOM_THRESHOLD = 32;
+const TIMELINE_ROW_STYLE: CSSProperties = { contentVisibility: 'auto', containIntrinsicSize: 'auto 120px' };
 
 function isNearBottom(viewport: HTMLElement): boolean {
   return viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= BOTTOM_THRESHOLD;
@@ -66,11 +67,11 @@ function extractTurnProcessProps(item: TimelineItem): {
     : undefined;
   const tools: SharedToolItem[] = [];
   if (Array.isArray(meta.tools)) {
-    for (const raw of meta.tools) {
+    meta.tools.forEach((raw, toolIndex) => {
       if (raw && typeof raw === 'object') {
         const record = raw as Record<string, unknown>;
         tools.push({
-          id: String(record.id || crypto.randomUUID()),
+          id: String(record.id || `${item.id}-tool-${toolIndex}`),
           name: String(record.name || 'tool'),
           summary: String(record.summary || record.name || 'Tool call'),
           detail: typeof record.detail === 'string' ? record.detail : undefined,
@@ -84,14 +85,14 @@ function extractTurnProcessProps(item: TimelineItem): {
             : undefined,
         });
       }
-    }
+    });
   }
   if (Array.isArray(meta.artifacts)) {
-    for (const raw of meta.artifacts) {
+    meta.artifacts.forEach((raw, artifactIndex) => {
       if (raw && typeof raw === 'object') {
         const record = raw as Record<string, unknown>;
         tools.push({
-          id: String(record.id || crypto.randomUUID()),
+          id: String(record.id || `${item.id}-artifact-${artifactIndex}`),
           name: 'artifact',
           summary: String(record.title || record.name || 'Artifact'),
           status: 'completed',
@@ -103,7 +104,7 @@ function extractTurnProcessProps(item: TimelineItem): {
           },
         });
       }
-    }
+    });
   }
   return { thinking, thinkingTokens, tools: tools.length ? tools : undefined };
 }
@@ -434,24 +435,24 @@ export function ChatTimeline() {
           )}
           {timeline.length === 0 ? emptyState : timelineWindow.items.map((entry, index) => {
             if (entry.kind === 'thinking') {
-              return <ThinkingStrip key={`thinking-${entry.item.id || index}`} item={entry.item} />;
+              return <div key={`thinking-${entry.item.id || index}`} style={TIMELINE_ROW_STYLE}><ThinkingStrip item={entry.item} /></div>;
             }
             if (entry.kind === 'activity') {
-              return <ActivityGroup key={`activity-${entry.items[0]?.id || index}`} items={entry.items} />;
+              return <div key={`activity-${entry.items[0]?.id || index}`} style={TIMELINE_ROW_STYLE}><ActivityGroup items={entry.items} /></div>;
             }
             if (entry.kind === 'tool') {
-              return <ToolCallRow key={entry.item.id} item={entry.item} />;
+              return <div key={entry.item.id} style={TIMELINE_ROW_STYLE}><ToolCallRow item={entry.item} /></div>;
             }
             const item = entry.item;
             if (item.type === 'user_message') {
               const deliveryState = item.metadata?.failed ? 'failed' : item.metadata?.cancelled ? 'cancelled' : item.metadata?.starting ? 'starting' : item.metadata?.queued ? 'queued' : undefined;
-              return <MessageCard key={item.id} role="user" content={item.content} timestamp={item.timestamp} deliveryState={deliveryState} metadata={item.metadata} workspaceId={activeWorkspace?.id} />;
+              return <div key={item.id} style={TIMELINE_ROW_STYLE}><MessageCard role="user" content={item.content} timestamp={item.timestamp} deliveryState={deliveryState} metadata={item.metadata} workspaceId={activeWorkspace?.id} /></div>;
             }
             if (item.type === 'orchestrator_message') {
               const processProps = extractTurnProcessProps(item);
               const hasProcess = Boolean(processProps.thinking || processProps.tools?.length);
               return (
-                <div key={item.id} className="space-y-1">
+                <div key={item.id} className="space-y-1" style={TIMELINE_ROW_STYLE}>
                   {hasProcess && (
                     <div className="pl-11">
                       <TurnProcessView
@@ -479,24 +480,26 @@ export function ChatTimeline() {
                 content: typeof rawArtifact?.content === 'string' ? rawArtifact.content : undefined,
               };
               return (
-                <TurnProcessView
-                  key={item.id}
-                  tools={[{ id: item.id, name: 'artifact', summary: artifact.title, status: 'completed', artifact }]}
-                  cwd={activeWorkspace?.path}
-                  openArtifact={openArtifact}
-                  onOpenArtifact={setOpenArtifact}
-                />
+                <div key={item.id} style={TIMELINE_ROW_STYLE}>
+                  <TurnProcessView
+                    tools={[{ id: item.id, name: 'artifact', summary: artifact.title, status: 'completed', artifact }]}
+                    cwd={activeWorkspace?.path}
+                    openArtifact={openArtifact}
+                    onOpenArtifact={setOpenArtifact}
+                  />
+                </div>
               );
             }
             return (
-              <EventCard
-                key={item.id}
-                eventType={item.eventType || 'event'}
-                content={item.content}
-                timestamp={item.timestamp}
-                agentRole={item.agentRole}
-                metadata={item.metadata}
-              />
+              <div key={item.id} style={TIMELINE_ROW_STYLE}>
+                <EventCard
+                  eventType={item.eventType || 'event'}
+                  content={item.content}
+                  timestamp={item.timestamp}
+                  agentRole={item.agentRole}
+                  metadata={item.metadata}
+                />
+              </div>
             );
           })}
         </div>

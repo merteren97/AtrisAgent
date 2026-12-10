@@ -20,6 +20,19 @@ const SENSITIVE_KEYS = new Set([
   'setcookie',
 ]);
 
+const SAFE_METADATA_KEYS = new Set([
+  'id',
+  'missionId',
+  'taskId',
+  'agentInstanceId',
+  'type',
+  'timestamp',
+  'sequence',
+  'schemaVersion',
+]);
+
+const SECRET_MARKER_HINT = /-----BEGIN |[:=]|eyJ|AKIA|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)/;
+
 const PEM_BEGIN_PREFIX = '-----BEGIN ';
 const PEM_FOOTER_PREFIX = '-----END ';
 const PEM_MARKER_SUFFIX = '-----';
@@ -94,11 +107,19 @@ function redactPemPrivateKeyBlocks(value: string): string {
 }
 
 export function redactSensitiveString(value: string): string {
-  return redactPemPrivateKeyBlocks(value)
-    .replace(/Authorization:\s*(?:Bearer|Basic)\s+[^\s"'\r\n]+/gi, 'Authorization: [REDACTED]')
-    .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{12,}|AKIA[0-9A-Z]{16})\b/g, REDACTED)
-    .replace(/\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b/g, REDACTED)
-    .replace(/(api[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|session[_-]?token|runtime[_-]?token|secret|token|password|passphrase)\s*[:=]\s*["']?[^\s"'`,;]{8,}["']?/gi, '$1=[REDACTED]');
+  if (value.length < 12 || !SECRET_MARKER_HINT.test(value)) return value;
+  let result = value.includes(PEM_BEGIN_PREFIX) ? redactPemPrivateKeyBlocks(value) : value;
+  if (result.includes(':')) {
+    result = result.replace(/Authorization:\s*(?:Bearer|Basic)\s+[^\s"'\r\n]+/gi, 'Authorization: [REDACTED]');
+  }
+  result = result.replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{12,}|AKIA[0-9A-Z]{16})\b/g, REDACTED);
+  if (result.includes('eyJ')) {
+    result = result.replace(/\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b/g, REDACTED);
+  }
+  if (result.includes(':') || result.includes('=')) {
+    result = result.replace(/(api[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|session[_-]?token|runtime[_-]?token|secret|token|password|passphrase)\s*[:=]\s*["']?[^\s"'`,;]{8,}["']?/gi, '$1=[REDACTED]');
+  }
+  return result;
 }
 
 export function redactSensitiveValue(value: unknown, seen = new WeakSet<object>()): unknown {
@@ -114,7 +135,11 @@ export function redactSensitiveValue(value: unknown, seen = new WeakSet<object>(
 
   const output: Record<string, unknown> = {};
   for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-    output[key] = isSensitiveEventKey(key) ? REDACTED : redactSensitiveValue(item, seen);
+    if (SAFE_METADATA_KEYS.has(key) && (typeof item !== 'object' || item === null)) {
+      output[key] = item;
+    } else {
+      output[key] = isSensitiveEventKey(key) ? REDACTED : redactSensitiveValue(item, seen);
+    }
   }
   return output;
 }

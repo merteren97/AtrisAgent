@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { AtSign, ChevronDown, Clock3, Loader2, Paperclip, Send, Settings2, Sparkles, Terminal, UsersRound } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
@@ -37,8 +38,19 @@ export function ChatComposer() {
   const integrations = useConnectedIntegrationMentions(picker === 'mention');
   const [integrationNotice, setIntegrationNotice] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
-  const { missions, loading, pendingMissionStart, composerInput, setComposerInput, queuedTurns, error } = useMissionStore();
-  const { discoveredModels, serviceOnline } = useAccountStore();
+  const { missions, loading, pendingMissionStart, composerInput, setComposerInput, queuedTurns, error } = useMissionStore(useShallow((state) => ({
+    missions: state.missions,
+    loading: state.loading,
+    pendingMissionStart: state.pendingMissionStart,
+    composerInput: state.composerInput,
+    setComposerInput: state.setComposerInput,
+    queuedTurns: state.queuedTurns,
+    error: state.error,
+  })));
+  const { discoveredModels, serviceOnline } = useAccountStore(useShallow((state) => ({
+    discoveredModels: state.discoveredModels,
+    serviceOnline: state.serviceOnline,
+  })));
   const mission = missions.find(item => item.id === missionId);
   const busy = Boolean(mission && !TERMINAL.has(mission.status));
   const locked = sending || attachmentState.uploading || loading || Boolean(pendingMissionStart) || !workspaceId;

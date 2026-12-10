@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type CSSProperties } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Bot, Code2, MessageSquare, Plus, Square, X, Loader2, RotateCcw, ImagePlus } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -34,6 +34,7 @@ export { buildAntigravityQuestionKeystrokes };
 
 const EMPTY_FILES: File[] = [];
 const EMPTY_QUEUED: ManualQueuedPrompt[] = [];
+const MESSAGE_ROW_STYLE: CSSProperties = { contentVisibility: 'auto', containIntrinsicSize: 'auto 120px' };
 const OPTIMISTIC_BUSY_MS = 4500;
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 const supportsChat = (kind?: string) => ['claude_code', 'codex', 'opencode', 'antigravity'].includes(kind || '');
@@ -134,6 +135,25 @@ function ManualAgentSetup({ conversationId, onClose, onCreated }: { conversation
   </section>;
 }
 
+function ConnectedManualComposer(
+  props: Omit<ComponentProps<typeof ManualComposer>, 'draft' | 'files' | 'onDraft' | 'onRemoveFile'>,
+) {
+  const agentId = props.agent.id;
+  const draft = useManualStore(state => state.drafts[agentId] || '');
+  const files = useManualStore(state => state.attachments[agentId] || EMPTY_FILES);
+  const setDraft = useManualStore(state => state.setDraft);
+  const updateAttachments = useManualStore(state => state.updateAttachments);
+  return (
+    <ManualComposer
+      {...props}
+      draft={draft}
+      files={files}
+      onDraft={value => setDraft(agentId, value)}
+      onRemoveFile={file => updateAttachments(agentId, current => current.filter(item => item !== file))}
+    />
+  );
+}
+
 export function ManualWorkspace() {
   const workspaceId = useWorkspaceStore(s => s.activeWorkspaceId);
   const conversations = useManualStore(s => s.conversations);
@@ -179,8 +199,6 @@ export function ManualWorkspace() {
   const [generation, setGeneration] = useState(0);
   const native = isTauriRuntime();
   const agentId = agent?.id;
-  const draft = useManualStore(state => (agentId ? state.drafts[agentId] || '' : ''));
-  const files = useManualStore(state => (agentId ? state.attachments[agentId] || EMPTY_FILES : EMPTY_FILES));
   const queuedForAgent = useManualStore(state => (agentId ? state.queuedPrompts[agentId] || EMPTY_QUEUED : EMPTY_QUEUED));
   const agentIds = conversation?.agents.map(a => a.id).join(',') || '';
   const scroll = useChatHistoryScroll(`${agentId}:${surface}`);
@@ -195,6 +213,11 @@ export function ManualWorkspace() {
     const { messages } = await apiRequest<{messages: ManualMessage[]}>(`/manual/agents/${encodeURIComponent(agentId)}/messages`, { cache: 'no-store' });
     return findMatchingArtifact(messages.filter(message => message.role !== 'tool').flatMap(message => message.tools || []), path);
   }, [agentId, hasOlder]);
+  const handleOpenSubagent = useCallback((childConvId: string, label?: string) => {
+    setSwarmTranscriptStack([{ conversationId: childConvId, label: label || 'Subagent' }]);
+    setSwarmInspectorTab('transcript');
+    setSwarmInspectorOpen(true);
+  }, []);
 
   useEffect(() => {
     if (!agentId || surface !== 'chat' || document.visibilityState === 'hidden' || !document.hasFocus()) return;
@@ -719,7 +742,7 @@ export function ManualWorkspace() {
                     {messages.map((message, index) => {
                         const showAuthor = index === 0 || messages[index - 1].role !== message.role;
                         return (
-                          <article key={`${agent.id}:${message.id}`} data-chat-message className={message.role === 'user' ? 'ml-auto max-w-[90%] rounded-xl bg-secondary px-4 py-3' : `min-w-0${showAuthor ? '' : ' !mt-3'}`}>
+                          <article key={`${agent.id}:${message.id}`} data-chat-message style={MESSAGE_ROW_STYLE} className={message.role === 'user' ? 'ml-auto max-w-[90%] rounded-xl bg-secondary px-4 py-3' : `min-w-0${showAuthor ? '' : ' !mt-3'}`}>
                             {showAuthor && (
                               <p className="mb-2 text-[11px] font-medium text-muted-foreground">
                                 {message.role === 'user' ? 'You' : (agent.autoName !== false ? cliName(agent.runtimeType) : agent.name)}
@@ -736,11 +759,7 @@ export function ManualWorkspace() {
                               conversationTools={conversationTools}
                               findOlderArtifact={findOlderArtifact}
                               swarm={snapshot?.swarm}
-                              onOpenSubagent={(childConvId, label) => {
-                                setSwarmTranscriptStack([{ conversationId: childConvId, label: label || 'Subagent' }]);
-                                setSwarmInspectorTab('transcript');
-                                setSwarmInspectorOpen(true);
-                              }}
+                              onOpenSubagent={handleOpenSubagent}
                             />
                           </article>
                         );
@@ -768,7 +787,7 @@ export function ManualWorkspace() {
                  onCancelQueued={itemId => useManualStore.getState().removeQueuedPrompt(agent.id, itemId)}
                />
              )}
-             {supportsChat(agent.runtimeType) && <ManualComposer key={agent.id} agent={agent} agents={conversation.agents} live={Boolean(live)} native={native} pending={Boolean(pending)} draft={draft} files={files} autoApprove={autoApprove} routeStatus={routeStatus} setupPending={Boolean(live) && agent.runtimeType === 'codex' && inputReady[agent.id] === false} onOpenCode={() => setSurface(conversation.id, 'code')} permissionControl={agent.runtimeType === 'codex' ? <CodexPermissions key={agent.id} agent={agent} live={Boolean(live)} disabled={!native || Boolean(pending)} onApply={applyPermissions} /> : undefined} onAutoApprove={async enabled => { await apiRequest(`/manual/agents/${agent.id}/auto-approve`, {method:'POST',body:JSON.stringify({enabled})}); }} onDraft={value => setDraft(agent.id, value)} onAddFiles={addFiles} onSend={send} onMemory={() => setMemory({})} onApply={applyModel} onRemoveFile={file => updateAttachments(agent.id, current => current.filter(item => item !== file))} />}
+             {supportsChat(agent.runtimeType) && <ConnectedManualComposer key={agent.id} agent={agent} agents={conversation.agents} live={Boolean(live)} native={native} pending={Boolean(pending)} autoApprove={autoApprove} routeStatus={routeStatus} setupPending={Boolean(live) && agent.runtimeType === 'codex' && inputReady[agent.id] === false} onOpenCode={() => setSurface(conversation.id, 'code')} permissionControl={agent.runtimeType === 'codex' ? <CodexPermissions key={agent.id} agent={agent} live={Boolean(live)} disabled={!native || Boolean(pending)} onApply={applyPermissions} /> : undefined} onAutoApprove={async enabled => { await apiRequest(`/manual/agents/${agent.id}/auto-approve`, {method:'POST',body:JSON.stringify({enabled})}); }} onAddFiles={addFiles} onSend={send} onMemory={() => setMemory({})} onApply={applyModel} />}
              {Boolean(live) && agent.runtimeType === 'antigravity' && inputReady[agent.id] === false && !questions.length && !unresolvedQuestion && <p role="status" className="mx-auto mb-2 max-w-3xl px-6 text-xs text-muted-foreground">Antigravity is starting or waiting for input in Code. Your draft is kept until the CLI is ready. <button type="button" className="font-medium text-foreground underline underline-offset-4" onClick={() => setSurface(conversation.id, 'code')}>View CLI setup</button></p>}
           </div>
         </div>
