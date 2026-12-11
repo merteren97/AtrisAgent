@@ -152,6 +152,48 @@ async function runTests() {
   const prompt = appendControlPlaneInstructions(options.prompt, session, process.cwd());
   assert(prompt.includes('agent_spawn') && prompt.includes('Never attempt to override or impersonate'), 'Native agents receive explicit control-plane usage and identity-boundary guidance');
 
+  {
+    let issuedPlanningScope: unknown;
+    configureRuntimeControlPlaneBridge({
+      endpoint: 'http://127.0.0.1:3001',
+      bridgeScriptPath: path.join(process.cwd(), 'services', 'coordination-mcp', 'src', 'control-plane-bridge.mjs'),
+      runtimeToken,
+      issueGrant: (ctx) => {
+        issuedPlanningScope = ctx.planningScope;
+        return { token: secretToken, expiresAt: new Date(Date.now() + 60_000).toISOString() };
+      },
+    });
+    const planningSession = prepareControlPlaneSession({
+      ...options,
+      enableCoordinationMcp: false,
+      planningScope: { workspaceId: 'ws-1', planId: 'plan-1', mode: 'planning_only' },
+    }, 'planning-agent-1')!;
+    assert(Boolean(planningSession) && planningSession.serverName === 'atris_workspace', 'Planning scope prepares an atris_workspace MCP session even when enableCoordinationMcp is false');
+    assert((issuedPlanningScope as any)?.planId === 'plan-1' && (issuedPlanningScope as any)?.mode === 'planning_only', 'Planning scope is forwarded to the server-side grant issuer');
+    assert(codexControlPlaneArgs(planningSession).some((arg) => arg.includes('mcp_servers.atris_workspace.command')), 'Codex uses atris_workspace server name for planning sessions');
+    const planningClaude = createClaudeMcpConfig(planningSession);
+    try {
+      const text = fs.readFileSync(planningClaude.path!, 'utf8');
+      assert(text.includes('"atris_workspace"'), 'Claude MCP config uses atris_workspace server name for planning sessions');
+    } finally {
+      planningClaude.cleanup();
+    }
+    const allowed = claudeAllowedMcpTools(planningSession);
+    assert(allowed.includes('mcp__atris_workspace__plan_patch') && allowed.includes('mcp__atris_workspace__board_edit'), 'Claude allowlists planning MCP tools under atris_workspace');
+    assert(!allowed.some((t) => t.includes('agent_spawn')), 'Claude planning allowlist excludes agent_spawn');
+    const ocPlanning = JSON.parse(opencodeControlPlaneConfig(planningSession, '2.0.0')!);
+    assert(Boolean(ocPlanning.mcp?.servers?.atris_workspace?.command), 'OpenCode v2 config uses atris_workspace for planning sessions');
+    const agOverlay = createAntigravityMcpOverlay(planningSession, 'planning-agent-1', process.cwd())!;
+    try {
+      const text = fs.readFileSync(path.join(agOverlay.cwd, '.agents', 'mcp_config.json'), 'utf8');
+      assert(text.includes('"atris_workspace"'), 'Antigravity overlay uses atris_workspace for planning sessions');
+    } finally {
+      agOverlay.cleanup();
+    }
+    const planningPrompt = appendControlPlaneInstructions('Plan this feature.', planningSession, process.cwd());
+    assert(planningPrompt.includes('atris_workspace') && planningPrompt.includes('plan_patch') && !planningPrompt.includes('agent_spawn'), 'Planning instructions reference atris_workspace tools instead of agent_spawn');
+  }
+
   configureRuntimeControlPlaneBridge(undefined);
 
   console.log(`\nRuntime Control Plane Test Results: ${passed} passed, ${failed} failed.`);

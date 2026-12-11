@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { Check, Code2, Eye, FileWarning, Loader2, Save } from 'lucide-react';
+import { Check, Code2, Columns2, Eye, FileWarning, History, Loader2, Save } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
 import { MarkdownContent } from '@/components/chat/markdown-content';
 import { ApiError, apiRequest } from '@/lib/api-client';
+import { t } from '@/stores/language-store';
 import { documentKey, isSharedPlanningWorkspace, planApi, usePlanningStore, type DocumentVersion, type PlanSyncState } from '@/stores/planning-store';
 import { PlanningMedia } from './planning-media';
+import { PlanningDiffView } from './planning-diff-view';
+import { PlanningRecoveryPanel } from './planning-recovery-panel';
 
 function normalizeAssetsPath(raw: string): string | null {
   const parts: string[] = [];
@@ -54,14 +57,14 @@ export function PlanningMarkdown({ content, workspaceId, planId, path, cwd, onTa
   return <div className="min-w-0 space-y-3">{nodes}</div>;
 }
 
-export function PlanningDocumentEditor({ workspaceId, workspacePath, planId, path, refreshKey, onStatus, onOpen, readOnly = false, onSaved }: {
+export function PlanningDocumentEditor({ workspaceId, workspacePath, planId, path, refreshKey, onStatus, onOpen, onOpenHistory, readOnly = false, onSaved }: {
   workspaceId: string; workspacePath?: string; planId: string; path: string; refreshKey: number;
-  onStatus: (status: PlanSyncState) => void; onOpen: (path: string) => void; readOnly?: boolean; onSaved?: () => void;
+  onStatus: (status: PlanSyncState) => void; onOpen: (path: string) => void; onOpenHistory?: () => void; readOnly?: boolean; onSaved?: () => void;
 }) {
   const key = documentKey(workspaceId, planId, path);
   const draft = usePlanningStore(state => readOnly ? undefined : state.drafts[key]);
   const [version, setVersion] = useState<DocumentVersion | null>(null);
-  const [mode, setMode] = useState<'preview' | 'edit'>(draft ? 'edit' : 'preview');
+  const [mode, setMode] = useState<'preview' | 'split' | 'edit'>(draft ? 'edit' : 'preview');
   const [error, setError] = useState(''); const [conflict, setConflict] = useState(false); const [review, setReview] = useState(false); const [saving, setSaving] = useState(false);
   const [waiting, setWaiting] = useState(false);
   const alive = useRef(true); const busy = useRef(false);
@@ -144,14 +147,31 @@ export function PlanningDocumentEditor({ workspaceId, workspacePath, planId, pat
   };
   const content = draft?.content ?? version?.content ?? '';
   return <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-    <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/70 px-5 py-2">
+    <div className="flex h-10 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/70 px-5">
       <span className="min-w-0 truncate font-mono text-[11px] text-muted-foreground" title={path}>{path}</span>
-      {!readOnly && <div className="flex items-center gap-1"><div className="flex rounded-lg bg-muted/50 p-0.5">{(['preview', 'edit'] as const).map(view => <Button key={view} size="sm" variant={mode === view ? 'secondary' : 'ghost'} className="h-7 px-2.5 text-xs" aria-pressed={mode === view} onClick={() => setMode(view)}>{view === 'preview' ? <Eye className="mr-1.5 h-3 w-3" /> : <Code2 className="mr-1.5 h-3 w-3" />}{view === 'preview' ? 'Preview' : 'Markdown'}</Button>)}</div><Button size="sm" variant="ghost" className="h-7 text-xs" disabled={!draft || saving} onClick={() => conflict ? setReview(true) : void save()}>{saving ? <Loader2 className="mr-1.5 h-3 w-3 animate-spin" /> : <Save className="mr-1.5 h-3 w-3" />}Save</Button></div>}
+      {!readOnly && <div className="flex items-center gap-1.5"><div className="flex rounded-lg bg-muted/50 p-0.5">{(['preview', 'split', 'edit'] as const).map(view => <Button key={view} size="sm" variant={mode === view ? 'secondary' : 'ghost'} className="h-7 px-2.5 text-xs" aria-pressed={mode === view} onClick={() => setMode(view)}>{view === 'preview' ? <Eye className="mr-1.5 h-3 w-3" /> : view === 'split' ? <Columns2 className="mr-1.5 h-3 w-3" /> : <Code2 className="mr-1.5 h-3 w-3" />}{view === 'preview' ? t('Preview') : view === 'split' ? t('Split') : t('Markdown')}</Button>)}</div>{onOpenHistory && <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={onOpenHistory}><History className="mr-1.5 h-3 w-3" />{t('History')}</Button>}<Button size="sm" variant="ghost" className="h-7 text-xs" disabled={!draft || saving} onClick={() => conflict ? setReview(true) : void save()}>{saving ? <Loader2 className="mr-1.5 h-3 w-3 animate-spin" /> : <Save className="mr-1.5 h-3 w-3" />}{t('Save')}</Button></div>}
     </div>
-    {(conflict || error) && <div role="alert" className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/50 px-5 py-3 text-xs"><span className="flex items-start gap-2"><FileWarning className="h-4 w-4 shrink-0 text-amber-500" />{conflict ? 'This file changed on disk. Your draft is preserved.' : error}</span>{conflict ? <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => setReview(true)}>Compare changes</Button> : <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => version ? void save() : void load()}>Retry</Button>}</div>}
-    {!version ? <div role="status" className="flex flex-1 items-center justify-center gap-2 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" />Loading document…</div>
-      : mode === 'edit' && !readOnly ? <textarea aria-label={`Edit ${path}`} spellCheck={false} value={content} onChange={event => edit(event.target.value)} className="min-h-0 w-full flex-1 resize-none bg-transparent px-6 py-6 font-mono text-[13px] leading-7 text-foreground outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring" />
+    {(conflict || (error && version)) && <div role="alert" className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/50 px-5 py-3 text-xs"><span className="flex items-start gap-2"><FileWarning className="h-4 w-4 shrink-0 text-amber-500" />{conflict ? 'This file changed on disk. Your draft is preserved.' : error}</span>{conflict ? <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => setReview(true)}>Compare changes</Button> : <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => void save()}>{t('Retry')}</Button>}</div>}
+    {!version && error ? (
+      <PlanningRecoveryPanel
+        workspaceId={workspaceId}
+        planId={planId}
+        error={error}
+        targetPath={path}
+        onRetry={() => { setError(''); void load(); }}
+        onOpenHistory={onOpenHistory}
+        onRecovered={() => { setError(''); void load(); }}
+      />
+    ) : !version ? <div role="status" className="flex flex-1 items-center justify-center gap-2 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" />Loading document…</div>
+      : mode === 'split' && !readOnly ? (
+        <div className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-border/60 lg:grid-cols-2 lg:divide-x lg:divide-y-0">
+          <textarea aria-label={`Edit ${path}`} spellCheck={false} value={content} onChange={event => edit(event.target.value)} className="min-h-0 w-full flex-1 resize-none bg-transparent px-6 py-6 font-mono text-[13px] leading-7 text-foreground outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring" />
+          <div className="min-h-0 flex-1 overflow-y-auto select-text px-6 py-6">
+            <PlanningMarkdown content={content} workspaceId={workspaceId} planId={planId} path={path} cwd={workspacePath} onTask={(index, checked) => { const lines = content.split('\n'); lines[index] = lines[index].replace(/\[([ xX])\]/, checked ? '[x]' : '[ ]'); edit(lines.join('\n')); }} />
+          </div>
+        </div>
+      ) : mode === 'edit' && !readOnly ? <textarea aria-label={`Edit ${path}`} spellCheck={false} value={content} onChange={event => edit(event.target.value)} className="min-h-0 w-full flex-1 resize-none bg-transparent px-6 py-6 font-mono text-[13px] leading-7 text-foreground outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring" />
         : <div className="min-h-0 flex-1 overflow-y-auto select-text"><article className="mx-auto w-full max-w-[780px] px-7 py-8 sm:px-10"><PlanningMarkdown content={content} workspaceId={workspaceId} planId={planId} path={path} cwd={workspacePath} onTask={readOnly ? undefined : (index, checked) => { const lines = content.split('\n'); lines[index] = lines[index].replace(/\[([ xX])\]/, checked ? '[x]' : '[ ]'); edit(lines.join('\n')); }} /><div className="mt-10 flex items-center gap-2 border-t border-border/60 pt-4 text-[11px] text-muted-foreground"><Check className="h-3 w-3" />{isSharedPlanningWorkspace(workspaceId) ? 'Markdown file · Shared through AtrisHub' : 'Markdown file · Stored in this workspace'}</div></article></div>}
-    <Dialog open={review} onOpenChange={setReview}><DialogContent className="flex max-h-[85vh] w-[calc(100vw-3rem)] max-w-5xl flex-col sm:max-w-5xl"><DialogTitle>Review external changes</DialogTitle><DialogDescription>Compare the latest saved file with your draft before replacing anything.</DialogDescription><div className="grid min-h-0 flex-1 gap-4 overflow-auto sm:grid-cols-2"><section><h3 className="mb-2 text-xs font-semibold">Latest on disk</h3><pre className="max-h-[45vh] overflow-auto whitespace-pre-wrap rounded-lg border border-border bg-muted/30 p-3 text-xs leading-6">{version?.content}</pre></section><section><h3 className="mb-2 text-xs font-semibold">Your draft</h3><pre className="max-h-[45vh] overflow-auto whitespace-pre-wrap rounded-lg border border-border bg-muted/30 p-3 text-xs leading-6">{draft?.content}</pre></section></div><div className="flex flex-wrap justify-end gap-2"><Button size="sm" variant="ghost" onClick={() => { usePlanningStore.getState().clearDraft(key); setConflict(false); setError(''); setReview(false); }}>Use disk version</Button><Button size="sm" variant="outline" onClick={() => void recover()}>Save draft as a new note</Button><Button size="sm" disabled={saving || !version} onClick={() => void save(version!.revision)}>Replace with my draft</Button></div></DialogContent></Dialog>
+    <Dialog open={review} onOpenChange={setReview}><DialogContent className="flex max-h-[85vh] w-[calc(100vw-3rem)] max-w-5xl flex-col sm:max-w-5xl"><DialogTitle>Review external changes</DialogTitle><DialogDescription>Compare the latest saved file with your draft before replacing anything.</DialogDescription><div className="min-h-0 flex-1 overflow-auto"><PlanningDiffView before={version?.content || ''} after={draft?.content || ''} beforeLabel="Latest on disk" afterLabel="Your draft" maxHeightClass="max-h-[50vh]" /></div><div className="flex flex-wrap justify-end gap-2"><Button size="sm" variant="ghost" onClick={() => { usePlanningStore.getState().clearDraft(key); setConflict(false); setError(''); setReview(false); }}>Use disk version</Button><Button size="sm" variant="outline" onClick={() => void recover()}>Save draft as a new note</Button><Button size="sm" disabled={saving || !version} onClick={() => void save(version!.revision)}>Replace with my draft</Button></div></DialogContent></Dialog>
   </div>;
 }

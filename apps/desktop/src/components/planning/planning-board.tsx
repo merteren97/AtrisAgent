@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { useTheme } from 'next-themes';
-import { AlertTriangle, ArrowLeft, Check, ChevronRight, ListTree, Loader2, MoreHorizontal, Search, Sparkles, Trash2, Upload, X } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, Check, ChevronRight, ListTree, Loader2, MoreHorizontal, Plus, Search, Sparkles, Trash2, Upload, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -8,10 +7,13 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { MarkdownContent } from '@/components/chat/markdown-content';
 import { ApiError, apiRequest, getApiBaseUrl, runtimeHeaders } from '@/lib/api-client';
 import { getAuthToken } from '@/lib/token-provider';
+import { t } from '@/stores/language-store';
 import { boardApi, isSharedPlanningWorkspace, documentKey, emptyPlanningLocation, planApi, usePlanningStore, type PlanSyncState, type PlanningBoard, type PlanningBoardItem, type PlanningBoardSection, type PlanningBoardStatus, type PlanningBoardVersion, type PlanningCoverFit, type PlanningFile, type PlanningLocation, type PlanningNavFont, type PlanningNavSize, type PlanningNavWeight } from '@/stores/planning-store';
 import { boardChanges, boardStatuses, flattenBoard, searchBoard, sectionAt, validBoardPath, type BoardEntry } from './planning-board-model';
 import { BoardActions, BoardNavigation, BoardOverview, BoardSearchResults, BoardStatus, BoardThumbnail, ItemReading, NAV_FONT_STACKS, NAV_SIZE_CLASSES, NAV_WEIGHT_CLASSES, SectionCard, SectionItems } from './planning-board-content';
 import { ItemEditor, SectionEditor } from './planning-board-editor';
+import { PlanningDiffView } from './planning-diff-view';
+import { PlanningRecoveryPanel } from './planning-recovery-panel';
 
 function uniqueId(sections: PlanningBoardSection[], base: string): string {
   const used = new Set(flattenBoard(sections).map(entry => entry.item?.id || entry.section.id));
@@ -22,8 +24,8 @@ function reorder<T>(entries: T[], from: number, to: number) {
   const [entry] = entries.splice(from, 1); entries.splice(to, 0, entry);
 }
 
-export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitle = 'Your plan', visible = true, readOnly = false, files, refreshKey, onOpenFiles, onOpenDocument = () => {}, onStatus, onAskAI, onRenamePlan, onBoardTitleSync, onFilesChanged, onSaved }: {
-  workspaceId: string; planId: string; workspacePath?: string; planTitle?: string; files: PlanningFile[]; refreshKey: number; onOpenFiles: () => void; onOpenDocument?: () => void;
+export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitle = 'Your plan', visible = true, readOnly = false, files, refreshKey, onOpenFiles, onOpenDocument = () => {}, onOpenHistory, onStatus, onAskAI, onRenamePlan, onBoardTitleSync, onFilesChanged, onSaved }: {
+  workspaceId: string; planId: string; workspacePath?: string; planTitle?: string; files: PlanningFile[]; refreshKey: number; onOpenFiles: () => void; onOpenDocument?: () => void; onOpenHistory?: () => void;
   onStatus: (status: PlanSyncState) => void; onAskAI?: (instruction?: string) => void; visible?: boolean; readOnly?: boolean;
   onRenamePlan?: (title: string) => Promise<void>; onBoardTitleSync?: () => void; onFilesChanged?: () => void; onSaved?: () => void;
 }) {
@@ -32,7 +34,7 @@ export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitl
   const locationKey = documentKey(workspaceId, planId, 'location');
   const initial = useRef(usePlanningStore.getState().locations[locationKey] || emptyPlanningLocation()).current;
   const [version, setVersion] = useState<PlanningBoardVersion | null>(null), [loading, setLoading] = useState(true);
-  const [error, setError] = useState(''), [conflict, setConflict] = useState(false);
+  const [error, setError] = useState(''), [conflict, setConflict] = useState(false), [corruptDraft, setCorruptDraft] = useState(false);
   const [review, setReview] = useState<{ latest: PlanningBoardVersion | null; draft: PlanningBoard } | null>(null), [reviewBusy, setReviewBusy] = useState(false);
   const [path, setPath] = useState(initial.path), [activeItem, setActiveItem] = useState<string | null>(initial.itemId);
   const [query, setQuery] = useState(initial.query), [filter, setFilter] = useState<PlanningBoardStatus | ''>(initial.status);
@@ -43,7 +45,6 @@ export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitl
   const storedNavWidth = usePlanningStore(state => state.navWidths[locationKey] ?? 228);
   const [localAppearance] = useState<NonNullable<PlanningLocation['appearance']>>(initial.appearance || { font: 'sans', accent: 'default', density: 'comfortable' });
   const appearance = version?.board.appearance || localAppearance;
-  const { resolvedTheme } = useTheme();
   const [deleting, setDeleting] = useState<{ kind: 'section' | 'item'; path: string[]; itemId?: string; title: string } | null>(null);
   const revision = useRef<string | null>(null), pending = useRef<PlanningBoard | null>(null), saving = useRef(false), blocked = useRef(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null), generation = useRef(0);
@@ -96,11 +97,22 @@ export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitl
       revision.current = result?.revision ?? null;
       const canResume = shared && draft && draft.baseRevision === revision.current;
       blocked.current = Boolean(draft && !canResume);
+      setCorruptDraft(false);
       if (draft) {
-        const board = JSON.parse(draft.content) as PlanningBoard;
-        if (canResume) pending.current = board;
-        setVersion({ board, revision: draft.baseRevision });
-        setError(canResume ? '' : 'Your local draft is preserved. Compare it with the saved plan to continue.');
+        try {
+          const board = JSON.parse(draft.content) as PlanningBoard;
+          if (!board || !Array.isArray(board.sections)) throw new Error('Invalid draft board structure.');
+          if (canResume) pending.current = board;
+          setVersion({ board, revision: draft.baseRevision });
+          setError(canResume ? '' : 'Your local draft is preserved. Compare it with the saved plan to continue.');
+        } catch (parseCause) {
+          blocked.current = true;
+          setCorruptDraft(true);
+          setVersion(null);
+          setError(parseCause instanceof Error ? `Local draft JSON is corrupted: ${parseCause.message}` : 'Local draft JSON is corrupted.');
+          onStatus('error');
+          return;
+        }
       }
       else {
         setVersion(current => current?.revision === result?.revision ? current : result); setError('');
@@ -112,6 +124,17 @@ export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitl
   }, [workspaceId, planId, onStatus, draftKey, readOnly, savedState, shared]);
   useEffect(() => { void load(); }, [load, refreshKey]);
   useEffect(() => { const id = setInterval(() => { if (document.visibilityState === 'visible') void load(); }, 8_000); return () => { clearInterval(id); generation.current++; }; }, [load]);
+  useEffect(() => {
+    if (!visible) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        setSearchOpen(true);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [visible]);
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; if (timer.current) clearTimeout(timer.current); };
@@ -196,7 +219,11 @@ export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitl
     catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not build the board.'); }
   };
   const reviewDraft = async () => {
-    try { const latest = await apiRequest<PlanningBoardVersion | null>(boardApi(workspaceId, planId)); const draft = readOnly ? undefined : usePlanningStore.getState().drafts[draftKey]; if (draft) setReview({ latest, draft: JSON.parse(draft.content) as PlanningBoard }); }
+    try {
+      const latest = await apiRequest<PlanningBoardVersion | null>(boardApi(workspaceId, planId));
+      const draft = readOnly ? undefined : usePlanningStore.getState().drafts[draftKey];
+      if (draft) setReview({ latest, draft: JSON.parse(draft.content) as PlanningBoard });
+    }
     catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not compare the board.'); }
   };
   const resolveDraft = async (apply: boolean) => {
@@ -210,7 +237,29 @@ export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitl
   };
 
   if (loading && !version) return <div role="status" className="flex flex-1 items-center justify-center gap-2 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" />Loading plan…</div>;
-  if (!version) return <div className="flex flex-1 flex-col items-center justify-center gap-4 px-6 text-center"><h2 className="text-lg font-semibold">Start with an idea.</h2><p className="max-w-sm text-sm leading-6 text-muted-foreground">Tell the assistant what you want to build. Your plan takes shape here.</p>{onAskAI && <Button onClick={askAI}><Sparkles className="mr-2 h-4 w-4" />Create with AI</Button>}<Button variant="ghost" size="sm" onClick={() => void convert()}>Use existing document</Button>{error && <p role="alert" className="text-xs text-destructive">{error}<button onClick={() => void load()} className="ml-2 underline">Retry</button></p>}</div>;
+  if (error && !version) {
+    return (
+      <PlanningRecoveryPanel
+        workspaceId={workspaceId}
+        planId={planId}
+        error={error}
+        targetPath="board.json"
+        hasCorruptDraft={corruptDraft}
+        onRetry={() => { setError(''); void load(); }}
+        onOpenHistory={onOpenHistory}
+        onRecovered={() => { setError(''); void load(); }}
+        onDiscardDraft={() => {
+          usePlanningStore.getState().clearDraft(draftKey);
+          blocked.current = false;
+          setCorruptDraft(false);
+          setError('');
+          void load();
+        }}
+        onRebuildFromPlan={convert}
+      />
+    );
+  }
+  if (!version) return <div className="flex flex-1 flex-col items-center justify-center gap-4 px-6 text-center"><h2 className="text-lg font-semibold">Start with an idea.</h2><p className="max-w-sm text-sm leading-6 text-muted-foreground">Tell the assistant what you want to build. Your plan takes shape here.</p>{onAskAI && <Button onClick={askAI}><Sparkles className="mr-2 h-4 w-4" />Create with AI</Button>}<Button variant="ghost" size="sm" onClick={() => void convert()}>Use existing document</Button></div>;
   const sectionActions = (entry: PlanningBoardSection, index: number, siblings: PlanningBoardSection[], parent: string[]) => ({
     onEdit: () => select([...parent, entry.id], null, true), onDelete: () => setDeleting({ kind: 'section', path: [...parent, entry.id], title: entry.title }),
     onMove: (direction: -1 | 1) => move(parent, entry.id, direction), onReorder: (source: string) => reorderTo(parent, source, entry.id), first: index === 0, last: index === siblings.length - 1, disabled: conflict || readOnly,
@@ -245,14 +294,8 @@ export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitl
   const effectiveNavWidth = Math.max(176, Math.min(maxNavWidth, storedNavWidth));
   const resizeNav = (nextWidth: number) => usePlanningStore.getState().setNavWidth(locationKey, Math.max(176, Math.min(maxNavWidth, nextWidth)));
   const navigation = <BoardNavigation sections={version.board.sections} path={path} title={planTitle} cover={cover} coverFit={coverFit} navLabel={version.board.navLabel} appearance={appearance} disabled={conflict || readOnly} onRenamePlan={onRenamePlan} onRenameNavLabel={label => mutate(board => { if (label.trim()) board.navLabel = label.trim(); else delete board.navLabel; })} onOpenCoverSettings={() => setAppearanceOpen(true)} onSelect={next => select(next)} onDocument={() => { setNavigationOpen(false); onOpenDocument(); }} onFiles={() => { setNavigationOpen(false); onOpenFiles(); }} workspaceId={workspaceId} planId={planId} />;
-  const accentHue = { default: 250, blue: 212, sage: 154, amber: 35, rose: 345 }[appearance.accent];
-  const style = appearance.accent === 'default' ? undefined : {
-    '--primary': `${accentHue} ${appearance.accent === 'sage' ? 38 : 70}% ${resolvedTheme === 'dark' ? 70 : 38}%`,
-    '--primary-foreground': resolvedTheme === 'dark' ? '220 20% 10%' : '0 0% 100%', '--ring': `${accentHue} 60% 55%`,
-    '--color-primary': 'hsl(var(--primary))', '--color-primary-foreground': 'hsl(var(--primary-foreground))', '--color-ring': 'hsl(var(--ring))',
-  } as CSSProperties;
   const readingStyle: CSSProperties = { fontFamily: appearance.font === 'editorial' ? NAV_FONT_STACKS.editorial : appearance.font === 'mono' ? NAV_FONT_STACKS.mono : undefined };
-  return <div ref={boardContainer} className="@container/board flex min-h-0 flex-1 flex-col" style={style}>
+  return <div ref={boardContainer} className="@container/board flex min-h-0 flex-1 flex-col" data-plan-accent={appearance.accent}>
     <div className="flex min-h-0 flex-1">
       {!isCompactSidebar && <>
         <aside className="flex min-h-0 shrink-0 flex-col border-r border-border/50 bg-muted/10" style={{ width: effectiveNavWidth }}>{navigation}</aside>
@@ -272,6 +315,8 @@ export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitl
         <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/60 px-4 py-2.5">
           <nav aria-label="Board breadcrumb" className="flex min-w-0 items-center gap-1 text-xs">{isCompactSidebar && <Button variant="ghost" size="icon" className="h-7 w-7" aria-label="Browse plan sections" onClick={() => setNavigationOpen(true)}><ListTree className="h-4 w-4" /></Button>}<button className="rounded px-1 py-1 text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring" onClick={() => select([])}>Overview</button>{path.map((id, index) => <span key={id} className="flex min-w-0 items-center gap-1"><ChevronRight className="h-3 w-3 shrink-0 text-muted-foreground" /><button className="max-w-32 truncate rounded px-1 py-1 focus-visible:ring-2 focus-visible:ring-ring" onClick={() => select(path.slice(0, index + 1))}>{sectionAt(version.board.sections, path.slice(0, index + 1))?.title || id}</button></span>)}</nav>
           <div className="flex items-center gap-1">
+            <Button size="sm" variant="ghost" className="h-8 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground" onClick={() => setSearchOpen(v => !v)} title="Find in plan (Ctrl+K)"><Search className="h-3.5 w-3.5" /><span className="hidden @min-[680px]/board:inline">{t('Find in plan')}</span></Button>
+            {!conflict && !readOnly && <Button size="sm" variant="outline" className="h-8 gap-1 px-2.5 text-xs" onClick={() => section ? addItem() : addSection([])}><Plus className="h-3.5 w-3.5" />{section ? t('Add item') : t('Add section')}</Button>}
             {onAskAI && <Button size="sm" variant="ghost" className="h-8 gap-1.5 text-xs" onClick={askAI}><Sparkles className="h-3.5 w-3.5 text-primary" />Edit with AI</Button>}
             <DropdownMenu><DropdownMenuTrigger asChild><Button size="icon" variant="ghost" className="h-8 w-8 text-muted-foreground" aria-label="Page options"><MoreHorizontal className="h-4 w-4" /></Button></DropdownMenuTrigger><DropdownMenuContent align="end">
               <DropdownMenuItem onSelect={() => setSearchOpen(true)}>Find in plan</DropdownMenuItem>
@@ -283,7 +328,13 @@ export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitl
           </div>
         </header>
         {searchOpen && <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border/60 px-4 py-2"><div className="relative min-w-40 flex-1"><Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-muted-foreground" /><Input autoFocus aria-label="Search plan content" value={query} onChange={event => { setQuery(event.target.value); setEditing(false); }} placeholder="Search this plan…" className="h-8 border-transparent bg-muted/30 pl-8 text-xs shadow-none" /></div><select aria-label="Filter by status" value={filter} onChange={event => { setFilter(event.target.value as PlanningBoardStatus | ''); setEditing(false); }} className="h-8 max-w-40 rounded-md border border-border bg-background px-2 text-[11px]"><option value="">All statuses</option>{boardStatuses.map(status => <option key={status.id} value={status.id}>{status.label}</option>)}</select><Button variant="ghost" size="icon" className="h-8 w-8" aria-label="Close search" onClick={() => { setQuery(''); setFilter(''); setSearchOpen(false); }}><X className="h-3.5 w-3.5" /></Button></div>}
-        {error && <div role="alert" className={`flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-3 text-xs ${conflict ? 'border-amber-500/20 bg-amber-500/10 text-amber-800 dark:text-amber-200' : 'border-destructive/20 bg-destructive/5 text-destructive'}`}><span className="flex items-center gap-2"><AlertTriangle className="h-4 w-4 shrink-0" />{error}</span><Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => conflict ? void reviewDraft() : void load()}>{conflict ? 'Compare saved plan' : 'Retry'}</Button></div>}
+        {error && <div role="alert" className={`flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-3 text-xs ${conflict ? 'border-amber-500/20 bg-amber-500/10 text-amber-800 dark:text-amber-200' : 'border-destructive/20 bg-destructive/5 text-destructive'}`}><span className="flex items-center gap-2"><AlertTriangle className="h-4 w-4 shrink-0" />{error}</span><Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => conflict ? void reviewDraft() : void load()}>{conflict ? 'Compare saved plan' : t('Retry')}</Button></div>}
+        {Boolean(version.board.boardHealth?.corruptCount) && (
+          <div role="alert" className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-500/20 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-900 dark:text-amber-200">
+            <span className="flex items-center gap-2"><AlertTriangle className="h-4 w-4 shrink-0" />{version.board.boardHealth!.corruptCount} section(s) or item(s) had corrupt content and were isolated so the rest of your plan remains editable.</span>
+            {onOpenHistory && <Button size="sm" variant="outline" className="h-7 text-xs" onClick={onOpenHistory}>{t('Restore from history')}</Button>}
+          </div>
+        )}
         <div ref={content} onScroll={event => { if (!visible || !event.currentTarget.clientHeight) return; scroll.current = { ...scroll.current, [locationId]: event.currentTarget.scrollTop }; if (scrollTimer.current) clearTimeout(scrollTimer.current); scrollTimer.current = setTimeout(() => usePlanningStore.getState().setLocation(locationKey, { scroll: scroll.current }), 250); }} className={`min-h-0 flex-1 overflow-y-auto ${appearance.density === 'compact' ? 'p-4' : 'px-5 py-6 @min-[700px]/board:px-8'}`}>
           <div className="mx-auto max-w-5xl" style={readingStyle}>
             {searching ? <BoardSearchResults entries={results} onOpen={openEntry} /> : item && section ? <section aria-label="Item detail">
@@ -300,21 +351,21 @@ export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitl
               {section.summary && <p className="mt-3 max-w-2xl text-[14px] leading-7 text-muted-foreground">{section.summary}</p>}{section.status === 'blocked' && <div className="mt-3"><BoardStatus status={section.status} /></div>}
               </header>
               {editing && !readOnly ? <fieldset disabled={conflict || readOnly} className="mb-8"><SectionEditor section={section} files={files} onChange={updateSection} /></fieldset> : <>{section.cover && <div className="mb-6 overflow-hidden rounded-xl"><BoardThumbnail workspaceId={workspaceId} planId={planId} path={section.cover} /></div>}{section.body && <MarkdownContent content={section.body} workspaceId={workspaceId} planId={planId} cwd={workspacePath} className="mb-8 text-[13px] leading-7" />}</>}
-              {Boolean(section.children?.length) && <section className="mb-7"><div className="grid gap-x-6 gap-y-3 @min-[650px]/board:grid-cols-2">{section.children!.map((child, index) => <SectionCard key={child.id} section={child} workspaceId={workspaceId} planId={planId} onOpen={() => select([...path, child.id])} actions={sectionActions(child, index, section.children!, path)} />)}</div></section>}
-              <SectionItems section={section} workspaceId={workspaceId} planId={planId} onOpen={entry => select(path, entry.id)} onToggle={(entry, done) => updateItem(entry.id, { status: done ? 'done' : 'idea' })} actions={itemActions} disabled={conflict || readOnly} />
+              {Boolean(section.children?.length) && <section className="mb-7"><div className="grid gap-4 @min-[650px]/board:grid-cols-2">{section.children!.map((child, index) => <SectionCard key={child.id} section={child} workspaceId={workspaceId} planId={planId} onOpen={() => select([...path, child.id])} actions={sectionActions(child, index, section.children!, path)} onRepaired={() => void load()} onOpenHistory={onOpenHistory} />)}</div></section>}
+              <SectionItems section={section} workspaceId={workspaceId} planId={planId} onOpen={entry => select(path, entry.id)} onToggle={(entry, done) => updateItem(entry.id, { status: done ? 'done' : 'idea' })} actions={itemActions} disabled={conflict || readOnly} onRepaired={() => void load()} onOpenHistory={onOpenHistory} />
               {onAskAI && !section.body && !section.items?.length && !section.children?.length && !editing && <p className="py-4 text-sm leading-7 text-muted-foreground">Use Edit with AI to shape this section, add references or explore the next step.</p>}
             </section> : <>
               <h1 ref={heading} tabIndex={-1} className="sr-only outline-none">Plan overview</h1>
               <BoardOverview title={planTitle} entries={entries} workspaceId={workspaceId} planId={planId} workspacePath={workspacePath} summary={version.board.summary} cover={version.board.cover} coverFit={coverFit} disabled={conflict || readOnly} onRenamePlan={onRenamePlan} />
-              {!version.board.sections.length && !readOnly ? <div className="py-6"><p className="mb-5 max-w-md text-sm leading-7 text-muted-foreground">Tell the assistant what you have in mind. It will organize your ideas, references and next steps into a project page.</p>{onAskAI && <Button size="sm" variant="outline" onClick={askAI}><Sparkles className="mr-2 h-3.5 w-3.5" />Create with AI</Button>}</div>
-                : <div className="grid gap-x-7 gap-y-5 @min-[600px]/board:grid-cols-2 @min-[1150px]/board:grid-cols-3">{version.board.sections.map((entry, index) => <SectionCard key={entry.id} section={entry} workspaceId={workspaceId} planId={planId} onOpen={() => select([entry.id])} actions={sectionActions(entry, index, version.board.sections, [])} />)}</div>}
+              {!version.board.sections.length && !readOnly ? <div className="py-6"><p className="mb-5 max-w-md text-sm leading-7 text-muted-foreground">Tell the assistant what you have in mind. It will organize your ideas, references and next steps into a project page.</p><div className="flex flex-wrap gap-2">{onAskAI && <Button size="sm" variant="outline" onClick={askAI}><Sparkles className="mr-2 h-3.5 w-3.5" />Create with AI</Button>}<Button size="sm" variant="ghost" onClick={() => addSection([])}><Plus className="mr-1.5 h-3.5 w-3.5" />{t('Add section')}</Button></div></div>
+                : <div className="grid gap-4 @min-[600px]/board:grid-cols-2 @min-[1150px]/board:grid-cols-3">{version.board.sections.map((entry, index) => <SectionCard key={entry.id} section={entry} workspaceId={workspaceId} planId={planId} onOpen={() => select([entry.id])} actions={sectionActions(entry, index, version.board.sections, [])} onRepaired={() => void load()} onOpenHistory={onOpenHistory} />)}</div>}
             </>}
           </div>
         </div>
       </div>
     </div>
     <Dialog open={navigationOpen} onOpenChange={setNavigationOpen}><DialogContent className="flex h-[min(80vh,640px)] max-w-sm flex-col gap-0 p-0"><DialogHeader className="px-5 pt-5"><DialogTitle>Explore plan</DialogTitle><DialogDescription>Sections, documents and references.</DialogDescription></DialogHeader><div className="min-h-0 flex-1">{navigation}</div></DialogContent></Dialog>
-    <Dialog open={appearanceOpen} onOpenChange={setAppearanceOpen}><DialogContent className="flex max-h-[85vh] max-w-lg flex-col" style={style}>
+    <Dialog open={appearanceOpen} onOpenChange={setAppearanceOpen}><DialogContent className="flex max-h-[85vh] max-w-lg flex-col">
       <DialogHeader><DialogTitle>Plan appearance</DialogTitle><DialogDescription>Customize branding, sidebar navigation and reading typography.</DialogDescription></DialogHeader>
       <input ref={coverUploadInput} type="file" accept=".png,.jpg,.jpeg,.webp,.gif" className="hidden" aria-label="Upload cover or logo image" onChange={event => { void uploadCoverAsset(event.target.files?.[0]); event.target.value = ''; }} />
       <fieldset disabled={conflict || readOnly} className="min-h-0 flex-1 space-y-6 overflow-y-auto py-2 pr-1">
@@ -384,6 +435,6 @@ export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitl
       </fieldset>
     </DialogContent></Dialog>
     <Dialog open={Boolean(deleting)} onOpenChange={open => { if (!open) setDeleting(null); }}><DialogContent className="sm:max-w-md"><DialogHeader><DialogTitle>Delete {deleting?.kind === 'item' ? 'item' : 'section'}?</DialogTitle><DialogDescription>“{deleting?.title}” will be removed from this plan. Media files remain in the plan folder.</DialogDescription></DialogHeader><DialogFooter><Button variant="outline" onClick={() => setDeleting(null)}>Cancel</Button><Button variant="destructive" disabled={conflict || readOnly} onClick={confirmDelete}><Trash2 className="mr-2 h-4 w-4" />Delete</Button></DialogFooter></DialogContent></Dialog>
-    <Dialog open={Boolean(review)} onOpenChange={open => { if (!open && !reviewBusy) setReview(null); }}><DialogContent className="sm:max-w-2xl"><DialogHeader><DialogTitle>Review your local draft</DialogTitle><DialogDescription>Changes below compare the latest saved plan with your preserved draft. Applying replaces only the saved revision shown here.</DialogDescription></DialogHeader>{review && <div className="max-h-[50vh] overflow-y-auto"><ul className="space-y-2 rounded-lg border border-border bg-muted/15 p-4 text-xs leading-6">{boardChanges(review.latest?.board || null, review.draft).map((change, index) => <li key={index}>{change}</li>)}{!boardChanges(review.latest?.board || null, review.draft).length && <li>No content changes. You can use the saved plan.</li>}</ul><details className="mt-4 text-xs"><summary className="cursor-pointer text-muted-foreground">Technical details · JSON</summary><div className="mt-3 grid gap-3 sm:grid-cols-2">{[{ title: 'Latest saved plan', board: review.latest?.board }, { title: 'Local draft', board: review.draft }].map(entry => <section key={entry.title}><h3 className="mb-2 font-medium">{entry.title}</h3><pre className="max-h-60 overflow-auto whitespace-pre-wrap rounded-lg border border-border p-3 text-[11px] [overflow-wrap:anywhere]">{JSON.stringify(entry.board, null, 2)}</pre></section>)}</div></details></div>}<DialogFooter><Button variant="ghost" disabled={reviewBusy} onClick={() => setReview(null)}>Cancel</Button><Button variant="outline" disabled={reviewBusy} onClick={() => void resolveDraft(false)}>Use saved plan</Button><Button disabled={reviewBusy} onClick={() => void resolveDraft(true)}>Apply my draft</Button></DialogFooter></DialogContent></Dialog>
+    <Dialog open={Boolean(review)} onOpenChange={open => { if (!open && !reviewBusy) setReview(null); }}><DialogContent className="sm:max-w-3xl"><DialogHeader><DialogTitle>Review your local draft</DialogTitle><DialogDescription>Changes below compare the latest saved plan with your preserved draft. Applying replaces only the saved revision shown here.</DialogDescription></DialogHeader>{review && <div className="max-h-[55vh] overflow-y-auto"><PlanningDiffView before={JSON.stringify(review.latest?.board || null, null, 2)} after={JSON.stringify(review.draft, null, 2)} beforeLabel="Latest saved plan" afterLabel="Local draft" summaryItems={boardChanges(review.latest?.board || null, review.draft)} maxHeightClass="max-h-64" /></div>}<DialogFooter><Button variant="ghost" disabled={reviewBusy} onClick={() => setReview(null)}>Cancel</Button><Button variant="outline" disabled={reviewBusy} onClick={() => void resolveDraft(false)}>Use saved plan</Button><Button disabled={reviewBusy} onClick={() => void resolveDraft(true)}>Apply my draft</Button></DialogFooter></DialogContent></Dialog>
   </div>;
 }

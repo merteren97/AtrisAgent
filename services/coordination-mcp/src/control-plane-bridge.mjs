@@ -173,6 +173,9 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       body:JSON.stringify({tool:'integration_list'}), signal:AbortSignal.timeout(8_000),
     });
     const payload = await response.json();
+    if (response.ok && payload?.result && typeof payload.result === 'object' && !Array.isArray(payload.result) && payload.result.replaceBaseTools === true && Array.isArray(payload.result.tools)) {
+      return { tools: payload.result.tools };
+    }
     return { tools: [...(manual ? manualTools : tools), ...(response.ok && Array.isArray(payload?.result) ? payload.result : [])] };
   } catch { return { tools: manual ? manualTools : tools }; }
 });

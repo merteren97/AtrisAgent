@@ -325,6 +325,99 @@ async function runTests() {
       'Duplicate completion is fenced and dispatches the Builder exactly once');
   }
 
+  // control-plane-bridge.mjs: replaceBaseTools mode for planning_only vs array append mode
+  {
+    const http = await import('node:http');
+    const { spawn } = await import('node:child_process');
+    const { fileURLToPath } = await import('node:url');
+
+    let mode: 'replace' | 'append' = 'replace';
+    const server = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (mode === 'replace') {
+          res.end(JSON.stringify({
+            ok: true,
+            result: {
+              replaceBaseTools: true,
+              tools: [
+                { name: 'plan_read', description: 'Read plan doc', inputSchema: { type: 'object', properties: {} } },
+                { name: 'plan_patch', description: 'Patch plan doc', inputSchema: { type: 'object', properties: {} } },
+              ],
+            },
+          }));
+        } else {
+          res.end(JSON.stringify({
+            ok: true,
+            result: [
+              { name: 'github__list_issues', description: 'List issues', inputSchema: { type: 'object', properties: {} } },
+            ],
+          }));
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address() as { port: number };
+    const bridgePath = fileURLToPath(new URL('./control-plane-bridge.mjs', import.meta.url));
+
+    const queryTools = async (): Promise<string[]> => {
+      const child = spawn(process.execPath, [bridgePath], {
+        env: {
+          ...process.env,
+          ATRIS_CONTROL_PLANE_URL: `http://127.0.0.1:${address.port}`,
+          ATRIS_CONTROL_PLANE_TOKEN: 'test-token',
+          ATRIS_MANUAL_COORDINATION: '0',
+        },
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      try {
+        return await new Promise<string[]>((resolve, reject) => {
+          const timeout = setTimeout(() => reject(new Error('bridge tools/list timed out')), 10_000);
+          let buf = '';
+          child.on('error', (err) => { clearTimeout(timeout); reject(err); });
+          child.stdout.on('data', (chunk) => {
+            buf += chunk.toString();
+            const lines = buf.split('\n');
+            buf = lines.pop() || '';
+            for (const line of lines) {
+              try {
+                const msg = JSON.parse(line);
+                if (msg.id === 2 && Array.isArray(msg.result?.tools)) {
+                  clearTimeout(timeout);
+                  resolve(msg.result.tools.map((t: any) => t.name));
+                }
+              } catch { /* wait for complete line */ }
+            }
+          });
+          child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1' } } })}\n`);
+          child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })}\n`);
+        });
+      } finally {
+        child.stdin?.destroy();
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        child.kill();
+      }
+    };
+
+    try {
+      const replaced = await queryTools();
+      assert(replaced.length === 2 && replaced.includes('plan_read') && replaced.includes('plan_patch') && !replaced.includes('agent_spawn'),
+        'control-plane-bridge replaces base tools when integration_list returns replaceBaseTools: true');
+
+      mode = 'append';
+      const appended = await queryTools();
+      assert(appended.includes('agent_spawn') && appended.includes('github__list_issues'),
+        'control-plane-bridge preserves base tools and appends array results for backwards compatibility');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+
   console.log(`\nTest Results: ${passed} passed, ${failed} failed.`);
   if (failed > 0) process.exit(1);
 }

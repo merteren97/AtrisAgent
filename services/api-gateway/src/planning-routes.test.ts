@@ -216,3 +216,64 @@ test('range parser rejects invalid and unsafe integers', () => {
   for (const header of ['bytes=-0', 'bytes=-', 'bytes=5-1', 'bytes=9007199254740993-', 'items=0-1']) assert.throws(() => planningByteRange(header, 10));
   assert.throws(() => planningByteRange('bytes=0-0', 0));
 });
+
+test('history, repair, and PATCH /board routes isolate corrupt nodes and auto-merge disjoint edits', async (t) => {
+  const { store, base, request } = await fixture(t);
+  const empty = await (await request(`${base}/board`)).json() as any;
+  const saved = await (await request(`${base}/board`, {
+    ...jsonBody({
+      expectedRevision: empty.revision,
+      board: {
+        schemaVersion: 1,
+        planId: 'plan-one',
+        updatedAt: '',
+        sections: [
+          { id: 'alpha', title: 'Alpha', kind: 'section', body: 'Alpha v1' },
+          { id: 'beta', title: 'Beta', kind: 'section', body: 'Beta v1' },
+        ],
+      },
+    }),
+    method: 'PUT',
+  })).json() as any;
+
+  // PATCH /board updates alpha, then stale PATCH on beta auto-merges
+  const patch1 = await request(`${base}/board`, {
+    ...jsonBody({ expectedRevision: saved.revision, edits: [{ op: 'update', target: 'section', id: 'alpha', changes: { body: 'Alpha v2' } }] }),
+    method: 'PATCH',
+  });
+  assert.equal(patch1.status, 200);
+  const patch2 = await request(`${base}/board`, {
+    ...jsonBody({ expectedRevision: saved.revision, edits: [{ op: 'update', target: 'section', id: 'beta', changes: { body: 'Beta v2' } }] }),
+    method: 'PATCH',
+  });
+  assert.equal(patch2.status, 200);
+  const merged = await patch2.json() as any;
+  assert.equal(merged.board.sections[0].body, 'Alpha v2');
+  assert.equal(merged.board.sections[1].body, 'Beta v2');
+
+  // History list + read + restore
+  const history = await (await request(`${base}/history?kind=board`)).json() as any[];
+  assert(history.length >= 2);
+  const entry = await (await request(`${base}/history/${encodeURIComponent(history[0].id)}`)).json() as any;
+  assert(entry.board);
+  assert.equal(typeof entry.content, 'string');
+  assert.equal(JSON.parse(entry.content).sections.length, entry.board.sections.length);
+
+  // Corrupt alpha's body file directly on disk; GET /board still returns 200 with boardHealth
+  const planDir = path.dirname(store.resolveFile('one', 'plan-one', 'plan.md').absolutePath);
+  const manifest = JSON.parse(fs.readFileSync(path.join(planDir, 'board', 'board.json'), 'utf8'));
+  fs.writeFileSync(path.join(planDir, manifest.sections[0].bodyPath), Buffer.from('bad\x00body'));
+  const degraded = await request(`${base}/board`);
+  assert.equal(degraded.status, 200);
+  const degradedBody = await degraded.json() as any;
+  assert.equal(degradedBody.board.boardHealth?.corruptCount, 1);
+  assert.equal(degradedBody.board.sections[0].corrupt, true);
+  assert.equal(degradedBody.board.sections[1].body, 'Beta v2');
+
+  // Repair via POST /repair
+  const repaired = await request(`${base}/repair`, jsonBody({ mode: 'sanitize', nodeId: 'alpha' }));
+  assert.equal(repaired.status, 200);
+  const repairedBody = await repaired.json() as any;
+  assert.equal(repairedBody.repaired, true);
+  assert.equal(repairedBody.board.board.boardHealth, undefined);
+});

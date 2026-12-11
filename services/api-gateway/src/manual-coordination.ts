@@ -3,6 +3,8 @@ import type { Express, Request, Response } from 'express';
 import { LiveWorkspaceCoordination } from './live-workspace-coordination';
 import type { ManualConversationStore } from './manual-conversations';
 import type { ManualIntegrationGateway, ManualIntegrationIdentity } from './manual-integration-gateway';
+import { executePlanningMcpTool, isPlanningMcpTool, PLANNING_MCP_TOOLS } from './planning-mcp-tools';
+import type { PlanningStore } from './planning-store';
 
 type Grant = { agentId: string; session?: string; cwd: string; name: string; provider: string; expiresAt: number; windowStart: number; requests: number };
 type Configuration = { endpoint: string; script: string };
@@ -13,9 +15,20 @@ export class ManualCoordination {
   private grants = new Map<string, Grant>();
   private configuration?: Configuration;
   private integrations?: ManualIntegrationGateway;
+  private planningStore?: PlanningStore;
+  private resolveWorkspaceIdByCwd?: (cwd: string) => string | undefined;
 
   setIntegrationGateway(gateway?: ManualIntegrationGateway): void { this.integrations = gateway; }
   integrationGateway(): ManualIntegrationGateway | undefined { return this.integrations; }
+  setPlanningStore(store?: PlanningStore, resolveWorkspaceIdByCwd?: (cwd: string) => string | undefined): void {
+    this.planningStore = store;
+    this.resolveWorkspaceIdByCwd = resolveWorkspaceIdByCwd;
+  }
+  planningWorkspaceForCwd(cwd: string): { store: PlanningStore; workspaceId: string } | undefined {
+    if (!this.planningStore || !this.resolveWorkspaceIdByCwd) return undefined;
+    const workspaceId = this.resolveWorkspaceIdByCwd(cwd);
+    return workspaceId ? { store: this.planningStore, workspaceId } : undefined;
+  }
 
   configure(configuration?: Configuration): void { this.configuration = configuration; if (!configuration) { this.grants.clear(); this.live.clearState(); } }
   isConfigured(): boolean { return Boolean(this.configuration); }
@@ -99,10 +112,30 @@ export function installManualCoordinationCallRoute(app: Express, jsonParser: any
       if (tool === 'integration_list' || tool === 'integration_call') {
         const identity = manualCoordination.integrationIdentity(req.headers.authorization);
         const gateway = manualCoordination.integrationGateway();
-        if (!gateway) return void res.status(503).json({error:'Integration service unavailable.'});
+        const planning = tool === 'integration_list' ? manualCoordination.planningWorkspaceForCwd(identity.cwd) : undefined;
+        if (!gateway) {
+          if (tool === 'integration_list' && planning) return void res.json({ result: [...PLANNING_MCP_TOOLS] });
+          return void res.status(503).json({error:'Integration service unavailable.'});
+        }
         const args = req.body?.arguments || {};
-        const result = tool === 'integration_list' ? await gateway.list(identity) : await gateway.call(identity,args.name,args.arguments);
+        const result = tool === 'integration_list'
+          ? [...(await gateway.list(identity)), ...(planning ? PLANNING_MCP_TOOLS : [])]
+          : await gateway.call(identity,args.name,args.arguments);
         return void res.json({result});
+      }
+      if (isPlanningMcpTool(tool)) {
+        const identity = manualCoordination.integrationIdentity(req.headers.authorization);
+        const planning = manualCoordination.planningWorkspaceForCwd(identity.cwd);
+        if (!planning) return void res.status(403).json({ error: 'Planning tools are unavailable for this workspace.' });
+        const result = await executePlanningMcpTool({
+          store: planning.store,
+          workspaceId: planning.workspaceId,
+          role: 'builder',
+          tool,
+          args: req.body?.arguments || {},
+          allowWorkspacePlanSwitch: true,
+        });
+        return void res.json({ result });
       }
       res.json({result: manualCoordination.call(req.headers.authorization, tool, req.body?.arguments || {})});
     } catch (error:any) { res.status(error.status || 400).json({error:error.message || 'Coordination failed.'}); }

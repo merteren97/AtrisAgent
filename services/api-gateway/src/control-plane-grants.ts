@@ -1,11 +1,18 @@
 import { createHash, randomBytes } from 'crypto';
 import type { AgentRole } from '@atris-agent-code/domain';
 
+export interface PlanningScope {
+  workspaceId: string;
+  planId: string;
+  mode: 'planning_only' | 'workspace_planning';
+}
+
 export interface ControlPlaneGrantContext {
   agentInstanceId: string;
   missionId: string;
   taskId: string;
   role: AgentRole | string;
+  planningScope?: PlanningScope;
 }
 
 export interface ControlPlaneGrant extends ControlPlaneGrantContext {
@@ -50,6 +57,7 @@ export class ControlPlaneGrantRegistry {
     const expiresAtMs = now + Math.max(60_000, ttlMs);
     this.grants.set(digest(token), {
       ...context,
+      ...(context.planningScope ? { planningScope: { ...context.planningScope } } : {}),
       issuedAt: new Date(now).toISOString(),
       expiresAt: new Date(expiresAtMs).toISOString(),
       requestWindowStartedAt: now,
@@ -86,6 +94,7 @@ export class ControlPlaneGrantRegistry {
       missionId: grant.missionId,
       taskId: grant.taskId,
       role: grant.role,
+      ...(grant.planningScope ? { planningScope: { ...grant.planningScope } } : {}),
       issuedAt: grant.issuedAt,
       expiresAt: grant.expiresAt,
     };

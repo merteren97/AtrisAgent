@@ -1,11 +1,53 @@
 import { useEffect, useRef, useState } from 'react';
+import { Check, ChevronDown } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
+import { MarkdownContent } from '@/components/chat/markdown-content';
 import { documentKey, usePlanningStore, type PlanningBoardItem, type PlanningBoardSection, type PlanningBoardStatus, type PlanningFile } from '@/stores/planning-store';
 import { boardKinds, boardStatuses } from './planning-board-model';
 import { PlanningMedia } from './planning-media';
 
-const selectClass = 'h-9 w-full min-w-0 rounded-lg border border-input bg-background px-2 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring';
 const textClass = 'w-full resize-y rounded-lg border border-input bg-background px-3 py-2 text-[13px] leading-6 outline-none focus-visible:ring-2 focus-visible:ring-ring';
+
+function SelectDropdown({
+  label,
+  ariaLabel,
+  value,
+  placeholder,
+  options,
+  onChange,
+}: {
+  label?: string;
+  ariaLabel: string;
+  value: string;
+  placeholder: string;
+  options: Array<{ value: string; label: string }>;
+  onChange: (next: string) => void;
+}) {
+  const active = options.find(opt => opt.value === value);
+  return (
+    <div className="grid gap-1.5 text-xs font-medium">
+      {label && <span>{label}</span>}
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button type="button" variant="outline" aria-label={ariaLabel} className="h-9 w-full justify-between px-3 text-xs font-normal">
+            <span className="truncate">{active?.label || placeholder}</span>
+            <ChevronDown className="ml-2 h-3.5 w-3.5 shrink-0 opacity-60" />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="start" className="max-h-64 min-w-[12rem] overflow-y-auto">
+          {options.map(opt => (
+            <DropdownMenuItem key={opt.value || '__empty__'} onSelect={() => onChange(opt.value)}>
+              <Check className={`mr-2 h-3.5 w-3.5 ${opt.value === value ? 'opacity-100' : 'opacity-0'}`} />
+              <span className="truncate">{opt.label}</span>
+            </DropdownMenuItem>
+          ))}
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </div>
+  );
+}
 
 function DebouncedTextarea({
   value,
@@ -69,17 +111,47 @@ function DebouncedTextarea({
 }
 
 export function StatusSelect({ value, onChange }: { value?: PlanningBoardStatus; onChange: (value: PlanningBoardStatus | undefined) => void }) {
-  return <label className="grid gap-1.5 text-xs font-medium">Status<select aria-label="Content status" value={value || ''} onChange={event => onChange((event.target.value || undefined) as PlanningBoardStatus | undefined)} className={selectClass}><option value="">No status</option>{boardStatuses.map(status => <option key={status.id} value={status.id}>{status.label}</option>)}</select></label>;
+  return (
+    <SelectDropdown
+      label="Status"
+      ariaLabel="Content status"
+      value={value || ''}
+      placeholder="No status"
+      options={[{ value: '', label: 'No status' }, ...boardStatuses.map(status => ({ value: status.id, label: status.label }))]}
+      onChange={next => onChange((next || undefined) as PlanningBoardStatus | undefined)}
+    />
+  );
 }
 export function SectionEditor({ section, files, onChange }: { section: PlanningBoardSection; files: PlanningFile[]; onChange: (patch: Partial<PlanningBoardSection>) => void }) {
   const images = files.filter(file => file.path.startsWith('assets/') && file.mimeType.startsWith('image/'));
-  return <div className="space-y-5 rounded-xl border border-primary/20 bg-muted/10 p-5">
+  const [previewBody, setPreviewBody] = useState(false);
+  const coverOptions = [
+    { value: '', label: 'No cover' },
+    ...(section.cover && !images.some(file => file.path === section.cover) ? [{ value: section.cover, label: `${section.cover} (unavailable)` }] : []),
+    ...images.map(file => ({ value: file.path, label: file.path })),
+  ];
+  return <div className="space-y-5 rounded-xl border border-primary/20 bg-card p-5">
     <label className="grid gap-1.5 text-xs font-medium">Title<Input aria-label="Category title" value={section.title} maxLength={200} onChange={event => onChange({ title: event.target.value })} /></label>
-    <div className="grid gap-4 @min-[550px]/board:grid-cols-2"><label className="grid gap-1.5 text-xs font-medium">View type<select aria-label="Category kind" value={section.kind} onChange={event => onChange({ kind: event.target.value as PlanningBoardSection['kind'] })} className={selectClass}>{boardKinds.map(kind => <option key={kind.id} value={kind.id}>{kind.label}</option>)}</select></label><StatusSelect value={section.status} onChange={status => onChange({ status })} /></div>
+    <div className="grid gap-4 @min-[550px]/board:grid-cols-2">
+      <SelectDropdown label="View type" ariaLabel="Category kind" value={section.kind} placeholder="Section" options={boardKinds.map(kind => ({ value: kind.id, label: kind.label }))} onChange={next => onChange({ kind: next as PlanningBoardSection['kind'] })} />
+      <StatusSelect value={section.status} onChange={status => onChange({ status })} />
+    </div>
     <label className="grid gap-1.5 text-xs font-medium">Summary<DebouncedTextarea key={`${section.id}:summary`} aria-label="Category summary" value={section.summary || ''} maxLength={2000} rows={2} onCommit={next => onChange({ summary: next || undefined })} className={textClass} /></label>
-    <label className="grid gap-1.5 text-xs font-medium">Cover image<select aria-label="Cover image" value={section.cover || ''} onChange={event => onChange({ cover: event.target.value || undefined })} className={selectClass}><option value="">No cover</option>{section.cover && !images.some(file => file.path === section.cover) && <option value={section.cover}>{section.cover} (unavailable)</option>}{images.map(file => <option key={file.path} value={file.path}>{file.path}</option>)}</select></label>
-    <label className="grid gap-1.5 text-xs font-medium">Content · Markdown<DebouncedTextarea key={`${section.id}:body`} aria-label="Category body" value={section.body || ''} rows={8} onCommit={next => onChange({ body: next })} className={`${textClass} font-mono text-xs`} placeholder="Context, decisions and links for this section." /></label>
-    <p className="text-[11px] text-muted-foreground">Changes save automatically. Switch to reading to preview this section.</p>
+    <SelectDropdown label="Cover image" ariaLabel="Cover image" value={section.cover || ''} placeholder="No cover" options={coverOptions} onChange={next => onChange({ cover: next || undefined })} />
+    <div className="grid gap-1.5 text-xs font-medium">
+      <div className="flex items-center justify-between gap-2">
+        <span>Content · Markdown</span>
+        <button type="button" onClick={() => setPreviewBody(v => !v)} className="text-[11px] font-normal text-primary hover:underline">{previewBody ? 'Edit Markdown' : 'Preview'}</button>
+      </div>
+      {previewBody ? (
+        <div className="min-h-36 rounded-lg border border-border bg-background p-3">
+          {section.body ? <MarkdownContent content={section.body} className="text-[13px] leading-6" /> : <p className="text-xs text-muted-foreground">Nothing to preview yet.</p>}
+        </div>
+      ) : (
+        <DebouncedTextarea key={`${section.id}:body`} aria-label="Category body" value={section.body || ''} rows={8} onCommit={next => onChange({ body: next })} className={`${textClass} font-mono text-xs`} placeholder="Context, decisions and links for this section." />
+      )}
+    </div>
+    <p className="text-[11px] text-muted-foreground">Changes save automatically. Switch to reading to view the full section.</p>
   </div>;
 }
 export function ItemEditor({ item, workspaceId, planId, files, onChange, onFiles }: { item: PlanningBoardItem; workspaceId: string; planId: string; files: PlanningFile[]; onChange: (patch: Partial<PlanningBoardItem>) => void; onFiles: () => void }) {
@@ -91,18 +163,39 @@ export function ItemEditor({ item, workspaceId, planId, files, onChange, onFiles
   };
   const assets = files.filter(file => file.path.startsWith('assets/')), images = assets.filter(file => file.mimeType.startsWith('image/'));
   const [compare, setCompare] = useState(comparisonDraft || { before: item.compare?.before || '', after: item.compare?.after || '' });
+  const [previewBody, setPreviewBody] = useState(false);
   useEffect(() => { setCompare(item.compare ? { before: item.compare.before, after: item.compare.after } : comparisonDraft || { before: '', after: '' }); }, [item.id, item.compare?.before, item.compare?.after]);
-  return <div className="space-y-5 rounded-xl border border-primary/20 bg-muted/10 p-5">
+  const galleryOptions = assets.filter(file => !item.media?.some(media => media.path === file.path)).map(file => ({ value: file.path, label: file.path }));
+  return <div className="space-y-5 rounded-xl border border-primary/20 bg-card p-5">
     <label className="grid gap-1.5 text-xs font-medium">Title<Input aria-label="Item title" value={item.title} maxLength={200} onChange={event => onChange({ title: event.target.value })} /></label>
     <StatusSelect value={item.status} onChange={status => onChange({ status })} />
-    <label className="grid gap-1.5 text-xs font-medium">Content · Markdown<DebouncedTextarea key={`${item.id}:body`} aria-label="Item body" value={item.body || ''} rows={8} onCommit={next => onChange({ body: next })} className={`${textClass} font-mono text-xs`} /></label>
+    <div className="grid gap-1.5 text-xs font-medium">
+      <div className="flex items-center justify-between gap-2">
+        <span>Content · Markdown</span>
+        <button type="button" onClick={() => setPreviewBody(v => !v)} className="text-[11px] font-normal text-primary hover:underline">{previewBody ? 'Edit Markdown' : 'Preview'}</button>
+      </div>
+      {previewBody ? (
+        <div className="min-h-36 rounded-lg border border-border bg-background p-3">
+          {item.body ? <MarkdownContent content={item.body} className="text-[13px] leading-6" /> : <p className="text-xs text-muted-foreground">Nothing to preview yet.</p>}
+        </div>
+      ) : (
+        <DebouncedTextarea key={`${item.id}:body`} aria-label="Item body" value={item.body || ''} rows={8} onCommit={next => onChange({ body: next })} className={`${textClass} font-mono text-xs`} />
+      )}
+    </div>
     <label className="grid gap-1.5 text-xs font-medium">Prompt / next iteration<DebouncedTextarea key={`${item.id}:prompt`} aria-label="Item prompt" value={item.prompt || ''} rows={3} onCommit={next => onChange({ prompt: next || undefined })} className={textClass} /></label>
     <label className="grid gap-1.5 text-xs font-medium">Source URL<Input aria-label="Item source" value={item.source || ''} onChange={event => onChange({ source: event.target.value || undefined })} placeholder="https://…" /></label>
-    <section><div className="mb-3 flex flex-wrap items-center justify-between gap-2"><h3 className="text-sm font-semibold">Media gallery</h3><button onClick={onFiles} className="text-xs text-primary underline-offset-4 hover:underline">Upload files</button></div>
-      <select aria-label="Add gallery file" value="" className={selectClass} onChange={event => { if (event.target.value) onChange({ media: [...(item.media || []), { path: event.target.value }] }); }}><option value="">Link a file…</option>{assets.filter(file => !item.media?.some(media => media.path === file.path)).map(file => <option key={file.path} value={file.path}>{file.path}</option>)}</select>
-      {item.media?.map((media, index) => <div key={media.path} className="mt-3 rounded-lg border border-border p-3"><PlanningMedia workspaceId={workspaceId} planId={planId} path={media.path} label={media.label} alt={media.alt} /><label className="grid gap-1.5 text-xs">Alt text<Input aria-label={`Alt text for ${media.path}`} value={media.alt || ''} onChange={event => onChange({ media: item.media?.map((entry, i) => i === index ? { ...entry, alt: event.target.value } : entry) })} /></label><button className="mt-3 text-xs text-destructive" onClick={() => onChange({ media: item.media?.filter((_, i) => i !== index) })}>Remove from gallery</button></div>)}
+    <section><div className="mb-3 flex flex-wrap items-center justify-between gap-2"><h3 className="text-sm font-semibold">Media gallery</h3><button type="button" onClick={onFiles} className="text-xs text-primary underline-offset-4 hover:underline">Upload files</button></div>
+      <SelectDropdown ariaLabel="Add gallery file" value="" placeholder="Link a file…" options={galleryOptions} onChange={next => { if (next) onChange({ media: [...(item.media || []), { path: next }] }); }} />
+      {item.media?.map((media, index) => <div key={media.path} className="mt-3 rounded-lg border border-border p-3"><PlanningMedia workspaceId={workspaceId} planId={planId} path={media.path} label={media.label} alt={media.alt} /><label className="grid gap-1.5 text-xs">Alt text<Input aria-label={`Alt text for ${media.path}`} value={media.alt || ''} onChange={event => onChange({ media: item.media?.map((entry, i) => i === index ? { ...entry, alt: event.target.value } : entry) })} /></label><button type="button" className="mt-3 text-xs text-destructive" onClick={() => onChange({ media: item.media?.filter((_, i) => i !== index) })}>Remove from gallery</button></div>)}
     </section>
-    <section><h3 className="mb-3 text-sm font-semibold">Before / after comparison</h3><div className="grid gap-4 @min-[550px]/board:grid-cols-2">{(['before', 'after'] as const).map(which => <label key={which} className="grid gap-1.5 text-xs font-medium">{which === 'before' ? 'Before' : 'After'}<select aria-label={`Comparison ${which}`} value={compare[which]} className={selectClass} onChange={event => { const next = { ...compare, [which]: event.target.value }; setCompare(next); onComparisonDraft(next); onChange({ compare: next.before && next.after ? { mode: item.compare?.mode || 'slider', ...next } : undefined }); }}><option value="">Choose an image…</option>{compare[which] && !images.some(file => file.path === compare[which]) && <option value={compare[which]}>{compare[which]} (unavailable)</option>}{images.map(file => <option key={file.path} value={file.path}>{file.path}</option>)}</select></label>)}</div>{Boolean(compare.before) !== Boolean(compare.after) && <p className="mt-2 text-[11px] text-muted-foreground">Choose both images to publish the comparison. Your partial selection is saved on this device.</p>}</section>
+    <section><h3 className="mb-3 text-sm font-semibold">Before / after comparison</h3><div className="grid gap-4 @min-[550px]/board:grid-cols-2">{(['before', 'after'] as const).map(which => {
+      const compareOptions = [
+        { value: '', label: 'Choose an image…' },
+        ...(compare[which] && !images.some(file => file.path === compare[which]) ? [{ value: compare[which], label: `${compare[which]} (unavailable)` }] : []),
+        ...images.map(file => ({ value: file.path, label: file.path })),
+      ];
+      return <SelectDropdown key={which} label={which === 'before' ? 'Before' : 'After'} ariaLabel={`Comparison ${which}`} value={compare[which]} placeholder="Choose an image…" options={compareOptions} onChange={val => { const next = { ...compare, [which]: val }; setCompare(next); onComparisonDraft(next); onChange({ compare: next.before && next.after ? { mode: item.compare?.mode || 'slider', ...next } : undefined }); }} />;
+    })}</div>{Boolean(compare.before) !== Boolean(compare.after) && <p className="mt-2 text-[11px] text-muted-foreground">Choose both images to publish the comparison. Your partial selection is saved on this device.</p>}</section>
     <p className="text-[11px] text-muted-foreground">Changes save automatically. Switch to reading to preview this item.</p>
   </div>;
 }

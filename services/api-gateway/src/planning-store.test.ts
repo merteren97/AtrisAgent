@@ -543,3 +543,228 @@ test('board title, coverFit, navLabel, nav typography and bidirectional title sy
     }), status(400));
   }
 });
+
+test('per-node isolation catches corrupt/missing/mismatched board bodies, invalidates cache, and blocks blind overwrites', (t) => {
+  const { store, planRoot } = fixture(t);
+  const empty = store.readBoard('one', 'plan-one')!;
+  const saved = store.writeBoard('one', 'plan-one', {
+    expectedRevision: empty.revision,
+    board: {
+      schemaVersion: 1,
+      planId: 'plan-one',
+      updatedAt: '',
+      sections: [
+        {
+          id: 'healthy',
+          title: 'Healthy Section',
+          kind: 'section',
+          body: 'Still intact.',
+          items: [
+            { id: 'bad-nul', title: 'NUL Item', body: 'Initial NUL item' },
+            { id: 'bad-missing', title: 'Missing Item', body: 'Initial missing item' },
+            { id: 'bad-hash', title: 'Hash Item', body: 'Initial hash item' },
+          ],
+        },
+      ],
+    },
+  });
+  // Warm boardCache
+  assert.equal(store.readBoard('one', 'plan-one')!.revision, saved.revision);
+
+  const manifest = JSON.parse(fs.readFileSync(path.join(planRoot, 'board', 'board.json'), 'utf8'));
+  const items = manifest.sections[0].items;
+  fs.writeFileSync(path.join(planRoot, items[0].bodyPath), Buffer.from('corrupt\x00bytes'));
+  fs.unlinkSync(path.join(planRoot, items[1].bodyPath));
+  fs.writeFileSync(path.join(planRoot, items[2].bodyPath), 'externally tampered without hash update');
+
+  const degraded = store.readBoard('one', 'plan-one')!;
+  assert.equal(degraded.board.sections[0].body, 'Still intact.');
+  assert.equal(degraded.board.sections[0].corrupt, undefined);
+  assert.equal(degraded.board.boardHealth?.corruptCount, 3);
+  assert.deepEqual(degraded.board.sections[0].items?.map((it) => [it.id, it.corrupt, it.body]), [
+    ['bad-nul', true, ''],
+    ['bad-missing', true, ''],
+    ['bad-hash', true, ''],
+  ]);
+  assert(degraded.board.sections[0].items![0].bodyError?.includes('UTF-8 without NUL'));
+  assert(degraded.board.sections[0].items![1].bodyError?.includes('missing'));
+  assert(degraded.board.sections[0].items![2].bodyError?.includes('checksum'));
+
+  // Blind writeBoard must not silently wipe corrupt nodes
+  assert.throws(() => store.writeBoard('one', 'plan-one', {
+    expectedRevision: degraded.revision,
+    board: degraded.board,
+  }), status(409, 'CORRUPT_BOARD_NODE'));
+
+  // Sanitize repair restores board health
+  const repaired = store.repairPlan('one', 'plan-one', { mode: 'sanitize' });
+  assert.equal(repaired.repaired, true);
+  assert.equal(repaired.board!.board.boardHealth, undefined);
+  assert.equal(repaired.board!.board.sections[0].items![0].body, 'corruptbytes');
+  assert.equal(repaired.board!.board.sections[0].items![1].body, '');
+  assert.equal(repaired.board!.board.sections[0].items![2].body, 'externally tampered without hash update');
+});
+
+test('UTF-8 BOM is stripped on read and UTF-16 BOM gives a clear error', (t) => {
+  const { store, planRoot } = fixture(t);
+  const planPath = path.join(planRoot, 'plan.md');
+  fs.writeFileSync(planPath, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('# BOM Plan\n', 'utf8')]));
+  assert.equal(store.readDocument('one', 'plan-one', 'plan.md').content, '# BOM Plan\n');
+
+  fs.writeFileSync(planPath, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('# UTF16', 'utf16le')]));
+  assert.throws(() => store.readDocument('one', 'plan-one', 'plan.md'), /UTF-16 encoded/);
+
+  const repaired = store.repairPlan('one', 'plan-one', { mode: 'sanitize', path: 'plan.md' });
+  assert.equal(repaired.repaired, true);
+  assert.equal(store.readDocument('one', 'plan-one', 'plan.md').content, '# UTF16');
+});
+
+test('history API lists, reads, and restores document and per-node board snapshots', (t) => {
+  const { store } = fixture(t);
+  const doc0 = store.readDocument('one', 'plan-one', 'plan.md');
+  const doc1 = store.writeDocument('one', 'plan-one', { path: 'plan.md', content: '# V1\n', expectedRevision: doc0.revision });
+  store.writeDocument('one', 'plan-one', { path: 'plan.md', content: '# V2\n', expectedRevision: doc1.revision });
+
+  const docHistory = store.listHistory('one', 'plan-one', { kind: 'document', path: 'plan.md' });
+  assert.equal(docHistory.length, 2);
+  const v1Entry = docHistory.find((entry) => store.readHistoryEntry('one', 'plan-one', entry.id).content === '# V1\n')!;
+  assert(v1Entry);
+  const restoredDoc = store.restoreHistory('one', 'plan-one', v1Entry.id);
+  assert.equal(restoredDoc.kind, 'document');
+  assert.equal(store.readDocument('one', 'plan-one', 'plan.md').content, '# V1\n');
+  assert.equal(store.listHistory('one', 'plan-one', { kind: 'document', path: 'plan.md' }).length, 3);
+
+  const emptyBoard = store.readBoard('one', 'plan-one')!;
+  const b1 = store.writeBoard('one', 'plan-one', {
+    expectedRevision: emptyBoard.revision,
+    board: {
+      schemaVersion: 1,
+      planId: 'plan-one',
+      updatedAt: '',
+      sections: [
+        { id: 'sec-a', title: 'A', kind: 'section', body: 'A v1' },
+        { id: 'sec-b', title: 'B', kind: 'section', body: 'B v1' },
+      ],
+    },
+  });
+  const b2 = store.writeBoard('one', 'plan-one', {
+    expectedRevision: b1.revision,
+    board: {
+      ...b1.board,
+      sections: [
+        { id: 'sec-a', title: 'A', kind: 'section', body: 'A v2' },
+        { id: 'sec-b', title: 'B', kind: 'section', body: 'B v2' },
+      ],
+    },
+  });
+  const boardHistory = store.listHistory('one', 'plan-one', { kind: 'board' });
+  const b1Entry = boardHistory.find((entry) => store.readHistoryEntry('one', 'plan-one', entry.id).revision === b1.revision)!;
+  assert(b1Entry);
+
+  // Per-node restore restores only sec-a while keeping sec-b at v2
+  const nodeRestored = store.restoreHistory('one', 'plan-one', b1Entry.id, b2.revision, 'sec-a');
+  assert.equal(nodeRestored.kind, 'board');
+  assert.equal(nodeRestored.board.board.sections[0].body, 'A v1');
+  assert.equal(nodeRestored.board.board.sections[1].body, 'B v2');
+});
+
+test('patchBoard auto-merges disjoint edits against history base and rejects overlapping edits', (t) => {
+  const { store } = fixture(t);
+  const empty = store.readBoard('one', 'plan-one')!;
+  const base = store.writeBoard('one', 'plan-one', {
+    expectedRevision: empty.revision,
+    board: {
+      schemaVersion: 1,
+      planId: 'plan-one',
+      updatedAt: '',
+      sections: [
+        { id: 'sec-a', title: 'A', kind: 'section', body: 'A0' },
+        { id: 'sec-b', title: 'B', kind: 'section', body: 'B0' },
+      ],
+    },
+  });
+
+  // Concurrent edit to sec-a advances board to r1
+  const r1 = store.patchBoard('one', 'plan-one', {
+    expectedRevision: base.revision,
+    edits: [{ op: 'update', target: 'section', id: 'sec-a', changes: { body: 'A1' } }],
+  });
+  assert.equal(r1.board.sections[0].body, 'A1');
+
+  // Stale edit to sec-b based on base.revision auto-merges cleanly
+  const merged = store.patchBoard('one', 'plan-one', {
+    expectedRevision: base.revision,
+    edits: [{ op: 'update', target: 'section', id: 'sec-b', changes: { body: 'B1' } }],
+  });
+  assert.equal(merged.board.sections[0].body, 'A1');
+  assert.equal(merged.board.sections[1].body, 'B1');
+
+  // Stale edit to sec-a (which changed between base and merged) still fails 409
+  assert.throws(() => store.patchBoard('one', 'plan-one', {
+    expectedRevision: base.revision,
+    edits: [{ op: 'update', target: 'section', id: 'sec-a', changes: { body: 'A2' } }],
+  }), status(409, 'REVISION_CONFLICT'));
+});
+
+test('readMessages recovers trailing partial JSONL when requested and repairPlan sanitizes chat log', (t) => {
+  const { store, planRoot } = fixture(t);
+  const msg: PlanningMessage = { id: 'm-1', role: 'user', text: 'Hello', createdAt: new Date().toISOString() };
+  store.appendMessage('one', 'plan-one', msg);
+  fs.appendFileSync(path.join(planRoot, 'chat', 'messages.jsonl'), '{"id":"m-2","role":"assistant"');
+
+  assert.throws(() => store.readMessages('one', 'plan-one'), status(409, 'INVALID_PLANNING_DATA'));
+  assert.equal(store.readMessages('one', 'plan-one', { recoverTrailingPartial: true }).length, 1);
+
+  const repaired = store.repairPlan('one', 'plan-one', { mode: 'sanitize', path: 'chat/messages.jsonl' });
+  assert.equal(repaired.repaired, true);
+  assert.equal(store.readMessages('one', 'plan-one').length, 1);
+});
+
+test('patchBoard edits healthy nodes around an untouched corrupt node and repairPlan accepts board.json alias', (t) => {
+  const { store, planRoot } = fixture(t);
+  const empty = store.readBoard('one', 'plan-one')!;
+  const saved = store.writeBoard('one', 'plan-one', {
+    expectedRevision: empty.revision,
+    board: {
+      schemaVersion: 1,
+      planId: 'plan-one',
+      updatedAt: '',
+      sections: [
+        { id: 'healthy', title: 'Healthy', kind: 'section', body: 'Healthy v1' },
+        { id: 'broken', title: 'Broken', kind: 'section', body: 'Broken v1' },
+      ],
+    },
+  });
+  const manifestPath = path.join(planRoot, 'board', 'board.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  const brokenBodyPath = manifest.sections[1].bodyPath;
+  fs.writeFileSync(path.join(planRoot, brokenBodyPath), Buffer.from('corrupt\x00node'));
+
+  const degraded = store.readBoard('one', 'plan-one')!;
+  assert.equal(degraded.board.boardHealth?.corruptCount, 1);
+
+  // Editing an unrelated field on the corrupt node without fixing its body is rejected
+  assert.throws(() => store.patchBoard('one', 'plan-one', {
+    expectedRevision: degraded.revision,
+    edits: [{ op: 'update', target: 'section', id: 'broken', changes: { title: 'Renamed' } }],
+  }), status(409, 'CORRUPT_BOARD_NODE'));
+
+  // Editing the healthy node succeeds and preserves the corrupt node's bodyPath & corrupt status
+  const patched = store.patchBoard('one', 'plan-one', {
+    expectedRevision: degraded.revision,
+    edits: [{ op: 'update', target: 'section', id: 'healthy', changes: { body: 'Healthy v2' } }],
+  });
+  assert.equal(patched.board.sections[0].body, 'Healthy v2');
+  assert.equal(patched.board.sections[1].corrupt, true);
+  const afterManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  assert.equal(afterManifest.sections[1].bodyPath, brokenBodyPath);
+
+  // Corrupt board/board.json itself with NUL bytes, then repair via path: 'board.json' alias
+  const historyBefore = store.listHistory('one', 'plan-one', { kind: 'board' }).length;
+  fs.writeFileSync(manifestPath, Buffer.concat([Buffer.from(JSON.stringify(afterManifest)), Buffer.from('\x00')]));
+  const repaired = store.repairPlan('one', 'plan-one', { mode: 'sanitize', path: 'board.json' });
+  assert.equal(repaired.repaired, true);
+  assert.equal(repaired.board!.board.boardHealth, undefined);
+  assert.equal(repaired.board!.board.sections[1].body, 'corruptnode');
+  assert(store.listHistory('one', 'plan-one', { kind: 'board' }).length > historyBefore);
+});

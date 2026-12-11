@@ -10,6 +10,7 @@ import {
   type PlanningHandoffOptions,
 } from './planning-handoff';
 import {
+  assertValidUtf8Text,
   PlanningError,
   readExecutionSummariesFromDir,
   validatePlanningBoard,
@@ -438,9 +439,10 @@ export function installPlanningShareWorkspaceRoutes(
     const { token, plan } = await readLinked(req);
     const path = documentPath(req);
     const { content, expectedRevision } = req.body ?? {};
-    if (typeof content !== 'string' || content.includes('\0') || Buffer.byteLength(content) > 1024 * 1024) {
+    if (typeof content !== 'string' || Buffer.byteLength(content) > 1024 * 1024) {
       return problem(400, 'Shared Markdown is limited to 1 MiB per plan.');
     }
+    assertValidUtf8Text(content);
     const note = plan.research.find(item => item.path === path);
     const patch = path === 'plan.md' ? { markdown: content } : {
       research: note ? plan.research.map(item => item.path === path ? { path, markdown: content } : item)

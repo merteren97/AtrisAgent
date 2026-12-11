@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { Express, Request } from 'express';
 import { extractBearerToken, type AtrisAuthService, type AuthenticatedRequest, type ProxyResponse } from './auth';
-import { validatePlanningBoard, validatePlanningPath } from './planning-store';
+import { assertValidUtf8Text, validatePlanningBoard, validatePlanningPath } from './planning-store';
 
 const route = '/api/planning-shares';
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -30,8 +30,9 @@ function researchNotes(input: unknown, markdown: string) {
   let bytes = Buffer.byteLength(markdown);
   for (const note of input) {
     if (!note || typeof note !== 'object' || typeof note.path !== 'string' || note.path.length > 512 ||
-        typeof note.markdown !== 'string' || note.markdown.includes('\0')) return null;
+        typeof note.markdown !== 'string') return null;
     try {
+      assertValidUtf8Text(note.markdown);
       if (!validatePlanningPath(note.path, true).startsWith('research/')) return null;
     } catch {
       return null;
@@ -113,7 +114,8 @@ export function installPlanningShareRoutes(app: Express, sqlite: Database.Databa
         if (!isUuid(operationId) || !Number.isSafeInteger(baseRevision) || baseRevision < 1 ||
             typeof title !== 'string' || !title.trim() || title.length > 200 || /[\x00-\x1f\x7f]/.test(title) ||
             (status !== 'draft' && status !== 'ready') || typeof markdown !== 'string' ||
-            markdown.includes('\0') || Buffer.byteLength(markdown) > 1024 * 1024) return invalid;
+            Buffer.byteLength(markdown) > 1024 * 1024) return invalid;
+        try { assertValidUtf8Text(markdown); } catch { return invalid; }
         const research = researchNotes(req.body.research ?? [], markdown);
         if (!research) return invalid;
         const board = req.body.board;

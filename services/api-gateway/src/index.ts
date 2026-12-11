@@ -394,6 +394,28 @@ eventBus.on('*', (event: AgentEvent) => {
 // 3. Express App & HTTP Server
 const app = express();
 export const planningStore = new PlanningStore((id) => sqlite.prepare('SELECT id, path FROM workspaces WHERE id = ?').get(id) as { id: string; path: string } | undefined);
+manualCoordination.setPlanningStore(planningStore, (cwd) => {
+  const realNorm = (value: string) => {
+    let resolved: string;
+    try {
+      resolved = fs.realpathSync.native(value);
+    } catch {
+      resolved = path.resolve(value);
+    }
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  const target = realNorm(cwd);
+  const rows = sqlite.prepare('SELECT id, path FROM workspaces').all() as Array<{ id: string; path: string }>;
+  let best: { id: string; len: number } | undefined;
+  for (const row of rows) {
+    const wsPath = realNorm(row.path);
+    const rel = path.relative(wsPath, target);
+    if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+      if (!best || wsPath.length > best.len) best = { id: row.id, len: wsPath.length };
+    }
+  }
+  return best?.id;
+});
 const planningFence = (id: string) => isDeletionFenced('workspace', id);
 const planningMedia = createPlanningMediaAccess(planningStore, { fenced: planningFence, ttlMs: 300_000 });
 const allowedOrigins = new Set([

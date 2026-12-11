@@ -235,7 +235,7 @@ const update = (path: string, content: string) => `\n\`\`\`atris-plan-update\n${
     const adapter = f.adapters[0];
     const options = adapter.options!;
     assert.equal(options.role, 'researcher'); assert.equal(options.accessMode, 'workspace-write');
-    assert.equal(options.enableCoordinationMcp, false); assert.equal(options.providerSessionId, undefined);
+    assert.equal(options.enableCoordinationMcp, true); assert.deepEqual(options.planningScope, { workspaceId: 'w', planId: 'p', mode: 'planning_only' }); assert.equal(options.providerSessionId, undefined);
     assert.equal(options.model, 'provider-model'); assert.equal(options.reasoningLevel, 'high'); assert.equal(options.profileId, 'account');
     assert.match(options.sessionId!, /^planning-/); assert.match(options.missionId, /^planning-only-/); assert.match(options.taskId, /^planning-turn-/);
     assert.equal(options.env?.CODEX_HOME, '/fixture-config');
@@ -609,8 +609,8 @@ for (const end of ['stop', 'complete', 'close'] as const) {
     await controller.send('w', 'p', input()); await until(() => Boolean(f.adapters[0]?.options));
     const filename = JSON.parse(f.adapters[0].options!.prompt.split('\n')[0].split('JSON quoted): ')[1]);
     const task = fs.readFileSync(filename, 'utf8');
-    assert.match(task, /create\/update its board automatically/); assert.match(task, /"path":"board.json"/);
-    assert.match(task, /appearance/); assert.match(task, /preserving unrelated content/);
+    assert.match(task, /atris_workspace/); assert.match(task, /board_edit/);
+    assert.match(task, /"path":"board\.json"/); assert.match(task, /retain existing IDs/i);
     f.adapters[0].emit('task_completed', { result: update('plan.md', '# Dynamic plan\n\n## Discovery\nValidate first-run flow.') + update('board.json', JSON.stringify(board)) });
     let state = controller.get('w', 'p');
     assert.equal(state.status, 'complete'); assert(state.proposals.every(item => item.status === 'applied'));
@@ -806,7 +806,7 @@ for (const runtime of ['codex', 'claude_code', 'opencode', 'antigravity'] as con
     await until(() => Boolean(f.adapters[0]?.options));
     const wrapper = f.adapters[0].options!.prompt;
     assert(wrapper.length < 2_000, `${runtime}: argv stays bounded`);
-    assert.match(wrapper, /planning/); assert.match(wrapper, /The service owns plan writes/);
+    assert.match(wrapper, /planning/); assert.match(wrapper, /atris_workspace/);
     const filename = JSON.parse(wrapper.split('\n')[0].split('JSON quoted): ')[1]);
     assert(path.isAbsolute(filename)); assert.equal(fs.realpathSync(filename), filename);
     assert.equal(path.basename(filename), `${accepted.turnId}.md`);
@@ -1501,6 +1501,52 @@ for (const autoApprove of [false, true]) {
     assert.match(missingPatchState.error || '', /Cannot patch "research\/missing\.md" because it does not exist yet/);
   } finally {
     await f4.controller.close();
+  }
+
+  // Planning chat enables atris_workspace MCP (planning_only) for codex/claude/antigravity/opencode
+  // and detects board.json + new research/*.md edits made via MCP during the turn.
+  {
+    const mcpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'atris-planning-chat-mcp-'));
+    try {
+      const wsDir = path.join(mcpRoot, 'ws');
+      fs.mkdirSync(wsDir, { recursive: true });
+      const realStore = new PlanningStore((id) => (id === 'w' ? { id: 'w', path: wsDir } : undefined));
+      const created = realStore.create('w', { id: 'mcp-sync-plan', title: 'MCP Sync', content: '# MCP Sync\n' });
+      const codexFixture = fixture('codex', realStore as any);
+      try {
+        await codexFixture.controller.send('w', created.id, input('mcp-sync'));
+        await until(() => Boolean(codexFixture.adapters[0]?.options));
+        const opts = codexFixture.adapters[0].options!;
+        assert.equal(opts.enableCoordinationMcp, true);
+        assert.deepEqual(opts.planningScope, { workspaceId: 'w', planId: created.id, mode: 'planning_only' });
+        // Simulate MCP tool writes during the turn
+        realStore.writeDocument('w', created.id, { path: 'research/mcp-note.md', content: '# Note\n', expectedRevision: null });
+        realStore.patchBoard('w', created.id, {
+          expectedRevision: realStore.readBoard('w', created.id)?.revision ?? null,
+          edits: [{ op: 'add_section', section: { id: 'mcp-sec', title: 'MCP Section', kind: 'section', body: 'Body' } }],
+        });
+        codexFixture.adapters[0].emit('task_completed', { result: 'Updated via MCP tools.' });
+        const done = codexFixture.controller.get('w', created.id);
+        assert.equal(done.status, 'complete');
+        assert(done.modifiedPaths?.includes('research/mcp-note.md'));
+        assert(done.modifiedPaths?.includes('board.json'));
+      } finally {
+        await codexFixture.controller.close();
+      }
+
+      const claudeFixture = fixture('claude_code', realStore as any);
+      try {
+        await claudeFixture.controller.send('w', created.id, input('claude-mcp'));
+        await until(() => Boolean(claudeFixture.adapters[0]?.options));
+        assert.equal(claudeFixture.adapters[0].options!.enableCoordinationMcp, true);
+        assert.deepEqual(claudeFixture.adapters[0].options!.planningScope, { workspaceId: 'w', planId: created.id, mode: 'planning_only' });
+        claudeFixture.adapters[0].emit('task_completed', { result: 'No changes.' });
+      } finally {
+        await claudeFixture.controller.close();
+      }
+    } finally {
+      fs.rmSync(mcpRoot, { recursive: true, force: true });
+    }
   }
 }
 

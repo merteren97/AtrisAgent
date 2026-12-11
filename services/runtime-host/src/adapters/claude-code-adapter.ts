@@ -35,6 +35,7 @@ import {
   createClaudeMcpConfig,
   prepareControlPlaneSession,
   revokeControlPlaneAgent,
+  type PreparedControlPlaneSession,
 } from '../control-plane';
 import { findExecutable, getHelpText, redactSecrets, runCommand, runtimeProfileEnv, spawnHidden, terminateProcessTree } from '../runtime-utils';
 
@@ -333,7 +334,7 @@ export class ClaudeCodeAdapter extends BaseRuntimeAdapter {
       appendControlPlaneInstructions(options.prompt, controlPlane, cwd),
       stagedAttachments.staged,
     );
-    const args = buildClaudeSpawnArgs(options, prompt, capabilities, mcpConfig.path);
+    const args = buildClaudeSpawnArgs(options, prompt, capabilities, mcpConfig.path, controlPlane);
 
     const session: AgentSession = {
       id: sessionId, agentInstanceId: sessionId, runtimeSessionId: options.providerSessionId || '',
@@ -540,6 +541,7 @@ export function buildClaudeSpawnArgs(
   prompt: string,
   capabilities: Pick<CapabilitySnapshot, 'reasoningControl'>,
   mcpConfigPath?: string,
+  controlPlane?: Pick<PreparedControlPlaneSession, 'serverName' | 'planningScope'>,
 ): string[] {
   const args = ['-p', prompt, '--output-format', 'stream-json', '--verbose'];
   if (options.providerSessionId && options.providerSessionId.trim()) {
@@ -567,7 +569,7 @@ export function buildClaudeSpawnArgs(
 
   if (mcpConfigPath) {
     args.push('--mcp-config', mcpConfigPath);
-    allowedTools.push(...claudeAllowedMcpTools());
+    allowedTools.push(...claudeAllowedMcpTools(controlPlane));
   }
 
   if (allowedTools.length) {
