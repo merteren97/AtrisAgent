@@ -6,6 +6,13 @@ import type { CoordinationMCP } from '@atris-agent-code/coordination-mcp';
 import { ControlPlaneGrantRegistry, type ControlPlaneGrant } from './control-plane-grants';
 import { createHash } from 'node:crypto';
 import type { ManualIntegrationGateway } from './manual-integration-gateway';
+import {
+  executePlanningMcpTool,
+  isPlanningMcpTool,
+  PLANNING_MCP_TOOLS,
+  WORKSPACE_GET_RULES_SCHEMA,
+} from './planning-mcp-tools';
+import type { PlanningStore } from './planning-store';
 
 const VALID_ROLES = new Set<AgentRole>(['orchestrator', 'builder', 'reviewer', 'researcher', 'qa']);
 const MESSAGE_KINDS = new Set<NonNullable<AgentMessage['kind']>>(['message', 'handoff', 'review_request', 'summary']);
@@ -26,6 +33,7 @@ export interface ControlPlaneServices {
   workspaceManager: WorkspaceManager;
   grants: ControlPlaneGrantRegistry;
   integrations?: ManualIntegrationGateway;
+  planningStore?: PlanningStore;
 }
 
 interface AgentView {
@@ -165,6 +173,26 @@ export async function dispatchControlPlaneTool(
   tool: string,
   args: Record<string, any> = {},
 ): Promise<unknown> {
+  if (grant.planningScope?.mode === 'planning_only' && tool !== 'workspace_get_rules' && !isPlanningMcpTool(tool)) {
+    throw Object.assign(new Error(`Tool '${tool}' is not allowed in planning_only scope.`), { status: 403 });
+  }
+  if (isPlanningMcpTool(tool)) {
+    if (!grant.planningScope) {
+      throw Object.assign(new Error(`Tool '${tool}' is not allowed without a planningScope grant.`), { status: 403 });
+    }
+    if (!services.planningStore) {
+      throw Object.assign(new Error('Planning storage is unavailable.'), { status: 503 });
+    }
+    return executePlanningMcpTool({
+      store: services.planningStore,
+      workspaceId: grant.planningScope.workspaceId,
+      planId: grant.planningScope.planId,
+      role: grant.role,
+      tool,
+      args,
+      allowWorkspacePlanSwitch: grant.planningScope.mode === 'workspace_planning',
+    });
+  }
   switch (tool) {
     case 'agent_get_context': {
       const [mission, activity, agents] = await Promise.all([
@@ -338,10 +366,29 @@ export function installControlPlaneRoutes(app: Express, services: ControlPlaneSe
       const tool = String(req.body?.tool || '');
       const args = req.body?.arguments && typeof req.body.arguments === 'object' ? req.body.arguments : {};
       if (tool === 'integration_list' || tool === 'integration_call') {
-        if (!services.integrations) return void res.status(503).json({ok:false,error:'Integration service unavailable.'});
+        if (tool === 'integration_list' && grant.planningScope?.mode === 'planning_only') {
+          return void res.json({
+            ok: true,
+            result: {
+              replaceBaseTools: true,
+              tools: [...PLANNING_MCP_TOOLS, WORKSPACE_GET_RULES_SCHEMA],
+            },
+          });
+        }
+        if (tool === 'integration_call' && grant.planningScope?.mode === 'planning_only') {
+          return void res.status(403).json({ ok: false, error: 'Integration calls are not allowed in planning_only scope.' });
+        }
+        if (!services.integrations) {
+          if (tool === 'integration_list' && grant.planningScope?.mode === 'workspace_planning') {
+            return void res.json({ ok: true, result: [...PLANNING_MCP_TOOLS] });
+          }
+          return void res.status(503).json({ok:false,error:'Integration service unavailable.'});
+        }
         const sessionKey = createHash('sha256').update(req.headers.authorization || '').digest('hex');
         const identity = {agentId:grant.agentInstanceId,cwd:grant.missionId,sessionKey,expiresAt:Date.parse(grant.expiresAt)};
-        const result = tool === 'integration_list' ? await services.integrations.list(identity) : await services.integrations.call(identity,args.name,args.arguments);
+        const result = tool === 'integration_list'
+          ? [...(await services.integrations.list(identity)), ...(grant.planningScope?.mode === 'workspace_planning' ? PLANNING_MCP_TOOLS : [])]
+          : await services.integrations.call(identity,args.name,args.arguments);
         return void res.json({ok:true,result});
       }
       const result = await dispatchControlPlaneTool(services, grant, tool, args);
@@ -349,7 +396,8 @@ export function installControlPlaneRoutes(app: Express, services: ControlPlaneSe
     } catch (error: any) {
       const message = error?.message || 'Atris control-plane call failed.';
       const forbidden = /not allowed|another mission|not part of mission|must reference/i.test(message);
-      res.status(forbidden ? 403 : 400).json({ ok: false, error: message });
+      const status = typeof error?.status === 'number' ? error.status : (forbidden ? 403 : 400);
+      res.status(status).json({ ok: false, error: message });
     }
   });
 }

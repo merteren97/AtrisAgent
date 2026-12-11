@@ -40,6 +40,7 @@ import { PlanningBoardView } from './planning-board';
 import { PlanningDocumentEditor } from './planning-document';
 import { PlanningMedia } from './planning-media';
 import { ShareTriggerButton } from './planning-sharing';
+import { t } from '@/stores/language-store';
 
 type LinkedPlan = {
   title: string;
@@ -374,27 +375,27 @@ function Editor({
               <Button
                 size="sm"
                 variant={path === 'board' ? 'secondary' : 'ghost'}
-                className="h-6 px-2 text-[11px]"
+                className="h-7 px-2.5 text-xs"
                 onClick={() => open('board')}
               >
-                Board
+                {t('Board')}
               </Button>
               <Button
                 size="sm"
                 variant={path === 'plan.md' ? 'secondary' : 'ghost'}
-                className="h-6 px-2 text-[11px]"
+                className="h-7 px-2.5 text-xs"
                 onClick={() => open('plan.md')}
               >
-                Document
+                {t('Document')}
               </Button>
               <Button
                 size="sm"
                 variant={showFiles ? 'secondary' : 'ghost'}
                 aria-expanded={showFiles}
-                className="h-6 px-2 text-[11px]"
+                className="h-7 px-2.5 text-xs"
                 onClick={() => setShowFiles((value) => !value)}
               >
-                Files
+                {t('Files')}
               </Button>
             </nav>
 

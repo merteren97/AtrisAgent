@@ -11,10 +11,10 @@ import {
   FilePlus2,
   FileText,
   Film,
+  History,
   LayoutGrid,
   List,
   Loader2,
-  MessageSquare,
   MoreHorizontal,
   PanelRightOpen,
   Pin,
@@ -64,9 +64,11 @@ import { PlanningDocumentEditor } from './planning-document';
 import { PlanningBoardView } from './planning-board';
 import { BoardThumbnail } from './planning-board-content';
 import { PlanningChat } from './planning-chat';
+import { PlanningHistoryPanel } from './planning-history-panel';
 import { PlanningMedia } from './planning-media';
 import { ShareTriggerButton, UserAvatar, type SharedPlanSummary } from './planning-sharing';
 import { LinkedPlanningEditor } from './linked-planning-editor';
+import { t } from '@/stores/language-store';
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 const fileSize = (bytes: number) =>
@@ -137,7 +139,8 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
 
   const locationKey = documentKey(workspaceId, planId || '', 'location');
   const savedLocation = store.locations[locationKey];
-  const [view, setView] = useState<'board' | 'document'>(savedLocation?.view || 'board');
+  const [view, setView] = useState<'board' | 'document' | 'history'>(savedLocation?.view || 'board');
+  const [assistantUpdatedPath, setAssistantUpdatedPath] = useState<string | null>(null);
   const [filesOpen, setFilesOpen] = useState(false);
   const [documentPath, setDocumentPath] = useState(savedLocation?.documentPath || 'plan.md');
   const [selectedAsset, setSelectedAsset] = useState<string | null>(null);
@@ -336,10 +339,26 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
         setSelectedAsset(null);
         setView('document');
       }
+      setAssistantUpdatedPath(null);
       setRefreshKey((value) => value + 1);
       void refreshFiles();
     },
     [refreshFiles, workspaceId],
+  );
+
+  const handleAssistantArtifactUpdate = useCallback(
+    (path: string) => {
+      setRefreshKey((value) => value + 1);
+      void refreshFiles();
+      void loadExecutionsAndRevisions();
+      const alreadyViewing =
+        (path === 'board.json' && view === 'board') ||
+        (path !== 'board.json' && view === 'document' && documentPath === path);
+      if (!alreadyViewing) {
+        setAssistantUpdatedPath(path);
+      }
+    },
+    [documentPath, loadExecutionsAndRevisions, refreshFiles, view],
   );
 
   const askBoardAssistant = (instruction = 'Help me shape this plan into a simple, readable project page.\n\n') => {
@@ -1094,8 +1113,8 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
             aria-label="Plan document panel"
             className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border bg-background [&>header>div:first-child]:min-w-[min(9rem,100%)]"
           >
-            {/* Minimalist Plan Title Header Bar */}
-            <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-3.5 py-2">
+            {/* Unified 48px Plan Header Bar */}
+            <header className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-3.5 py-1.5">
               <div className="flex min-w-0 flex-1 items-center gap-2">
                 <Tooltip delayDuration={300}>
                   <TooltipTrigger asChild>
@@ -1103,13 +1122,13 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                       size="icon"
                       variant="ghost"
                       className="h-7 w-7 shrink-0"
-                      aria-label="All plans"
+                      aria-label={t('All plans')}
                       onClick={() => openPlan(null)}
                     >
                       <ArrowLeft className="h-4 w-4" />
                     </Button>
                   </TooltipTrigger>
-                  <TooltipContent side="bottom">All plans</TooltipContent>
+                  <TooltipContent side="bottom">{t('All plans')}</TooltipContent>
                 </Tooltip>
                 <div className="min-w-0">
                   <button
@@ -1122,14 +1141,58 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                   >
                     {plan.title}
                   </button>
-                  <span className="mt-0.5 flex items-center gap-1.5 text-[10px] text-muted-foreground">
+                  <span className="mt-0.5 flex items-center gap-1.5 text-[10px] tabular-nums text-muted-foreground">
                     <span className={`h-1.5 w-1.5 rounded-full ${planSyncDotClass(saveStatus)}`} />
                     {planSyncLabel(saveStatus)}
                   </span>
                 </div>
               </div>
 
-              <div className="flex shrink-0 items-center gap-1">
+              <div className="flex shrink-0 flex-wrap items-center gap-1">
+                <nav aria-label="Plan views" className="mr-1 flex items-center gap-0.5 rounded-lg bg-muted/50 p-0.5">
+                  <Button
+                    size="sm"
+                    variant={view === 'board' ? 'secondary' : 'ghost'}
+                    className="h-7 px-2.5 text-xs"
+                    onClick={() => {
+                      setView('board');
+                      if (assistantUpdatedPath === 'board.json') setAssistantUpdatedPath(null);
+                    }}
+                  >
+                    {t('Board')}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant={view === 'document' ? 'secondary' : 'ghost'}
+                    className="h-7 px-2.5 text-xs"
+                    onClick={() => {
+                      setView('document');
+                      if (assistantUpdatedPath && assistantUpdatedPath !== 'board.json') setAssistantUpdatedPath(null);
+                    }}
+                  >
+                    {t('Document')}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant={filesOpen ? 'secondary' : 'ghost'}
+                    className="h-7 px-2.5 text-xs"
+                    onClick={() => {
+                      setSelectedAsset(null);
+                      setFilesOpen(true);
+                    }}
+                  >
+                    {t('Files')}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant={view === 'history' ? 'secondary' : 'ghost'}
+                    className="h-7 gap-1 px-2.5 text-xs"
+                    onClick={() => setView('history')}
+                  >
+                    <History className="h-3 w-3" />
+                    <span className="hidden sm:inline">{t('History')}</span>
+                  </Button>
+                </nav>
                 {/* Minimalist Status Pill (DropdownMenu) */}
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
@@ -1264,13 +1327,19 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
             </header>
 
             <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-background">
-              {view === 'document' && (
-                <div className="flex min-w-0 shrink-0 items-center gap-3 border-b border-border px-4 py-2">
-                  <Button size="sm" variant="ghost" className="h-7 gap-1.5 text-xs" onClick={() => setView('board')}>
-                    <ArrowLeft className="h-3.5 w-3.5" />
-                    Back to plan
-                  </Button>
-                  <span className="truncate text-xs text-muted-foreground">{documentPath}</span>
+              {assistantUpdatedPath && (
+                <div role="status" className="flex shrink-0 items-center justify-between gap-2 border-b border-primary/20 bg-primary/5 px-4 py-1.5 text-xs">
+                  <span className="min-w-0 truncate text-foreground">
+                    {t('Assistant updated')} <code className="font-mono text-[11px]">{assistantUpdatedPath}</code>
+                  </span>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <Button size="sm" variant="outline" className="h-6 px-2 text-[11px]" onClick={() => openDocument(assistantUpdatedPath)}>
+                      {t('View')}
+                    </Button>
+                    <button type="button" aria-label="Dismiss update notice" className="rounded p-0.5 text-muted-foreground hover:text-foreground" onClick={() => setAssistantUpdatedPath(null)}>
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -1332,6 +1401,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                     setDocumentPath('plan.md');
                     setView('document');
                   }}
+                  onOpenHistory={() => setView('history')}
                   onOpenFiles={() => {
                     setSelectedAsset(null);
                     setFilesOpen(true);
@@ -1362,8 +1432,21 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                   refreshKey={refreshKey}
                   onStatus={setSaveStatus}
                   onOpen={openDocument}
+                  onOpenHistory={() => setView('history')}
                   onSaved={() => {
                     void loadExecutionsAndRevisions();
+                  }}
+                />
+              )}
+              {view === 'history' && (
+                <PlanningHistoryPanel
+                  workspaceId={workspaceId}
+                  planId={plan.id}
+                  onRestored={(kind, restoredPath) => {
+                    setRefreshKey((value) => value + 1);
+                    void loadExecutionsAndRevisions();
+                    if (kind === 'board') setView('board');
+                    else openDocument(restoredPath);
                   }}
                 />
               )}
@@ -1442,7 +1525,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                   key={`${workspaceId}:${plan.id}`}
                   workspaceId={workspaceId}
                   planId={plan.id}
-                  onDocumentChange={openDocument}
+                  onDocumentChange={handleAssistantArtifactUpdate}
                   onClose={() => {
                     store.setChatHidden(workspaceId, true);
                     setChatExpanded(false);
@@ -1452,20 +1535,6 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                 />
               </aside>
             </>
-          )}
-          {!showChat && (
-            <Button
-              variant="secondary"
-              size="sm"
-              className="absolute bottom-4 right-4 z-20 rounded-full border border-border shadow-sm"
-              onClick={() => {
-                if (dockOpen && narrow) useRightDockStore.getState().closeDock();
-                store.setChatHidden(workspaceId, false);
-              }}
-            >
-              <MessageSquare className="mr-2 h-4 w-4" />
-              Plan assistant
-            </Button>
           )}
         </div>
       )}

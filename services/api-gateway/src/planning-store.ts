@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Transform, type Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { validateConversations, type PlanningConversation } from './planning-conversations';
+import { applyBoardEdits, canAutoMergeBoardEdits, parseBoardEdits } from './planning-board-edits';
 
 export const MAX_PLANNING_DOCUMENT_BYTES = 4 * 1024 * 1024;
 export const MAX_PLANNING_ASSET_BYTES = 512 * 1024 * 1024;
@@ -48,11 +49,34 @@ export interface PlanningBoardCompare { mode: PlanningBoardCompareMode; before: 
 export interface PlanningBoardItem {
   id: string; title: string; status?: PlanningBoardStatus; body?: string;
   media?: PlanningBoardMedia[]; compare?: PlanningBoardCompare; prompt?: string; source?: string;
+  corrupt?: boolean; bodyError?: string;
 }
 export interface PlanningBoardSection {
   id: string; title: string; kind: PlanningBoardKind; status?: PlanningBoardStatus;
   summary?: string; cover?: string; body?: string;
   children?: PlanningBoardSection[]; items?: PlanningBoardItem[];
+  corrupt?: boolean; bodyError?: string;
+}
+export interface PlanningBoardError {
+  nodeId: string;
+  kind: 'section' | 'item';
+  title: string;
+  bodyPath: string;
+  error: string;
+}
+export interface PlanningBoardHealth {
+  corruptCount: number;
+  errors: PlanningBoardError[];
+}
+export interface PlanningHistoryEntry {
+  id: string;
+  kind: 'board' | 'document';
+  targetPath: string;
+  createdAt: string;
+  byteSize: number;
+  revision?: string;
+  source?: string;
+  summary?: string;
 }
 export type PlanningCoverFit = 'cover' | 'logo' | 'contain';
 export type PlanningNavFont = 'inherit' | 'sans' | 'editorial' | 'mono' | 'display' | 'rounded';
@@ -70,6 +94,7 @@ export interface PlanningAppearance {
 export interface PlanningBoard {
   schemaVersion: 1; planId: string; updatedAt: string; sections: PlanningBoardSection[];
   title?: string; summary?: string; cover?: string; coverFit?: PlanningCoverFit; navLabel?: string; appearance?: PlanningAppearance;
+  boardHealth?: PlanningBoardHealth;
 }
 export interface PlanningBoardVersion { board: PlanningBoard; revision: string; }
 export interface PlanningBoardOutlineSection { id: string; title: string; level: 2 | 3; body: string; }
@@ -183,8 +208,35 @@ function readBytes(root: string, relative: string, max: number): Buffer {
   } finally { fs.closeSync(fd); }
 }
 function text(data: Buffer): string {
-  if (data.includes(0) || !Buffer.from(data.toString('utf8')).equals(data)) fail('Document must be UTF-8 without NUL bytes.');
-  return data.toString('utf8');
+  if (data.length >= 2 && ((data[0] === 0xff && data[1] === 0xfe) || (data[0] === 0xfe && data[1] === 0xff))) {
+    fail('Document is UTF-16 encoded; convert to UTF-8.');
+  }
+  const body = data.length >= 3 && data[0] === 0xef && data[1] === 0xbb && data[2] === 0xbf ? data.subarray(3) : data;
+  if (body.includes(0) || !Buffer.from(body.toString('utf8')).equals(body)) fail('Document must be UTF-8 without NUL bytes.');
+  return body.toString('utf8');
+}
+export function assertValidUtf8Text(value: string, message = 'Document must be UTF-8 without NUL bytes.'): string {
+  if (typeof value !== 'string' || value.includes('\0') || Buffer.from(value, 'utf8').toString('utf8') !== value) {
+    fail(message);
+  }
+  return value;
+}
+function sanitizeUtf8Bytes(data: Buffer): string {
+  if (data.length >= 2 && data[0] === 0xff && data[1] === 0xfe) {
+    return data.subarray(2).toString('utf16le').replace(/\0/g, '');
+  }
+  if (data.length >= 2 && data[0] === 0xfe && data[1] === 0xff) {
+    const body = data.subarray(2);
+    const swapped = Buffer.allocUnsafe(body.length - (body.length % 2));
+    for (let i = 0; i + 1 < body.length; i += 2) {
+      swapped[i] = body[i + 1];
+      swapped[i + 1] = body[i];
+    }
+    return swapped.toString('utf16le').replace(/\0/g, '');
+  }
+  const stripped = (data.length >= 3 && data[0] === 0xef && data[1] === 0xbb && data[2] === 0xbf ? data.subarray(3) : data)
+    .filter((byte) => byte !== 0);
+  return Buffer.from(stripped).toString('utf8');
 }
 function atomic(root: string, relative: string, data: string | Buffer): void {
   const filename = contained(root, relative, true);
@@ -436,21 +488,39 @@ function normalizeBoard(value: unknown, planId: string): { manifest: StoredBoard
   if (total > MAX_PLANNING_BOARD_BYTES) fail('Board exceeds the 1 MiB limit.', 413);
   return { manifest, bodies };
 }
-function hydrateBoard(raw: unknown, root: string, planId: string): PlanningBoard {
+function hydrateBoardWithPaths(raw: unknown, root: string, planId: string): { board: PlanningBoard; bodyPaths: string[] } {
   if (!raw || typeof raw !== 'object' || (raw as StoredBoard).schemaVersion !== 1 || (raw as StoredBoard).planId !== planId || !Array.isArray((raw as StoredBoard).sections)) {
     fail('Invalid planning board.', 409, 'INVALID_PLANNING_DATA');
   }
-  const readBody = (id: string, storedPath: unknown): string => {
+  const errors: PlanningBoardError[] = [];
+  const bodyPaths: string[] = [];
+  const readBody = (id: string, kind: 'section' | 'item', title: string, storedPath: unknown): { body: string; corrupt?: true; bodyError?: string } => {
     boardId(id);
     const legacyPath = boardBodyPath(id);
     const relative = storedPath === undefined ? legacyPath : storedPath;
-    if (typeof relative !== 'string' || (relative !== legacyPath && !new RegExp(`^${BOARD_CONTENT_PREFIX}${id}-[a-f0-9]{64}\\.md$`).test(relative))) fail('Invalid board body path.', 409, 'INVALID_PLANNING_DATA');
-    const filename = contained(root, relative);
-    if (!fs.existsSync(filename)) {
-      if (relative === legacyPath) return '';
-      fail('Board body is missing.', 409, 'INVALID_PLANNING_DATA');
+    const contentAddressed = typeof relative === 'string'
+      ? new RegExp(`^${BOARD_CONTENT_PREFIX}${id}-([a-f0-9]{64})\\.md$`).exec(relative)
+      : null;
+    if (typeof relative !== 'string' || (relative !== legacyPath && !contentAddressed)) fail('Invalid board body path.', 409, 'INVALID_PLANNING_DATA');
+    bodyPaths.push(relative);
+    try {
+      const filename = contained(root, relative);
+      if (!fs.existsSync(filename)) {
+        if (relative === legacyPath) return { body: '' };
+        fail('Board body is missing.', 409, 'INVALID_PLANNING_DATA');
+      }
+      const bytes = readBytes(root, relative, MAX_PLANNING_BOARD_BODY_BYTES);
+      const decoded = text(bytes);
+      if (contentAddressed && hash(bytes) !== contentAddressed[1]) {
+        fail('Board body checksum mismatch.', 409, 'INVALID_PLANNING_DATA');
+      }
+      return { body: decoded };
+    } catch (error) {
+      if (error instanceof PlanningError && error.code === 'UNSAFE_PLANNING_PATH') throw error;
+      const message = error instanceof Error ? error.message : 'Unable to read board body.';
+      errors.push({ nodeId: id, kind, title, bodyPath: relative, error: message });
+      return { body: '', corrupt: true, bodyError: message };
     }
-    return text(readBytes(root, relative, MAX_PLANNING_BOARD_BODY_BYTES));
   };
   const walk = (entries: unknown, depth: number): PlanningBoardSection[] => {
     if (!Array.isArray(entries) || depth > MAX_PLANNING_BOARD_DEPTH) fail('Invalid planning board.', 409, 'INVALID_PLANNING_DATA');
@@ -462,28 +532,37 @@ function hydrateBoard(raw: unknown, root: string, planId: string): PlanningBoard
       const children = section.children === undefined ? undefined : walk(section.children, depth + 1);
       const items = section.items === undefined ? undefined : (section.items as unknown[]);
       if (items !== undefined && !Array.isArray(items)) fail('Invalid planning board.', 409, 'INVALID_PLANNING_DATA');
+      const sectionTitle = typeof section.title === 'string' ? section.title : section.id;
+      const sectionBody = readBody(section.id, 'section', sectionTitle, bodyPath);
       return {
         ...sectionFields,
-        body: readBody(section.id, bodyPath),
+        ...sectionBody,
         ...(children === undefined ? {} : { children }),
         ...(items === undefined ? {} : { items: items.map((item) => {
           if (!item || typeof item !== 'object' || Array.isArray(item) || typeof (item as Record<string, unknown>).id !== 'string') fail('Invalid planning board.', 409, 'INVALID_PLANNING_DATA');
           const { bodyPath: itemBodyPath, ...node } = item as Record<string, unknown>;
-          return { ...node, body: readBody(node.id as string, itemBodyPath) } as unknown as PlanningBoardItem;
+          const itemTitle = typeof node.title === 'string' ? node.title : (node.id as string);
+          const itemBody = readBody(node.id as string, 'item', itemTitle, itemBodyPath);
+          return { ...node, ...itemBody } as unknown as PlanningBoardItem;
         }) }),
       } as unknown as PlanningBoardSection;
     });
   };
   const stored = raw as StoredBoard;
   const coverFit = boardCoverFit(stored.coverFit);
-  return { schemaVersion: 1, planId, updatedAt: stored.updatedAt, sections: walk(stored.sections, 1),
+  const board: PlanningBoard = { schemaVersion: 1, planId, updatedAt: stored.updatedAt, sections: walk(stored.sections, 1),
     ...(stored.title === undefined ? {} : { title: stored.title }),
     ...(stored.summary === undefined ? {} : { summary: stored.summary }),
     ...(stored.cover === undefined ? {} : { cover: stored.cover }),
     ...(coverFit === undefined ? {} : { coverFit }),
     ...(stored.navLabel === undefined ? {} : { navLabel: stored.navLabel }),
     ...(stored.appearance === undefined ? {} : { appearance: stored.appearance }),
+    ...(errors.length > 0 ? { boardHealth: { corruptCount: errors.length, errors } } : {}),
   };
+  return { board, bodyPaths };
+}
+function hydrateBoard(raw: unknown, root: string, planId: string): PlanningBoard {
+  return hydrateBoardWithPaths(raw, root, planId).board;
 }
 function boardDigest(manifest: StoredBoard, bodies: Map<string, string>): string {
   const digest = createHash('sha256');
@@ -532,7 +611,22 @@ export class PlanningStore {
   readonly maxAssetBytes: number;
   private readonly planDirCache = new Map<string, string>();
   private readonly messageCache = new Map<string, { mtimeMs: number; size: number; messages: PlanningMessage[]; ids: Set<string> }>();
-  private readonly boardCache = new Map<string, { mtimeMs: number; size: number; version: PlanningBoardVersion }>();
+  private readonly boardCache = new Map<string, {
+    mtimeMs: number;
+    size: number;
+    bodyStats: Array<{ relative: string; mtimeMs: number; size: number }>;
+    version: PlanningBoardVersion;
+  }>();
+  private readonly planLocks = new Map<string, Promise<unknown>>();
+  withPlanLock<T>(workspaceId: string, planId: string, fn: () => Promise<T> | T): Promise<T> {
+    const key = `${workspaceId}\0${planId}`;
+    const previous = this.planLocks.get(key) ?? Promise.resolve();
+    const operation = previous.catch(() => undefined).then(() => fn());
+    this.planLocks.set(key, operation);
+    return operation.finally(() => {
+      if (this.planLocks.get(key) === operation) this.planLocks.delete(key);
+    });
+  }
   private setLruCache<V>(cache: Map<string, V>, key: string, value: V): void {
     cache.delete(key);
     while (cache.size >= PlanningStore.MAX_CACHE_ENTRIES) {
@@ -674,7 +768,15 @@ export class PlanningStore {
       manifestStat = fs.lstatSync(manifestPath);
       const cached = this.boardCache.get(manifestPath);
       if (cached && manifestStat.isFile() && !manifestStat.isSymbolicLink()
-        && cached.mtimeMs === manifestStat.mtimeMs && cached.size === manifestStat.size) {
+        && cached.mtimeMs === manifestStat.mtimeMs && cached.size === manifestStat.size
+        && cached.bodyStats.every(({ relative, mtimeMs, size }) => {
+          try {
+            const stat = fs.lstatSync(contained(root, relative));
+            return stat.isFile() && !stat.isSymbolicLink() && stat.mtimeMs === mtimeMs && stat.size === size;
+          } catch {
+            return false;
+          }
+        })) {
         this.boardCache.delete(manifestPath);
         this.boardCache.set(manifestPath, cached);
         return structuredClone(cached.version);
@@ -683,38 +785,112 @@ export class PlanningStore {
       this.boardCache.delete(manifestPath);
     }
     const raw = json<StoredBoard>(root, 'board/board.json', MAX_PLANNING_BOARD_BYTES);
-    const board = hydrateBoard(raw, root, planId);
+    const { board, bodyPaths } = hydrateBoardWithPaths(raw, root, planId);
     const { manifest, bodies } = normalizeBoard(board, planId);
     manifest.updatedAt = raw.updatedAt ?? manifest.updatedAt;
     const version: PlanningBoardVersion = { board: { ...board, updatedAt: manifest.updatedAt }, revision: boardDigest(manifest, bodies) };
-    // Only cache when all body paths are content-addressed (immutable files).
+    // Only cache when all body paths are content-addressed, healthy, and stat-verified.
     const allContentAddressed = (entries: StoredBoardSection[]): boolean => entries.every(sec =>
       typeof sec.bodyPath === 'string' && /-[a-f0-9]{64}\.md$/.test(sec.bodyPath)
       && (sec.items ?? []).every(it => typeof it.bodyPath === 'string' && /-[a-f0-9]{64}\.md$/.test(it.bodyPath))
       && (!sec.children || allContentAddressed(sec.children)));
-    if (manifestStat && manifestStat.isFile() && !manifestStat.isSymbolicLink() && allContentAddressed(raw.sections)) {
-      this.setLruCache(this.boardCache, manifestPath, { mtimeMs: manifestStat.mtimeMs, size: manifestStat.size, version: structuredClone(version) });
+    if (!board.boardHealth?.corruptCount && manifestStat && manifestStat.isFile() && !manifestStat.isSymbolicLink() && allContentAddressed(raw.sections)) {
+      try {
+        const bodyStats = bodyPaths.map((relative) => {
+          const stat = fs.lstatSync(contained(root, relative));
+          return { relative, mtimeMs: stat.mtimeMs, size: stat.size };
+        });
+        this.setLruCache(this.boardCache, manifestPath, { mtimeMs: manifestStat.mtimeMs, size: manifestStat.size, bodyStats, version: structuredClone(version) });
+      } catch {
+        this.boardCache.delete(manifestPath);
+      }
+    } else {
+      this.boardCache.delete(manifestPath);
     }
     return version;
   }
-  writeBoard(workspaceId: string, planId: string, input: { board: unknown; expectedRevision: unknown }): PlanningBoardVersion {
+  private assertNoCorruptNodes(boardInput: unknown, existing: PlanningBoardVersion | null): void {
+    const existingCorrupt = new Set(existing?.board.boardHealth?.errors.map((entry) => entry.nodeId) ?? []);
+    const walk = (entries: unknown): void => {
+      if (!Array.isArray(entries)) return;
+      for (const entry of entries) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+        const node = entry as Record<string, unknown>;
+        const id = typeof node.id === 'string' ? node.id : '';
+        if (node.corrupt === true) {
+          fail('Board contains corrupt node(s); repair or remove them before saving.', 409, 'CORRUPT_BOARD_NODE');
+        }
+        if (existingCorrupt.has(id) && node.corrupt !== false && (node.body === undefined || node.body === '')) {
+          fail('Board contains corrupt node(s); repair or remove them before saving.', 409, 'CORRUPT_BOARD_NODE');
+        }
+        if (Array.isArray(node.items)) walk(node.items);
+        if (Array.isArray(node.children)) walk(node.children);
+      }
+    };
+    if (boardInput && typeof boardInput === 'object' && !Array.isArray(boardInput)) {
+      walk((boardInput as Record<string, unknown>).sections);
+    }
+  }
+  writeBoard(workspaceId: string, planId: string, input: {
+    board: unknown;
+    expectedRevision: unknown;
+    allowCorruptClear?: boolean;
+    preserveUntouchedCorrupt?: boolean;
+    source?: string;
+    summary?: string;
+  }): PlanningBoardVersion {
     const { root, metadata } = this.plan(workspaceId, planId);
     const expected = expectedBoardRevision(input.expectedRevision);
     const existing = this.readBoard(workspaceId, planId);
     if (existing ? existing.revision !== expected : expected !== null) fail('Board changed on disk. Reload and merge the draft.', 409, 'REVISION_CONFLICT');
+    if (!input.allowCorruptClear && !input.preserveUntouchedCorrupt) this.assertNoCorruptNodes(input.board, existing);
     const { manifest, bodies } = normalizeBoard(input.board, planId);
     directory(root, 'board/content');
-    if (existing) {
+    const existingManifest = existing ? json<StoredBoard>(root, 'board/board.json', MAX_PLANNING_BOARD_BYTES) : null;
+    if (existing && existingManifest) {
       const history = directory(root, '.history');
-      atomic(history, `board-${Date.now()}-${randomUUID()}.json`, readBytes(root, 'board/board.json', MAX_PLANNING_BOARD_BYTES));
+      const snapshot = {
+        schemaVersion: 1,
+        timestamp: now(),
+        source: input.source ?? 'board_write',
+        ...(input.summary ? { summary: input.summary } : {}),
+        manifest: existingManifest,
+      };
+      atomic(history, `board-${Date.now()}-${randomUUID()}.json`, `${JSON.stringify(snapshot, null, 2)}\n`);
       for (const name of fs.readdirSync(history).filter((entry) => entry.startsWith('board-')).sort().slice(0, -20)) {
         try { fs.unlinkSync(contained(history, name)); } catch { /* Board history pruning is best-effort. */ }
       }
     }
+    const preservedCorruptPaths = new Map<string, string>();
+    if (input.preserveUntouchedCorrupt && existingManifest && existing?.board.boardHealth?.corruptCount) {
+      const corruptIds = new Set(existing.board.boardHealth.errors.map((entry) => entry.nodeId));
+      const stillCorruptIds = new Set<string>();
+      const collectStillCorrupt = (entries: unknown) => {
+        if (!Array.isArray(entries)) return;
+        for (const entry of entries) {
+          if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+          const node = entry as Record<string, unknown>;
+          if (typeof node.id === 'string' && corruptIds.has(node.id) && node.corrupt === true) {
+            stillCorruptIds.add(node.id);
+          }
+          if (Array.isArray(node.items)) collectStillCorrupt(node.items);
+          if (Array.isArray(node.children)) collectStillCorrupt(node.children);
+        }
+      };
+      collectStillCorrupt((input.board as Record<string, unknown> | null)?.sections);
+      const collectExistingPaths = (sections: StoredBoardSection[]) => {
+        for (const sec of sections) {
+          if (stillCorruptIds.has(sec.id) && sec.bodyPath) preservedCorruptPaths.set(sec.id, sec.bodyPath);
+          for (const it of sec.items ?? []) if (stillCorruptIds.has(it.id) && it.bodyPath) preservedCorruptPaths.set(it.id, it.bodyPath);
+          if (sec.children) collectExistingPaths(sec.children);
+        }
+      };
+      collectExistingPaths(existingManifest.sections);
+    }
     // Content-addressed bodies never replace the files referenced by the current
     // manifest. A failed or interrupted manifest publish therefore leaves the
     // previously committed board readable in full.
-    const bodyPath = (id: string) => `${BOARD_CONTENT_PREFIX}${id}-${hash(bodies.get(id) ?? '')}.md`;
+    const bodyPath = (id: string) => preservedCorruptPaths.get(id) ?? `${BOARD_CONTENT_PREFIX}${id}-${hash(bodies.get(id) ?? '')}.md`;
     const assignPaths = (sections: StoredBoardSection[]) => {
       for (const section of sections) {
         section.bodyPath = bodyPath(section.id);
@@ -723,8 +899,12 @@ export class PlanningStore {
       }
     };
     assignPaths(manifest.sections);
-    for (const [id, body] of bodies) atomic(root, bodyPath(id), body);
+    for (const [id, body] of bodies) {
+      if (preservedCorruptPaths.has(id)) continue;
+      atomic(root, bodyPath(id), body);
+    }
     writeJson(root, 'board/board.json', manifest);
+    this.boardCache.delete(contained(root, 'board/board.json'));
     const syncedTitle = manifest.title && manifest.title !== metadata.title ? manifest.title : undefined;
     this.update(workspaceId, planId, syncedTitle ? { title: syncedTitle } : {});
     return this.readBoard(workspaceId, planId)!;
@@ -872,7 +1052,7 @@ export class PlanningStore {
     finally { fs.closeSync(fd); }
     return { path: relative, byteSize: stat.size, mimeType, absolutePath };
   }
-  readMessages(workspaceId: string, planId: string): PlanningMessage[] {
+  readMessages(workspaceId: string, planId: string, options?: { recoverTrailingPartial?: boolean }): PlanningMessage[] {
     const { root } = this.plan(workspaceId, planId);
     const filename = contained(root, 'chat/messages.jsonl');
     if (!fs.existsSync(filename)) {
@@ -889,10 +1069,23 @@ export class PlanningStore {
     }
     const source = text(readBytes(root, 'chat/messages.jsonl', MAX_CHAT_BYTES));
     try {
-      const result = source.split('\n').filter(Boolean).map((line) => JSON.parse(line) as PlanningMessage);
+      const lines = source.split('\n').filter(Boolean);
+      const result: PlanningMessage[] = [];
+      for (let i = 0; i < lines.length; i++) {
+        try {
+          result.push(JSON.parse(lines[i]) as PlanningMessage);
+        } catch (lineError) {
+          if (options?.recoverTrailingPartial && i === lines.length - 1 && lineError instanceof SyntaxError) {
+            break;
+          }
+          throw lineError;
+        }
+      }
       const ids = new Set<string>();
       for (const message of result) { this.validateMessage(message); if (ids.has(message.id)) fail('Duplicate chat message ID.', 409); ids.add(message.id); }
-      this.setLruCache(this.messageCache, filename, { mtimeMs: stat.mtimeMs, size: stat.size, messages: result, ids });
+      if (result.length === lines.length) {
+        this.setLruCache(this.messageCache, filename, { mtimeMs: stat.mtimeMs, size: stat.size, messages: result, ids });
+      }
       return result.slice();
     } catch (error) {
       this.messageCache.delete(filename);
@@ -1163,6 +1356,412 @@ export class PlanningStore {
     const { root } = this.plan(workspaceId, planId);
     const runs = contained(root, 'runs');
     return { executions: readExecutionSummariesFromDir(runs) };
+  }
+  private historyPrefixMap(workspaceId: string, planId: string, extraPath?: string): Map<string, string> {
+    const map = new Map<string, string>([[hash('plan.md').slice(0, 16), 'plan.md']]);
+    for (const file of this.listFiles(workspaceId, planId)) {
+      if (file.path.endsWith('.md')) map.set(hash(file.path).slice(0, 16), file.path);
+    }
+    if (extraPath) {
+      const normalized = validatePlanningPath(extraPath, true);
+      map.set(hash(normalized).slice(0, 16), normalized);
+    }
+    return map;
+  }
+  listHistory(workspaceId: string, planId: string, filter?: { kind?: 'board' | 'document'; path?: string }): PlanningHistoryEntry[] {
+    const { root } = this.plan(workspaceId, planId);
+    const historyDir = contained(root, '.history');
+    if (!fs.existsSync(historyDir)) return [];
+    const prefixMap = this.historyPrefixMap(workspaceId, planId, filter?.path);
+    const entries: PlanningHistoryEntry[] = [];
+    for (const name of fs.readdirSync(historyDir)) {
+      if (name.startsWith('.')) continue;
+      let stat: fs.Stats;
+      try {
+        const filename = contained(historyDir, name);
+        stat = fs.lstatSync(filename);
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) continue;
+      } catch {
+        continue;
+      }
+      if (name.startsWith('board-') && name.endsWith('.json')) {
+        if (filter?.kind && filter.kind !== 'board') continue;
+        if (filter?.path && filter.path !== 'board/board.json') continue;
+        const match = /^board-(\d+)-/.exec(name);
+        let createdAt = new Date(match ? Number(match[1]) : stat.mtimeMs).toISOString();
+        let source: string | undefined;
+        let summary: string | undefined;
+        try {
+          const parsed = JSON.parse(text(readBytes(historyDir, name, MAX_PLANNING_BOARD_BYTES))) as Record<string, unknown>;
+          if (typeof parsed.timestamp === 'string' && Number.isFinite(Date.parse(parsed.timestamp))) createdAt = parsed.timestamp;
+          if (typeof parsed.source === 'string') source = parsed.source;
+          if (typeof parsed.summary === 'string') summary = parsed.summary;
+        } catch { /* Preserve unreadable history entry metadata from stat/filename. */ }
+        entries.push({
+          id: name,
+          kind: 'board',
+          targetPath: 'board/board.json',
+          createdAt,
+          byteSize: stat.size,
+          ...(source ? { source } : {}),
+          ...(summary ? { summary } : {}),
+        });
+      } else if (name.endsWith('.md')) {
+        if (filter?.kind && filter.kind !== 'document') continue;
+        const match = /^([a-f0-9]{16})-(\d+)-[^.]+\.md$/.exec(name);
+        if (!match) continue;
+        const targetPath = prefixMap.get(match[1]) ?? 'unknown.md';
+        if (filter?.path && targetPath !== filter.path) continue;
+        entries.push({
+          id: name,
+          kind: 'document',
+          targetPath,
+          createdAt: new Date(Number(match[2])).toISOString(),
+          byteSize: stat.size,
+        });
+      }
+    }
+    return entries.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
+  }
+  readHistoryEntry(workspaceId: string, planId: string, entryId: string): PlanningHistoryEntry & { content?: string; board?: PlanningBoard; revision?: string } {
+    safeName(entryId);
+    const { root } = this.plan(workspaceId, planId);
+    const historyDir = contained(root, '.history');
+    const filename = contained(historyDir, entryId);
+    if (!fs.existsSync(filename)) fail('History entry not found.', 404, 'HISTORY_NOT_FOUND');
+    const entry = this.listHistory(workspaceId, planId).find((item) => item.id === entryId);
+    if (!entry) fail('History entry not found.', 404, 'HISTORY_NOT_FOUND');
+    if (entry.kind === 'board') {
+      const parsed = json<Record<string, unknown>>(historyDir, entryId, MAX_PLANNING_BOARD_BYTES);
+      const manifest = (parsed.manifest && typeof parsed.manifest === 'object' ? parsed.manifest : parsed) as StoredBoard;
+      const board = hydrateBoard(manifest, root, planId);
+      const { manifest: normalized, bodies } = normalizeBoard(board, planId);
+      normalized.updatedAt = manifest.updatedAt ?? normalized.updatedAt;
+      const revision = boardDigest(normalized, bodies);
+      return { ...entry, board, content: JSON.stringify(board, null, 2), revision };
+    }
+    const raw = readBytes(historyDir, entryId, MAX_PLANNING_DOCUMENT_BYTES);
+    const content = text(raw);
+    return { ...entry, content, revision: hash(raw) };
+  }
+  restoreHistory(
+    workspaceId: string,
+    planId: string,
+    entryId: string,
+    expectedRevision?: string | null,
+    nodeId?: string,
+  ): { kind: 'board'; board: PlanningBoardVersion } | { kind: 'document'; document: { path: string; content: string; revision: string } } {
+    const entry = this.readHistoryEntry(workspaceId, planId, entryId);
+    if (entry.kind === 'document') {
+      if (entry.targetPath === 'unknown.md') fail('Cannot determine target document path for this history entry.', 409, 'INVALID_PLANNING_DATA');
+      const { root } = this.plan(workspaceId, planId);
+      const targetFile = contained(root, entry.targetPath);
+      const currentRev = fs.existsSync(targetFile) ? hash(readBytes(root, entry.targetPath, MAX_PLANNING_DOCUMENT_BYTES)) : null;
+      if (expectedRevision !== undefined && expectedRevision !== currentRev) {
+        fail('Document changed on disk. Reload and merge the draft.', 409, 'REVISION_CONFLICT');
+      }
+      const document = this.writeDocument(workspaceId, planId, {
+        path: entry.targetPath,
+        content: entry.content ?? '',
+        expectedRevision: currentRev,
+      });
+      return { kind: 'document', document };
+    }
+    const current = this.readBoard(workspaceId, planId);
+    if (expectedRevision !== undefined && (current?.revision ?? null) !== expectedRevision) {
+      fail('Board changed on disk. Reload and merge the draft.', 409, 'REVISION_CONFLICT');
+    }
+    if (!entry.board) fail('History snapshot does not contain a valid board.', 409, 'INVALID_PLANNING_DATA');
+    if (nodeId) {
+      boardId(nodeId);
+      if (!current) fail('Board not found.', 404, 'PLANNING_NOT_FOUND');
+      const findNodeBody = (sections: PlanningBoardSection[]): { body: string; corrupt?: boolean } | undefined => {
+        for (const sec of sections) {
+          if (sec.id === nodeId) return { body: sec.body ?? '', corrupt: sec.corrupt };
+          const item = sec.items?.find((it) => it.id === nodeId);
+          if (item) return { body: item.body ?? '', corrupt: item.corrupt };
+          if (sec.children) {
+            const nested = findNodeBody(sec.children);
+            if (nested) return nested;
+          }
+        }
+        return undefined;
+      };
+      const historicalNode = findNodeBody(entry.board.sections);
+      if (!historicalNode) fail(`Node "${nodeId}" not found in history snapshot.`, 404, 'HISTORY_NOT_FOUND');
+      if (historicalNode.corrupt) fail(`Node "${nodeId}" is also corrupt in history snapshot.`, 409, 'INVALID_PLANNING_DATA');
+      const nextBoard = structuredClone(current.board);
+      const applyNodeBody = (sections: PlanningBoardSection[]): boolean => {
+        for (const sec of sections) {
+          if (sec.id === nodeId) {
+            sec.body = historicalNode.body;
+            sec.corrupt = false;
+            delete sec.bodyError;
+            return true;
+          }
+          const item = sec.items?.find((it) => it.id === nodeId);
+          if (item) {
+            item.body = historicalNode.body;
+            item.corrupt = false;
+            delete item.bodyError;
+            return true;
+          }
+          if (sec.children && applyNodeBody(sec.children)) return true;
+        }
+        return false;
+      };
+      if (!applyNodeBody(nextBoard.sections)) fail(`Node "${nodeId}" not found on current board.`, 404, 'PLANNING_NOT_FOUND');
+      const board = this.writeBoard(workspaceId, planId, {
+        board: nextBoard,
+        expectedRevision: current.revision,
+        allowCorruptClear: true,
+        source: 'history_restore',
+        summary: `Restored node ${nodeId} from ${entryId}`,
+      });
+      return { kind: 'board', board };
+    }
+    if (entry.board.boardHealth?.corruptCount) {
+      fail('History snapshot contains corrupt nodes and cannot be restored cleanly.', 409, 'CORRUPT_BOARD_NODE');
+    }
+    const board = this.writeBoard(workspaceId, planId, {
+      board: entry.board,
+      expectedRevision: current?.revision ?? null,
+      allowCorruptClear: true,
+      source: 'history_restore',
+      summary: `Restored board from ${entryId}`,
+    });
+    return { kind: 'board', board };
+  }
+  repairPlan(
+    workspaceId: string,
+    planId: string,
+    input: { mode: 'sanitize' | 'restore_history' | 'rebuild_from_plan'; path?: string; nodeId?: string },
+  ): { repaired: boolean; mode: string; board?: PlanningBoardVersion; document?: { path: string; content: string; revision: string }; summary: string } {
+    if (!['sanitize', 'restore_history', 'rebuild_from_plan'].includes(input.mode)) {
+      fail('Invalid repair mode.');
+    }
+    const { root } = this.plan(workspaceId, planId);
+    if (input.mode === 'restore_history') {
+      const targetKind = input.path && input.path !== 'board/board.json' ? 'document' : 'board';
+      const candidates = this.listHistory(workspaceId, planId, {
+        kind: targetKind,
+        ...(input.path ? { path: input.path } : {}),
+      });
+      for (const candidate of candidates) {
+        try {
+          const loaded = this.readHistoryEntry(workspaceId, planId, candidate.id);
+          if (targetKind === 'document') {
+            const restored = this.restoreHistory(workspaceId, planId, candidate.id);
+            return { repaired: true, mode: input.mode, document: (restored as { document: { path: string; content: string; revision: string } }).document, summary: `Restored ${candidate.targetPath} from ${candidate.id}` };
+          }
+          if (input.nodeId) {
+            const restored = this.restoreHistory(workspaceId, planId, candidate.id, undefined, input.nodeId);
+            return { repaired: true, mode: input.mode, board: (restored as { board: PlanningBoardVersion }).board, summary: `Restored node ${input.nodeId} from ${candidate.id}` };
+          }
+          if (!loaded.board?.boardHealth?.corruptCount) {
+            const restored = this.restoreHistory(workspaceId, planId, candidate.id);
+            return { repaired: true, mode: input.mode, board: (restored as { board: PlanningBoardVersion }).board, summary: `Restored board from ${candidate.id}` };
+          }
+        } catch {
+          // Try older history entry.
+        }
+      }
+      fail('No valid history snapshot found to restore.', 404, 'HISTORY_NOT_FOUND');
+    }
+    if (input.mode === 'rebuild_from_plan') {
+      const existing = (() => { try { return this.readBoard(workspaceId, planId); } catch { return null; } })();
+      const outline = this.deriveOutline(workspaceId, planId);
+      const sections: PlanningBoardSection[] = [];
+      let current: PlanningBoardSection | null = null;
+      for (const entry of outline.sections) {
+        const section: PlanningBoardSection = { id: entry.id, title: entry.title, kind: 'section', body: entry.body };
+        if (entry.level === 2) { sections.push(section); current = section; }
+        else if (current) (current.children ??= []).push(section);
+        else sections.push(section);
+      }
+      if (!sections.length) {
+        const doc = this.readDocument(workspaceId, planId, 'plan.md');
+        sections.push({ id: 'plan', title: this.plan(workspaceId, planId).metadata.title, kind: 'section', body: doc.content.replace(/^#\s+.*\n?/, '').trim() });
+      }
+      if (!existing && fs.existsSync(contained(root, 'board/board.json'))) {
+        const history = directory(root, '.history');
+        atomic(history, `board-${Date.now()}-${randomUUID()}.json`, readBytes(root, 'board/board.json', MAX_PLANNING_BOARD_BYTES));
+      }
+      const board = this.writeBoard(workspaceId, planId, {
+        board: { schemaVersion: 1, planId, updatedAt: now(), sections },
+        expectedRevision: existing?.revision ?? null,
+        allowCorruptClear: true,
+        source: 'repair_rebuild',
+        summary: 'Rebuilt board from plan.md',
+      });
+      return { repaired: true, mode: input.mode, board, summary: 'Rebuilt board from plan.md' };
+    }
+    // mode === 'sanitize'
+    if (input.path === 'chat/messages.jsonl') {
+      const msgPath = contained(root, 'chat/messages.jsonl');
+      if (!fs.existsSync(msgPath)) return { repaired: false, mode: input.mode, summary: 'No chat log to repair.' };
+      const raw = sanitizeUtf8Bytes(readBytes(root, 'chat/messages.jsonl', MAX_CHAT_BYTES));
+      const validLines: string[] = [];
+      for (const line of raw.split('\n').filter(Boolean)) {
+        try {
+          const parsed = JSON.parse(line) as PlanningMessage;
+          this.validateMessage(parsed);
+          validLines.push(JSON.stringify(parsed));
+        } catch {
+          break;
+        }
+      }
+      atomic(root, 'chat/messages.jsonl', validLines.length ? `${validLines.join('\n')}\n` : '');
+      this.messageCache.delete(msgPath);
+      return { repaired: true, mode: input.mode, summary: `Sanitized chat/messages.jsonl (${validLines.length} valid messages kept)` };
+    }
+    const isBoardTarget = !input.path || input.path === 'board.json' || input.path === 'board/board.json';
+    if (!isBoardTarget) {
+      const relative = validatePlanningPath(input.path!, true);
+      const raw = readBytes(root, relative, MAX_PLANNING_DOCUMENT_BYTES);
+      const history = directory(root, '.history');
+      const prefix = `${hash(relative).slice(0, 16)}-`;
+      atomic(history, `${prefix}${Date.now()}-${randomUUID()}.md`, raw);
+      const sanitized = sanitizeUtf8Bytes(raw);
+      atomic(root, relative, sanitized);
+      this.update(workspaceId, planId, {});
+      return {
+        repaired: true,
+        mode: input.mode,
+        document: { path: relative, content: sanitized, revision: hash(sanitized) },
+        summary: `Sanitized UTF-8/NUL bytes in ${relative}`,
+      };
+    }
+    // Sanitize board/board.json (if needed) and corrupt board/content/*.md nodes
+    const manifestFile = contained(root, 'board/board.json');
+    if (!fs.existsSync(manifestFile)) fail('Board not found.', 404, 'PLANNING_NOT_FOUND');
+    const rawManifestBytes = readBytes(root, 'board/board.json', MAX_PLANNING_BOARD_BYTES);
+    let currentBoard: PlanningBoardVersion;
+    try {
+      currentBoard = this.readBoard(workspaceId, planId)!;
+    } catch {
+      const history = directory(root, '.history');
+      atomic(history, `board-${Date.now()}-${randomUUID()}.json`, rawManifestBytes);
+      const sanitizedManifest = JSON.parse(sanitizeUtf8Bytes(rawManifestBytes)) as StoredBoard;
+      validatePlanningBoard(hydrateBoard(sanitizedManifest, root, planId), planId);
+      writeJson(root, 'board/board.json', sanitizedManifest);
+      this.boardCache.delete(manifestFile);
+      currentBoard = this.readBoard(workspaceId, planId)!;
+    }
+    const rawManifest = json<StoredBoard>(root, 'board/board.json', MAX_PLANNING_BOARD_BYTES);
+    const storedPaths = new Map<string, string>();
+    const collectPaths = (sections: StoredBoardSection[]) => {
+      for (const sec of sections) {
+        if (sec.bodyPath) storedPaths.set(sec.id, sec.bodyPath);
+        for (const it of sec.items ?? []) if (it.bodyPath) storedPaths.set(it.id, it.bodyPath);
+        if (sec.children) collectPaths(sec.children);
+      }
+    };
+    collectPaths(rawManifest.sections);
+    const nextBoard = structuredClone(currentBoard.board);
+    let repairedCount = 0;
+    const sanitizeNode = (node: PlanningBoardSection | PlanningBoardItem) => {
+      if (input.nodeId && node.id !== input.nodeId) return;
+      if (!node.corrupt && !input.nodeId) return;
+      const bodyPath = storedPaths.get(node.id);
+      if (bodyPath) {
+        try {
+          const file = contained(root, bodyPath);
+          node.body = fs.existsSync(file) ? sanitizeUtf8Bytes(readBytes(root, bodyPath, MAX_PLANNING_BOARD_BODY_BYTES)) : '';
+        } catch {
+          node.body = '';
+        }
+      } else {
+        node.body = '';
+      }
+      node.corrupt = false;
+      delete node.bodyError;
+      repairedCount++;
+    };
+    const walkSanitize = (sections: PlanningBoardSection[]) => {
+      for (const sec of sections) {
+        sanitizeNode(sec);
+        for (const it of sec.items ?? []) sanitizeNode(it);
+        if (sec.children) walkSanitize(sec.children);
+      }
+    };
+    walkSanitize(nextBoard.sections);
+    if (repairedCount === 0) return { repaired: false, mode: input.mode, board: currentBoard, summary: 'No corrupt board nodes found.' };
+    const saved = this.writeBoard(workspaceId, planId, {
+      board: nextBoard,
+      expectedRevision: currentBoard.revision,
+      allowCorruptClear: true,
+      source: 'repair_sanitize',
+      summary: `Sanitized ${repairedCount} board node(s)`,
+    });
+    return { repaired: true, mode: input.mode, board: saved, summary: `Sanitized ${repairedCount} board node(s)` };
+  }
+  patchBoard(workspaceId: string, planId: string, input: { expectedRevision: unknown; edits: unknown }): PlanningBoardVersion {
+    const expected = expectedBoardRevision(input.expectedRevision);
+    const edits = parseBoardEdits(input.edits);
+    const current = this.readBoard(workspaceId, planId);
+    if (!current) {
+      if (expected !== null) fail('Board changed on disk. Reload and merge the draft.', 409, 'REVISION_CONFLICT');
+      const empty: PlanningBoard = { schemaVersion: 1, planId, updatedAt: now(), sections: [] };
+      const next = applyBoardEdits(empty, edits);
+      return this.writeBoard(workspaceId, planId, { board: next, expectedRevision: null, source: 'board_patch' });
+    }
+    if (current.revision === expected) {
+      const corruptIds = new Set(current.board.boardHealth?.errors.map((entry) => entry.nodeId) ?? []);
+      const repairedIds = new Set<string>();
+      for (const edit of edits) {
+        if ((edit.op === undefined || edit.op === 'update') && edit.target !== 'board' && edit.id && corruptIds.has(edit.id)) {
+          if (typeof edit.changes.body !== 'string') {
+            fail(`Board node "${edit.id}" is corrupt; repair or replace its body before editing other fields.`, 409, 'CORRUPT_BOARD_NODE');
+          }
+          repairedIds.add(edit.id);
+        }
+      }
+      const next = applyBoardEdits(current.board, edits);
+      if (repairedIds.size > 0) {
+        const clearRepaired = (sections: PlanningBoardSection[]) => {
+          for (const sec of sections) {
+            if (repairedIds.has(sec.id)) { sec.corrupt = false; delete sec.bodyError; }
+            for (const it of sec.items ?? []) {
+              if (repairedIds.has(it.id)) { it.corrupt = false; delete it.bodyError; }
+            }
+            if (sec.children) clearRepaired(sec.children);
+          }
+        };
+        clearRepaired(next.sections);
+      }
+      return this.writeBoard(workspaceId, planId, {
+        board: next,
+        expectedRevision: current.revision,
+        preserveUntouchedCorrupt: corruptIds.size > 0,
+        source: 'board_patch',
+      });
+    }
+    // Attempt safe disjoint node auto-merge if a matching base revision exists in .history/
+    if (expected !== null && !current.board.boardHealth?.corruptCount) {
+      const baseBoard = this.findBoardHistoryByRevision(workspaceId, planId, expected);
+      if (baseBoard && canAutoMergeBoardEdits(baseBoard, current.board, edits)) {
+        const merged = applyBoardEdits(current.board, edits);
+        return this.writeBoard(workspaceId, planId, {
+          board: merged,
+          expectedRevision: current.revision,
+          source: 'board_patch_merge',
+          summary: 'Auto-merged disjoint board edits',
+        });
+      }
+    }
+    fail('Board changed on disk. Reload and merge the draft.', 409, 'REVISION_CONFLICT');
+  }
+  private findBoardHistoryByRevision(workspaceId: string, planId: string, revision: string): PlanningBoard | null {
+    for (const entry of this.listHistory(workspaceId, planId, { kind: 'board' })) {
+      try {
+        const loaded = this.readHistoryEntry(workspaceId, planId, entry.id);
+        if (loaded.revision === revision && loaded.board && !loaded.board.boardHealth?.corruptCount) {
+          return loaded.board;
+        }
+      } catch { /* Skip unreadable history entries. */ }
+    }
+    return null;
   }
 }
 

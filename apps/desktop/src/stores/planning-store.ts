@@ -63,11 +63,24 @@ export interface PlanningBoardCompare { mode: PlanningBoardCompareMode; before: 
 export interface PlanningBoardItem {
   id: string; title: string; status?: PlanningBoardStatus; body?: string;
   media?: PlanningBoardMedia[]; compare?: PlanningBoardCompare; prompt?: string; source?: string;
+  corrupt?: boolean; bodyError?: string;
 }
 export interface PlanningBoardSection {
   id: string; title: string; kind: PlanningBoardKind; status?: PlanningBoardStatus;
   summary?: string; cover?: string; body?: string;
   children?: PlanningBoardSection[]; items?: PlanningBoardItem[];
+  corrupt?: boolean; bodyError?: string;
+}
+export interface PlanningBoardHealthError {
+  nodeId: string;
+  kind: 'section' | 'item';
+  title: string;
+  bodyPath?: string;
+  error: string;
+}
+export interface PlanningBoardHealth {
+  corruptCount: number;
+  errors: PlanningBoardHealthError[];
 }
 export type PlanningCoverFit = 'cover' | 'logo' | 'contain';
 export type PlanningNavFont = 'inherit' | 'sans' | 'editorial' | 'mono' | 'display' | 'rounded';
@@ -94,11 +107,35 @@ export interface PlanningBoard {
   navLabel?: string;
   appearance?: PlanningAppearance;
   sections: PlanningBoardSection[];
+  boardHealth?: PlanningBoardHealth;
 }
 export interface PlanningBoardVersion { board: PlanningBoard; revision: string }
+export interface PlanningHistoryEntry {
+  id: string;
+  kind: 'board' | 'document';
+  targetPath: string;
+  createdAt: string;
+  source?: string;
+  summary?: string;
+  byteSize?: number;
+  revision?: string;
+}
+export interface PlanningHistoryDetail extends PlanningHistoryEntry {
+  content?: string;
+  board?: PlanningBoard;
+}
+export type PlanningRepairMode = 'sanitize' | 'restore_history' | 'rebuild_from_plan';
+export interface PlanningRepairResult {
+  repaired: boolean;
+  mode: PlanningRepairMode;
+  board?: PlanningBoardVersion | null;
+  document?: DocumentVersion | null;
+  backupId?: string;
+  message?: string;
+}
 export interface PlanningLocation {
   path: string[]; itemId: string | null; query: string; status: PlanningBoardStatus | '';
-  view: 'board' | 'document'; documentPath: string; scroll: Record<string, number>;
+  view: 'board' | 'document' | 'history'; documentPath: string; scroll: Record<string, number>;
   appearance?: PlanningAppearance;
   comparisonDrafts?: Record<string, { before: string; after: string }>;
 }
@@ -111,6 +148,49 @@ export function planApi(workspaceId: string, planId?: string) {
   const id = shared ? workspaceId.slice(workspaceId.indexOf(':', 7) + 1) : workspaceId;
   return (shared ? '/planning-share-workspaces/' : '/workspaces/') + encodeURIComponent(id) + '/plans' +
     (planId ? '/' + encodeURIComponent(planId) : '');
+}
+export async function listPlanHistory(workspaceId: string, planId: string, path?: string): Promise<PlanningHistoryEntry[]> {
+  const query = path ? `?path=${encodeURIComponent(path)}` : '';
+  const res = await apiRequest<PlanningHistoryEntry[] | { entries?: PlanningHistoryEntry[] }>(`${planApi(workspaceId, planId)}/history${query}`);
+  return Array.isArray(res) ? res : res?.entries || [];
+}
+export async function readPlanHistoryEntry(workspaceId: string, planId: string, entryId: string): Promise<PlanningHistoryDetail> {
+  return apiRequest<PlanningHistoryDetail>(`${planApi(workspaceId, planId)}/history/${encodeURIComponent(entryId)}`);
+}
+export async function restorePlanHistoryEntry(
+  workspaceId: string,
+  planId: string,
+  entryId: string,
+  expectedRevision?: string | null,
+  nodeId?: string,
+): Promise<{ restored: boolean; board?: PlanningBoardVersion | null; document?: DocumentVersion | null }> {
+  return apiRequest(`${planApi(workspaceId, planId)}/history/${encodeURIComponent(entryId)}/restore`, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+      ...(nodeId ? { nodeId } : {}),
+    }),
+  });
+}
+export async function repairPlan(
+  workspaceId: string,
+  planId: string,
+  payload: { mode: PlanningRepairMode; path?: string; nodeId?: string },
+): Promise<PlanningRepairResult> {
+  return apiRequest<PlanningRepairResult>(`${planApi(workspaceId, planId)}/repair`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+export async function patchPlanBoard(
+  workspaceId: string,
+  planId: string,
+  payload: { expectedRevision: string | null; edits: unknown[] },
+): Promise<PlanningBoardVersion> {
+  return apiRequest<PlanningBoardVersion>(boardApi(workspaceId, planId), {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
 }
 export const documentKey = (workspaceId: string, planId: string, path: string) => JSON.stringify([workspaceId, planId, path]);
 interface PlanningState {

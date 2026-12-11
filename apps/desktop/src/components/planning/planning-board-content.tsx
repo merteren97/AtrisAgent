@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
-import { ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, CheckCheck, Circle, CircleAlert, FileText, ImageIcon, Layers, LayoutGrid, ListChecks, MoreHorizontal, Pencil, Trash2 } from 'lucide-react';
+import { ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, CheckCheck, Circle, CircleAlert, FileText, GripVertical, ImageIcon, Layers, LayoutGrid, ListChecks, MoreHorizontal, Pencil, Trash2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { MarkdownContent } from '@/components/chat/markdown-content';
 import type { PlanningAppearance, PlanningBoardItem, PlanningBoardSection, PlanningBoardStatus, PlanningCoverFit, PlanningNavFont, PlanningNavSize, PlanningNavWeight } from '@/stores/planning-store';
-import { boardStatuses, flattenBoard, type BoardEntry } from './planning-board-model';
+import { boardProgress, boardStatuses, flattenBoard, type BoardEntry } from './planning-board-model';
 import { PlanningMedia, usePlanningMediaUrl } from './planning-media';
 import { PlanningCompare } from './planning-compare';
+import { CorruptNodeNotice, PlanningCardErrorBoundary } from './planning-recovery-panel';
 
 export const NAV_FONT_STACKS: Record<PlanningNavFont, string | undefined> = {
   inherit: undefined,
@@ -154,17 +155,48 @@ function InlineSnippet({ text, className }: { text: string; className?: string }
       : <span key={idx}>{token.value}</span>)}</p>;
 }
 
-export function SectionCard({ section, workspaceId, planId, onOpen, actions }: {
+export function SectionCard({ section, workspaceId, planId, onOpen, actions, onRepaired, onOpenHistory }: {
   section: PlanningBoardSection; workspaceId: string; planId: string; onOpen: () => void; actions: CardActions;
+  onRepaired?: () => void; onOpenHistory?: () => void;
 }) {
   const preview = section.cover || section.items?.flatMap(item => item.media || []).find(media => /\.(png|jpe?g|webp|gif)$/i.test(media.path))?.path;
-  return <article draggable={!actions.disabled} onDragStart={event => { event.dataTransfer.setData('application/x-atris-section', section.id); event.dataTransfer.effectAllowed = 'move'; }} onDragOver={event => { if (!actions.disabled && event.dataTransfer.types.includes('application/x-atris-section')) event.preventDefault(); }} onDrop={event => { const source = event.dataTransfer.getData('application/x-atris-section'); if (source && !actions.disabled) { event.preventDefault(); actions.onReorder(source); } }} className="group flex min-w-0 flex-col overflow-hidden">
-    {preview && <button onClick={onOpen} aria-label={`Open ${section.title}`} className="block focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"><BoardThumbnail workspaceId={workspaceId} planId={planId} path={preview} /></button>}
-    <div className="flex items-start gap-2 py-3">
-      <button onClick={onOpen} className="min-w-0 flex-1 rounded text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><h3 className="break-words text-sm font-semibold leading-6 group-hover:text-primary">{section.title}</h3>{(section.summary || section.body) && <InlineSnippet text={section.summary || section.body || ''} className="mt-1 line-clamp-3 text-[13px] leading-6 text-muted-foreground" />}</button>
-      <div className="opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"><BoardActions title={section.title} {...actions} /></div>
-    </div>
-  </article>;
+  const progress = boardProgress(flattenBoard([section]));
+  return (
+    <PlanningCardErrorBoundary title={section.title}>
+      <article
+        draggable={!actions.disabled}
+        onDragStart={event => { event.dataTransfer.setData('application/x-atris-section', section.id); event.dataTransfer.effectAllowed = 'move'; }}
+        onDragOver={event => { if (!actions.disabled && event.dataTransfer.types.includes('application/x-atris-section')) event.preventDefault(); }}
+        onDrop={event => { const source = event.dataTransfer.getData('application/x-atris-section'); if (source && !actions.disabled) { event.preventDefault(); actions.onReorder(source); } }}
+        className={`group flex min-w-0 flex-col overflow-hidden rounded-xl border bg-card transition-colors ${section.corrupt ? 'border-amber-500/40' : 'border-border/70 hover:border-primary/40'}`}
+      >
+        {preview && <button onClick={onOpen} aria-label={`Open ${section.title}`} className="block border-b border-border/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"><BoardThumbnail workspaceId={workspaceId} planId={planId} path={preview} /></button>}
+        <div className="flex flex-1 flex-col gap-2.5 p-4">
+          <div className="flex items-start gap-2">
+            {!actions.disabled && <span aria-hidden="true" className="mt-1 shrink-0 cursor-grab text-muted-foreground/40 opacity-0 transition-opacity group-hover:opacity-100"><GripVertical className="h-3.5 w-3.5" /></span>}
+            <button onClick={onOpen} className="min-w-0 flex-1 rounded text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+              <h3 className="break-words text-sm font-semibold leading-6 group-hover:text-primary">{section.title}</h3>
+              {(section.summary || section.body) && <InlineSnippet text={section.summary || section.body || ''} className="mt-1 line-clamp-3 text-[13px] leading-6 text-muted-foreground" />}
+            </button>
+            <div className="opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"><BoardActions title={section.title} {...actions} /></div>
+          </div>
+          {section.corrupt && onRepaired && (
+            <CorruptNodeNotice workspaceId={workspaceId} planId={planId} nodeId={section.id} title={section.title} error={section.bodyError} onRepaired={onRepaired} onOpenHistory={onOpenHistory} />
+          )}
+          {(section.status || progress.total > 0) && (
+            <div className="mt-auto flex flex-wrap items-center gap-2 pt-1">
+              <BoardStatus status={section.status} />
+              {progress.total > 0 && (
+                <span className="ml-auto rounded-md bg-muted/60 px-2 py-0.5 text-[10px] font-medium tabular-nums text-muted-foreground">
+                  {progress.done}/{progress.total}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+      </article>
+    </PlanningCardErrorBoundary>
+  );
 }
 
 export function BoardOverview({ title, entries, workspaceId, planId, workspacePath, summary, cover: projectCover, coverFit = 'cover', disabled, onRenamePlan }: {
@@ -202,21 +234,32 @@ export function ItemReading({ item, workspaceId, planId, workspacePath, onCompar
   </div>;
 }
 
-export function SectionItems({ section, workspaceId, planId, onOpen, onToggle, actions, disabled }: {
+export function SectionItems({ section, workspaceId, planId, onOpen, onToggle, actions, disabled, onRepaired, onOpenHistory }: {
   section: PlanningBoardSection; workspaceId: string; planId: string; onOpen: (item: PlanningBoardItem) => void;
   onToggle: (item: PlanningBoardItem, done: boolean) => void; actions: (item: PlanningBoardItem, index: number) => CardActions; disabled: boolean;
+  onRepaired?: () => void; onOpenHistory?: () => void;
 }) {
   const items = section.items || [], checklist = section.kind === 'checklist', prose = !['gallery', 'comparison'].includes(section.kind);
   if (!items.length) return null;
   return <div className={prose ? 'divide-y divide-border/40' : 'grid gap-5 @min-[600px]/board:grid-cols-2 @min-[1150px]/board:grid-cols-3'}>{items.map((item, index) => {
     const preview = item.media?.find(media => /\.(png|jpe?g|webp|gif)$/i.test(media.path))?.path || item.compare?.after;
-    return <article key={item.id} draggable={!disabled} onDragStart={event => { event.dataTransfer.setData('application/x-atris-item', item.id); event.dataTransfer.effectAllowed = 'move'; }} onDragOver={event => { if (!disabled && event.dataTransfer.types.includes('application/x-atris-item')) event.preventDefault(); }} onDrop={event => { const source = event.dataTransfer.getData('application/x-atris-item'); if (source && !disabled) { event.preventDefault(); actions(item, index).onReorder(source); } }} className={prose ? 'group flex min-w-0 items-start gap-3 py-4' : 'group min-w-0 overflow-hidden'}>
-      {checklist && <input type="checkbox" aria-label={`Mark ${item.title} done`} checked={item.status === 'done'} disabled={disabled} onChange={event => onToggle(item, event.target.checked)} className="mt-1 h-4 w-4 shrink-0 accent-primary" />}
-      {!checklist && !prose && preview && <button onClick={() => onOpen(item)} aria-label={`Open ${item.title}`} className="block w-full focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"><BoardThumbnail workspaceId={workspaceId} planId={planId} path={preview} /></button>}
-      <div className={`min-w-0 flex-1 ${prose ? '' : 'pt-3'}`}><div className="flex items-start justify-between gap-2"><button onClick={() => onOpen(item)} className="min-w-0 rounded text-left focus-visible:ring-2 focus-visible:ring-ring"><h3 className={`break-words text-sm font-medium leading-6 ${item.status === 'done' && checklist ? 'text-muted-foreground line-through' : 'group-hover:text-primary'}`}>{item.title}</h3>{item.body && <InlineSnippet text={item.body} className={`mt-1 text-[13px] leading-6 text-muted-foreground ${prose ? 'line-clamp-4' : 'line-clamp-2'}`} />}</button><div className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"><BoardActions title={item.title} {...actions(item, index)} /></div></div>
-        {['blocked', 'review'].includes(item.status || '') && <div className="mt-2"><BoardStatus status={item.status} /></div>}
-      </div>
-    </article>;
+    return (
+      <PlanningCardErrorBoundary key={item.id} title={item.title}>
+        <article draggable={!disabled} onDragStart={event => { event.dataTransfer.setData('application/x-atris-item', item.id); event.dataTransfer.effectAllowed = 'move'; }} onDragOver={event => { if (!disabled && event.dataTransfer.types.includes('application/x-atris-item')) event.preventDefault(); }} onDrop={event => { const source = event.dataTransfer.getData('application/x-atris-item'); if (source && !disabled) { event.preventDefault(); actions(item, index).onReorder(source); } }} className={prose ? 'group flex min-w-0 items-start gap-2.5 py-4' : 'group min-w-0 overflow-hidden rounded-xl border border-border/70 bg-card'}>
+          {!disabled && prose && <span aria-hidden="true" className="mt-1.5 shrink-0 cursor-grab text-muted-foreground/40 opacity-0 transition-opacity group-hover:opacity-100"><GripVertical className="h-3.5 w-3.5" /></span>}
+          {checklist && <input type="checkbox" aria-label={`Mark ${item.title} done`} checked={item.status === 'done'} disabled={disabled} onChange={event => onToggle(item, event.target.checked)} className="mt-1 h-4 w-4 shrink-0 accent-primary" />}
+          {!checklist && !prose && preview && <button onClick={() => onOpen(item)} aria-label={`Open ${item.title}`} className="block w-full border-b border-border/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"><BoardThumbnail workspaceId={workspaceId} planId={planId} path={preview} /></button>}
+          <div className={`min-w-0 flex-1 ${prose ? '' : 'p-4'}`}><div className="flex items-start justify-between gap-2"><button onClick={() => onOpen(item)} className="min-w-0 flex-1 rounded text-left focus-visible:ring-2 focus-visible:ring-ring"><h3 className={`break-words text-sm font-medium leading-6 ${item.status === 'done' && checklist ? 'text-muted-foreground line-through' : 'group-hover:text-primary'}`}>{item.title}</h3>{item.body && <InlineSnippet text={item.body} className={`mt-1 text-[13px] leading-6 text-muted-foreground ${prose ? 'line-clamp-4' : 'line-clamp-2'}`} />}</button><div className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"><BoardActions title={item.title} {...actions(item, index)} /></div></div>
+            {item.corrupt && onRepaired && (
+              <div className="mt-2">
+                <CorruptNodeNotice workspaceId={workspaceId} planId={planId} nodeId={item.id} title={item.title} error={item.bodyError} onRepaired={onRepaired} onOpenHistory={onOpenHistory} />
+              </div>
+            )}
+            {item.status && !(checklist && item.status === 'done') && <div className="mt-2"><BoardStatus status={item.status} /></div>}
+          </div>
+        </article>
+      </PlanningCardErrorBoundary>
+    );
   })}</div>;
 }
 

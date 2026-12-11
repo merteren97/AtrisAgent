@@ -7,6 +7,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { installManualCoordinationCallRoute, manualCoordination } from './manual-coordination';
 import { ManualIntegrationGateway } from './manual-integration-gateway';
+import { PlanningStore } from './planning-store';
 
 async function run() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(),'atris-mcp-integration-'));
@@ -26,6 +27,9 @@ async function run() {
     close: async key => { scopes.delete(key); }, closeAll: async () => { scopes.clear(); },
   }, async () => 'fixture');
   manualCoordination.setIntegrationGateway(integration);
+  const planningStore = new PlanningStore((id) => (id === 'ws-manual' ? { id: 'ws-manual', path: root } : undefined));
+  const manualPlan = planningStore.create('ws-manual', { id: 'manual-plan', title: 'Manual Plan', content: '# Manual Plan\n\nStart.\n' });
+  manualCoordination.setPlanningStore(planningStore, (cwd) => (path.resolve(cwd) === path.resolve(root) ? 'ws-manual' : undefined));
   manualCoordination.configure({endpoint,script});
   const a = manualCoordination.issue({id:'a',cwd:root,name:'A',runtimeType:'codex'});
   const b = manualCoordination.issue({id:'b',cwd:root,name:'B',runtimeType:'claude'});
@@ -40,6 +44,24 @@ async function run() {
     const tools = await first.listTools();
     assert(tools.tools.some(tool => tool.name === 'workspace_claim_paths'));
     assert(tools.tools.some(tool => tool.name === 'github__list_issues'));
+    assert(tools.tools.some(tool => tool.name === 'plan_patch') && tools.tools.some(tool => tool.name === 'board_edit'));
+    const planReadRes = await first.callTool({
+      name: 'plan_read',
+      arguments: { planId: manualPlan.id, path: 'plan.md' },
+    });
+    assert.equal(planReadRes.isError, undefined);
+    const planReadJson = JSON.parse((planReadRes.content as any)[0].text);
+    const planPatchRes = await first.callTool({
+      name: 'plan_patch',
+      arguments: { planId: manualPlan.id, path: 'plan.md', expectedRevision: planReadJson.revision, mode: 'append', content: 'Appended via manual atris_workspace.' },
+    });
+    assert.equal(planPatchRes.isError, undefined);
+    assert.match(planningStore.readDocument('ws-manual', manualPlan.id, 'plan.md').content, /Appended via manual atris_workspace\./);
+    const crossWsRes = await first.callTool({
+      name: 'plan_read',
+      arguments: { workspaceId: 'other-ws', planId: manualPlan.id, path: 'plan.md' },
+    });
+    assert.equal(crossWsRes.isError, true);
     const github = await first.callTool({name:'github__list_issues',arguments:{}});
     assert.match(JSON.stringify(github.content),/github__list_issues:a/);
     const secondGithub = await second.callTool({name:'github__list_issues',arguments:{}});
@@ -59,6 +81,7 @@ async function run() {
     await Promise.all(clients.map(client => client.close()));
     manualCoordination.configure(undefined);
     manualCoordination.setIntegrationGateway(undefined);
+    manualCoordination.setPlanningStore(undefined);
     await integration.closeAll();
     await new Promise<void>(resolve => server.close(() => resolve()));
     fs.rmSync(root,{recursive:true,force:true});

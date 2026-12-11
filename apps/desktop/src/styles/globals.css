@@ -3,6 +3,7 @@
 @custom-variant dark (&:is(.dark *));
 
 :root {
+  color-scheme: light;
   --background: 0 0% 98%;
   --foreground: 222.2 84% 4.9%;
   --card: 0 0% 100%;
@@ -36,6 +37,7 @@
 }
 
 .dark {
+  color-scheme: dark;
   --background: 225 15% 7%;
   --foreground: 210 20% 92%;
   --card: 225 15% 10%;
@@ -226,12 +228,12 @@ body {
   overflow: hidden;
   margin: 0;
   padding: 0;
-  height: 100vh;
+  height: 100dvh;
   width: 100vw;
 }
 
 #root {
-  height: 100vh;
+  height: 100dvh;
   width: 100vw;
 }
 

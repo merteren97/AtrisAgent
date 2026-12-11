@@ -19,6 +19,7 @@ import { useWorkspaceStore } from '@/stores/workspace-store';
 import type { PlanningBoardVersion } from '@/stores/planning-store';
 import type { ManualToolArtifact, ManualToolItem } from '@/stores/manual-store';
 import { PlanningCliSetup, planningCliName } from './planning-cli-setup';
+import { PlanningDiffView } from './planning-diff-view';
 import { PlanningMedia } from './planning-media';
 import { flattenBoard } from './planning-board-model';
 import { extractChatImages, extractEmbeddedMarkdownImagePaths, extractPlanningAssetPath, ChatImageGallery, normalizeImagePath } from '@/components/chat/chat-image-preview';
@@ -905,7 +906,7 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
         </div>
       </div>
     )}
-    <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-4 text-[11px]"><span className="flex min-w-0 items-center gap-2 text-muted-foreground"><span className={`h-1.5 w-1.5 shrink-0 rounded-full ${running ? 'animate-pulse bg-primary' : failed ? 'bg-amber-500' : chat ? 'bg-emerald-500' : 'bg-muted-foreground/50'}`} /><span className="truncate">{planningCliName(conversation.runtimeType)} · Independent context</span></span>{running ? <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-[10px]" disabled={busy} aria-label="Stop response" onClick={() => void stop()}><Square className="mr-1 h-2.5 w-2.5" />Interrupt</Button> : <span className="shrink-0 text-[10px] text-muted-foreground">Plan + board</span>}</div>
+    <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-border/50 px-4 text-[11px]"><span className="flex min-w-0 items-center gap-2 text-muted-foreground"><span className={`h-1.5 w-1.5 shrink-0 rounded-full ${running ? 'animate-pulse bg-primary' : failed ? 'bg-amber-500' : chat ? 'bg-emerald-500' : 'bg-muted-foreground/50'}`} /><span className="truncate">{planningCliName(conversation.runtimeType)}</span></span>{running ? <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-[10px]" disabled={busy} aria-label="Stop response" onClick={() => void stop()}><Square className="mr-1 h-2.5 w-2.5" />Interrupt</Button> : <span className="shrink-0 text-[10px] text-muted-foreground">Plan + board</span>}</div>
     <div className="relative flex min-h-0 flex-1 flex-col">
     <div ref={scroll.viewport} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain select-text" onScroll={() => {
       scroll.onScroll();
@@ -1030,10 +1031,7 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
       <DialogContent className="min-w-0 sm:max-w-3xl">
         <DialogHeader><DialogTitle>{review?.proposal.mode === 'edits' ? 'Review board edits' : 'Review document update'}</DialogTitle><DialogDescription className="break-all">{review?.proposal.path} · {review?.proposal.mode === 'edits' ? 'Compare the affected fields with the proposed changes.' : 'Compare the latest saved document with the proposed replacement.'} Unsaved editor drafts stay in the editor.</DialogDescription></DialogHeader>
         {review?.error && <p role="alert" className="text-xs text-destructive [overflow-wrap:anywhere]">{review.error}</p>}
-        {review?.document ? <div className="grid min-w-0 gap-3 sm:grid-cols-2">{[
-          { title: review.document.revision === null ? 'Latest document · not created' : review.proposal.mode === 'edits' ? 'Latest saved fields' : 'Latest saved document', text: review.document.content },
-          { title: review.proposal.mode === 'edits' ? 'Proposed field changes' : 'Proposed replacement', text: review.proposal.content },
-        ].map(item => <section key={item.title} className="min-w-0"><h3 className="mb-2 text-xs font-medium">{item.title}</h3><pre tabIndex={0} className="max-h-[45vh] min-h-24 overflow-auto whitespace-pre-wrap rounded-lg border border-border bg-muted/30 p-3 text-xs leading-relaxed [overflow-wrap:anywhere]">{item.text || '(empty document)'}</pre></section>)}</div> : !review?.error && <p role="status" className="text-sm text-muted-foreground">Loading the latest document…</p>}
+        {review?.document ? <PlanningDiffView before={review.document.content} after={review.proposal.content} beforeLabel={review.document.revision === null ? 'Latest document · not created' : review.proposal.mode === 'edits' ? 'Latest saved fields' : 'Latest saved document'} afterLabel={review.proposal.mode === 'edits' ? 'Proposed field changes' : 'Proposed replacement'} maxHeightClass="max-h-[45vh]" /> : !review?.error && <p role="status" className="text-sm text-muted-foreground">Loading the latest document…</p>}
         <DialogFooter><Button variant="outline" disabled={busy} onClick={() => setReview(undefined)}>Cancel</Button>{review?.error && <Button variant="secondary" disabled={busy} onClick={() => void loadReview(review.proposal)}><RefreshCw />Reload comparison</Button>}<Button disabled={!review?.document || busy || running} onClick={() => void apply()}>{busy && <Loader2 className="animate-spin" />}Apply replacement</Button></DialogFooter>
       </DialogContent>
     </Dialog>

@@ -46,6 +46,7 @@ export interface SpawnAgentOptions {
   args?: string[];
   env?: Record<string, string>;
   enableCoordinationMcp?: boolean;
+  planningScope?: { workspaceId: string; planId: string; mode: 'planning_only' | 'workspace_planning' };
   mcpServerScript?: string;
   mcpConfigPath?: string;
   profileId?: string;
