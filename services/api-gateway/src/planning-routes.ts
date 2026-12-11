@@ -1,3 +1,5 @@
+import type Database from 'better-sqlite3';
+import { availablePlanningRuns } from './planning-handoff';
 import fs from 'node:fs';
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { Express, Request, RequestHandler, Response } from 'express';
@@ -111,7 +113,7 @@ export function createPlanningMediaAccess(store: PlanningStore, options: { fence
 }
 
 /** Register after runtime auth. Uploads require an untouched binary request stream. */
-export function installPlanningRoutes(app: Express, store: PlanningStore, options: { fenced?: Fence; mediaAccess?: PlanningMediaAccess } = {}): PlanningMediaAccess {
+export function installPlanningRoutes(app: Express, store: PlanningStore, options: { fenced?: Fence; mediaAccess?: PlanningMediaAccess; sqlite?: Database.Database } = {}): PlanningMediaAccess {
   const media = options.mediaAccess || createPlanningMediaAccess(store, { fenced: options.fenced });
   const route = (handler: (req: Request, res: Response, workspaceId: string, planId: string) => unknown): RequestHandler => (req, res) => {
     try {
@@ -195,7 +197,12 @@ export function installPlanningRoutes(app: Express, store: PlanningStore, option
     res.set('Cache-Control', 'no-store').json(media.issue(workspaceId, planId, req.body.path));
   }));
   app.get(`${BASE}/:planId/content`, route((req, res, workspaceId, planId) => sendContent(store, req, res, workspaceId, planId, queryPath(req))));
-  app.get(`${BASE}/:planId/executions`, route((_req, res, workspaceId, planId) => res.set('Cache-Control', 'no-store').json(store.listExecutions(workspaceId, planId))));
+  app.get(`${BASE}/:planId/executions`, route((_req, res, workspaceId, planId) => {
+    const { executions } = store.listExecutions(workspaceId, planId);
+    return res.set('Cache-Control', 'no-store').json({
+      executions: options.sqlite ? availablePlanningRuns(options.sqlite, workspaceId, executions) : executions,
+    });
+  }));
   app.post(`${BASE}/:planId/executions`, route((req, res, workspaceId, planId) => res.status(201).json(store.createExecution(workspaceId, planId, req.body || {}))));
   app.get(`${BASE}/:planId/executions/:executionId`, route((req, res, workspaceId, planId) => res.set('Cache-Control', 'no-store').json(store.getExecution(workspaceId, planId, String(req.params.executionId)))));
   app.patch(`${BASE}/:planId/executions/:executionId`, route((req, res, workspaceId, planId) => res.json(store.recordExecutionTarget(workspaceId, planId, String(req.params.executionId), req.body?.targetId))));

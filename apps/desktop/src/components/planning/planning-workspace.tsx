@@ -210,7 +210,10 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
     void refreshShared();
   }, [refreshShared]);
 
+  const manualIds = useManualStore(state => state.conversations[workspaceId]?.map(item => item.id).join(','));
+  const executionRequest = useRef(0);
   const loadExecutionsAndRevisions = useCallback(async () => {
+    const request = ++executionRequest.current;
     if (!planId) {
       setExecutions([]);
       setLivePlanRevision(null);
@@ -223,7 +226,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
       apiRequest<DocumentVersion>(base + '/document?path=plan.md').catch(() => null),
       apiRequest<PlanningBoardVersion | null>(boardApi(workspaceId, planId)).catch(() => null),
     ]);
-    if (selection.current !== planId) return;
+    if (selection.current !== planId || request !== executionRequest.current) return;
     if (execRes && Array.isArray(execRes.executions)) setExecutions(execRes.executions);
     if (docRes) setLivePlanRevision(docRes.revision);
     if (boardRes) setLiveBoardRevision(boardRes.revision);
@@ -231,7 +234,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
 
   useEffect(() => {
     void loadExecutionsAndRevisions();
-  }, [loadExecutionsAndRevisions, refreshKey]);
+  }, [loadExecutionsAndRevisions, refreshKey, manualIds]);
 
   useEffect(() => {
     if (!showChat || !overlayChat) return;

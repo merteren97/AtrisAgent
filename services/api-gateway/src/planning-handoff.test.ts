@@ -141,6 +141,20 @@ test('Manual prepares real durable records, immutable Markdown/assets and source
   assert.equal(f.calls.length, 0);
 });
 
+test('a replay after deletion cannot return a stale Manual conversation or recreate it', async t => {
+  const f = await fixture(t);
+  const post = await f.listen();
+  const input = manual();
+  const first = await post(input);
+  assert.equal(first.status, 201);
+  f.manualStore.remove(first.body.conversation.id);
+  const replay = await post(input);
+  assert.equal(replay.status, 410);
+  assert.equal(replay.body.code, 'HANDOFF_TARGET_GONE');
+  assert.equal(f.manualStore.list('workspace').length, 0);
+  assert.equal(f.store.getExecution('workspace', 'plan', input.id).targetId, first.body.conversation.id);
+});
+
 test('handoff includes the frozen board revision, manifest and body context', async t => {
   const f = await fixture(t);
   const initial = f.store.readBoard('workspace', 'plan')!;

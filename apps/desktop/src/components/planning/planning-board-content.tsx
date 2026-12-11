@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
-import { ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, CheckCheck, Circle, CircleAlert, FileText, GripVertical, ImageIcon, Layers, LayoutGrid, ListChecks, MoreHorizontal, Pencil, Trash2 } from 'lucide-react';
+import { ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, CheckCheck, Circle, CircleAlert, FileText, GripVertical, ImageIcon, Layers, LayoutGrid, ListChecks, MoreHorizontal, Pencil, Sparkles, Trash2 } from 'lucide-react';
+import { t } from '@/stores/language-store';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
@@ -124,7 +125,7 @@ export function BoardNavigation({ sections, path, onSelect, onDocument, onFiles,
   </nav>;
 }
 
-export interface CardActions { onEdit: () => void; onDelete: () => void; onMove: (direction: -1 | 1) => void; onReorder: (source: string) => void; first: boolean; last: boolean; disabled?: boolean }
+export interface CardActions { onAsk?: () => void; onEdit: () => void; onDelete: () => void; onMove: (direction: -1 | 1) => void; onReorder: (source: string) => void; first: boolean; last: boolean; disabled?: boolean }
 export function BoardActions({ title, onEdit, onDelete, onMove, first, last, disabled }: CardActions & { title: string }) {
   return <DropdownMenu><DropdownMenuTrigger asChild><Button size="icon" variant="ghost" className="h-7 w-7 shrink-0 text-muted-foreground" aria-label={`Actions for ${title}`}><MoreHorizontal className="h-4 w-4" /></Button></DropdownMenuTrigger><DropdownMenuContent align="end">
     <DropdownMenuItem disabled={disabled} onSelect={onEdit}><Pencil className="h-3.5 w-3.5" />Edit</DropdownMenuItem>
@@ -175,19 +176,24 @@ export function SectionCard({ section, workspaceId, planId, onOpen, actions, onR
           <div className="flex items-start gap-2">
             {!actions.disabled && <span aria-hidden="true" className="mt-1 shrink-0 cursor-grab text-muted-foreground/40 opacity-0 transition-opacity group-hover:opacity-100"><GripVertical className="h-3.5 w-3.5" /></span>}
             <button onClick={onOpen} className="min-w-0 flex-1 rounded text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-              <h3 className="break-words text-sm font-semibold leading-6 group-hover:text-primary">{section.title}</h3>
+              <h3 className="[overflow-wrap:anywhere] text-[15px] font-semibold leading-6 hover:underline underline-offset-4">{section.title}</h3>
               {(section.summary || section.body) && <InlineSnippet text={section.summary || section.body || ''} className="mt-1 line-clamp-3 text-[13px] leading-6 text-muted-foreground" />}
             </button>
-            <div className="opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"><BoardActions title={section.title} {...actions} /></div>
+            <div className="shrink-0"><BoardActions title={section.title} {...actions} /></div>
           </div>
           {section.corrupt && onRepaired && (
             <CorruptNodeNotice workspaceId={workspaceId} planId={planId} nodeId={section.id} title={section.title} error={section.bodyError} onRepaired={onRepaired} onOpenHistory={onOpenHistory} />
           )}
-          {(section.status || progress.total > 0) && (
-            <div className="mt-auto flex flex-wrap items-center gap-2 pt-1">
+          {(section.status || progress.total > 0 || !actions.disabled) && (
+            <div className="mt-auto flex flex-wrap items-center gap-1 border-t border-border/60 pt-2 font-sans">
+              {!actions.disabled && <>
+                <Button variant="ghost" size="sm" className="h-7 gap-1 px-2 text-xs" onClick={actions.onEdit} aria-label={t('Edit') + ' ' + section.title}><Pencil className="size-3.5" />{t('Edit')}</Button>
+                {actions.onAsk && !section.corrupt && <Button variant="ghost" size="sm" className="h-7 gap-1 px-2 text-xs text-foreground" onClick={actions.onAsk} aria-label={t('Edit with AI') + ' ' + section.title}><Sparkles className="size-3.5" />{t('Edit with AI')}</Button>}
+              </>}
               <BoardStatus status={section.status} />
               {progress.total > 0 && (
-                <span className="ml-auto rounded-md bg-muted/60 px-2 py-0.5 text-[10px] font-medium tabular-nums text-muted-foreground">
+                <span className="ml-auto inline-flex items-center gap-1.5 px-1 text-xs font-medium tabular-nums text-muted-foreground" aria-label={`${progress.done} of ${progress.total} done`}>
+                  <span aria-hidden="true" className="h-1.5 w-10 overflow-hidden rounded-full bg-muted"><span className="block h-full bg-primary" style={{ width: (100 * progress.done / progress.total) + '%' }} /></span>
                   {progress.done}/{progress.total}
                 </span>
               )}

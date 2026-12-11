@@ -23,6 +23,7 @@ interface PublicHistory {
   messages: Map<string, {message: ManualMessage; bytes: number}>;
   bytes: number;
   truncated: boolean;
+  lastAssistant?: { id: string; source: string; turn?: string; explicit: boolean };
 }
 
 interface Cursor extends PublicHistory {
@@ -98,6 +99,9 @@ function publicMessage(record: unknown, line: string, sessionId: string): Manual
     }
   } else if (record.type === 'event_msg' && payload.type === 'user_message' && typeof payload.message === 'string') {
     role = 'user'; kind = 'user'; text = payload.message;
+  } else if (record.type === 'event_msg' && payload.type === 'agent_message'
+    && payload.phase !== 'analysis' && payload.channel !== 'analysis' && typeof payload.message === 'string') {
+    role = 'assistant'; kind = 'assistant'; text = payload.message;
   } else if (record.type === 'response_item') {
     if (payload.type === 'message' && payload.role === 'assistant' && payload.channel !== 'analysis' && payload.phase !== 'analysis') {
       role = 'assistant'; kind = `assistant:${nonempty(payload.phase) || nonempty(payload.channel) || 'message'}`;
@@ -118,7 +122,7 @@ function publicMessage(record: unknown, line: string, sessionId: string): Manual
   const providerId = nonempty(value.id) || (value !== payload ? nonempty(payload.item_id) : undefined);
   const callId = nonempty(value.call_id);
   const turnId = nonempty(payload.turn_id) || nonempty(value.turn_id) || nonempty(record.turn_id);
-  const fallback = callId ? `call:${callId}:${kind}` : turnId ? `turn:${turnId}:${kind}`
+  const fallback = callId ? `call:${callId}:${kind}` : turnId && role !== 'assistant' ? `turn:${turnId}:${kind}`
     : `raw:${createHash('sha256').update(line).digest('hex').slice(0, 24)}`;
   const id = `${sessionId}:${providerId || fallback}`;
   if (question && !question.id) question.id = id;
@@ -135,6 +139,7 @@ function commit(state: PublicHistory, line: string, sessionId: string): void {
   if (object(record) && record.type === 'event_msg' && object(record.payload) && record.payload.type === 'thread_rolled_back') {
     const count = record.payload.num_turns;
     if (typeof count !== 'number' || !Number.isSafeInteger(count) || count <= 0) return;
+    state.lastAssistant = undefined;
     const entries = [...state.messages.entries()];
     let remaining = count, cutoff = 0;
     for (let index = entries.length - 1; index >= 0; index--) {
@@ -145,6 +150,24 @@ function commit(state: PublicHistory, line: string, sessionId: string): void {
   }
   const message = publicMessage(record, line, sessionId);
   if (!message) return;
+  // The public event, raw response and completed item can mirror a single
+  // answer. Merge only adjacent, cross-format mirrors with compatible IDs.
+  if (message.role === 'assistant' && object(record) && object(record.payload)) {
+    const payload = record.payload;
+    const item = object(payload.item) ? payload.item : payload;
+    let turn = nonempty(payload.turn_id) || nonempty(record.turn_id);
+    const explicit = Boolean(nonempty(item.id) || nonempty(payload.item_id));
+    const source = String(payload.type);
+    const last = state.lastAssistant;
+    if (last && last.source !== source && (!turn || !last.turn || turn === last.turn)
+      && (!explicit || !last.explicit) && state.messages.get(last.id)?.message.text === message.text) {
+      if (!explicit) { last.turn ??= turn; return; }
+      turn ??= last.turn;
+      state.bytes -= state.messages.get(last.id)!.bytes;
+      state.messages.delete(last.id);
+    }
+    state.lastAssistant = { id: message.id, source, turn, explicit };
+  } else state.lastAssistant = undefined;
   // Include question/option text and metadata in the byte cap as well as message.text.
   const bytes = Buffer.byteLength(JSON.stringify(message));
   const previous = state.messages.get(message.id);

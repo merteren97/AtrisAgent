@@ -41,6 +41,18 @@ try {
     [`${session}:user-1`, 'user', 'Real user'], [`${session}:agent-1`, 'assistant', 'Working'], [`${session}:agent-2`, 'assistant', 'Done'],
   ]);
 
+  const publicAnswers = [
+    line('event_msg', {type: 'agent_message', turn_id: 'a', message: 'Progress'}),
+    line('event_msg', {type: 'agent_message', turn_id: 'a', phase: 'analysis', message: 'PRIVATE'}),
+    line('event_msg', {type: 'agent_message', turn_id: 'a', message: 'Answer'}),
+    assistant('canonical', 'Answer'),
+    line('event_msg', {type: 'agent_message', turn_id: 'a', message: 'Answer'}),
+    line('event_msg', {type: 'agent_message', turn_id: 'b', message: 'Answer'}),
+  ];
+  const answers = parseCodexManualTranscript(publicAnswers.join('\n'), session);
+  assert.deepEqual(answers.map(m => m.text), ['Progress', 'Answer', 'Answer']);
+  assert.equal(answers[1].id, session + ':canonical');
+
   const mixed = [
     assistant('same', 'Draft'),
     user('repeated-1', 'Again'), user('repeated-2', 'Again'),

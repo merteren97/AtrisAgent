@@ -73,6 +73,16 @@ async function run() {
       (err: any) => err?.status === 409,
     );
 
+    // Stale anchors must still produce a revision conflict, not a missing-target failure.
+    await assert.rejects(
+      executePlanningMcpTool({
+        store, workspaceId: 'ws-1', planId, role: 'researcher', tool: 'plan_patch',
+        args: { path: 'plan.md', expectedRevision: read1.revision, mode: 'patch', patches: [{ find: 'Initial body.', replace: 'Stale.' }] },
+        allowWorkspacePlanSwitch: false,
+      }),
+      (err: any) => err?.status === 409 && err.code === 'REVISION_CONFLICT' && /plan_read/.test(err.message),
+    );
+
     // NUL byte rejected
     await assert.rejects(
       executePlanningMcpTool({

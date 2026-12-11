@@ -12,6 +12,7 @@ import { CodexPermissions } from '@/components/manual/codex-permissions';
 import { ChatQueuePanel } from '@/components/shared/ChatQueuePanel';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
+import { t } from '@/stores/language-store';
 import { ApiError, apiRequest, getApiBaseUrl, runtimeHeaders } from '@/lib/api-client';
 import { getAuthToken } from '@/lib/token-provider';
 import { useAccountStore, type DiscoveredModel } from '@/stores/account-store';
@@ -46,8 +47,16 @@ export function isPlanningUpdateFailure(failed: boolean, error?: string): boolea
   return Boolean(failed && error && PLANNING_UPDATE_FAILURE_RE.test(error));
 }
 
-export function buildPlanningUpdateRepairPrompt(error?: string): string {
-  const basePrompt = 'The previous atris-plan-update block was incomplete or invalid, so no document/board changes were applied. Without redoing the research, emit only the corrected, complete ```atris-plan-update JSON block(s) (prefer mode:"patch" for large markdown files and mode:"edits" for board.json) and close every fence cleanly.';
+const MCP_REPAIR = 'Recover the previous plan edit using atris_workspace tools. Read current content with board_read or plan_read first. Compare it with the original request and apply only missing changes with board_edit or plan_patch using the latest expectedRevision. Preserve unrelated edits. Verify the result and report any unresolved changes. Do not emit update blocks.';
+const LEGACY_REPAIR = 'The previous atris-plan-update block was incomplete or invalid, so no document/board changes were applied. Without redoing the research, emit only the corrected, complete ```atris-plan-update JSON block(s) (prefer mode:"patch" for large markdown files and mode:"edits" for board.json) and close every fence cleanly.';
+
+function isRepairRequest(message: PlanningChatMessage) {
+  return message.role === 'user' && [MCP_REPAIR, LEGACY_REPAIR].some(prompt =>
+    message.content === prompt || message.content.startsWith(prompt + '\n\nValidation error: '));
+}
+
+export function buildPlanningUpdateRepairPrompt(error?: string, useMcp = true): string {
+  const basePrompt = useMcp ? MCP_REPAIR : LEGACY_REPAIR;
   const trimmedError = error?.trim();
   if (!trimmedError) return basePrompt;
   return `${basePrompt}\n\nValidation error: ${trimmedError.slice(0, 500)}`;
@@ -224,6 +233,10 @@ export const PlanningMessageRow = memo(function PlanningMessageRow({
     [images, onPreviewAttachment],
   );
   void allTools;
+  if (isRepairRequest(message)) return <details data-chat-message className="rounded-lg border border-border/70 px-3 py-2 text-xs text-muted-foreground">
+    <summary className="cursor-pointer font-medium">{t('Plan repair request')}</summary>
+    <p className="mt-2 whitespace-pre-wrap [overflow-wrap:anywhere]">{message.content}</p>
+  </details>;
   return (
     <article data-chat-message style={MESSAGE_ROW_STYLE} className={message.role === 'user' ? 'ml-auto max-w-[90%] rounded-xl bg-secondary px-4 py-3' : `min-w-0 space-y-2${showAuthor ? '' : ' !mt-3'}`}>
       {showAuthor && <p className={`text-[11px] font-medium text-muted-foreground ${message.role === 'user' ? 'mb-2' : ''}`}>{message.role === 'user' ? 'You' : message.role === 'assistant' ? 'Assistant' : 'Activity'}{message.partial && running && message.turnId === activeTurnId ? ' · Writing' : ''}</p>}
@@ -579,7 +592,7 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
   const [review, setReview] = useState<Review>();
   const [attachmentPreview, setAttachmentPreview] = useState<string>();
   const [openArtifact, setOpenArtifact] = useState<ManualToolArtifact | null>(null);
-  const [dismissedChatErrorKey, setDismissedChatErrorKey] = useState<string>();
+
   const [draggingFiles, setDraggingFiles] = useState(false);
   const dragDepth = useRef(0);
   const artifactLookup = useRef(0);
@@ -636,7 +649,7 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
           onChange.current(proposal.path);
         }
       }
-      if (state.status === 'complete' && state.modifiedPaths?.length && (previous.turnId !== state.turnId || previous.status !== 'complete')) {
+      if (state.status !== 'running' && state.modifiedPaths?.length && (previous.turnId !== state.turnId || previous.status !== state.status)) {
         for (const modifiedPath of state.modifiedPaths) {
           if (!notified.has(modifiedPath)) onChange.current(modifiedPath);
         }
@@ -700,7 +713,9 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
   }, [base, accept]);
 
    const send = async (retry?: PlanningChatMessage, overrideText?: string) => {
-    const trimmedOverride = overrideText?.trim();
+    const trimmedOverride = overrideText?.trim() || (retry && isRepairRequest(retry)
+      ? buildPlanningUpdateRepairPrompt(chat?.error, conversation.runtimeType !== 'openai_compatible')
+      : undefined);
     if ((!retry && !trimmedOverride && !canSend) || !chat || !model || actionBusy.current) return;
     actionBusy.current = true; setBusy(true); setActionError(undefined);
     const sentFiles = retry || trimmedOverride ? [] : [...files];
@@ -848,12 +863,12 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
   };
 
   const controlAgent = { ...conversation, name: planningCliName(conversation.runtimeType) };
-  const failed = chat?.status === 'failed' || chat?.status === 'interrupted';
+  const dismissed = !!chat?.turnId && preferences.dismissedErrorTurn === chat.turnId;
+  const failed = !dismissed && (chat?.status === 'failed' || chat?.status === 'interrupted');
   const retryMessage = failed ? [...(chat?.messages || [])].reverse().find(message => message.role === 'user' && message.turnId === chat?.turnId) : undefined;
   const updateFailure = isPlanningUpdateFailure(failed, chat?.error);
   const failedUpdateTurnId = updateFailure ? (chat?.turnId ?? undefined) : undefined;
-  const chatErrorKey = chat?.error ? `${chat.turnId || ''}:${chat.error}` : undefined;
-  const visibleChatError = chat?.error && chatErrorKey !== dismissedChatErrorKey ? chat.error : undefined;
+  const visibleChatError = !dismissed ? chat?.error : undefined;
   const visibleErrorText = [loadError, actionError, visibleChatError].filter(Boolean).join('\n');
   const tailStart = Math.max(0, (chat?.messages.length ?? 0) - CHAT_HISTORY_PAGE_SIZE);
   const anchorIndex = historyAnchor ? chat?.messages.findIndex(message => message.id === historyAnchor) ?? -1 : -1;
@@ -974,7 +989,7 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
                 variant="secondary"
                 className="h-7 text-xs"
                 disabled={busy || !model || Boolean(loadError)}
-                onClick={() => void send(undefined, buildPlanningUpdateRepairPrompt(chat?.error))}
+                onClick={() => void send(undefined, buildPlanningUpdateRepairPrompt(chat?.error, conversation.runtimeType !== 'openai_compatible'))}
               >
                 <Sparkles className="mr-1.5 size-3" />Fix &amp; apply update
               </Button>
@@ -990,7 +1005,7 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
               type="button"
               aria-label="Dismiss error"
               className="shrink-0 rounded p-0.5 text-destructive/70 hover:bg-destructive/10 hover:text-destructive"
-              onClick={() => { setLoadError(undefined); setActionError(undefined); if (chatErrorKey) setDismissedChatErrorKey(chatErrorKey); }}
+              onClick={() => { setLoadError(undefined); setActionError(undefined); if (chat?.turnId && visibleChatError) update(key, { dismissedErrorTurn: chat.turnId }); }}
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -1024,7 +1039,7 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
           onRetry={itemId => void retryQueued(itemId)}
           onCancel={itemId => void cancelQueued(itemId)}
         />
-        <ManualComposer key={conversation.id} surface="planning" agent={controlAgent} agents={conversations} native live={Boolean(chat) && !loadError} pending={busy} sendDisabled={!model} draft={preferences.draft} files={files} onDraft={value => update(key, { draft: value })} onAddFiles={addIncomingFiles} onRemoveFile={file => usePlanningChatStore.getState().updateFiles(key, current => current.filter(item => item !== file))} onSend={() => void send()} onApply={applyModel} autoApprove={conversation.runtimeType === 'opencode' ? { available: Boolean(chat), enabled: conversation.openCodeAutoApprove } : undefined} onAutoApprove={async enabled => { await onPatch({ openCodeAutoApprove: enabled }); }} permissionControl={conversation.runtimeType === 'codex' ? <CodexPermissions agent={controlAgent} live={false} disabled={busy} onApply={applyPermissions} /> : undefined} statusText={planningComposerStatusText({ running, busy, status: chat?.status, updateFailure })} />
+        <ManualComposer key={conversation.id} surface="planning" agent={controlAgent} agents={conversations} native live={Boolean(chat) && !loadError} pending={busy} sendDisabled={!model} draft={preferences.draft} files={files} onDraft={value => update(key, { draft: value })} onAddFiles={addIncomingFiles} onRemoveFile={file => usePlanningChatStore.getState().updateFiles(key, current => current.filter(item => item !== file))} onSend={() => void send()} onApply={applyModel} autoApprove={conversation.runtimeType === 'opencode' ? { available: Boolean(chat), enabled: conversation.openCodeAutoApprove } : undefined} onAutoApprove={async enabled => { await onPatch({ openCodeAutoApprove: enabled }); }} permissionControl={conversation.runtimeType === 'codex' ? <CodexPermissions agent={controlAgent} live={false} disabled={busy} onApply={applyPermissions} /> : undefined} statusText={planningComposerStatusText({ running, busy, status: dismissed ? undefined : chat?.status, updateFailure })} />
       </div>
     </div>
     <Dialog open={!!review} onOpenChange={open => { if (!open && !busy) setReview(undefined); }}>

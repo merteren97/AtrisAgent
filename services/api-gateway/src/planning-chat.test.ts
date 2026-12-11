@@ -517,6 +517,17 @@ for (const end of ['stop', 'complete', 'close'] as const) {
   }
 }
 
+// CodexAdapter normalizes provider snapshots. Repeated chunks must survive verbatim.
+{
+  const f = fixture('codex');
+  await f.controller.send('w', 'p', input());
+  await until(() => Boolean(f.adapters[0]?.options));
+  for (const content of ['a', 'a', 'abc']) f.adapters[0].emit('text_delta', { content });
+  f.adapters[0].emit('task_completed', { result: 'Codex turn completed' });
+  assert.equal(f.controller.get('w', 'p').messages.at(-1)?.content, 'aaabc');
+  await f.controller.close();
+}
+
 // Exercise the adapters' real output semantics: cumulative snapshots and OpenCode's completion marker.
 {
   const f = fixture('opencode');
@@ -1439,13 +1450,14 @@ for (const autoApprove of [false, true]) {
     assert.equal(failed.status, 'failed');
     assert.match(failed.error || '', /Patch target for "plan\.md" was not found in the current document/);
 
-    // Follow-up turn receives Previous turn failed (no updates were applied): ... in prompt()
+    // Follow-up turn receives the diagnostic without replaying legacy JSON
     await f3.controller.send('w', 'p', { ...input('fix-it'), text: 'Fix & apply update' });
     await until(() => Boolean(f3.adapters[1]?.options));
     assert.match(
       f3.adapters[1].options!.prompt,
-      /Previous turn failed \(no updates were applied\): Patch target for "plan\.md" was not found in the current document/,
+      /Previous turn failed: Patch target for "plan\.md" was not found in the current document/,
     );
+    assert.doesNotMatch(f3.adapters[1].options!.prompt, /Nonexistent line/);
     f3.adapters[1].emit('task_completed', {
       result: 'Fixed.\n```atris-plan-update\n{"path":"plan.md","mode":"patch","patches":[{"find":"Actual content","replace":"Fixed content"}]}\n```',
     });
@@ -1530,6 +1542,15 @@ for (const autoApprove of [false, true]) {
         assert.equal(done.status, 'complete');
         assert(done.modifiedPaths?.includes('research/mcp-note.md'));
         assert(done.modifiedPaths?.includes('board.json'));
+
+        await codexFixture.controller.send('w', created.id, input('mcp-partial'));
+        await until(() => Boolean(codexFixture.adapters[1]?.options));
+        assert.equal(codexFixture.controller.get('w', created.id).modifiedPaths, undefined);
+        realStore.writeDocument('w', created.id, { path: 'research/partial.md', content: 'Saved', expectedRevision: null });
+        codexFixture.adapters[1].emit('task_failed', { error: 'Connection lost' });
+        const failed = codexFixture.controller.get('w', created.id);
+        assert.equal(failed.status, 'failed');
+        assert.deepEqual(failed.modifiedPaths, ['research/partial.md']);
       } finally {
         await codexFixture.controller.close();
       }

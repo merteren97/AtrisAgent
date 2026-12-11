@@ -778,7 +778,7 @@ fn write_input_with_mode(manager: &ManualTerminals, id: &str, data: &str, paste:
             if state.ended { return Err("Agent disconnected before the message could be submitted.".into()); }
             if antigravity && state.input_ready != Some(true) { return Err("Antigravity is waiting for input in Code. Message not submitted.".into()); }
             let current = state.sequence;
-            let settled = !codex && paste_output_settled(&state, after, started, std::time::Instant::now());
+            let settled = paste_output_settled(&state, after, started, std::time::Instant::now());
             let next_signal = if acknowledged_at.is_none() && current != signal_sequence && (antigravity || opencode || paste_labels.is_some()) {
                 let result = state.recent_text_after(signal_sequence);
                 signal_sequence = current;
@@ -829,9 +829,11 @@ fn write_input_with_mode(manager: &ManualTerminals, id: &str, data: &str, paste:
                 }
                 continue;
             }
-            if started.elapsed() >= std::time::Duration::from_millis(250)
-                && quiet_since.elapsed() >= std::time::Duration::from_millis(200) { break; }
-            if started.elapsed() >= std::time::Duration::from_secs(2) { break; }
+            // Startup silence or a resize is not evidence that Codex read a short paste.
+            if settled { break; }
+            if started.elapsed() >= std::time::Duration::from_secs(10) {
+                return Err("Codex did not settle after paste. Check the draft in Code before submitting. No Enter was sent.".into());
+            }
         }
         // Exactly one submit key; never retry Enter against an unknown dialog.
         input = writer.lock().map_err(|_| "Terminal input is unavailable")?;

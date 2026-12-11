@@ -141,6 +141,7 @@ interface ActiveTurn {
   startedAt: string; startedAtMs: number; runtimeType?: string; model?: string;
   unsubscribe?: () => void; timer?: ReturnType<typeof setTimeout>; launchTimer?: ReturnType<typeof setTimeout>;
   run?: Promise<void>; promptPrepared?: boolean;
+  revisions?: Map<string, string | null>;
   conversation?: PlanningConversation;
   approvals?: Map<string, { approval: PlanningChatApproval; decision?: 'allow' | 'deny'; reply?: Promise<void>; delivered?: boolean }>;
   streamTimer?: ReturnType<typeof setTimeout>;
@@ -850,6 +851,7 @@ export class PlanningChatController {
       const turnId = meta.turnId;
       if (meta.kind === 'start') {
         state.turnId = turnId; state.status = 'running'; state.error = undefined;
+        state.modifiedPaths = undefined;
         state.activity = 'Preparing planner'; state.catalogId = String(meta.catalogId);
         state.reasoning = typeof meta.reasoning === 'string' ? meta.reasoning : undefined;
         state.sessionId = String(meta.sessionId);
@@ -1263,11 +1265,19 @@ export class PlanningChatController {
     const history: Array<{ role: string; content: string }> = [];
     for (const message of state.messages.filter(message => message.role !== 'system').slice(-24).reverse()) {
       if (remaining <= 0) break;
-      const content = message.content.slice(0, Math.min(remaining, 8_000));
+      let content = message.content.slice(0, Math.min(remaining, 8_000));
+      if (usePlanningMcp) {
+        // Avoid replaying obsolete client-generated repair requests and truncated JSON.
+        if (message.role === 'user' && content.startsWith('The previous atris-plan-update block was incomplete or invalid,')) continue;
+        if (message.role === 'assistant') {
+          const fence = content.search(/\x60{3,}atris-plan-update\b/i);
+          if (fence >= 0) content = content.slice(0, fence).trimEnd() + ' [legacy update omitted]';
+        }
+      }
       history.unshift({ role: message.role, content }); remaining -= content.length;
     }
     const mcpInstructions = [
-      'Update `plan.md`, `research/<file>.md`, and `board.json` via `atris_workspace` MCP tools (`plan_read`, `plan_patch`, `board_read`, `board_edit`, `plan_history_list`, `plan_repair`) passing `expectedRevision` from `plan_read`/`board_read` (or `null` for new files), instead of large `atris-plan-update` blocks.',
+      'Use atris_workspace MCP only for plan/board writes. Never emit atris-plan-update blocks. Read via plan_read/board_read, then plan_patch/board_edit in small batches with expectedRevision (null for new files). Chain returned revisions. On conflict re-read and merge. Report only verified changes.',
       ...(boardMode === 'edits' ? [
         'Board context is a bounded index + selected details. Pass incremental ops (1-64) to `board_edit`: update ({target:"board"|"section"|"item", id?, changes}), add_section ({op:"add_section", parentId?, index?, section}), add_item ({op:"add_item", sectionId, index?, item}), delete ({op:"delete", target:"section"|"item", id}), move ({op:"move", target:"section"|"item", id, parentId?, sectionId?, index?}).',
       ] : []),
@@ -1299,10 +1309,40 @@ export class PlanningChatController {
       `Current documents (JSON lines):\n${context}`,
       `Recent conversation (JSON; older messages may be omitted):\n${JSON.stringify(history)}`,
       ...(state.status === 'failed' && state.error ? [
-        `Previous turn failed (no updates were applied): ${state.error.slice(0, 500)}`,
+        `Previous turn failed: ${state.error.slice(0, 500)}. Check current files before retrying; earlier writes may have succeeded.`,
       ] : []),
       `Current user message (JSON string):\n${JSON.stringify(text)}`,
     ].join('\n\n');
+  }
+
+  private changedPaths(w: string, p: string, revisions: Map<string, string | null>, appliedPaths = new Set<string>()): string[] {
+    let listedPaths: string[] = [];
+    try {
+      listedPaths = this.options.store.listFiles(w, p).map(file => file.path).filter(documentPath);
+    } catch { /* The plan may have been removed during a turn. */ }
+    // Detect direct file edits and MCP-applied edits (including newly created research/*.md and board.json)
+    // so the desktop editor automatically reloads modified documents and board.
+    const directModified: string[] = [];
+    const candidateDocPaths = new Set<string>([
+      ...[...revisions.keys()].filter(docPath => docPath !== 'board.json'),
+      ...listedPaths,
+    ]);
+    for (const docPath of candidateDocPaths) {
+      if (appliedPaths.has(docPath)) continue;
+      const previousRevision = revisions.get(docPath) ?? null;
+      try {
+        const latestDoc = this.options.store.readDocument(w, p, docPath);
+        if (latestDoc.revision !== previousRevision) directModified.push(docPath);
+      } catch { /* Ignore deleted or inaccessible files. */ }
+    }
+    if (!appliedPaths.has('board.json') && this.options.store.readBoard) {
+      try {
+        const previousBoardRevision = revisions.get('board.json') ?? null;
+        const latestBoardRevision = this.options.store.readBoard(w, p)?.revision ?? null;
+        if (latestBoardRevision !== previousBoardRevision) directModified.push('board.json');
+      } catch { /* Ignore unavailable board. */ }
+    }
+    return directModified;
   }
 
   private finish(w: string, p: string, active: ActiveTurn, status: PlanningChatStatus, error?: string, modifiedPaths?: string[]): void {
@@ -1315,6 +1355,8 @@ export class PlanningChatController {
     if (active.launchTimer) clearTimeout(active.launchTimer);
     this.active.delete(this.key(w, p));
     try {
+      // MCP writes commit independently and survive interrupted or invalid final replies.
+      if (!modifiedPaths && active.revisions) modifiedPaths = this.changedPaths(w, p, active.revisions);
       if (active.tools) {
         for (const item of active.tools.values()) {
           if (item.status === 'running') {
@@ -1484,6 +1526,7 @@ export class PlanningChatController {
   private async run(w: string, p: string, active: ActiveTurn, descriptor: ModelDescriptor, profile: AccountProfile,
     reasoning: string | undefined, cwd: string, prompt: string, revisions: Map<string, string | null>, boardContext?: BoardContext): Promise<void> {
     let output = '';
+    active.revisions = revisions;
     let previousProviderText = '';
     let thinkingOutput = '';
     let previousThinking = '';
@@ -1534,12 +1577,12 @@ export class PlanningChatController {
         try {
           if (event.type === 'text_delta') {
             if (event.content) touch('Writing response');
-            // Codex item.updated and OpenCode part.updated emit growing snapshots.
+            // CodexAdapter already normalizes snapshots to incremental chunks.
             // Antigravity normally emits incremental text_delta chunks, so strip a repeated
             // prefix when it is a cumulative snapshot OR an exact repeat of a substantial step snapshot
             // (>= 24 chars, avoiding false matches on short repeated incremental tokens like "a", "a").
             let delta = event.content;
-            if (['opencode', 'codex'].includes(profile.runtimeType)) {
+            if (profile.runtimeType === 'opencode') {
               if (previousProviderText && event.content.startsWith(previousProviderText)) {
                 delta = event.content.slice(previousProviderText.length);
               }
@@ -1672,28 +1715,7 @@ export class PlanningChatController {
                 appliedPaths.add(update.path);
               }
             }
-            // Detect direct file edits and MCP-applied edits (including newly created research/*.md and board.json)
-            // so the desktop editor automatically reloads modified documents and board.
-            const directModified: string[] = [];
-            const candidateDocPaths = new Set<string>([
-              ...[...revisions.keys()].filter(docPath => docPath !== 'board.json'),
-              ...this.options.store.listFiles(w, p).map(file => file.path).filter(docPath => documentPath(docPath)),
-            ]);
-            for (const docPath of candidateDocPaths) {
-              if (appliedPaths.has(docPath)) continue;
-              const previousRevision = revisions.get(docPath) ?? null;
-              try {
-                const latestDoc = this.options.store.readDocument(w, p, docPath);
-                if (latestDoc.revision !== previousRevision) directModified.push(docPath);
-              } catch { /* Ignore deleted or inaccessible files. */ }
-            }
-            if (!appliedPaths.has('board.json') && this.options.store.readBoard) {
-              try {
-                const previousBoardRevision = revisions.get('board.json') ?? null;
-                const latestBoardRevision = this.options.store.readBoard(w, p)?.revision ?? null;
-                if (latestBoardRevision !== previousBoardRevision) directModified.push('board.json');
-              } catch { /* Ignore unavailable board. */ }
-            }
+            const directModified = this.changedPaths(w, p, revisions, appliedPaths);
             this.finish(w, p, active, 'complete', undefined, directModified);
           } else if (event.type === 'task_failed') {
             this.finish(w, p, active, 'failed', diagnostic(event.error));

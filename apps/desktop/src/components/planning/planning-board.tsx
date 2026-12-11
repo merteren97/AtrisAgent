@@ -185,9 +185,13 @@ export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitl
     setPath(next); setActiveItem(itemId); setEditing(edit); setQuery(''); setFilter(''); setSearchOpen(false); setNavigationOpen(false); restoreFocus.current = true;
   };
   const setAppearance = (next: NonNullable<PlanningLocation['appearance']>) => mutate(board => { board.appearance = next; });
+  const askSection = (target: PlanningBoardSection, ids: string[], selected?: { title: string; id: string }) => {
+    const focus = selected ? 'item ' + JSON.stringify(selected.id) : 'section ' + JSON.stringify(target.id);
+    onAskAI?.(`Edit ${focus} (${JSON.stringify(selected?.title || target.title)}, section path: ${ids.join(' / ')}). Preserve unrelated content.\n\n`);
+  };
   const askAI = () => {
-    const context = section ? `Edit “${item?.title || section.title}” (${item ? `item ID: ${item.id}; ` : ''}section path: ${path.join(' / ')}). Preserve other sections.` : 'Help me shape this plan into a simple, readable project page.';
-    onAskAI?.(`${context}\n\n`);
+    if (section) askSection(section, path, item ?? undefined);
+    else onAskAI?.('Help me shape this plan into a simple, readable project page.\n\n');
   };
   const openEntry = (entry: BoardEntry) => select(entry.path, entry.item?.id || null);
   const updateSection = (patch: Partial<PlanningBoardSection>) => mutate(board => { const target = sectionAt(board.sections, path); if (target) Object.assign(target, patch); });
@@ -261,6 +265,7 @@ export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitl
   }
   if (!version) return <div className="flex flex-1 flex-col items-center justify-center gap-4 px-6 text-center"><h2 className="text-lg font-semibold">Start with an idea.</h2><p className="max-w-sm text-sm leading-6 text-muted-foreground">Tell the assistant what you want to build. Your plan takes shape here.</p>{onAskAI && <Button onClick={askAI}><Sparkles className="mr-2 h-4 w-4" />Create with AI</Button>}<Button variant="ghost" size="sm" onClick={() => void convert()}>Use existing document</Button></div>;
   const sectionActions = (entry: PlanningBoardSection, index: number, siblings: PlanningBoardSection[], parent: string[]) => ({
+    onAsk: onAskAI && !readOnly ? () => askSection(entry, [...parent, entry.id]) : undefined,
     onEdit: () => select([...parent, entry.id], null, true), onDelete: () => setDeleting({ kind: 'section', path: [...parent, entry.id], title: entry.title }),
     onMove: (direction: -1 | 1) => move(parent, entry.id, direction), onReorder: (source: string) => reorderTo(parent, source, entry.id), first: index === 0, last: index === siblings.length - 1, disabled: conflict || readOnly,
   });
@@ -317,7 +322,7 @@ export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitl
           <div className="flex items-center gap-1">
             <Button size="sm" variant="ghost" className="h-8 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground" onClick={() => setSearchOpen(v => !v)} title="Find in plan (Ctrl+K)"><Search className="h-3.5 w-3.5" /><span className="hidden @min-[680px]/board:inline">{t('Find in plan')}</span></Button>
             {!conflict && !readOnly && <Button size="sm" variant="outline" className="h-8 gap-1 px-2.5 text-xs" onClick={() => section ? addItem() : addSection([])}><Plus className="h-3.5 w-3.5" />{section ? t('Add item') : t('Add section')}</Button>}
-            {onAskAI && <Button size="sm" variant="ghost" className="h-8 gap-1.5 text-xs" onClick={askAI}><Sparkles className="h-3.5 w-3.5 text-primary" />Edit with AI</Button>}
+            {onAskAI && <Button size="sm" variant="ghost" className="h-8 gap-1.5 text-xs" onClick={askAI}><Sparkles className="h-3.5 w-3.5 text-primary" />{t('Edit with AI')}</Button>}
             <DropdownMenu><DropdownMenuTrigger asChild><Button size="icon" variant="ghost" className="h-8 w-8 text-muted-foreground" aria-label="Page options"><MoreHorizontal className="h-4 w-4" /></Button></DropdownMenuTrigger><DropdownMenuContent align="end">
               <DropdownMenuItem onSelect={() => setSearchOpen(true)}>Find in plan</DropdownMenuItem>
               <DropdownMenuItem disabled={conflict || readOnly} onSelect={() => setAppearanceOpen(true)}>Appearance</DropdownMenuItem>

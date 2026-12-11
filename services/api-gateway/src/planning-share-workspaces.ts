@@ -5,6 +5,7 @@ import type Database from 'better-sqlite3';
 import express, { type Express, type Request, type Response } from 'express';
 import { extractBearerToken, type AtrisAuthService, type AuthenticatedRequest } from './auth';
 import {
+  availablePlanningRuns,
   executeSharedPlanHandoff,
   parsePlanningHandoffInput,
   type PlanningHandoffOptions,
@@ -398,7 +399,9 @@ export function installPlanningShareWorkspaceRoutes(
     if (!runsDir.startsWith(sharedRunsBase + path.sep)) {
       throw new PlanningError('Invalid shared runs path.', 400);
     }
-    return res.json({ executions: readExecutionSummariesFromDir(runsDir) });
+    return res.set('Cache-Control', 'no-store').json({
+      executions: availablePlanningRuns(sqlite, workspaceId, readExecutionSummariesFromDir(runsDir)),
+    });
   }));
   app.post(root + '/:planId/handoff', route(async (req, res) => {
     if (!handoffOptions) return problem(503, 'Planning handoff is not configured.');

@@ -86,7 +86,22 @@ export const PLANNING_MCP_TOOLS = [
         edits: {
           type: 'array',
           description: '1-64 board edit operations.',
-          items: { type: 'object' },
+          minItems: 1, maxItems: 64,
+          items: {
+            type: 'object',
+            description: 'Update each target once per batch. Supply target and id for update/delete/move (omit id for board). Use the returned revision for the next batch.',
+            properties: {
+              op: { type: 'string', enum: ['update', 'add_section', 'add_item', 'delete', 'move'], default: 'update' },
+              target: { type: 'string', enum: ['board', 'section', 'item'] },
+              id: { type: 'string', description: 'Existing section or item ID from board_read.' },
+              changes: { type: 'object', description: 'Fields to update, e.g. { "status": "done" }. Use bodyAppend to extend omitted text.' },
+              section: { type: 'object', description: 'For add_section, include a unique id and title.' },
+              item: { type: 'object', description: 'For add_item, include a unique id and title.' },
+              sectionId: { type: 'string', description: 'Destination section for add_item or moving an item.' },
+              parentId: { type: ['string', 'null'], description: 'Destination parent for sections. Omit for root.' },
+              index: { type: 'integer', minimum: 0 },
+            },
+          },
         },
         planId: { type: 'string', description: 'Optional plan ID when operating in workspace_planning mode.' },
       },
@@ -206,6 +221,14 @@ export async function executePlanningMcpTool(input: ExecutePlanningMcpToolInput)
           const expectedRevision = args.expectedRevision === undefined
             ? null
             : (args.expectedRevision === null ? null : String(args.expectedRevision));
+
+          // A stale find string can disappear after another editor saves. Surface
+          // the conflict before trying to match against the wrong revision.
+          if (expectedRevision !== (current?.revision ?? null)) {
+            throw Object.assign(new Error('Document changed. Call plan_read and merge against the latest revision.'), {
+              status: 409, code: 'REVISION_CONFLICT',
+            });
+          }
 
           let nextContent: string;
           if (mode === 'patch') {

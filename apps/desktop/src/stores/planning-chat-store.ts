@@ -42,6 +42,7 @@ export interface PlanningChatState {
 interface PlanPreferences {
   draft: string; catalogId: string; reasoning: string;
   editContext?: string;
+  dismissedErrorTurn?: string;
   /** Unacknowledged requests survive timeouts, plan switches, and app restarts. */
   attempts: PlanningChatInput[];
 }
@@ -60,7 +61,7 @@ interface PlanningChatStore {
   updateFiles: (key: string, update: (files: File[]) => File[]) => void;
   stageFile: (key: string, file: File, path: string) => void;
   clearSentFiles: (key: string, files: File[]) => void;
-  update: (key: string, patch: Partial<Pick<PlanPreferences, 'draft' | 'catalogId' | 'reasoning' | 'editContext'>>) => void;
+  update: (key: string, patch: Partial<Pick<PlanPreferences, 'draft' | 'catalogId' | 'reasoning' | 'editContext' | 'dismissedErrorTurn'>>) => void;
   setEditContext: (key: string, context: string) => void;
   prepare: (key: string, text: string, catalogId: string, reasoning?: string, attachmentPaths?: string[]) => PlanningChatInput;
   acknowledge: (key: string, input: PlanningChatInput) => void;
