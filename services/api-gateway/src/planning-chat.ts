@@ -469,30 +469,66 @@ export function applyDocumentPatches(current: string, patches: PlanningDocumentP
 /** Only these explicit, valid JSON fences authorize service-controlled document writes. */
 export function extractPlanningUpdates(output: string): PlanningUpdate[] {
   const updates: PlanningUpdate[] = [];
-  const paths = new Set<string>();
+  const updateIndexByPath = new Map<string, number>();
+  const patchesByPath = new Map<string, PlanningDocumentPatch[]>();
   const { blocks, incomplete } = scanPlanUpdateFences(output);
   if (incomplete) {
     return fail('The planner returned an incomplete document update. No updates were applied.');
   }
-  let count = 0;
+  const items: Array<Record<string, unknown>> = [];
   for (const rawBlock of blocks) {
-    count += 1;
     let value: unknown;
     try { value = parsePlanUpdateJson(rawBlock); } catch {
       return fail('The planner returned invalid JSON in an atris-plan-update block. No updates were applied.');
     }
-    const item = value as { path?: unknown; content?: unknown; mode?: unknown; patches?: unknown } | null;
-    if (!item || typeof item !== 'object' || Array.isArray(item) || !(documentPath(item.path) || item.path === 'board.json') || paths.has(item.path.toLowerCase()) || count > 8) {
-      return fail('The planner returned an invalid, duplicate, or oversized document update. No updates were applied.');
+    if (Array.isArray(value)) {
+      if (value.length === 0) {
+        return fail('An atris-plan-update array block cannot be empty. No updates were applied.');
+      }
+      for (const entry of value) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+          return fail('Each entry in an atris-plan-update array block must be a JSON object. No updates were applied.');
+        }
+        items.push(entry as Record<string, unknown>);
+      }
+    } else if (value && typeof value === 'object') {
+      items.push(value as Record<string, unknown>);
+    } else {
+      return fail('Each atris-plan-update block must be a JSON object or non-empty array of objects. No updates were applied.');
+    }
+  }
+  if (items.length > 8) {
+    return fail(`The planner returned ${items.length} document update blocks (maximum 8). No updates were applied.`);
+  }
+  for (const item of items) {
+    const rawPath = item.path;
+    if (typeof rawPath !== 'string' || !rawPath.trim()) {
+      return fail('A document update block is missing a valid string "path". No updates were applied.');
+    }
+    const slashNormalized = rawPath.replace(/\\/g, '/');
+    const path = slashNormalized.split('/').includes('..')
+      ? rawPath
+      : slashNormalized.replace(/^(?:\.\/)+/, '');
+    if (!(documentPath(path) || path === 'board.json')) {
+      return fail(`Invalid document update path "${rawPath}". Expected "plan.md", "board.json", or "research/<file>.md". No updates were applied.`);
+    }
+    const lowerPath = path.toLowerCase();
+    const existingIndex = updateIndexByPath.get(lowerPath);
+    if (existingIndex !== undefined && (path === 'board.json' || updates[existingIndex].mode !== 'patch')) {
+      return fail(`Duplicate update block for "${path}". Only one block per path is allowed (use mode "patch" to combine multiple patches). No updates were applied.`);
     }
     let mode: PlanningUpdate['mode'];
     let content: string;
-    if (item.path === 'board.json') {
+    let parsedPatches: PlanningDocumentPatch[] | undefined;
+    if (path === 'board.json') {
       if (item.mode !== undefined && item.mode !== 'edits') {
-        return fail('The planner returned an invalid, duplicate, or oversized document update. No updates were applied.');
+        return fail(`Invalid mode "${String(item.mode)}" for "board.json" (expected "edits" or omitted). No updates were applied.`);
       }
-      if (typeof item.content === 'string') {
-        content = item.content;
+      const boardPayload = item.content === undefined && (item.mode === 'edits' || (item.mode === undefined && Array.isArray(item.edits)))
+        ? item.edits
+        : item.content;
+      if (typeof boardPayload === 'string') {
+        content = boardPayload;
         mode = item.mode;
         // Auto-detect edits array when the model forgot mode: "edits".
         if (mode === undefined) {
@@ -501,19 +537,19 @@ export function extractPlanningUpdates(output: string): PlanningUpdate[] {
             if (Array.isArray(parsed)) mode = 'edits';
           } catch { /* Let downstream board validation report the error. */ }
         }
-      } else if (Array.isArray(item.content)) {
+      } else if (Array.isArray(boardPayload)) {
         // Native JSON array for board edits (no double-escaping needed).
-        content = JSON.stringify(item.content);
+        content = JSON.stringify(boardPayload);
         mode = 'edits';
-      } else if (item.content && typeof item.content === 'object') {
+      } else if (boardPayload && typeof boardPayload === 'object') {
         if (item.mode === 'edits') {
-          return fail('The planner returned an invalid, duplicate, or oversized document update. No updates were applied.');
+          return fail('Invalid "content" for "board.json" with mode "edits": expected an array of board edits. No updates were applied.');
         }
         // Native JSON object for full board replacement (no double-escaping needed).
-        content = JSON.stringify(item.content);
+        content = JSON.stringify(boardPayload);
         mode = undefined;
       } else {
-        return fail('The planner returned an invalid, duplicate, or oversized document update. No updates were applied.');
+        return fail('Missing or invalid "content" for "board.json". Expected a JSON object, edits array, or JSON string. No updates were applied.');
       }
     } else if (item.mode === 'patch' || (item.mode === undefined && Array.isArray(item.patches))) {
       const rawPatches = item.patches !== undefined
@@ -521,28 +557,45 @@ export function extractPlanningUpdates(output: string): PlanningUpdate[] {
         : typeof item.content === 'string'
           ? (() => { try { return parsePlanUpdateJson(item.content); } catch { return null; } })()
           : item.content;
-      const patches = parseDocumentPatches(rawPatches);
-      content = JSON.stringify(patches);
+      parsedPatches = parseDocumentPatches(rawPatches);
+      content = JSON.stringify(parsedPatches);
       mode = 'patch';
     } else if (item.mode === 'append') {
       if (typeof item.content !== 'string' || !item.content.length) {
-        return fail('The planner returned an invalid, duplicate, or oversized document update. No updates were applied.');
+        return fail(`Invalid "content" for "${path}" with mode "append": expected a non-empty string. No updates were applied.`);
       }
       content = item.content;
       mode = 'append';
-    } else if (item.mode === undefined) {
+    } else if (item.mode === undefined || item.mode === 'replace' || item.mode === 'full') {
       if (typeof item.content !== 'string') {
-        return fail('The planner returned an invalid, duplicate, or oversized document update. No updates were applied.');
+        return fail(`Missing or non-string "content" for "${path}". No updates were applied.`);
       }
       content = item.content;
     } else {
-      return fail('The planner returned an invalid, duplicate, or oversized document update. No updates were applied.');
+      return fail(`Unsupported mode "${String(item.mode)}" for "${path}". Expected "patch", "append", "replace", "full", or omitted. No updates were applied.`);
+    }
+    if (existingIndex !== undefined) {
+      if (mode !== 'patch' || !parsedPatches) {
+        return fail(`Duplicate update block for "${path}". Only one non-patch block per path is allowed (use mode "patch" to combine multiple patches). No updates were applied.`);
+      }
+      const merged = [...(patchesByPath.get(lowerPath) ?? []), ...parsedPatches];
+      if (merged.length > 64) {
+        return fail(`Too many patches for "${path}" (${merged.length}; maximum 64). No updates were applied.`);
+      }
+      const mergedContent = JSON.stringify(merged);
+      if (mergedContent.includes('\0') || mergedContent.length > MAX_OUTPUT) {
+        return fail(`The update payload for "${path}" exceeded the ${MAX_OUTPUT} byte limit or contained invalid characters. No updates were applied.`);
+      }
+      patchesByPath.set(lowerPath, merged);
+      updates[existingIndex] = { ...updates[existingIndex], content: mergedContent };
+      continue;
     }
     if (content.includes('\0') || content.length > MAX_OUTPUT) {
-      return fail('The planner returned an invalid, duplicate, or oversized document update. No updates were applied.');
+      return fail(`The update payload for "${path}" exceeded the ${MAX_OUTPUT} byte limit or contained invalid characters. No updates were applied.`);
     }
-    paths.add(item.path.toLowerCase());
-    updates.push({ path: item.path, content, ...(mode ? { mode } : {}) });
+    updateIndexByPath.set(lowerPath, updates.length);
+    if (parsedPatches) patchesByPath.set(lowerPath, parsedPatches);
+    updates.push({ path, content, ...(mode ? { mode } : {}) });
   }
   return updates;
 }
@@ -1229,6 +1282,9 @@ export class PlanningChatController {
       'Optional top-level board fields: title, cover ("assets/<file>"), coverFit ("cover"|"logo"|"contain"), navLabel (1-40 chars), appearance {"font":"sans"|"editorial"|"mono","accent":"default"|"blue"|"sage"|"amber"|"rose","density":"comfortable"|"compact","navFont":"inherit"|"sans"|"editorial"|"mono"|"display"|"rounded","navSize":"xs"|"sm"|"md"|"lg","navWeight":"normal"|"medium"|"semibold"|"bold"}. Update styles through the same validated protocol, preserving unrelated content; keep replies brief.'] : []),
       `Current documents (JSON lines):\n${context}`,
       `Recent conversation (JSON; older messages may be omitted):\n${JSON.stringify(history)}`,
+      ...(state.status === 'failed' && state.error ? [
+        `Previous turn failed (no updates were applied): ${state.error.slice(0, 500)}`,
+      ] : []),
       `Current user message (JSON string):\n${JSON.stringify(text)}`,
     ].join('\n\n');
   }
@@ -1466,15 +1522,34 @@ export class PlanningChatController {
             // Antigravity normally emits incremental text_delta chunks, so strip a repeated
             // prefix when it is a cumulative snapshot OR an exact repeat of a substantial step snapshot
             // (>= 24 chars, avoiding false matches on short repeated incremental tokens like "a", "a").
-            const snapshot = (
-              ['opencode', 'codex'].includes(profile.runtimeType)
-                ? Boolean(previousProviderText && event.content.startsWith(previousProviderText))
-                : profile.runtimeType === 'antigravity'
-                  && Boolean(previousProviderText)
-                  && event.content.startsWith(previousProviderText)
-                  && (event.content.length > previousProviderText.length || event.content.length >= 24)
-            );
-            let delta = snapshot ? event.content.slice(previousProviderText.length) : event.content;
+            let delta = event.content;
+            if (['opencode', 'codex'].includes(profile.runtimeType)) {
+              if (previousProviderText && event.content.startsWith(previousProviderText)) {
+                delta = event.content.slice(previousProviderText.length);
+              }
+            } else if (profile.runtimeType === 'antigravity') {
+              const isCumulativePrev = Boolean(previousProviderText)
+                && event.content.startsWith(previousProviderText)
+                && (event.content.length > previousProviderText.length || event.content.length >= 24);
+              const isCumulativeOutput = Boolean(output)
+                && event.content.startsWith(output)
+                && (event.content.length > output.length || event.content.length >= 24);
+              const isDuplicateOutput = Boolean(output) && (
+                (event.content.length >= 24 && output.endsWith(event.content))
+                || (event.content.length >= 24
+                  && /`{3,}atris-plan-update\b[\s\S]*`{3,}/i.test(event.content)
+                  && output.includes(event.content))
+              );
+              if (isDuplicateOutput) {
+                delta = '';
+              } else if (isCumulativePrev && isCumulativeOutput) {
+                delta = event.content.slice(Math.max(previousProviderText.length, output.length));
+              } else if (isCumulativePrev) {
+                delta = event.content.slice(previousProviderText.length);
+              } else if (isCumulativeOutput) {
+                delta = event.content.slice(output.length);
+              }
+            }
             previousProviderText = event.content;
             if (delta && output && !output.endsWith('\n') && /^[ ]{0,3}`{3,}atris-plan-update\b/i.test(delta)) {
               delta = `\n${delta}`;
@@ -1550,7 +1625,26 @@ export class PlanningChatController {
                   validatePlanningBoard(payload, p);
                 } else return fail('The board update does not match the available snapshot. No updates were applied.');
               } else if (update.mode === 'patch') {
-                parseDocumentPatches(parsePlanUpdateJson(update.content));
+                const patches = parseDocumentPatches(parsePlanUpdateJson(update.content));
+                const baseRevision = revisions.get(update.path)
+                  ?? [...revisions.entries()].find(([k]) => k.toLowerCase() === update.path.toLowerCase())?.[1];
+                let currentDoc: { content: string; revision: string } | undefined;
+                try {
+                  currentDoc = this.options.store.readDocument(w, p, update.path);
+                } catch (error) {
+                  if (!isMissing(error)) throw error;
+                }
+                if (!currentDoc) {
+                  if (baseRevision == null) {
+                    return fail(`Cannot patch "${update.path}" because it does not exist yet. Emit full "content" instead of mode:"patch".`);
+                  }
+                } else if (currentDoc.revision === baseRevision) {
+                  try {
+                    applyDocumentPatches(currentDoc.content, patches);
+                  } catch {
+                    return fail(`Patch target for "${update.path}" was not found in the current document. Verify exact lines or edit the file directly.`);
+                  }
+                }
               }
             }
             const appliedPaths = new Set<string>();

@@ -1364,6 +1364,144 @@ for (const autoApprove of [false, true]) {
   } finally {
     await f2.controller.close();
   }
+  // 5. extractPlanningUpdates enhancements: array blocks, path normalization, board edits alias,
+  // markdown replace/full modes, patch block merging, and specific actionable error messages.
+  {
+    const arrayBlock = [
+      '```atris-plan-update',
+      JSON.stringify([
+        { path: './plan.md', mode: 'replace', content: '# Array Plan' },
+        { path: 'research\\notes.md', mode: 'full', content: '# Notes' },
+        { path: './board.json', edits: [{ target: 'item', id: 'a', changes: { status: 'done' } }] },
+      ]),
+      '```',
+    ].join('\n');
+    assert.deepEqual(extractPlanningUpdates(arrayBlock), [
+      { path: 'plan.md', content: '# Array Plan' },
+      { path: 'research/notes.md', content: '# Notes' },
+      { path: 'board.json', content: JSON.stringify([{ target: 'item', id: 'a', changes: { status: 'done' } }]), mode: 'edits' },
+    ]);
+
+    // board.json with mode: "edits" and edits alias (no content)
+    const boardEditsAlias = '```atris-plan-update\n' + JSON.stringify({
+      path: 'board.json',
+      mode: 'edits',
+      edits: [{ op: 'delete', target: 'item', id: 'x' }],
+    }) + '\n```';
+    assert.deepEqual(extractPlanningUpdates(boardEditsAlias), [
+      { path: 'board.json', content: JSON.stringify([{ op: 'delete', target: 'item', id: 'x' }]), mode: 'edits' },
+    ]);
+
+    // Merge multiple patch blocks targeting the same markdown path (case-insensitive)
+    const mergedPatches = [
+      '```atris-plan-update\n' + JSON.stringify({ path: 'research/Note.md', mode: 'patch', patches: [{ find: 'a', replace: 'b' }] }) + '\n```',
+      '```atris-plan-update\n' + JSON.stringify({ path: 'research/note.md', mode: 'patch', patches: [{ find: 'c', replace: 'd' }] }) + '\n```',
+    ].join('\n');
+    assert.deepEqual(extractPlanningUpdates(mergedPatches), [
+      {
+        path: 'research/Note.md',
+        mode: 'patch',
+        content: JSON.stringify([{ find: 'a', replace: 'b' }, { find: 'c', replace: 'd' }]),
+      },
+    ]);
+
+    // Specific actionable error messages
+    assert.throws(() => extractPlanningUpdates('```atris-plan-update\n[]\n```'), /array block cannot be empty/);
+    assert.throws(() => extractPlanningUpdates('```atris-plan-update\n[42]\n```'), /must be a JSON object/);
+    assert.throws(() => extractPlanningUpdates(update('../outside.md', 'bad')), /Invalid document update path "\.\.\/outside\.md"/);
+    assert.throws(() => extractPlanningUpdates(update('plan.md', 'a') + update('plan.md', 'b')), /Duplicate update block for "plan\.md"/);
+    assert.throws(() => extractPlanningUpdates('```atris-plan-update\n{"path":"board.json","mode":"patch","content":{}}\n```'), /Invalid mode "patch" for "board\.json"/);
+    assert.throws(() => extractPlanningUpdates('```atris-plan-update\n{"path":"plan.md","mode":"bogus","content":"x"}\n```'), /Unsupported mode "bogus" for "plan\.md"/);
+    assert.throws(() => extractPlanningUpdates('```atris-plan-update\n{"path":"plan.md","mode":"replace","content":123}\n```'), /Missing or non-string "content" for "plan\.md"/);
+    assert.throws(
+      () => extractPlanningUpdates('```atris-plan-update\n' + JSON.stringify(Array.from({ length: 9 }, (_, i) => ({ path: `research/doc${i}.md`, content: 'x' }))) + '\n```'),
+      /9 document update blocks \(maximum 8\)/,
+    );
+    assert.throws(
+      () => extractPlanningUpdates(
+        '```atris-plan-update\n' + JSON.stringify({ path: 'plan.md', mode: 'patch', patches: Array.from({ length: 40 }, () => ({ find: 'a', replace: 'b' })) }) + '\n```'
+        + '\n```atris-plan-update\n' + JSON.stringify({ path: 'plan.md', mode: 'patch', patches: Array.from({ length: 25 }, () => ({ find: 'c', replace: 'd' })) }) + '\n```',
+      ),
+      /Too many patches for "plan\.md" \(65; maximum 64\)/,
+    );
+  }
+
+  // 6. Patch target mismatch fails clearly when revision is unchanged, and prompt() receives state.error on follow-up.
+  const f3 = fixture('antigravity');
+  f3.store.documents.set('w:p:plan.md', { content: '# Plan\nActual content\n', revision: 'rev-1' });
+  try {
+    await f3.controller.send('w', 'p', input('patch-miss'));
+    await until(() => Boolean(f3.adapters[0]?.options));
+    f3.adapters[0].emit('task_completed', {
+      result: '```atris-plan-update\n{"path":"plan.md","mode":"patch","patches":[{"find":"Nonexistent line","replace":"New line"}]}\n```',
+    });
+    const failed = f3.controller.get('w', 'p');
+    assert.equal(failed.status, 'failed');
+    assert.match(failed.error || '', /Patch target for "plan\.md" was not found in the current document/);
+
+    // Follow-up turn receives Previous turn failed (no updates were applied): ... in prompt()
+    await f3.controller.send('w', 'p', { ...input('fix-it'), text: 'Fix & apply update' });
+    await until(() => Boolean(f3.adapters[1]?.options));
+    assert.match(
+      f3.adapters[1].options!.prompt,
+      /Previous turn failed \(no updates were applied\): Patch target for "plan\.md" was not found in the current document/,
+    );
+    f3.adapters[1].emit('task_completed', {
+      result: 'Fixed.\n```atris-plan-update\n{"path":"plan.md","mode":"patch","patches":[{"find":"Actual content","replace":"Fixed content"}]}\n```',
+    });
+    assert.equal(f3.controller.get('w', 'p').status, 'complete');
+    assert.equal(f3.store.readDocument('w', 'p', 'plan.md').content, '# Plan\nFixed content\n');
+  } finally {
+    await f3.controller.close();
+  }
+
+  // 7. Antigravity multi-step snapshot deduplication against output (cumulative, trailing, and embedded atris-plan-update).
+  const f4 = fixture('antigravity');
+  try {
+    await f4.controller.send('w', 'p', input('multi-snap'));
+    await until(() => Boolean(f4.adapters[0]?.options));
+    const step1 = 'Step 1 analysis complete.\n```atris-plan-update\n{"path":"plan.md","content":"# Multi Step"}\n```';
+    const step2Trail = '\nChecking remaining items in the workspace...';
+    f4.adapters[0].emit('text_delta', { content: 'Step 1 analysis complete.' });
+    f4.adapters[0].emit('text_delta', { content: '\n```atris-plan-update\n{"path":"plan.md","content":"# Multi Step"}\n```' });
+    f4.adapters[0].emit('text_delta', { content: step2Trail });
+    // Cumulative multi-step snapshot starting with output
+    f4.adapters[0].emit('text_delta', { content: step1 + step2Trail + '\nFinalizing...' });
+    // Trailing duplicate >= 24 chars
+    f4.adapters[0].emit('text_delta', { content: step2Trail + '\nFinalizing...' });
+    // Embedded atris-plan-update snapshot already present verbatim in output
+    f4.adapters[0].emit('text_delta', { content: step1 });
+    f4.adapters[0].emit('task_completed', { result: 'Antigravity task completed' });
+    const done4 = f4.controller.get('w', 'p');
+    assert.equal(done4.status, 'complete');
+    assert.equal(f4.store.readDocument('w', 'p', 'plan.md').content, '# Multi Step');
+
+    // Streaming two consecutive atris-plan-update blocks chunk-by-chunk must NOT drop the second opening fence
+    await f4.controller.send('w', 'p', input('two-fences'));
+    await until(() => Boolean(f4.adapters[1]?.options));
+    f4.adapters[1].emit('text_delta', { content: 'Updating both.\n' });
+    f4.adapters[1].emit('text_delta', { content: '```atris-plan-update\n' });
+    f4.adapters[1].emit('text_delta', { content: '{"path":"plan.md","content":"# Two Fences"}\n```\n' });
+    f4.adapters[1].emit('text_delta', { content: '```atris-plan-update\n' });
+    f4.adapters[1].emit('text_delta', { content: '{"path":"research/two.md","content":"# Second Fence"}\n```' });
+    f4.adapters[1].emit('task_completed', { result: 'Antigravity task completed' });
+    const done4b = f4.controller.get('w', 'p');
+    assert.equal(done4b.status, 'complete');
+    assert.equal(f4.store.readDocument('w', 'p', 'plan.md').content, '# Two Fences');
+    assert.equal(f4.store.readDocument('w', 'p', 'research/two.md').content, '# Second Fence');
+
+    // Patching a non-existent file fails clearly instead of 409 conflict
+    await f4.controller.send('w', 'p', input('patch-missing'));
+    await until(() => Boolean(f4.adapters[2]?.options));
+    f4.adapters[2].emit('task_completed', {
+      result: '```atris-plan-update\n{"path":"research/missing.md","mode":"patch","patches":[{"find":"a","replace":"b"}]}\n```',
+    });
+    const missingPatchState = f4.controller.get('w', 'p');
+    assert.equal(missingPatchState.status, 'failed');
+    assert.match(missingPatchState.error || '', /Cannot patch "research\/missing\.md" because it does not exist yet/);
+  } finally {
+    await f4.controller.close();
+  }
 }
 
 console.log('Planning chat: HTTP lifecycle, restart, CAS proposals, cancellation, model validation, independent conversations, archive/reopen, controls, native approval replies and portable attachments passed. No provider processes launched.');

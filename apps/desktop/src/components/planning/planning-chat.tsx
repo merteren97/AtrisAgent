@@ -39,6 +39,50 @@ const EMPTY_FILES: File[] = [];
 const MESSAGE_ROW_STYLE: CSSProperties = { contentVisibility: 'auto', containIntrinsicSize: 'auto 120px' };
 const MAX_PLANNING_CHAT_CACHE = 15;
 const planningChatCache = new Map<string, PlanningChatState>();
+const PLANNING_UPDATE_FAILURE_RE = /document update|atris-plan-update|board update|board edit|document patch|valid JSON|Invalid document path|Duplicate atris-plan-update|Duplicate update block|Too many atris-plan-update|Too many patches|Too many document update|Invalid mode|Unsupported mode|exceeds the \d+|exceeded the \d+|"content" for "|Cannot patch "|Expected 1[-–]64|Target (?:section|item)|not found in the current document|no longer exists|cannot be cleared|bodyAppend must be/i;
+
+export function isPlanningUpdateFailure(failed: boolean, error?: string): boolean {
+  return Boolean(failed && error && PLANNING_UPDATE_FAILURE_RE.test(error));
+}
+
+export function buildPlanningUpdateRepairPrompt(error?: string): string {
+  const basePrompt = 'The previous atris-plan-update block was incomplete or invalid, so no document/board changes were applied. Without redoing the research, emit only the corrected, complete ```atris-plan-update JSON block(s) (prefer mode:"patch" for large markdown files and mode:"edits" for board.json) and close every fence cleanly.';
+  const trimmedError = error?.trim();
+  if (!trimmedError) return basePrompt;
+  return `${basePrompt}\n\nValidation error: ${trimmedError.slice(0, 500)}`;
+}
+
+export function planningComposerStatusText({
+  running,
+  busy,
+  status,
+  updateFailure,
+}: {
+  running: boolean;
+  busy: boolean;
+  status?: string;
+  updateFailure: boolean;
+}): string {
+  if (running) return 'Working · settings apply next reply';
+  if (busy) return 'Saving…';
+  if (status === 'cancelled') return 'Stopped · partial response kept';
+  if (status === 'failed' || status === 'interrupted') {
+    return updateFailure ? 'Update validation failed · reply kept' : 'Response stopped · partial reply kept';
+  }
+  return 'Ready · @ for integrations';
+}
+
+export function isRejectedPlanUpdateMessage(
+  message: Pick<PlanningChatMessage, 'role' | 'turnId' | 'content'>,
+  failedUpdateTurnId?: string,
+): boolean {
+  return Boolean(
+    failedUpdateTurnId
+    && message.role === 'assistant'
+    && message.turnId === failedUpdateTurnId
+    && /```atris-plan-update/i.test(message.content),
+  );
+}
 
 function getCachedPlanningChat(cacheKey: string): PlanningChatState | undefined {
   return planningChatCache.get(cacheKey);
@@ -106,12 +150,13 @@ function boardEditReview(version: PlanningBoardVersion, content: string): string
 }
 const fileMime = (file: File) => ({ md: 'text/markdown', txt: 'text/plain', csv: 'text/csv', json: 'application/json', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', pdf: 'application/pdf' }[file.name.split('.').pop()?.toLowerCase() || ''] || file.type);
 
-const PlanningMessageRow = memo(function PlanningMessageRow({
+export const PlanningMessageRow = memo(function PlanningMessageRow({
   message,
   showAuthor,
   proposals,
   running,
   activeTurnId,
+  failedUpdateTurnId,
   busy,
   workspaceId,
   planId,
@@ -129,6 +174,7 @@ const PlanningMessageRow = memo(function PlanningMessageRow({
   proposals: PlanningChatProposal[];
   running: boolean;
   activeTurnId: string | null;
+  failedUpdateTurnId?: string;
   busy: boolean;
   workspaceId: string;
   planId: string;
@@ -141,6 +187,7 @@ const PlanningMessageRow = memo(function PlanningMessageRow({
   onLoadReview: (proposal: PlanningChatProposal) => void;
   onResolveArtifact: (messageTools: ManualToolItem[] | undefined, path: string) => void;
 }) {
+  const rejectedUpdateBlock = isRejectedPlanUpdateMessage(message, failedUpdateTurnId);
   const text = useMemo(
     () => (message.role === 'assistant' ? planningChatDisplayText(message.content) : message.content),
     [message.role, message.content],
@@ -219,6 +266,11 @@ const PlanningMessageRow = memo(function PlanningMessageRow({
         </div>
       )}
       {message.role === 'assistant' && !text && !hasProcess && message.partial && running && <p className="text-xs text-muted-foreground">Preparing document update…</p>}
+      {rejectedUpdateBlock && (
+        <p className="inline-flex items-center gap-1.5 rounded-md border border-destructive/30 bg-destructive/5 px-2.5 py-1 text-xs text-destructive">
+          Document update block rejected — see error details below
+        </p>
+      )}
       {message.role === 'assistant' && proposals.map(proposal => <div key={proposal.id} className="min-w-0 rounded-lg border border-border bg-card p-3">
         <div className="flex items-center gap-2"><FileText className="size-4 shrink-0 text-muted-foreground" /><span className="min-w-0 flex-1 break-all text-xs font-medium">{proposal.path}</span>{proposal.status === 'applied' && <Check className="size-3.5 shrink-0 text-primary" />}</div>
         <p className="mt-2 text-xs leading-relaxed text-muted-foreground">{proposal.status === 'applied' ? proposal.path === 'board.json' ? 'Board updated' : 'Document updated' : proposal.status === 'conflict' ? 'Changed while the assistant was working. Compare before applying.' : 'Update pending'}</p>
@@ -797,7 +849,8 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
   const controlAgent = { ...conversation, name: planningCliName(conversation.runtimeType) };
   const failed = chat?.status === 'failed' || chat?.status === 'interrupted';
   const retryMessage = failed ? [...(chat?.messages || [])].reverse().find(message => message.role === 'user' && message.turnId === chat?.turnId) : undefined;
-  const updateFailure = Boolean(failed && chat?.error && /document update|atris-plan-update|board update|valid JSON/i.test(chat.error));
+  const updateFailure = isPlanningUpdateFailure(failed, chat?.error);
+  const failedUpdateTurnId = updateFailure ? (chat?.turnId ?? undefined) : undefined;
   const chatErrorKey = chat?.error ? `${chat.turnId || ''}:${chat.error}` : undefined;
   const visibleChatError = chat?.error && chatErrorKey !== dismissedChatErrorKey ? chat.error : undefined;
   const visibleErrorText = [loadError, actionError, visibleChatError].filter(Boolean).join('\n');
@@ -877,6 +930,7 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
             proposals={proposalsByTurn.get(message.turnId) || EMPTY_PROPOSALS}
             running={running}
             activeTurnId={chat?.turnId ?? null}
+            failedUpdateTurnId={failedUpdateTurnId}
             busy={busy}
             workspaceId={workspaceId}
             planId={planId}
@@ -919,7 +973,7 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
                 variant="secondary"
                 className="h-7 text-xs"
                 disabled={busy || !model || Boolean(loadError)}
-                onClick={() => void send(undefined, 'The previous atris-plan-update block was incomplete or invalid, so no document/board changes were applied. Without redoing the research, emit only the corrected, complete ```atris-plan-update JSON block(s) (prefer mode:"patch" for large markdown files and mode:"edits" for board.json) and close every fence cleanly.')}
+                onClick={() => void send(undefined, buildPlanningUpdateRepairPrompt(chat?.error))}
               >
                 <Sparkles className="mr-1.5 size-3" />Fix &amp; apply update
               </Button>
@@ -969,7 +1023,7 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
           onRetry={itemId => void retryQueued(itemId)}
           onCancel={itemId => void cancelQueued(itemId)}
         />
-        <ManualComposer key={conversation.id} surface="planning" agent={controlAgent} agents={conversations} native live={Boolean(chat) && !loadError} pending={busy} sendDisabled={!model} draft={preferences.draft} files={files} onDraft={value => update(key, { draft: value })} onAddFiles={addIncomingFiles} onRemoveFile={file => usePlanningChatStore.getState().updateFiles(key, current => current.filter(item => item !== file))} onSend={() => void send()} onApply={applyModel} autoApprove={conversation.runtimeType === 'opencode' ? { available: Boolean(chat), enabled: conversation.openCodeAutoApprove } : undefined} onAutoApprove={async enabled => { await onPatch({ openCodeAutoApprove: enabled }); }} permissionControl={conversation.runtimeType === 'codex' ? <CodexPermissions agent={controlAgent} live={false} disabled={busy} onApply={applyPermissions} /> : undefined} statusText={running ? 'Working · settings apply next reply' : busy ? 'Saving…' : chat?.status === 'cancelled' ? 'Stopped · partial response kept' : failed ? 'Response stopped · partial reply kept' : 'Ready · @ for integrations'} />
+        <ManualComposer key={conversation.id} surface="planning" agent={controlAgent} agents={conversations} native live={Boolean(chat) && !loadError} pending={busy} sendDisabled={!model} draft={preferences.draft} files={files} onDraft={value => update(key, { draft: value })} onAddFiles={addIncomingFiles} onRemoveFile={file => usePlanningChatStore.getState().updateFiles(key, current => current.filter(item => item !== file))} onSend={() => void send()} onApply={applyModel} autoApprove={conversation.runtimeType === 'opencode' ? { available: Boolean(chat), enabled: conversation.openCodeAutoApprove } : undefined} onAutoApprove={async enabled => { await onPatch({ openCodeAutoApprove: enabled }); }} permissionControl={conversation.runtimeType === 'codex' ? <CodexPermissions agent={controlAgent} live={false} disabled={busy} onApply={applyPermissions} /> : undefined} statusText={planningComposerStatusText({ running, busy, status: chat?.status, updateFailure })} />
       </div>
     </div>
     <Dialog open={!!review} onOpenChange={open => { if (!open && !busy) setReview(undefined); }}>

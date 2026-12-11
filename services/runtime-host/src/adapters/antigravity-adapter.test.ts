@@ -287,6 +287,121 @@ claude-opus-4-6-thinking   Claude Opus 4.6 (Thinking)
     (adapter2 as any).cleanupSessionState('stream-2');
   }
 
+  // Whitespace-variant result deduplication + unclosed atris-plan-update / empty-state tool soft-terminal guards
+  {
+    const bus3 = new LocalEventBus();
+    const events3: AgentEvent[] = [];
+    bus3.on('*', (event) => { events3.push(event); });
+    const adapter3 = new AntigravityAdapter(bus3);
+    (adapter3 as any).sessionContext.set('stream-3', { missionId: 'm-3', taskId: 't-3' });
+    const fakeChild3 = Object.assign(new EventEmitter(), { exitCode: null, signalCode: null }) as unknown as ChildProcess;
+    (adapter3 as any).activeProcesses.set('stream-3', fakeChild3);
+
+    // Tool step with RUNNING state must be treated as pending and block softTerminalTimers
+    (adapter3 as any).handleStreamLine('stream-3', JSON.stringify({
+      event: 'step_update',
+      step_update: { step_index: 1, step_type: 'tool_call', state: 'RUNNING', tool_name: 'read_file', args: { path: 'a.ts' } },
+    }));
+    (adapter3 as any).handleStreamLine('stream-3', JSON.stringify({
+      event: 'step_update',
+      step_update: { step_index: 2, step_type: 'agent_response', state: 'DONE', text_delta: 'Checking file.' },
+    }));
+    assert((adapter3 as any).softTerminalTimers.has('stream-3') === false, 'does not arm soft-terminal timer while a RUNNING tool call is pending');
+
+    // Complete the tool call
+    (adapter3 as any).handleStreamLine('stream-3', JSON.stringify({
+      event: 'step_update',
+      step_update: { step_index: 1, step_type: 'tool_call', state: 'DONE', tool_name: 'read_file', output: 'ok' },
+    }));
+
+    // Unclosed atris-plan-update fence must NOT arm softTerminalTimers
+    (adapter3 as any).handleStreamLine('stream-3', JSON.stringify({
+      event: 'step_update',
+      step_update: {
+        step_index: 3,
+        step_type: 'agent_response',
+        state: 'DONE',
+        text_delta: '\n```atris-plan-update\n{"items":[{"id":"1"}]}\n',
+      },
+    }));
+    assert((adapter3 as any).softTerminalTimers.has('stream-3') === false, 'does not arm soft-terminal timer when atris-plan-update fence is unclosed');
+
+    // Close the fence
+    (adapter3 as any).handleStreamLine('stream-3', JSON.stringify({
+      event: 'step_update',
+      step_update: { step_index: 4, step_type: 'agent_response', state: 'DONE', text_delta: '```' },
+    }));
+    const textDeltasBeforeResult = events3.filter((e) => e.type === 'text_delta').length;
+
+    // Result event with slightly whitespace-variant content must NOT emit a duplicate text_delta
+    (adapter3 as any).handleStreamLine('stream-3', JSON.stringify({
+      event: 'result',
+      result: {
+        status: 'SUCCESS',
+        response: 'Checking file.  \r\n```atris-plan-update\n{"items":[{"id":"1"}]}\n```  ',
+      },
+    }));
+    const textDeltasAfterResult = events3.filter((e) => e.type === 'text_delta').length;
+    assert(
+      textDeltasAfterResult === textDeltasBeforeResult,
+      'result event with whitespace-variant content does not emit duplicate text_delta on top of accumulated',
+    );
+    (adapter3 as any).cleanupSessionState('stream-3');
+  }
+
+  // Inner code fence inside unclosed atris-plan-update + result with new trailing prose
+  {
+    const bus4 = new LocalEventBus();
+    const events4: AgentEvent[] = [];
+    bus4.on('*', (event) => { events4.push(event); });
+    const adapter4 = new AntigravityAdapter(bus4);
+    (adapter4 as any).sessionContext.set('stream-4', { missionId: 'm-4', taskId: 't-4' });
+    const fakeChild4 = Object.assign(new EventEmitter(), { exitCode: null, signalCode: null }) as unknown as ChildProcess;
+    (adapter4 as any).activeProcesses.set('stream-4', fakeChild4);
+
+    // Unclosed atris-plan-update containing an inner ```csharp fence must NOT arm softTerminalTimers
+    (adapter4 as any).handleStreamLine('stream-4', JSON.stringify({
+      event: 'step_update',
+      step_update: {
+        step_index: 1,
+        step_type: 'agent_response',
+        state: 'DONE',
+        text_delta: '```atris-plan-update\n{"path":"plan.md","content":"```csharp\nvar x = 1;\n```\n',
+      },
+    }));
+    assert(
+      (adapter4 as any).softTerminalTimers.has('stream-4') === false,
+      'does not arm soft-terminal timer when unclosed atris-plan-update contains an inner markdown fence',
+    );
+
+    // Close the JSON and outer fence cleanly
+    (adapter4 as any).handleStreamLine('stream-4', JSON.stringify({
+      event: 'step_update',
+      step_update: {
+        step_index: 2,
+        step_type: 'agent_response',
+        state: 'DONE',
+        text_delta: '"}\n```',
+      },
+    }));
+
+    // Result event with the same atris-plan-update block PLUS new trailing prose must NOT suppress the new prose
+    const deltasBefore = events4.filter((e) => e.type === 'text_delta').length;
+    (adapter4 as any).handleStreamLine('stream-4', JSON.stringify({
+      event: 'result',
+      result: {
+        status: 'SUCCESS',
+        response: '```atris-plan-update\n{"path":"plan.md","content":"```csharp\nvar x = 1;\n```\n"}\n```\nApplied the C# snippet.',
+      },
+    }));
+    const deltasAfter = events4.filter((e) => e.type === 'text_delta');
+    assert(
+      deltasAfter.length > deltasBefore && deltasAfter[deltasAfter.length - 1]?.content?.includes('Applied the C# snippet.'),
+      'result event with new trailing prose outside matched atris-plan-update block is not suppressed',
+    );
+    (adapter4 as any).cleanupSessionState('stream-4');
+  }
+
   console.log(`\nAntigravity adapter tests: ${passed} passed, ${failed} failed`);
   if (failed > 0) process.exit(1);
 }
