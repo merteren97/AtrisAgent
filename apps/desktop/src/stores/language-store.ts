@@ -22,6 +22,9 @@ export const useLanguageStore = create<LanguageState>()(
 
 const translations: Record<Language, Record<string, string>> = {
   en: {
+    'Edit': 'Edit',
+    'Edit with AI': 'Edit with AI',
+    'Plan repair request': 'Plan repair request',
     'Workspaces': 'Workspaces',
     'Active Missions': 'Active Missions',
     'Needs Review': 'Needs Review',
@@ -88,6 +91,9 @@ const translations: Record<Language, Record<string, string>> = {
     'The plan data could not be loaded. Your files are preserved on disk—retry loading or recover from .history/.': 'The plan data could not be loaded. Your files are preserved on disk—retry loading or recover from .history/.'
   },
   tr: {
+    'Edit': 'Düzenle',
+    'Edit with AI': 'YZ ile düzenle',
+    'Plan repair request': 'Plan onarım isteği',
     'Workspaces': 'Çalışma Alanları',
     'Active Missions': 'Aktif Görevler',
     'Needs Review': 'İnceleme Bekliyor',

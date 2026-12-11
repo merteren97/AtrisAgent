@@ -1,3 +1,5 @@
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import assert from 'node:assert/strict';
 import type { CodexPermissionMode } from '@atris-agent-code/domain';
 import { CodexAdapter, buildCodexExecArgs } from './codex-adapter';
@@ -115,3 +117,50 @@ for (const mode of ['read-only', 'ask-for-approval', 'full-access'] as const) {
 await assert.rejects(adapter.respondToApproval(), /configured before the run/);
 assert.equal(adapter.isSessionAlive('task'), false);
 console.log('[PASS] Planning permissions use help capability probes, fail closed when unsupported, and cannot apply interactive approvals in flight');
+
+const stream = new CodexAdapter() as any;
+const output: any[] = [];
+stream.emitEvent = (event: unknown) => output.push(event);
+stream.sessionContext.set('session', {missionId: 'mission', taskId: 'task'});
+const state = {sessionId: 'session', threadId: 'thread', activeTurnId: 'turn', preserveProviderSession: true};
+const notify = (method: string, params: unknown) => stream.handleAppServerMessage(state, {method, params});
+notify('turn/completed', {threadId: 'helper', turn: {status: 'completed'}});
+notify('turn/completed', {turn: {id: 'old', status: 'completed'}});
+notify('item/agentMessage/delta', {phase: 'analysis', delta: 'private'});
+for (const delta of ['a', 'a', 'bc']) notify('item/agentMessage/delta', {itemId: 'one', delta});
+notify('item/completed', {item: {type: 'agentMessage', id: 'one', text: 'aabc!'}});
+for (const [type, text] of [['item.updated', 'a'], ['item.updated', 'aa'], ['item.completed', 'aabc!']]) {
+  stream.handleJsonLine('session', JSON.stringify({type, item: {type: 'agent_message', id: 'two', text}}));
+}
+assert.equal(output.map(e => e.content).join(''), 'aabc!aabc!');
+notify('turn/completed', {turn: {id: 'turn', status: 'interrupted'}});
+assert.equal(output.at(-1).type, 'task_failed');
+
+// The first prompt must be sent exactly once even when thread/resume returns
+// a JSONL frame larger than 2 MiB and splits a UTF-8 character between reads.
+const stdout = new PassThrough();
+const stdin = new PassThrough();
+const child = Object.assign(new EventEmitter(), { stdout, stdin, stderr: new PassThrough(), exitCode: null });
+const requests: string[] = [];
+stdin.on('data', chunk => {
+  const { method, id, params } = JSON.parse(chunk.toString());
+  requests.push(method);
+  if (!id) return;
+  if (method === 'thread/resume') {
+    const frame = Buffer.from(JSON.stringify({id, result: { thread: { history: 'x'.repeat(3 * 1024 * 1024), id: 'thread-?' } }}) + '\n');
+    const split = frame.indexOf('?') + 1;
+    stdout.write(frame.subarray(0, split));
+    stdout.write(frame.subarray(split));
+    return;
+  }
+  if (method === 'turn/start') {
+    assert.equal(params.threadId, 'thread-?');
+    assert.equal(params.input[0].text, 'Task');
+  }
+  stdout.write(JSON.stringify({id, result: method === 'turn/start' ? {turn: {id: 't'}} : {}}) + '\n');
+});
+const resumed = new CodexAdapter(undefined, (() => child) as any);
+resumed.probeCapabilities = adapter.probeCapabilities;
+await resumed.spawnAgent({...spawnOptions, enableCoordinationMcp: false, providerSessionId: 'thread-?'});
+assert.deepEqual(requests, ['initialize', 'initialized', 'thread/resume', 'turn/start']);
+child.emit('close', 0, null);

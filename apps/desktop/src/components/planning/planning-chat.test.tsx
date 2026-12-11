@@ -122,7 +122,13 @@ assert.equal(isPlanningUpdateFailure(true, 'Network connection timed out'), fals
 
 // Repair prompt includes bounded validation error reason when present.
 const baseRepairPrompt = buildPlanningUpdateRepairPrompt('   ');
-assert.doesNotMatch(baseRepairPrompt, /Validation error:/);
+assert.doesNotMatch(baseRepairPrompt, /Validation error:|atris-plan-update/);
+assert.match(baseRepairPrompt, /board_edit or plan_patch/);
+assert.match(buildPlanningUpdateRepairPrompt(undefined, false), /atris-plan-update/);
+store.update(first, { dismissedErrorTurn: 'old-turn' });
+await usePlanningChatStore.persist.rehydrate();
+assert.equal(usePlanningChatStore.getState().plans[first]?.dismissedErrorTurn, 'old-turn');
+assert.equal(usePlanningChatStore.getState().plans[other]?.dismissedErrorTurn, undefined);
 const longError = 'Invalid board edit: ' + 'x'.repeat(600);
 const repairWithError = buildPlanningUpdateRepairPrompt(`  ${longError}  `);
 assert.match(repairWithError, /Validation error: Invalid board edit: x+/);
@@ -168,6 +174,12 @@ const rejectedRowProps = {
   onLoadReview: () => {},
   onResolveArtifact: () => {},
 };
+for (const useMcp of [true, false]) {
+  const row = renderToStaticMarkup(<PlanningMessageRow {...rejectedRowProps}
+    message={{ id: 'repair', role: 'user', turnId: 'attempt', createdAt: '', content: buildPlanningUpdateRepairPrompt('invalid', useMcp) }} />);
+  assert.match(row, /<summary[^>]*>Plan repair request/);
+  assert.doesNotMatch(row, />You</);
+}
 const rejectedAssistantHtml = renderToStaticMarkup(
   <PlanningMessageRow
     {...rejectedRowProps}

@@ -10,6 +10,7 @@ import rateLimit from 'express-rate-limit';
 import Database from 'better-sqlite3';
 import { migrateDatabase } from '@atris-agent-code/database';
 import { AtrisAuthService, installAuthRoutes } from './auth';
+import { ManualConversationStore } from './manual-conversations';
 import { installPlanningRoutes } from './planning-routes';
 import { installPlanningShareRoutes } from './planning-share-routes';
 import { installPlanningShareWorkspaceRoutes } from './planning-share-workspaces';
@@ -286,10 +287,11 @@ test('workspace links persist localPlanId, paginate without N+1, prune safely, a
   );
   app.use(express.json());
   installAuthRoutes(app, auth, 'transport-token');
-  installPlanningRoutes(app, store);
+  const manualStore = new ManualConversationStore(sql, wsDir);
+  installPlanningRoutes(app, store, { sqlite: sql });
   installPlanningShareWorkspaceRoutes(app, sql, auth, undefined, {
     store,
-    manualStore: {} as never,
+    manualStore,
     runtimeHost: {} as never,
     sqlite: sql,
     startOrchestrator: async () => ({ missionId: 'mission-shared-1' }),
@@ -370,4 +372,24 @@ test('workspace links persist localPlanId, paginate without N+1, prune safely, a
   assert.equal(localExecs.executions[0].executionId, localExecId);
   assert.equal(localExecs.executions[0].target, 'manual');
   assert.match(localExecs.executions[0].planRevision ?? '', /^[a-f0-9]{64}$/);
+
+  const conversation = manualStore.create(wsId, 'Linked Manual');
+  store.recordExecutionTarget(wsId, localPlan.id, localExecId, conversation.id);
+  const localRuns = async () => (await (await req('/api/workspaces/' + wsId + '/plans/' + localPlan.id + '/executions')).json() as { executions: { targetId: string }[] }).executions;
+  assert.deepEqual((await localRuns()).map(run => run.targetId), [conversation.id]);
+
+  // A shared snapshot uses the same local Manual conversation lookup.
+  const sharedManual = randomUUID();
+  const sharedDir = path.join(path.dirname(handoffBody.source.snapshotPath), sharedManual);
+  fs.mkdirSync(sharedDir);
+  fs.writeFileSync(path.join(sharedDir, 'request.json'), JSON.stringify({
+    schemaVersion: 1, id: sharedManual, target: 'manual', targetId: conversation.id, createdAt: new Date().toISOString(), files: [],
+  }));
+  const sharedRuns = async () => (await (await req('/api/planning-share-workspaces/' + wsId + '/plans/' + planA + '/executions')).json() as typeof sharedExecs).executions;
+  assert.equal((await sharedRuns()).length, 2);
+  manualStore.remove(conversation.id);
+  assert.deepEqual(await localRuns(), []);
+  assert.deepEqual(await sharedRuns(), sharedExecs.executions);
+  assert.equal(store.getExecution(wsId, localPlan.id, localExecId).targetId, conversation.id);
+  assert.ok(fs.existsSync(path.join(sharedDir, 'request.json')));
 });

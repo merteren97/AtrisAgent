@@ -54,6 +54,23 @@ interface TargetResult {
 }
 interface Receipt { payload: string; prepared: string; result: string | null; target_id: string | null }
 
+const MANUAL_TARGET = 'SELECT 1 FROM manual_conversations WHERE workspace_id = ? AND id = ?';
+
+/** Snapshots outlive deleted conversations. Resolve current links without mutating history. */
+export function availablePlanningRuns<T extends { target: string; targetId: string | null }>(
+  sqlite: Database.Database, workspaceId: string, runs: T[],
+): T[] {
+  if (!runs.some(run => run.target === 'manual' && run.targetId !== null)) return runs;
+  const exists = sqlite.prepare(MANUAL_TARGET);
+  return runs.filter(run => run.target !== 'manual' || run.targetId === null || exists.get(workspaceId, run.targetId));
+}
+
+function checkReplayTarget(sqlite: Database.Database, workspaceId: string, input: PlanningHandoffInput, receipt: Receipt): void {
+  if (input.target === 'manual' && !sqlite.prepare(MANUAL_TARGET).get(workspaceId, receipt.target_id)) {
+    fail('The linked Manual conversation was deleted. Start a new run.', 410, 'HANDOFF_TARGET_GONE');
+  }
+}
+
 function fail(message: string, status = 400, code = 'INVALID_HANDOFF_REQUEST'): never {
   throw new PlanningError(message, status, code);
 }
@@ -271,6 +288,7 @@ export async function executeSharedPlanHandoff(
     result = JSON.parse(receipt.result!) as TargetResult;
   }
   if (options.fenced?.(workspaceId)) fail('Workspace deletion is in progress.', 409, 'DELETION_IN_PROGRESS');
+  if (duplicate) checkReplayTarget(sqlite, workspaceId, input, receipt);
   const execution = params.recordSnapshotTarget(input.id, receipt.target_id!);
   return {
     id: input.id,
@@ -369,6 +387,7 @@ export function installPlanningHandoffRoutes(app: Application, options: Planning
       result = JSON.parse(receipt.result!) as TargetResult;
     }
     checkFence(w);
+    if (duplicate) checkReplayTarget(sqlite, w, input, receipt);
     const execution = store.recordExecutionTarget(w, p, input.id, receipt.target_id!);
     return { id: input.id, target: input.target, status: input.target === 'manual' ? 'ready' : 'queued',
       duplicate, execution, source: prepared.source, prompt: prepared.prompt, ...result };

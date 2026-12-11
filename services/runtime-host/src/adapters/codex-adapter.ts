@@ -109,7 +109,10 @@ export class CodexAdapter extends BaseRuntimeAdapter {
   readonly runtimeType: RuntimeType = 'codex';
 
   private authFlows = new Map<string, PendingAuth>();
-  private sessionContext = new Map<string, { missionId: string; taskId: string }>();
+  private sessionContext = new Map<string, {
+    missionId: string; taskId: string;
+    streaming?: { itemId?: string; text: string };
+  }>();
   private terminalSessions = new Set<string>();
   private finalMessages = new Map<string, string>();
   private fallbackToolEventSequence = new Map<string, number>();
@@ -574,6 +577,7 @@ export class CodexAdapter extends BaseRuntimeAdapter {
     state.taskId = options.taskId;
     state.preserveProviderSession = Boolean(options.preserveProviderSession);
     state.finalMessage = undefined;
+    state.activeTurnId = undefined;
 
     const session: AgentSession = {
       id: sessionId,
@@ -655,18 +659,30 @@ export class CodexAdapter extends BaseRuntimeAdapter {
       },
     };
 
-    const stdoutDecoder = new StringDecoder('utf8');
+    // Resuming a thread can return a full rollout in one fragmented RPC.
+    let chunks: Buffer[] = [], buffered = 0;
     const stderrDecoder = new StringDecoder('utf8');
-    let stdoutBuffer = '';
     let stderrBuffer = '';
     let startupCompleted = false;
 
     child.stdout?.on('data', (chunk: Buffer) => {
-      stdoutBuffer += stdoutDecoder.write(chunk);
-      const lines = stdoutBuffer.split(/\r?\n/);
-      stdoutBuffer = lines.pop() || '';
-      if (stdoutBuffer.length > MAX_STREAM_BUFFER_CHARS) stdoutBuffer = stdoutBuffer.slice(-MAX_STREAM_BUFFER_CHARS);
-      for (const line of lines) {
+      let start = 0;
+      while (start < chunk.length && !state.closed) {
+        const newline = chunk.indexOf(10, start);
+        const part = chunk.subarray(start, newline < 0 ? chunk.length : newline);
+        buffered += part.length;
+        if (buffered > 64 * 1024 * 1024) {
+          chunks = [];
+          const error = new Error('Codex app-server exceeded the protocol frame size limit.');
+          this.failPendingAppServerRpcs(state, error);
+          if (startupCompleted) this.emitFailure(state.sessionId, error.message);
+          void this.closeAppServer(state);
+          return;
+        }
+        chunks.push(part);
+        if (newline < 0) break;
+        const line = (chunks.length === 1 ? part : Buffer.concat(chunks, buffered)).toString('utf8');
+        chunks = []; buffered = 0; start = newline + 1;
         if (!line.trim()) continue;
         try {
           const message = JSON.parse(line);
@@ -695,8 +711,7 @@ export class CodexAdapter extends BaseRuntimeAdapter {
     });
 
     child.on('close', (code, signal) => {
-      const stdoutTail = stdoutDecoder.end();
-      if (stdoutTail) stdoutBuffer += stdoutTail;
+      const stdoutBuffer = Buffer.concat(chunks).toString('utf8');
       if (stdoutBuffer.trim()) {
         try {
           this.handleAppServerMessage(state, JSON.parse(stdoutBuffer));
@@ -920,9 +935,17 @@ export class CodexAdapter extends BaseRuntimeAdapter {
     }
     if (event.type === 'item.completed' || event.type === 'item.started' || event.type === 'item.updated') {
       const item = event.item || {};
-      if (item.type === 'agent_message' && item.text) {
+      if (item.type === 'agent_message' && typeof item.text === 'string' && item.text) {
+        if (item.channel === 'analysis' || item.phase === 'analysis') return;
+        // Normalize growing exec snapshots and the app-server's final snapshot
+        // here, so consumers can append true deltas (including repeated tokens).
+        const itemId = identifierValue(item.id, event.itemId, event.item_id);
+        const previous = context.streaming;
+        const same = previous && (!itemId || !previous.itemId || itemId === previous.itemId);
+        const content = same && item.text.startsWith(previous.text) ? item.text.slice(previous.text.length) : item.text;
+        context.streaming = event.type === 'item.completed' ? undefined : { itemId, text: item.text };
         if (event.type === 'item.completed') this.finalMessages.set(sessionId, redactSecrets(item.text));
-        this.emitEvent({ id: crypto.randomUUID(), type: 'text_delta', missionId: context.missionId, agentInstanceId: sessionId, content: item.text, timestamp });
+        if (content) this.emitEvent({ id: crypto.randomUUID(), type: 'text_delta', missionId: context.missionId, agentInstanceId: sessionId, content, timestamp });
       } else if (item.type === 'reasoning' && (item.text || item.summary)) {
         this.emitEvent({ id: crypto.randomUUID(), type: 'agent_thought', missionId: context.missionId, taskId: context.taskId, agentInstanceId: sessionId, thought: item.text || item.summary, timestamp });
       } else if (item.type === 'command_execution') {
@@ -1015,7 +1038,7 @@ export class CodexAdapter extends BaseRuntimeAdapter {
       const timer = setTimeout(() => {
         state.pendingRpc.delete(id);
         reject(new Error(`Codex app-server RPC '${method}' timed out.`));
-      }, APP_SERVER_RPC_TIMEOUT_MS);
+      }, ['thread/start', 'thread/resume', 'turn/start'].includes(method) ? 60_000 : APP_SERVER_RPC_TIMEOUT_MS);
       state.pendingRpc.set(id, { resolve, reject, timer });
       try {
         this.writeAppServerMessage(state, { id, method, params });
@@ -1097,14 +1120,23 @@ export class CodexAdapter extends BaseRuntimeAdapter {
     const params = message.params || {};
     const timestamp = new Date().toISOString();
 
+    if (state.threadId && params.threadId && params.threadId !== state.threadId) return;
+    const turnId = identifierValue(params.turnId, params.turn?.id);
+    if (turnId && state.activeTurnId && state.activeTurnId !== 'active' && turnId !== state.activeTurnId) return;
     if (method === 'turn/started') {
       state.activeTurnId = identifierValue(params.turn?.id, params.turnId) || state.activeTurnId || 'active';
       return;
     }
     if (method === 'item/agentMessage/delta' || method === 'agent_message_delta') {
+      if (params.channel === 'analysis' || params.phase === 'analysis') return;
       const delta = typeof params.delta === 'string' ? params.delta : typeof params.text === 'string' ? params.text : '';
       if (delta) {
-        state.finalMessage = `${state.finalMessage || ''}${delta}`;
+        const itemId = identifierValue(params.itemId, params.item_id);
+        if (!context.streaming || (itemId && context.streaming.itemId !== itemId)) {
+          context.streaming = { itemId, text: '' };
+        }
+        context.streaming.text += delta;
+        state.finalMessage = context.streaming.text;
         this.emitEvent({ id: crypto.randomUUID(), type: 'text_delta', missionId: context.missionId, agentInstanceId: sessionId, content: delta, timestamp });
       }
       return;
@@ -1117,6 +1149,7 @@ export class CodexAdapter extends BaseRuntimeAdapter {
       return;
     }
     if (method === 'item/started' || method === 'item/completed' || method === 'item.started' || method === 'item.completed') {
+      if (params.item?.phase === 'analysis' || params.item?.channel === 'analysis') return;
       const normalizedType = method.replace('/', '.');
       this.handleJsonLine(sessionId, JSON.stringify({ type: normalizedType, ...params, item: normalizeAppServerItem(params.item || params) }));
       if (normalizedType === 'item.completed' && (params.item?.type === 'agentMessage' || params.item?.type === 'agent_message') && params.item?.text) {
@@ -1128,8 +1161,8 @@ export class CodexAdapter extends BaseRuntimeAdapter {
       state.activeTurnId = undefined;
       this.recordProviderUsage(sessionId, params, { accumulate: true });
       const status = String(params.turn?.status || params.status || '').toLowerCase();
-      if (status === 'failed') {
-        this.emitFailure(sessionId, params.turn?.error?.message || params.error?.message || 'Codex turn failed');
+      if (['failed', 'interrupted', 'cancelled', 'canceled'].includes(status)) {
+        this.emitFailure(sessionId, params.turn?.error?.message || params.error?.message || 'Codex turn ' + status);
       } else {
         this.emitCompleted(sessionId, state.finalMessage || params.turn?.finalMessage || this.finalMessages.get(sessionId) || 'Codex turn completed');
       }
