@@ -96,7 +96,7 @@ const MAX_STREAM_LINE_CHARS = 2 * 1024 * 1024;
 const TERMINAL_EXIT_GRACE_MS = 750;
 const TERMINAL_FORCE_KILL_MS = 3_000;
 const PROCESS_EXIT_STREAM_DRAIN_MS = 150;
-const FINAL_RESPONSE_QUIET_GRACE_MS = 2_500;
+const FINAL_RESPONSE_QUIET_GRACE_MS = 8_000;
 const TERMINAL_RELEASE_GRACE_MS = TERMINAL_EXIT_GRACE_MS + TERMINAL_FORCE_KILL_MS + 500;
 const ANTIGRAVITY_AUTH_PROBE_MARKER = 'ATRIS_AUTH_OK';
 const AGY_VERSION_TIMEOUT_MS = 8_000;
@@ -104,6 +104,99 @@ const AGY_AUTH_PROBE_TIMEOUT_MS = 75_000;
 const AGY_MODEL_DISCOVERY_TIMEOUT_MS = 12_000;
 const AGY_PROBE_OUTPUT_LIMIT_BYTES = 64 * 1024;
 const MAX_COMMAND_DIAGNOSTIC_CHARS = 1_500;
+
+function normalizeStreamComparisonText(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+function isContentRepresentedInAccumulated(accumulated: string, content: string): boolean {
+  if (!accumulated || !content) return false;
+  if (content === accumulated || accumulated.endsWith(content)) return true;
+
+  const normAcc = normalizeStreamComparisonText(accumulated);
+  const normContent = normalizeStreamComparisonText(content);
+  if (!normContent) return true;
+  if (normAcc === normContent || normAcc.endsWith(normContent)) return true;
+  if (normContent.length >= 24 && normAcc.includes(normContent)) return true;
+
+  const planBlockRe = /```atris-plan-update\b[\s\S]*?```/gi;
+  const planBlocks = content.match(planBlockRe);
+  if (planBlocks && planBlocks.length > 0) {
+    const allBlocksRepresented = planBlocks.every((block) => normAcc.includes(normalizeStreamComparisonText(block)));
+    if (allBlocksRepresented) {
+      const outsideText = normalizeStreamComparisonText(content.replace(planBlockRe, ''));
+      if (
+        !outsideText
+        || normAcc.endsWith(outsideText)
+        || (outsideText.length >= 24 && normAcc.includes(outsideText))
+      ) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+function hasBalancedJsonOutsideStrings(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) return false;
+  try {
+    JSON.parse(trimmed);
+    return true;
+  } catch {
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = 0; i < trimmed.length; i++) {
+      const ch = trimmed[i];
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\' && inString) {
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        inString = !inString;
+        continue;
+      }
+      if (inString) continue;
+      if (ch === '{' || ch === '[') depth += 1;
+      else if (ch === '}' || ch === ']') {
+        depth -= 1;
+        if (depth < 0) return false;
+      }
+    }
+    return !inString && depth === 0;
+  }
+}
+
+function hasPendingPlanUpdateOutput(text: string): boolean {
+  if (!text) return false;
+  const trimmed = text.trimEnd();
+  if (/atris-plan-update[^\n]*:\s*$/i.test(trimmed) || /güncelleme bloklarını[^\n]*:\s*$/i.test(trimmed)) {
+    return true;
+  }
+  const openMatches = [...text.matchAll(/(`{3,})atris-plan-update\b[^\n]*(?:\r?\n|$)/gi)];
+  if (openMatches.length === 0) return false;
+  const lastMatch = openMatches[openMatches.length - 1];
+  const lastOpenIdx = lastMatch.index ?? -1;
+  if (lastOpenIdx < 0) return false;
+  const openTicks = lastMatch[1].length;
+  const afterOpen = text.slice(lastOpenIdx + lastMatch[0].length);
+  const closeFenceRe = new RegExp(`(?:^|\\r?\\n)(\`{${openTicks},})[ \\t]*(?=\\r?\\n|$)`, 'g');
+  for (const closeMatch of afterOpen.matchAll(closeFenceRe)) {
+    const closeIdx = closeMatch.index ?? -1;
+    if (closeIdx < 0) continue;
+    const body = afterOpen.slice(0, closeIdx);
+    if (hasBalancedJsonOutsideStrings(body)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function commandDiagnostic(error: unknown, fallback: string): string {
   const record = error && typeof error === 'object' ? error as Record<string, unknown> : {};
@@ -974,9 +1067,9 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
       if (isFinalResponseCandidate) {
         const hasPendingTools = (this.activeToolCallsBySession.get(sessionId)?.size ?? 0) > 0;
         const hasActiveSubagents = (this.activeSubagentsBySession.get(sessionId)?.size ?? 0) > 0;
-        if (!hasPendingTools && !hasActiveSubagents) {
-          const candidateResult = this.accumulatedOutputBySession.get(sessionId) || parsed.content || this.lastOutputBySession.get(sessionId) || 'Antigravity task completed';
-          this.scheduleSoftTerminalCandidate(sessionId, candidateResult);
+        const candidateText = this.accumulatedOutputBySession.get(sessionId) || parsed.content || this.lastOutputBySession.get(sessionId) || '';
+        if (!hasPendingTools && !hasActiveSubagents && !hasPendingPlanUpdateOutput(candidateText)) {
+          this.scheduleSoftTerminalCandidate(sessionId, candidateText || 'Antigravity task completed');
         }
       }
       return;
@@ -992,13 +1085,16 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
         return;
       }
       const accumulated = this.accumulatedOutputBySession.get(sessionId) || '';
-      if (parsed.content && parsed.content !== accumulated && !accumulated.endsWith(parsed.content)) {
-        const delta = accumulated && parsed.content.startsWith(accumulated)
-          ? parsed.content.slice(accumulated.length)
-          : parsed.content;
-        this.recordSessionOutput(sessionId, parsed.content, false);
-        if (delta) {
-          this.emitEvent({ id: crypto.randomUUID(), type: 'text_delta', missionId: context.missionId, agentInstanceId: sessionId, content: delta, timestamp });
+      if (parsed.content) {
+        if (accumulated && parsed.content.startsWith(accumulated)) {
+          const delta = parsed.content.slice(accumulated.length);
+          this.recordSessionOutput(sessionId, parsed.content, false);
+          if (delta) {
+            this.emitEvent({ id: crypto.randomUUID(), type: 'text_delta', missionId: context.missionId, agentInstanceId: sessionId, content: delta, timestamp });
+          }
+        } else if (!isContentRepresentedInAccumulated(accumulated, parsed.content)) {
+          this.recordSessionOutput(sessionId, parsed.content, false);
+          this.emitEvent({ id: crypto.randomUUID(), type: 'text_delta', missionId: context.missionId, agentInstanceId: sessionId, content: parsed.content, timestamp });
         }
       }
       const finalAccumulated = this.accumulatedOutputBySession.get(sessionId) || '';
@@ -1087,6 +1183,8 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
 
   private scheduleSoftTerminalCandidate(sessionId: string, result: string): void {
     this.clearSoftTerminalCandidate(sessionId);
+    const effectiveText = this.accumulatedOutputBySession.get(sessionId) || result;
+    if (hasPendingPlanUpdateOutput(effectiveText)) return;
     this.softTerminalResultsBySession.set(sessionId, result);
     const timer = setTimeout(() => {
       this.promoteSoftTerminalCandidate(sessionId, result);
@@ -1100,6 +1198,8 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
     if (this.terminalSessions.has(sessionId) || !this.sessionContext.has(sessionId)) return;
     const child = this.activeProcesses.get(sessionId);
     if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    const effectiveText = this.accumulatedOutputBySession.get(sessionId) || result;
+    if (hasPendingPlanUpdateOutput(effectiveText)) return;
 
     this.recordTerminalOutcome(sessionId, {
       kind: 'completed',

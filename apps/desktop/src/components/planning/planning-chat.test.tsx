@@ -80,11 +80,128 @@ assert.equal(store.prepareCreation('plan:codex-model'), creation);
 store.acknowledgeCreation('plan:codex-model', creation);
 assert.notEqual(store.prepareCreation('plan:codex-model'), creation, 'a deliberate new tab gets its own identity after acknowledgement');
 
-const { PlanningChat } = await import('./planning-chat');
+const {
+  PlanningChat,
+  PlanningMessageRow,
+  isPlanningUpdateFailure,
+  buildPlanningUpdateRepairPrompt,
+  planningComposerStatusText,
+  isRejectedPlanUpdateMessage,
+} = await import('./planning-chat');
 const html = renderToStaticMarkup(<PlanningChat workspaceId="workspace" planId="plan" onDocumentChange={() => {}} onClose={() => {}} onExpand={() => {}} />);
 assert.match(html, /aria-label="Planning assistant"/);
 assert.match(html, /aria-label="Close assistant"/);
 assert.match(html, /Loading your chats/);
+
+// Update validation failure detection across all actual validation error variants from planning-chat.ts and planning-board-edits.ts.
+for (const sampleError of [
+  'Invalid board edit payload for board.json',
+  'Target section "sec-9" not found',
+  'Target item "item-4" not found',
+  'Target section "s" no longer exists.',
+  'Parent section "p" no longer exists.',
+  'Required board fields cannot be cleared.',
+  'bodyAppend must be a string.',
+  'Patch target "## Missing" not found in the current document',
+  'Cannot patch "plan.md" because it does not exist yet. Emit full "content" instead of mode:"patch".',
+  'Duplicate update block for "plan.md". Only one update per file is allowed.',
+  'Too many patches for "plan.md" (limit 64).',
+  'Too many document update blocks in response.',
+  'The update payload for "plan.md" exceeded the 256000 byte limit.',
+  'Missing or invalid "content" for "board.json".',
+  'Invalid mode "append" for plan.md',
+  'Unsupported mode "merge" for board.json',
+  'Invalid document path "../secret.md"',
+  'Expected 1–64 board edits',
+  'Board update must be valid JSON',
+]) {
+  assert.equal(isPlanningUpdateFailure(true, sampleError), true, `should detect update failure for: ${sampleError}`);
+}
+assert.equal(isPlanningUpdateFailure(false, 'Duplicate update block for "plan.md"'), false, 'non-failed turns are not update failures');
+assert.equal(isPlanningUpdateFailure(true, 'Network connection timed out'), false, 'generic runtime errors are not update failures');
+
+// Repair prompt includes bounded validation error reason when present.
+const baseRepairPrompt = buildPlanningUpdateRepairPrompt('   ');
+assert.doesNotMatch(baseRepairPrompt, /Validation error:/);
+const longError = 'Invalid board edit: ' + 'x'.repeat(600);
+const repairWithError = buildPlanningUpdateRepairPrompt(`  ${longError}  `);
+assert.match(repairWithError, /Validation error: Invalid board edit: x+/);
+assert.equal(repairWithError.split('Validation error: ')[1]?.length, 500, 'validation error in repair prompt is bounded to 500 chars');
+
+// Composer status text distinguishes update validation failures from other failed/cancelled turns.
+assert.equal(
+  planningComposerStatusText({ running: false, busy: false, status: 'failed', updateFailure: true }),
+  'Update validation failed · reply kept',
+);
+assert.equal(
+  planningComposerStatusText({ running: false, busy: false, status: 'interrupted', updateFailure: true }),
+  'Update validation failed · reply kept',
+);
+assert.equal(
+  planningComposerStatusText({ running: false, busy: false, status: 'failed', updateFailure: false }),
+  'Response stopped · partial reply kept',
+);
+assert.equal(
+  planningComposerStatusText({ running: false, busy: false, status: 'cancelled', updateFailure: true }),
+  'Stopped · partial response kept',
+);
+assert.equal(
+  planningComposerStatusText({ running: true, busy: false, status: 'failed', updateFailure: true }),
+  'Working · settings apply next reply',
+);
+
+// Rejected atris-plan-update block renders an inline note on the failed turn's assistant message.
+const rejectedRowProps = {
+  showAuthor: true,
+  proposals: [],
+  running: false,
+  activeTurnId: 'turn-failed',
+  busy: false,
+  workspaceId: 'workspace',
+  planId: 'plan',
+  workspacePath: '/tmp/workspace',
+  allTools: undefined,
+  openArtifact: null,
+  onOpenArtifact: () => {},
+  onPreviewAttachment: () => {},
+  onDocumentChange: () => {},
+  onLoadReview: () => {},
+  onResolveArtifact: () => {},
+};
+const rejectedAssistantHtml = renderToStaticMarkup(
+  <PlanningMessageRow
+    {...rejectedRowProps}
+    failedUpdateTurnId="turn-failed"
+    message={{
+      id: 'msg-rejected',
+      role: 'assistant',
+      turnId: 'turn-failed',
+      createdAt: '2026-12-11T00:00:00.000Z',
+      content: 'Here is the proposed update:\n```atris-plan-update\n{"path":"plan.md","mode":"patch"}\n```',
+    }}
+  />,
+);
+assert.match(rejectedAssistantHtml, /Here is the proposed update:/);
+assert.match(rejectedAssistantHtml, /Document update block rejected — see error details below/);
+
+const unrelatedTurnHtml = renderToStaticMarkup(
+  <PlanningMessageRow
+    {...rejectedRowProps}
+    failedUpdateTurnId="turn-other"
+    message={{
+      id: 'msg-ok',
+      role: 'assistant',
+      turnId: 'turn-failed',
+      createdAt: '2026-12-11T00:00:00.000Z',
+      content: 'Here is the proposed update:\n```atris-plan-update\n{"path":"plan.md","mode":"patch"}\n```',
+    }}
+  />,
+);
+assert.doesNotMatch(unrelatedTurnHtml, /Document update block rejected/);
+assert.equal(
+  isRejectedPlanUpdateMessage({ role: 'user', turnId: 'turn-failed', content: '```atris-plan-update\n{}\n```' }, 'turn-failed'),
+  false,
+);
 const { PlanningCliSetup } = await import('./planning-cli-setup');
 const setup = renderToStaticMarkup(<PlanningCliSetup onCreate={async () => {}} />);
 for (const name of ['Codex', 'OpenCode', 'Antigravity', 'Claude Code']) assert.match(setup, new RegExp(name));
