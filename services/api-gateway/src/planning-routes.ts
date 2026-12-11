@@ -148,22 +148,32 @@ export function installPlanningRoutes(app: Express, store: PlanningStore, option
     res.set('Cache-Control', 'no-store').json(store.listHistory(workspaceId, planId, { ...(kind ? { kind } : {}), ...(relative ? { path: relative } : {}) }));
   }));
   app.get(`${BASE}/:planId/history/:entryId`, route((req, res, workspaceId, planId) => {
-    res.set('Cache-Control', 'no-store').json(store.readHistoryEntry(workspaceId, planId, String(req.params.entryId)));
+    const entryId = String(req.params.entryId);
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(entryId) || entryId.includes('..')) throw new PlanningError('Invalid history entry ID.');
+    res.set('Cache-Control', 'no-store').json(store.readHistoryEntry(workspaceId, planId, entryId));
   }));
-  app.post(`${BASE}/:planId/history/:entryId/restore`, route((req, res, workspaceId, planId) =>
-    store.withPlanLock(workspaceId, planId, () => res.json(store.restoreHistory(
+  app.post(`${BASE}/:planId/history/:entryId/restore`, route((req, res, workspaceId, planId) => {
+    const entryId = String(req.params.entryId);
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(entryId) || entryId.includes('..')) throw new PlanningError('Invalid history entry ID.');
+    return store.withPlanLock(workspaceId, planId, () => res.json(store.restoreHistory(
       workspaceId,
       planId,
-      String(req.params.entryId),
+      entryId,
       req.body?.expectedRevision,
       typeof req.body?.nodeId === 'string' ? req.body.nodeId : undefined,
-    )))));
-  app.post(`${BASE}/:planId/repair`, route((req, res, workspaceId, planId) =>
-    store.withPlanLock(workspaceId, planId, () => res.json(store.repairPlan(workspaceId, planId, {
+    )));
+  }));
+  app.post(`${BASE}/:planId/repair`, route((req, res, workspaceId, planId) => {
+    const rawPath = typeof req.body?.path === 'string' ? req.body.path : undefined;
+    const safePath = rawPath === undefined ? undefined
+      : rawPath === 'board.json' || rawPath === 'board/board.json' || rawPath === 'chat/messages.jsonl' ? rawPath
+      : validatePlanningPath(rawPath, true);
+    return store.withPlanLock(workspaceId, planId, () => res.json(store.repairPlan(workspaceId, planId, {
       mode: req.body?.mode,
-      ...(typeof req.body?.path === 'string' ? { path: req.body.path } : {}),
+      ...(safePath ? { path: safePath } : {}),
       ...(typeof req.body?.nodeId === 'string' ? { nodeId: req.body.nodeId } : {}),
-    })))));
+    })));
+  }));
   app.get(`${BASE}/:planId/files`, route((_req, res, workspaceId, planId) => res.set('Cache-Control', 'no-store').json(store.listFiles(workspaceId, planId))));
   app.post(`${BASE}/:planId/import`, route((req, res, workspaceId, planId) => {
     const filename = req.body?.filename;

@@ -308,13 +308,56 @@ export function applyBoardEdits(current: PlanningBoard, edits: BoardEdit[]) {
     if (!node) throw new PlanningError('The board edit target no longer exists.', 409, 'REVISION_CONFLICT');
     const next = node as unknown as Record<string, unknown>;
     for (const [field, value] of Object.entries(changes)) {
-      if (field === 'bodyAppend' && typeof value === 'string') {
-        const existing = typeof next.body === 'string' ? next.body : '';
-        next.body = existing ? `${existing.replace(/\s+$/, '')}\n\n${value}` : value;
-      } else if (value === null) delete next[field];
-      else if (field === 'appearance') {
-        next[field] = { font: 'sans', accent: 'default', density: 'comfortable', ...board.appearance, ...value as object };
-      } else next[field] = value;
+      switch (field) {
+        case 'bodyAppend':
+          if (typeof value === 'string') {
+            const existing = typeof next.body === 'string' ? next.body : '';
+            next.body = existing ? `${existing.replace(/\s+$/, '')}\n\n${value}` : value;
+          }
+          break;
+        case 'title':
+          if (value === null) delete next.title; else next.title = value;
+          break;
+        case 'kind':
+          if (value === null) delete next.kind; else next.kind = value;
+          break;
+        case 'status':
+          if (value === null) delete next.status; else next.status = value;
+          break;
+        case 'summary':
+          if (value === null) delete next.summary; else next.summary = value;
+          break;
+        case 'cover':
+          if (value === null) delete next.cover; else next.cover = value;
+          break;
+        case 'coverFit':
+          if (value === null) delete next.coverFit; else next.coverFit = value;
+          break;
+        case 'navLabel':
+          if (value === null) delete next.navLabel; else next.navLabel = value;
+          break;
+        case 'appearance':
+          if (value === null) delete next.appearance;
+          else next.appearance = { font: 'sans', accent: 'default', density: 'comfortable', ...board.appearance, ...value as object };
+          break;
+        case 'body':
+          if (value === null) delete next.body; else next.body = value;
+          break;
+        case 'media':
+          if (value === null) delete next.media; else next.media = value;
+          break;
+        case 'compare':
+          if (value === null) delete next.compare; else next.compare = value;
+          break;
+        case 'prompt':
+          if (value === null) delete next.prompt; else next.prompt = value;
+          break;
+        case 'source':
+          if (value === null) delete next.source; else next.source = value;
+          break;
+        default:
+          break;
+      }
     }
   }
   validatePlanningBoard(board, board.planId);

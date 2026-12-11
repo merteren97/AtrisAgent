@@ -155,14 +155,25 @@ export function validatePlanningPath(value: string, documentsOnly = false): stri
 function missing(error: unknown): boolean { return (error as NodeJS.ErrnoException).code === 'ENOENT'; }
 
 /** Walk every component; never follow descendant symlinks/junctions or hard-linked files. */
+function assertPathWithin(safeRoot: string, candidate: string): string {
+  const resolvedRoot = path.resolve(safeRoot);
+  const resolvedCandidate = path.resolve(candidate);
+  if (resolvedCandidate !== resolvedRoot && !resolvedCandidate.startsWith(`${resolvedRoot}${path.sep}`)) {
+    fail('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
+  }
+  return resolvedCandidate;
+}
+
 function contained(root: string, relative: string, makeParents = false): string {
   if (fs.lstatSync(root).isSymbolicLink() || fs.realpathSync(root) !== root || !fs.statSync(root).isDirectory()) fail('Unsafe planning root.', 409, 'UNSAFE_PLANNING_PATH');
+  const safeRoot = path.resolve(root);
   const parts = relative.split('/');
-  let current = root;
+  let current = safeRoot;
+  assertPathWithin(safeRoot, path.resolve(safeRoot, ...parts));
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i];
     if (!part || part === '.' || part === '..' || /[\\/:\x00-\x1f]/.test(part)) fail('Unsafe planning path.');
-    current = path.join(current, part);
+    current = assertPathWithin(safeRoot, path.join(current, part));
     let stat: fs.Stats;
     try { stat = fs.lstatSync(current); }
     catch (error) {
@@ -184,7 +195,7 @@ function directory(root: string, relative: string): string {
   return result;
 }
 function readBytes(root: string, relative: string, max: number): Buffer {
-  const filename = contained(root, relative);
+  const filename = assertPathWithin(root, contained(root, relative));
   let stat: fs.Stats;
   try { stat = fs.lstatSync(filename); } catch (error) { if (missing(error)) fail('Planning file not found.', 404, 'PLANNING_FILE_NOT_FOUND'); throw error; }
   if (!stat.isFile()) fail('Expected a planning file.', 409);
@@ -239,9 +250,9 @@ function sanitizeUtf8Bytes(data: Buffer): string {
   return Buffer.from(stripped).toString('utf8');
 }
 function atomic(root: string, relative: string, data: string | Buffer): void {
-  const filename = contained(root, relative, true);
+  const filename = assertPathWithin(root, contained(root, relative, true));
   if (fs.existsSync(filename) && !fs.lstatSync(filename).isFile()) fail('Expected a planning file.', 409);
-  const temporary = `${filename}.tmp-${randomUUID()}`;
+  const temporary = assertPathWithin(root, `${filename}.tmp-${randomUUID()}`);
   const fd = fs.openSync(temporary, 'wx', 0o600);
   try {
     try { fs.writeFileSync(fd, data); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
@@ -943,7 +954,7 @@ export class PlanningStore {
     text(Buffer.from(input.content));
     if (input.expectedRevision !== null && (typeof input.expectedRevision !== 'string' || !/^[a-f0-9]{64}$/.test(input.expectedRevision))) fail('expectedRevision is required (null for a new document).');
     const { root } = this.plan(workspaceId, planId);
-    const filename = contained(root, relative, true);
+    const filename = assertPathWithin(root, contained(root, relative, true));
     const previous = fs.existsSync(filename) ? readBytes(root, relative, MAX_PLANNING_DOCUMENT_BYTES) : null;
     if ((previous === null ? null : hash(previous)) !== input.expectedRevision) fail('Document changed on disk. Reload and merge the draft.', 409, 'REVISION_CONFLICT');
     if (previous !== null && previous.equals(Buffer.from(input.content))) return { path: relative, content: input.content, revision: hash(previous) };
