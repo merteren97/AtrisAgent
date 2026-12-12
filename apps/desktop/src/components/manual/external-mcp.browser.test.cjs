@@ -1,0 +1,138 @@
+// Run directly with Node.js. The MCP API is simulated, never exposed.
+const { chromium } = require('playwright');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const fs = require('node:fs');
+const root = path.resolve(__dirname, '../../..');
+const output = path.resolve(__dirname, '../../../../../../artifacts/mcp');
+async function run() {
+  fs.mkdirSync(output,{recursive:true});
+  const { createServer } = await import('vite');
+  const vite = await createServer({root,server:{host:'127.0.0.1',port:15243,strictPort:false,hmr:false,watch:null}});
+  await vite.listen();
+  const origin = 'http://127.0.0.1:'+vite.httpServer.address().port;
+  const browser = await chromium.launch().catch(async error=>{await vite.close();throw error;});
+  try {
+    const page = await browser.newPage({viewport:{width:1440,height:900},permissions:['clipboard-read','clipboard-write','local-network-access']});
+    page.setDefaultTimeout(60000);
+    const errors = [];
+    page.on('pageerror', e=>{console.error(e);errors.push(e.message)});
+    page.on('console',msg=>{if(msg.type()==='error'){console.error(msg.text());errors.push(msg.text())}});
+    await page.route(origin+'/mcp-preview',r=>r.fulfill({contentType:'text/html',body:`<!doctype html><html><head><link rel="stylesheet" href="/src/styles/globals.css"><script type="module">
+      import R from '/@react-refresh'; R.injectIntoGlobalHook(window); window.$RefreshReg$=()=>{}; window.$RefreshSig$=()=>type=>type; window.__vite_plugin_react_preamble_installed__=true;
+    </script></head><body><main style="display:flex;height:100vh" id="fixture"></main></body></html>`}));
+    let chat, data={status:'stopped',connected:false,messages:[],jobs:[]};
+    const root={id:'source',rootId:'source',workspaceId:'fixture',title:'Gemini Web',kind:'manual',mode:'remote',status:'ready',connected:true};
+    const connections=[root,{...root,id:'plan',title:'Authentication review',kind:'planning'},{...root,id:'worker',title:'Code review',kind:'worker',assigned:true}];
+    await page.route(origin+'/api/**',async r=>{
+      const req=r.request(), body=req.postDataJSON()||{};
+      if(req.url().includes('/api/mcp/connections')) {
+        if(req.method()==='GET') return r.fulfill({json:connections});
+        const linked={...root,...body,id:'linked'};
+        connections.push(linked);
+        chat={...linked,mcpMode:linked.mode,createdAt:new Date().toISOString(),agents:[]};
+        return r.fulfill({json:linked,status:201});
+      }
+      if(req.url().includes('/manual/conversations?')) return r.fulfill({json:[chat]});
+      if(req.url().includes('/integrations/')) return r.fulfill({json:{connections:{},connection:null,connected:false}});
+      if(req.url().endsWith('/manual/conversations')) {
+        chat={...body,agents:[],createdAt:new Date().toISOString()};
+        return r.fulfill({json:chat});
+      }
+      if(req.url().endsWith('/mcp')) {
+        if(body.action==='start'||body.action==='regenerate') {
+          data.status='ready';data.access=chat.mcpAccess;
+          data.changed=body.action==='regenerate';
+          data.url='https://'+(data.changed?'replacement':'demo-river')+'.trycloudflare.com/mcp';
+        }
+        if(body.action==='stop') {data.status='stopped';delete data.url;}
+        if(body.action==='send') data.messages.push({seq:1,author:'user',body:body.text,sent:Date.now(),delivered:0});
+        if(body.action==='decide') data.jobs[0].state=body.allow?'completed':'denied';
+        return r.fulfill({json:data});
+      }
+      return r.fulfill({json:[]});
+    });
+    await page.goto(origin+'/mcp-preview',{waitUntil:'domcontentloaded'});
+    await page.evaluate(async origin=>{
+      const {default:React}=await import('/node_modules/.vite/deps/react.js');
+      const client=await import('/node_modules/.vite/deps/react-dom_client.js');
+      const {ManualWorkspace}=await import('/src/components/manual/manual-workspace.tsx');
+      const {useWorkspaceStore}=await import('/src/stores/workspace-store.ts');
+      const {useManualStore}=await import('/src/stores/manual-store.ts');
+      const {configureApiRuntime}=await import('/src/lib/api-client.ts');
+      configureApiRuntime({origin});
+      useWorkspaceStore.setState({activeWorkspaceId:'fixture'});
+      useManualStore.setState({mode:'manual',creating:false});
+      const app=(client.default||client).createRoot(document.getElementById('fixture'));
+      app.render(React.createElement(ManualWorkspace));
+      window.openMcpCatalog=async()=>{
+        const {IntegrationsView}=await import('/src/components/integrations/IntegrationsView.tsx');
+        app.render(React.createElement(IntegrationsView));
+      };
+      window.reopenSetup=()=>useManualStore.setState({creating:true});
+    },origin);
+    const button=name=>page.getByRole('button',{name,exact:true});
+    async function shot(file) {
+      await page.evaluate(()=>document.fonts.ready);
+      const overflow=await page.evaluate(()=>[document.documentElement,...document.querySelectorAll('section,form,fieldset,header,article')].filter(e=>e.scrollWidth>e.clientWidth+1).map(e=>e.tagName));
+      assert.deepEqual(overflow,[]);
+      await page.screenshot({path:path.join(output,file+'.png')});
+    }
+    await button('New manual conversation').click({timeout:15000});
+    await page.getByRole('radio',{name:'External MCP',exact:true}).check({timeout:15000}).catch(async e=>{console.log((await page.locator('body').innerText()).slice(0,450));throw e});
+    await page.getByLabel('Quick Tunnel',{exact:true}).check();
+    await page.getByLabel('Workspace access').selectOption('build');
+    await shot('setup');
+    await button('Create & connect').click();
+    await button('Copy URL').waitFor();
+    assert.equal(chat.mcpMode,'remote');assert.equal(chat.mcpAccess,'build');
+    await page.evaluate(()=>document.documentElement.classList.add('dark'));
+    await page.setViewportSize({width:1024,height:720});
+    await button('Copy URL').click();
+    assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),data.url);
+    await page.getByLabel('Message external agent').fill('Review the login flow and run the tests.');
+    await page.keyboard.press('Enter');
+    await page.getByText('Waiting for agent',{exact:false}).first().waitFor();
+    await shot('session');
+    await button('Regenerate URL').click();
+    await button('Disconnect & replace').click();
+    await page.getByText(/Reconnect the client/).waitFor();
+    await page.setViewportSize({width:720,height:600});
+    await shot('compact');
+    data.connected=true;
+    data.client='Example MCP client';
+    data.messages[0].delivered=1;
+    data.messages.push({seq:2,author:'agent',body:'I’m ready to check the login flow. Please review the test command.',sent:Date.now()});
+    data.jobs=[{id:'test',name:'workspace_run_command',state:'pending',args:JSON.stringify({command:'npm test'})}];
+    await page.setViewportSize({width:1024,height:800});
+    await page.evaluate(()=>document.documentElement.classList.remove('dark'));
+    await button('Allow once').waitFor();
+    await shot('active');
+    await button('Deny').click();
+    await page.getByText(/workspace_run_command · denied/).waitFor();
+    await button('Stop').click();
+    await button('Start').waitFor();
+    await page.setViewportSize({width:1120,height:900});
+    await page.evaluate(()=>window.reopenSetup());
+    await page.getByRole('radio',{name:'External MCP',exact:true}).check();
+    await page.locator('select').filter({has:page.locator('option[value="source"]')}).selectOption('source');
+    await button('Use connection').waitFor();
+    await shot('manual');
+    await button('Use connection').click();
+    await button('Start').waitFor();
+    assert.equal(chat.rootId,'source');
+    await page.evaluate(()=>window.openMcpCatalog());
+    await page.getByText('Authentication review',{exact:true}).waitFor();
+    await page.evaluate(()=>document.documentElement.classList.add('dark'));
+    await page.setViewportSize({width:1024,height:780});
+    await shot('integrations');
+    await button('New connection').click();
+    await page.getByLabel('Session name').fill('Design review');
+    await page.getByLabel('Quick Tunnel',{exact:true}).check();
+    await page.setViewportSize({width:1024,height:960});
+    await shot('access');
+    assert.deepEqual(errors,[]);
+    console.log('Passed MCP setup, copy, queue, rotation, approval, stop and overflow checks',output);
+  } finally {await browser.close();await vite.close()}
+}
+run().catch(e=>{console.error(e);process.exitCode=1});

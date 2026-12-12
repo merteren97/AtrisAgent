@@ -62,6 +62,7 @@ import { PlanningStore } from './planning-store';
 import { createPlanningMediaAccess, installPlanningRoutes } from './planning-routes';
 import { installPlanningShareRoutes } from './planning-share-routes';
 import { installPlanningShareWorkspaceRoutes } from './planning-share-workspaces';
+import { installExternalMcp } from './external-mcp';
 import { installPlanningChatRoutes } from './planning-chat';
 import { findPlanningHandoffSource, installPlanningHandoffRoutes } from './planning-handoff';
 import { AttachmentStore, installAttachmentRoutes } from './attachments';
@@ -465,6 +466,7 @@ server.keepAliveTimeout = 65_000;
 const shutdownCoordinator = createRuntimeShutdownCoordinator({
   stopRuntimeHost: async () => {
     startupAbortController.abort();
+    externalMcp.close();
     orchestrator.dispose?.();
     await planningChat.close();
     await manualConversationStore.codexSessions.closeAll();
@@ -497,6 +499,7 @@ const shutdownCoordinator = createRuntimeShutdownCoordinator({
 // middleware, while the global runtime-token gate remains the first transport
 // boundary for every request.
 installRuntimeShutdownRoute(app, RUNTIME_TOKEN, shutdownCoordinator);
+app.post('/api/auth/logout', (_req, _res, next) => { externalMcp.disconnectAll(); next(); });
 installAuthRoutes(app, authService, RUNTIME_TOKEN);
 installPlanningShareRoutes(app, sqlite, authService);
 installIntegrationConnectionRoutes(app, sqlite);
@@ -561,7 +564,17 @@ const planningHandoffOptions = {
     return result as { missionId: string; [key: string]: unknown };
   },
 };
-installPlanningHandoffRoutes(app, planningHandoffOptions);
+const submitHandoff = installPlanningHandoffRoutes(app, planningHandoffOptions);
+const externalMcp = installExternalMcp(app, sqlite, { ...planningHandoffOptions,
+  async handoff(workspaceId, planId, id) {
+    const result = await submitHandoff(workspaceId, planId, { id, target: 'orchestrator', options: {} });
+    return { missionId: result.missionId, status: result.status };
+  },
+});
+runtimeHost.setExternalWorker(externalMcp.dispatch, missionId => {
+  const row = sqlite.prepare("SELECT options FROM conversation_turns WHERE mission_id=? AND json_valid(options) AND json_type(options,'$.externalMcpRoles')='object' AND started_at IS NOT NULL ORDER BY rowid DESC LIMIT 1").get(missionId) as {options:string}|undefined;
+  return row ? JSON.parse(row.options).externalMcpRoles : undefined;
+});
 installPlanningShareWorkspaceRoutes(app, sqlite, authService, planningFence, planningHandoffOptions);
 app.get('/api/planning-source/:target/:targetId', (req, res) => {
   const target = String(req.params.target);
@@ -1031,6 +1044,7 @@ function normalizeMissionStartOptions(body: Record<string, any>, automationPolic
   const agentProfileIds = normalizeAgentProfileIds(body.agentProfileIds);
   return {
     ...normalizeOrchestratorRequestOptions(body),
+    ...(body.externalMcpRoles !== undefined ? {externalMcpRoles:body.externalMcpRoles} : {}),
     modelCatalogId,
     accountProfileId: typeof body.accountProfileId === 'string' && body.accountProfileId.trim() ? body.accountProfileId.trim() : undefined,
     orchestratorModelCatalogId: typeof body.orchestratorModelCatalogId === 'string' ? body.orchestratorModelCatalogId.trim() || undefined : undefined,
@@ -1148,6 +1162,7 @@ function publicAttachmentRefs(value: unknown): Record<string, unknown>[] {
 
 function resolveTurnAttachments(options: Record<string, any>, workspaceId: string): Record<string, any> {
   const normalized = normalizeOrchestratorRequestOptions(options);
+  if (options.externalMcpRoles !== undefined) externalMcp.validateRoles(workspaceId, options.externalMcpRoles);
   return { ...options, ...normalized, attachments: attachmentStore.resolve(normalized.attachmentIds, workspaceId) };
 }
 
@@ -1671,8 +1686,9 @@ export async function configureMissionRouting(missionId: string, body: Record<st
     : modelCatalogId ? 'fixed' : 'prefer';
   const fallbackCatalogIds = normalizeFallbackCatalogIds(body.fallbackCatalogIds, modelCatalogId);
 
-  if (!modelCatalogId && !accountProfileId && !body.reasoningLevel && fallbackCatalogIds.length === 0) return;
+  if (!modelCatalogId && !accountProfileId && !body.reasoningLevel && fallbackCatalogIds.length === 0 && !body.externalMcpRoles) return;
   const preference = {
+    ...(body.externalMcpRoles !== undefined ? {externalMcpRoles: body.externalMcpRoles} : {}),
     modelCatalogId,
     accountProfileId,
     reasoningLevel: typeof body.reasoningLevel === 'string' ? body.reasoningLevel.toLowerCase() as any : undefined,

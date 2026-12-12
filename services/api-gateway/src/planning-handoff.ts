@@ -105,7 +105,10 @@ function inputPayload(value: PlanningHandoffInput): { input: PlanningHandoffInpu
   if (Buffer.byteLength(JSON.stringify(options)) > MAX_OPTIONS_BYTES) fail('Handoff options exceed the size limit.', 413);
   if (catalogId && options.modelCatalogId !== undefined && options.modelCatalogId !== catalogId) fail('Conflicting model selections.');
   if (reasoning && options.reasoningLevel !== undefined && options.reasoningLevel !== reasoning) fail('Conflicting reasoning selections.');
-  const input = { id: value.id.toLowerCase(), target: value.target, catalogId, reasoning, options };
+  // Rebuild the directory name from the validated UUID bytes before snapshot access.
+  const hex = Buffer.from(value.id.replaceAll('-', ''), 'hex').toString('hex');
+  const id = [hex.slice(0,8), hex.slice(8,12), hex.slice(12,16), hex.slice(16,20), hex.slice(20)].join('-');
+  const input: PlanningHandoffInput = { id, target: value.target === 'manual' ? 'manual' : 'orchestrator', catalogId, reasoning, options };
   return { input, payload: JSON.stringify(canonical(inputForJson(input))) };
 }
 function inputForJson(input: PlanningHandoffInput) {
@@ -311,7 +314,7 @@ export function findPlanningHandoffSource(sqlite: Database.Database, target: Pla
 }
 
 /** Mount AFTER runtime-token + Hub identity/entitlement middleware, never as a local-data bypass. */
-export function installPlanningHandoffRoutes(app: Application, options: PlanningHandoffOptions): void {
+export function installPlanningHandoffRoutes(app: Application, options: PlanningHandoffOptions) {
   const { sqlite, store } = options;
   sqlite.exec(`CREATE TABLE IF NOT EXISTS planning_handoff_receipts (
     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
@@ -393,24 +396,27 @@ export function installPlanningHandoffRoutes(app: Application, options: Planning
       duplicate, execution, source: prepared.source, prompt: prepared.prompt, ...result };
   }
 
+  async function submit(workspaceId: string, planId: string, request: PlanningHandoffInput) {
+    const { input, payload } = inputPayload(request);
+    checkFence(workspaceId);
+    const workspace = store.workspace(workspaceId);
+    const plan = store.get(workspace.id, planId);
+    const key = JSON.stringify([workspace.id, plan.id, input.id]);
+    const previous = locks.get(key) ?? Promise.resolve();
+    const operation = previous.catch(() => undefined).then(() => handoff(workspace.id, plan.id, input, payload));
+    locks.set(key, operation);
+    try { return await operation; }
+    finally { if (locks.get(key) === operation) locks.delete(key); }
+  }
   app.post(BASE, (req, res) => {
-    void (async () => {
-      const { input, payload } = inputPayload(req.body);
-      const workspaceId = String(req.params.workspaceId);
-      const planId = String(req.params.planId);
-      const key = JSON.stringify([workspaceId, planId, input.id]);
-      const previous = locks.get(key) ?? Promise.resolve();
-      const operation = previous.catch(() => undefined).then(() => handoff(workspaceId, planId, input, payload));
-      locks.set(key, operation);
-      try {
-        const result = await operation;
-        res.status(result.duplicate ? 200 : input.target === 'manual' ? 201 : 202).set('Cache-Control', 'no-store').json(result);
-      } finally { if (locks.get(key) === operation) locks.delete(key); }
-    })().catch((error: unknown) => {
+    void submit(String(req.params.workspaceId), String(req.params.planId), req.body).then(result => {
+      res.status(result.duplicate ? 200 : result.target === 'manual' ? 201 : 202).set('Cache-Control', 'no-store').json(result);
+    }).catch((error: unknown) => {
       const detail = error as { statusCode?: number; status?: number; code?: string; message?: string };
       const status = detail.statusCode ?? detail.status ?? 500;
       res.status(status).json({ code: detail.code ?? 'HANDOFF_FAILED',
         error: status < 500 ? detail.message : 'Planning handoff could not finish. Retry with the same handoff ID.' });
     });
   });
+  return submit;
 }

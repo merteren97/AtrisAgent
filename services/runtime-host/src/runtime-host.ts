@@ -52,10 +52,12 @@ import {
 } from './adapters/openai-compatible-adapter';
 import { AccountProfileManager } from './account-profile-manager';
 import { ModelCatalogService } from './model-catalog-service';
-import { Scheduler } from './scheduler';
+import { Scheduler, type ResolvedRuntimeRoute } from './scheduler';
+import { ExternalWorker, externalWorkerLink, type ExternalWorkerDispatch } from './external-worker';
 import { classifyRuntimeFailure } from './runtime-failure';
 
 export interface MissionRoutingPreference {
+  externalMcpRoles?: Record<string, string>;
   modelCatalogId?: string;
   accountProfileId?: string;
   reasoningLevel?: CanonicalReasoning;
@@ -184,9 +186,17 @@ export class RuntimeHost {
   private eventBus?: LocalEventBus;
   private workspaceManager?: WorkspaceManager;
   private adapters = new Map<string, BaseRuntimeAdapter>();
+  private externalDispatch?: ExternalWorkerDispatch;
+  private resolveExternalRoles?: (missionId: string) => Record<string, string> | undefined;
+
+  setExternalWorker(dispatch: ExternalWorkerDispatch, resolveRoles?: (missionId: string) => Record<string, string> | undefined): void {
+    this.externalDispatch = dispatch;
+    this.resolveExternalRoles = resolveRoles;
+  }
   private activeSessions = new Map<string, {
     adapterId: string;
     session: AgentSession;
+    external?: ExternalWorker;
     slotId?: string;
     missionId?: string;
     runId?: string;
@@ -566,6 +576,7 @@ export class RuntimeHost {
         if (this.finishingSessions.has(sessionId)) continue;
         this.finishingSessions.add(sessionId);
         try {
+          if (active.external) await active.external.cancel(sessionId);
           await this.finishAttempt(active, 'completed', { resultSummary: event.result });
           eventBus.emit({
             id: crypto.randomUUID(),
@@ -595,9 +606,10 @@ export class RuntimeHost {
         this.finishingSessions.add(sessionId);
         let retriedOnRateLimit = false;
         try {
+          if (active.external) await active.external.cancel(sessionId);
           const classification = classifyRuntimeFailure(event.error, active.adapterId);
           const currentRetries = active.rateLimitRetries ?? 0;
-          if (classification.rateLimited && active.taskEvent && currentRetries < this.maxRateLimitRetries()) {
+          if (!active.external && classification.rateLimited && active.taskEvent && currentRetries < this.maxRateLimitRetries()) {
             const failedCatalogId = active.route?.modelCatalogId;
             if (failedCatalogId && typeof this.catalogService.markRateLimited === 'function') {
               this.catalogService.markRateLimited(
@@ -1049,6 +1061,39 @@ export class RuntimeHost {
     return this.workspaceManager?.resolveRoleExecutionPolicy(missionId, role);
   }
 
+  private async resolveLocalRoute(
+    agentProfile: AgentProfile, effectivePreference: EffectiveRoutingPreference | undefined,
+    workerRequest: WorkerRequest, retryState: { excludedCatalogIds?: Set<string>; preferredTier?: ModelRoutingTier },
+  ): Promise<ResolvedRuntimeRoute> {
+    const connectedProfiles = (await this.profileManager.getProfiles()).filter((profile) => profile.authStatus === 'connected');
+    // schedulerAuto controls automatic discovery only. A user/team/workspace policy
+    // is an explicit route declaration and may intentionally target a profile that
+    // has automatic scheduler selection disabled.
+    const routedProfiles = effectivePreference
+      ? connectedProfiles
+      : connectedProfiles.filter((profile) => profile.schedulerAuto !== false);
+    const constrainedCached = this.constrainProfileRoutes(agentProfile, routedProfiles, this.catalogService.getCachedCatalog());
+    const profiles = constrainedCached.profiles;
+    let models = constrainedCached.models;
+    const configuredCatalogIds = new Set([
+      ...(effectivePreference?.modelCatalogId ? [effectivePreference.modelCatalogId] : []),
+      ...(effectivePreference?.fallbackCatalogIds || []),
+    ]);
+    const selectedRouteMissing = [...configuredCatalogIds].some((catalogId) => !models.some((model) => model.catalogId === catalogId));
+    if (models.length === 0 || selectedRouteMissing || models.some((model) => model.source === 'cached' || model.availability === 'unknown')) {
+      models = await this.catalogService.discoverLiveModels(profiles);
+    }
+    models = this.constrainProfileRoutes(agentProfile, profiles, models).models;
+    const rateLimitedCatalogIds = typeof this.catalogService.getActiveRateLimitedCatalogIds === 'function'
+      ? this.catalogService.getActiveRateLimitedCatalogIds()
+      : undefined;
+    return this.scheduler.resolveRoute(workerRequest, profiles, models, {
+      preferredTier: retryState.preferredTier,
+      excludedCatalogIds: retryState.excludedCatalogIds,
+      rateLimitedCatalogIds,
+    });
+  }
+
   async handleTaskCreated(event: TaskCreated): Promise<AgentSession> {
     return this.handleTaskCreatedWithRetry(event);
   }
@@ -1180,33 +1225,21 @@ export class RuntimeHost {
       routingSource: effectivePreference?.source,
     };
 
-    const connectedProfiles = (await this.profileManager.getProfiles()).filter((profile) => profile.authStatus === 'connected');
-    // schedulerAuto controls automatic discovery only. A user/team/workspace policy
-    // is an explicit route declaration and may intentionally target a profile that
-    // has automatic scheduler selection disabled.
-    const routedProfiles = effectivePreference
-      ? connectedProfiles
-      : connectedProfiles.filter((profile) => profile.schedulerAuto !== false);
-    const constrainedCached = this.constrainProfileRoutes(agentProfile, routedProfiles, this.catalogService.getCachedCatalog());
-    const profiles = constrainedCached.profiles;
-    let models = constrainedCached.models;
-    const configuredCatalogIds = new Set([
-      ...(effectivePreference?.modelCatalogId ? [effectivePreference.modelCatalogId] : []),
-      ...(effectivePreference?.fallbackCatalogIds || []),
-    ]);
-    const selectedRouteMissing = [...configuredCatalogIds].some((catalogId) => !models.some((model) => model.catalogId === catalogId));
-    if (models.length === 0 || selectedRouteMissing || models.some((model) => model.source === 'cached' || model.availability === 'unknown')) {
-      models = await this.catalogService.discoverLiveModels(profiles);
+    // Only the trusted launch preference or its persisted snapshot can select
+    // a connection. Never derive a binding from the model-generated task/event.
+    const bindings = missionPreference?.externalMcpRoles ?? this.resolveExternalRoles?.(event.missionId);
+    const linkId = externalWorkerLink(bindings, role, agentProfile.id, this.profileRoutePolicy(agentProfile));
+    let external: ExternalWorker | undefined;
+    let route: ResolvedRuntimeRoute;
+    if (linkId) {
+      if (!this.externalDispatch || !this.eventBus || !this.workspaceManager || !task) {
+        throw new Error('The selected external MCP worker is unavailable.');
+      }
+      external = new ExternalWorker(this.externalDispatch, this.eventBus, event.agentInstanceId);
+      route = { adapterId: external.id, reasons: ['explicit external worker binding'], score: 0 };
+    } else {
+      route = await this.resolveLocalRoute(agentProfile, effectivePreference, workerRequest, retryState);
     }
-    models = this.constrainProfileRoutes(agentProfile, profiles, models).models;
-    const rateLimitedCatalogIds = typeof this.catalogService.getActiveRateLimitedCatalogIds === 'function'
-      ? this.catalogService.getActiveRateLimitedCatalogIds()
-      : undefined;
-    const route = this.scheduler.resolveRoute(workerRequest, profiles, models, {
-      preferredTier: retryState.preferredTier,
-      excludedCatalogIds: retryState.excludedCatalogIds,
-      rateLimitedCatalogIds,
-    });
     if (isUnverifiedCatalogRoute(route.model)) {
       throw new Error(
         `The selected ${route.model?.displayName || route.model?.runtimeModelId || 'model'} route is not verified by a live runtime catalog. Refresh the connected runtime before starting the task.`,
@@ -1215,8 +1248,11 @@ export class RuntimeHost {
     console.info(
       `[RuntimeHost] ${role}/${agentProfile.name} route -> ${route.adapterId}/${route.profile?.profileName || 'profile'}/${route.model?.displayName || 'runtime-default'} (${route.reasons.join('; ') || 'scheduler'})`,
     );
-    const adapter = this.requireAdapter(route.adapterId as RuntimeType);
+    const adapter = external ?? this.requireAdapter(route.adapterId as RuntimeType);
     const mission = (this.workspaceManager ? await this.workspaceManager.getMission(event.missionId) : null) as RuntimeMissionPolicy;
+    if (external && !mission?.workspaceId) {
+      throw new Error('External worker mission workspace is unavailable.');
+    }
     const automationPolicy = mission?.automationPolicy;
     const effectiveTrustProfile = runtimeTrustProfile(mission);
     // A missing policy snapshot is normally handled conservatively. An
@@ -1262,8 +1298,8 @@ export class RuntimeHost {
         timestamp: new Date().toISOString(),
       } as any);
     }
-    if (route.profile) adapter.configureProfile(route.profile);
-    const execution = await this.resolveTaskExecutionContext(event, role);
+    if (route.profile && !(adapter instanceof ExternalWorker)) adapter.configureProfile(route.profile);
+    const execution = await this.resolveTaskExecutionContext(event, role, Boolean(external));
     if (executionAccess.requiresIsolatedWorktree) {
       if (!execution.worktreePath || execution.cwd !== execution.worktreePath) {
         throw new Error(`Builder task ${event.taskId} did not resolve to one isolated worktree.`);
@@ -1297,10 +1333,10 @@ export class RuntimeHost {
       provider: route.profile?.provider,
       accountProfileId: route.profile?.id,
       modelCatalogId: route.model?.catalogId,
-      runtimeModelId: route.model?.runtimeModelId,
+      runtimeModelId: linkId ?? route.model?.runtimeModelId,
       reasoningLevel: route.reasoningLevel,
-      source: routeSource,
-      selectionMode: effectivePreference?.selectionMode || 'auto',
+      source: external ? 'explicit' : routeSource,
+      selectionMode: external ? 'fixed' : effectivePreference?.selectionMode || 'auto',
       agentProfileId: agentProfile.id,
     };
     const slotId = `${event.agentInstanceId || event.taskId || 'slot'}:${crypto.randomUUID()}`;
@@ -1325,6 +1361,7 @@ export class RuntimeHost {
         agentProfileId: agentProfile.id,
         route: routeSnapshot,
       }) : undefined;
+      if (external && !attempt) throw new Error('External MCP worker requires a durable task attempt.');
       await this.recordAgentDispatch({
         missionId: event.missionId,
         taskId: event.taskId,
@@ -1378,7 +1415,7 @@ export class RuntimeHost {
         }
         const classification = classifyRuntimeFailure(error, adapter.id);
         const currentRetries = retryState.rateLimitRetries ?? 0;
-        if (classification.rateLimited && currentRetries < this.maxRateLimitRetries()) {
+        if (!external && classification.rateLimited && currentRetries < this.maxRateLimitRetries()) {
           if (route.model?.catalogId && typeof this.catalogService.markRateLimited === 'function') {
             this.catalogService.markRateLimited(
               route.model.catalogId,
@@ -1435,6 +1472,7 @@ export class RuntimeHost {
       this.activeSessions.set(session.id, {
         adapterId: adapter.id,
         session,
+        external,
         slotId,
         missionId: event.missionId,
         runId: event.runId,
@@ -1460,6 +1498,13 @@ export class RuntimeHost {
       slotTransferred = true;
       if (this.workspaceManager && task?.assignedAgentId !== session.id) {
         await this.workspaceManager.updateTask(event.taskId, { assignedAgentId: session.id }).catch(() => undefined);
+      }
+      if (external && linkId && mission?.workspaceId && attempt && !spawnToken.cancelled && this.activeSessions.get(session.id)?.external === external) {
+        void external.run({
+          linkId, workspaceId: mission.workspaceId, missionId: event.missionId, taskId: event.taskId,
+          agentInstanceId: session.id, attemptId: attempt.id, runId: event.runId, profileId: agentProfile.id,
+          role, title: task?.title || event.title, description: task?.description || '', prompt, cwd: execution.cwd,
+        });
       }
       return session;
     } finally {
@@ -1491,6 +1536,7 @@ export class RuntimeHost {
   private async resolveTaskExecutionContext(
     event: TaskCreated,
     role: AgentRole,
+    external = false,
   ): Promise<{ cwd: string; worktreePath?: string; promptContext?: string }> {
     if (!this.workspaceManager) {
       if (role === 'builder') throw new Error('Builder tasks require a WorkspaceManager so they can run in an isolated worktree.');
@@ -1500,6 +1546,7 @@ export class RuntimeHost {
     const task = await this.workspaceManager.getTask(event.taskId);
     const mission = await this.workspaceManager.getMission(event.missionId);
     const workspace = mission ? await this.workspaceManager.getWorkspace(mission.workspaceId) : null;
+    if (external && !workspace?.path) throw new Error('External worker cannot use a fallback workspace.');
     const workspacePath = workspace?.path || this.config.workspacePath || process.cwd();
 
     if (role === 'builder') {
@@ -1557,6 +1604,15 @@ export class RuntimeHost {
     }
 
     const candidates = [...builderWorktrees.values()];
+    if (external) {
+      for (const candidate of candidates) {
+        const record = await this.workspaceManager.getWorktreeForTask(candidate.taskId);
+        if (!record || record.missionId !== event.missionId || record.taskId !== candidate.taskId
+          || path.resolve(record.path) !== path.resolve(candidate.path) || fs.lstatSync(record.path).isSymbolicLink()) {
+          throw new Error('External worker cannot inspect an unverified Builder worktree.');
+        }
+      }
+    }
     if (candidates.length === 1) {
       const candidate = candidates[0];
       return {
@@ -1642,7 +1698,7 @@ export class RuntimeHost {
     if (this.finishingSessions.has(sessionId)) return;
     this.finishingSessions.add(sessionId);
     try {
-      await this.adapters.get(active.adapterId)?.cancel(sessionId);
+      await (active.external ?? this.adapters.get(active.adapterId))?.cancel(sessionId);
       await this.finishAttempt(active, 'cancelled');
     } finally {
       this.activeSessions.delete(sessionId);
@@ -1667,6 +1723,7 @@ export class RuntimeHost {
     for (const attempt of expired) {
       if (attempt.runtimeSessionId) {
         const active = this.activeSessions.get(attempt.runtimeSessionId);
+        await active?.external?.cancel(attempt.runtimeSessionId);
         this.activeSessions.delete(attempt.runtimeSessionId);
         if (active?.slotId) this.releaseSessionSlot(active.slotId);
       }
@@ -1681,6 +1738,11 @@ export class RuntimeHost {
     try {
       await Promise.all([...this.activeSessions.entries()].map(async ([sessionId, active]) => {
         if (this.finishingSessions.has(sessionId)) return;
+        if (active.external) {
+          // The gateway bounds the assignment lifetime while the MCP client polls.
+          await this.heartbeatSession(sessionId, now).catch(() => false);
+          return;
+        }
         const adapter = this.adapters.get(active.adapterId);
         if (!adapter?.isSessionAlive(sessionId)) return;
         // Waiting for information is legitimate idle time, not an execution timeout.
@@ -1745,7 +1807,7 @@ export class RuntimeHost {
         // cancel/remove the process that owns the expired durable attempt.
         const ownsExpiredAttempt = Boolean(active && active.attemptId === attempt.id);
         if (active && ownsExpiredAttempt && !this.finishingSessions.has(sessionId!)) {
-          await this.adapters.get(active.adapterId)?.cancel(sessionId!).catch(() => undefined);
+          await (active.external ?? this.adapters.get(active.adapterId))?.cancel(sessionId!).catch(() => undefined);
           this.activeSessions.delete(sessionId!);
           if (active.slotId) this.releaseSessionSlot(active.slotId);
         }

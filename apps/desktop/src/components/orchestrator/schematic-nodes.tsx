@@ -7,6 +7,7 @@ import {
   ChevronDown,
   Clock,
   Cpu,
+  Unplug,
   GitBranch,
   Loader2,
   ShieldCheck,
@@ -226,7 +227,8 @@ export function AgentTaskNode({ data }: NodeProps<AgentTaskFlowNode>) {
     task.title ||
     (task.assignedRole ? `${task.assignedRole} worker` : 'Worker Task');
 
-  const routeModelName =
+  const external = (latestAttempt?.routeAdapterId || agent?.runtimeAdapterId) === 'external_mcp';
+  const routeModelName = external ? 'External MCP' :
     (task.routePreference?.modelDisplayName as string | undefined) ||
     (task.routePreference?.modelCatalogId as string | undefined) ||
     latestAttempt?.routeModelCatalogId ||
@@ -238,7 +240,7 @@ export function AgentTaskNode({ data }: NodeProps<AgentTaskFlowNode>) {
     routeModelName,
   );
 
-  const canSwapRoute = ['planned', 'ready', 'failed'].includes(task.status);
+  const canSwapRoute = !external && ['planned', 'ready', 'failed'].includes(task.status);
   const availableModels = discoveredModels.filter((m) => m.available);
   const isIsolatedWorktree = Boolean(
     task.worktreeId ||
@@ -365,7 +367,7 @@ export function AgentTaskNode({ data }: NodeProps<AgentTaskFlowNode>) {
               : 'cursor-default opacity-85',
           )}
         >
-          <RuntimeBrandIcon runtimeId={runtimeType} className="h-3 w-3 shrink-0 text-primary" />
+          {external ? <Unplug className="h-3 w-3 shrink-0 text-primary" /> : <RuntimeBrandIcon runtimeId={runtimeType} className="h-3 w-3 shrink-0 text-primary" />}
           <span className="truncate">{shortModelLabel(routeModelName)}</span>
           {canSwapRoute && <ChevronDown className="h-2.5 w-2.5 shrink-0 text-muted-foreground" />}
         </button>

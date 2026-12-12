@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type CSSProperties } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Bot, Code2, MessageSquare, Plus, Square, X, Loader2, RotateCcw, ImagePlus } from 'lucide-react';
+import { ExistingConnection, createLink, useMcpLinks } from './mcp-connections';
+import { ExternalMcpChat, ConnectionChoice, startMcp } from './external-mcp';
+import { Unplug, Bot, Code2, MessageSquare, Plus, Square, X, Loader2, RotateCcw, ImagePlus } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { RuntimeBrandIcon, RUNTIME_BRANDS } from '@/components/runtime/runtime-brand-icon';
 import { useManualStore, type ManualAgent, type ManualMessage, type ManualQuestion, type ManualQueuedPrompt } from '@/stores/manual-store';
@@ -46,10 +48,16 @@ export { ConversationChoice } from '@/components/layout/workspace-home';
 function ManualAgentSetup({ conversationId, onClose, onCreated }: { conversationId?: string; onClose: () => void; onCreated: (agents: ManualAgent[]) => Promise<void> }) {
   const models = useAccountStore(s => s.discoveredModels);
   const workspaceId = useWorkspaceStore(s => s.activeWorkspaceId);
+  const [access, setAccess] = useState('read');
+  const [connection, setConnection] = useState<'local'|'remote'>('local');
   const [runtime, setRuntime] = useState('claude_code'); const [catalogId, setCatalogId] = useState('');
   const [reasoning, setReasoning] = useState<string | undefined>(undefined);
   const [count, setCount] = useState(1);
   const [isolated, setIsolated] = useState(false);
+  const external = !conversationId && runtime === 'external_mcp';
+  const links=useMcpLinks(external ? workspaceId??undefined : undefined);
+  const [rootId,setRootId]=useState('');
+  const reuse=links.find(l=>l.id===rootId);
   const existingCount = useManualStore(s => Object.values(s.conversations).flat().find(c => c.id === conversationId)?.agents.length || 0);
   const remaining = 30 - existingCount;
   const [pending, setPending] = useState(false); const [error, setError] = useState<string | null>(null);
@@ -63,9 +71,24 @@ function ManualAgentSetup({ conversationId, onClose, onCreated }: { conversation
     ? (reasoning && selected.supportedReasoning.includes(reasoning as any) ? reasoning : (selected.defaultReasoning || selected.supportedReasoning[0]))
     : undefined;
   const submit = async () => {
-    if (!workspaceId || !selected || pending) return;
+    if (!workspaceId || (!selected && !external) || pending) return;
     setPending(true); setError(null);
     try {
+      if (external) {
+        if(rootId) {
+          if(!reuse) throw Error('Choose an available connection.');
+          const link=await createLink({workspaceId,rootId,mode:reuse.mode,access,title:reuse.title+' chat',kind:'manual'});
+          const store=useManualStore.getState();
+          const conversation=store.conversations[workspaceId]?.find(c=>c.id===link.id);
+          if(conversation) store.select(conversation);
+          await onCreated([]);
+          return;
+        }
+        const chat = await useManualStore.getState().create(workspaceId, 'External MCP', conversationKey.current, false, connection, access);
+        try { await startMcp(chat.id); } finally { await onCreated([]); }
+        return;
+      }
+      if (!selected) return;
       if (!createdConversation.current) {
         const conversation = await useManualStore.getState().create(workspaceId, undefined, conversationKey.current, isolated);
         createdConversation.current = conversation.id;
@@ -82,10 +105,10 @@ function ManualAgentSetup({ conversationId, onClose, onCreated }: { conversation
       <Button variant="ghost" size="sm" className="-ml-3 mb-5 text-muted-foreground" onClick={onClose} disabled={pending}>← Back to workspace</Button>
       <p className="text-xs font-medium text-primary">Manual workspace</p>
       <h1 className="mt-2 text-2xl font-semibold tracking-tight">{conversationId ? 'Add an independent agent' : 'Start your workspace'}</h1>
-      <p className="mt-3 max-w-2xl text-sm leading-6 text-muted-foreground">Each agent has its own context and terminal. Switch between Chat and Code, work side by side, and close agents only when you decide.</p>
+      <p className="mt-3 max-w-2xl text-sm leading-6 text-muted-foreground">{external ? 'Connect an MCP client to this conversation. You control which workspace actions it can perform.' : 'Each agent has its own context and terminal. Switch between Chat and Code, work side by side, and close agents only when you decide.'}</p>
       <form className="mt-6 space-y-6" onSubmit={e => { e.preventDefault(); void submit(); }}>
         <fieldset><legend className="mb-3 text-sm font-medium">1. Choose an AI provider</legend>
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
             {RUNTIME_BRANDS.map(provider => {
               const count = models.filter(model => model.runtimeType === provider.id && model.available).length;
               return <label key={provider.id} className={`relative flex min-w-0 cursor-pointer flex-col rounded-2xl border p-4 transition-colors focus-within:ring-2 focus-within:ring-ring ${runtime === provider.id ? 'border-primary bg-primary/5 shadow-sm' : 'border-border bg-card hover:border-primary/40 hover:bg-accent/30'}`}>
@@ -95,8 +118,18 @@ function ManualAgentSetup({ conversationId, onClose, onCreated }: { conversation
                 <span className="mt-1 text-xs leading-5 text-muted-foreground">{count ? `${count} available model${count === 1 ? '' : 's'}` : 'Connect in Accounts'}</span>
               </label>;
             })}
+            {!conversationId && <label className={`relative flex min-w-0 cursor-pointer flex-col rounded-2xl border p-4 focus-within:ring-2 focus-within:ring-ring ${external ? 'border-primary bg-primary/5' : 'border-border bg-card hover:border-primary/40'}`}>
+              <input type="radio" aria-label="External MCP" name="provider" checked={external} onChange={() => setRuntime('external_mcp')} className="absolute right-4 top-4 h-4 w-4 accent-primary" />
+              <Unplug className="mb-5 h-8 w-8 text-primary" />
+              <span className="text-sm font-semibold">External MCP</span>
+              <span className="mt-1 text-xs leading-5 text-muted-foreground">Local or web</span>
+            </label>}
           </div>
         </fieldset>
+        {external ? <>
+          <ExistingConnection links={links} rootId={rootId} select={setRootId} />
+          <ConnectionChoice numbered reuse={!!rootId} mode={connection} change={setConnection} access={access} setAccess={setAccess} />
+        </> : <>
         <div className="rounded-2xl border border-border bg-card p-5 sm:p-6">
           <h2 className="text-sm font-medium">2. Choose a model</h2>
           <div className="mt-4 grid gap-4 sm:grid-cols-2">
@@ -128,8 +161,9 @@ function ManualAgentSetup({ conversationId, onClose, onCreated }: { conversation
            {!conversationId && <label className="mt-4 flex items-start gap-2 text-xs leading-5"><input type="checkbox" className="mt-1 accent-primary" checked={isolated} disabled={Boolean(createdConversation.current)} onChange={event => setIsolated(event.target.checked)} /><span><strong>Work in a separate review copy</strong><span className="block text-muted-foreground">{isolated ? 'Edits stay in the copy until you select Apply. The CLI may ask you to trust the new folder.' : 'Agents use the registered project folder. Review saved edits and undo recorded versions in Changes.'}</span></span></label>}
         </fieldset>
         {!isTauriRuntime() && <p className="text-xs text-muted-foreground">Use the desktop app to launch interactive terminals.</p>}
+        </>}
         {error && <p role="alert" className="break-words text-sm text-destructive">{error}</p>}
-        <div className="sticky bottom-0 z-10 flex items-center justify-end gap-3 border-t border-border bg-background/95 py-4 backdrop-blur-sm"><Button type="button" variant="ghost" onClick={onClose} disabled={pending}>Cancel</Button><Button type="submit" className="rounded-xl px-6" disabled={pending || !selected || count > remaining}>{pending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}{conversationId ? 'Add agent' : 'Create conversation'}</Button></div>
+        <div className="sticky bottom-0 z-10 flex items-center justify-end gap-3 border-t border-border bg-background/95 py-4 backdrop-blur-sm"><Button type="button" variant="ghost" onClick={onClose} disabled={pending}>Cancel</Button><Button type="submit" className="rounded-xl px-6" disabled={pending || (!external && (!selected || count > remaining))}>{pending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}{external ? rootId ? 'Use connection' : 'Create & connect' : conversationId ? 'Add agent' : 'Create conversation'}</Button></div>
       </form>
     </div>
   </section>;
@@ -636,6 +670,7 @@ export function ManualWorkspace() {
 
   if (creating || adding) return <ManualAgentSetup conversationId={adding ? conversation?.id : undefined} onClose={closeDialog} onCreated={created} />;
 
+  if (conversation?.mcpMode) return <ExternalMcpChat key={conversation.id} id={conversation.id} mode={conversation.mcpMode} title={conversation.title} />;
   return <section className="manual-workspace relative flex min-h-0 min-w-0 flex-1 flex-col bg-background text-foreground" aria-label="Manual conversation"
     onDragEnter={event => { if (surface !== 'chat' || !agent || !supportsChat(agent.runtimeType) || !event.dataTransfer.types.includes('Files')) return; event.preventDefault(); dragDepth.current++; setDraggingFiles(true); }}
     onDragOver={event => { if (surface === 'chat' && event.dataTransfer.types.includes('Files')) { event.preventDefault(); event.dataTransfer.dropEffect = agent && supportsChat(agent.runtimeType) ? 'copy' : 'none'; } }}

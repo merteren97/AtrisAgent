@@ -23,6 +23,7 @@ import { Button } from '@/components/ui/button';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { ChatTimeline } from '@/components/chat/chat-timeline';
 import { ChatChangeSummary } from '@/components/chat/chat-change-summary';
+import { CoordinatorChat, WorkerInbox } from './external-orchestrator';
 import { ChatComposer } from '@/components/composer/chat-composer';
 import { MarkdownContent } from '@/components/chat/markdown-content';
 import { EventCard } from '@/components/chat/event-card';
@@ -492,7 +493,7 @@ export function ScopedChatInspector({
     || (selectedGraphAgent?.role ? `${selectedGraphAgent.role} worker` : 'Worker');
   const workerRuntime = asRuntimeType(selectedGraphAgent?.runtimeAdapterId);
   const workerStatus = selectedGraphAgent?.status || selectedStoreAgent?.status || selectedTask?.status;
-  const workerModel = selectedGraphAgent?.modelProfileId || selectedStoreAgent?.model || selectedTask?.routePreference?.modelDisplayName;
+  const workerModel = selectedGraphAgent?.runtimeAdapterId === 'external_mcp' ? 'External MCP' : selectedGraphAgent?.modelProfileId || selectedStoreAgent?.model || selectedTask?.routePreference?.modelDisplayName;
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border bg-card/60 shadow-sm">
@@ -553,6 +554,7 @@ export function ScopedChatInspector({
           )}
         </div>
 
+        <WorkerInbox />
         {/* Sub-tabs */}
         <nav aria-label="Inspector sections" className="flex items-center gap-0.5 rounded-lg border border-border/70 bg-muted/30 p-0.5">
           {([
@@ -593,9 +595,11 @@ export function ScopedChatInspector({
           />
         ) : (
           <div className="flex min-h-0 flex-1 flex-col">
+            <CoordinatorChat>
             <ChatTimeline />
             {missionId && <ChatChangeSummary endpoint={`/missions/${encodeURIComponent(missionId)}/changes`} />}
             <ChatComposer />
+            </CoordinatorChat>
           </div>
         )
       ) : activeSubTab === 'diff' ? (

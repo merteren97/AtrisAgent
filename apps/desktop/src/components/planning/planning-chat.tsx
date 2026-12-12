@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { Check, FileText, History, ImagePlus, Loader2, Maximize2, Minimize2, MoreHorizontal, Plus, RefreshCw, RotateCcw, Sparkles, Square, X } from 'lucide-react';
+import { Check, FileText, History, ImagePlus, Loader2, Maximize2, Minimize2, MoreHorizontal, Plus, RefreshCw, RotateCcw, Sparkles, Square, Unplug, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { MarkdownContent } from '@/components/chat/markdown-content';
@@ -19,6 +19,8 @@ import { useAccountStore, type DiscoveredModel } from '@/stores/account-store';
 import { useWorkspaceStore } from '@/stores/workspace-store';
 import type { PlanningBoardVersion } from '@/stores/planning-store';
 import type { ManualToolArtifact, ManualToolItem } from '@/stores/manual-store';
+import { ExternalMcpChat } from '../manual/external-mcp';
+import { McpSetup, useMcpLinks, type McpLink } from '../manual/mcp-connections';
 import { PlanningCliSetup, planningCliName } from './planning-cli-setup';
 import { PlanningDiffView } from './planning-diff-view';
 import { PlanningMedia } from './planning-media';
@@ -316,6 +318,13 @@ export function PlanningChat(props: PlanningChatProps) {
   return <PlanningChatTabs key={planningChatKey(props.workspaceId, props.planId)} {...props} />;
 }
 
+function readHiddenLinks(key: string): string[] {
+  try {
+    const ids: unknown = JSON.parse(localStorage.getItem(key) || '[]');
+    return Array.isArray(ids) ? ids.filter(id => typeof id === 'string') : [];
+  } catch { return []; }
+}
+
 function PlanningChatTabs({ workspaceId, planId, onDocumentChange, onClose, onExpand, expanded }: PlanningChatProps) {
   const planKey = planningChatKey(workspaceId, planId);
   const selectedId = usePlanningChatStore(state => state.activeByPlan[planKey]);
@@ -329,7 +338,47 @@ function PlanningChatTabs({ workspaceId, planId, onDocumentChange, onClose, onEx
   const open = conversations.filter(item => !item.closedAt);
   const openIds = open.map(item => item.id).join(',');
   const closed = conversations.filter(item => item.closedAt);
-  const selected = open.find(item => item.id === selectedId) || open[0];
+  // Persist visibility separately from authorization. Closing a tab keeps shared connections alive.
+  const hiddenKey = 'atris-planning-mcp-hidden:' + planKey;
+  const [hidden, setHidden] = useState(() => readHiddenLinks(hiddenKey));
+  const mcpLinks = useMcpLinks(workspaceId)
+    .filter(link => link.kind === 'planning' && link.workspaceId === workspaceId && link.planId === planId)
+    .map(link => ({ id: 'mcp:' + link.id, title: link.title, link }));
+  const openTabs = [...open, ...mcpLinks.filter(item => !hidden.includes(item.id))];
+  const closedTabs = [...closed, ...mcpLinks.filter(item => hidden.includes(item.id))];
+  const tab = openTabs.find(item => item.id === selectedId) ?? openTabs[0];
+  const selected = tab && 'runtimeType' in tab ? tab : undefined;
+  const external = tab && 'link' in tab ? tab.link : undefined;
+  const draftKey = planningChatKey(workspaceId, planId, tab?.id);
+  const externalDraft = usePlanningChatStore(state => external ? state.plans[draftKey]?.draft : undefined);
+  const selectTab = (id: string) => usePlanningChatStore.getState().select(planKey, id);
+  const setHiddenLinks = (ids: string[]) => {
+    setHidden(ids);
+    try { localStorage.setItem(hiddenKey, JSON.stringify(ids)); } catch { /* Session-only visibility. */ }
+  };
+  const showLink = (link: McpLink) => {
+    if (!alive.current || link.kind !== 'planning' || link.workspaceId !== workspaceId || link.planId !== planId) return;
+    const id = 'mcp:' + link.id;
+    const store = usePlanningChatStore.getState();
+    const initial = store.plans[planKey];
+    if (!tab && !hidden.includes(id) && initial?.draft) {
+      store.update(planningChatKey(workspaceId, planId, id), { draft: initial.draft, editContext: initial.editContext });
+    }
+    setHiddenLinks(hidden.filter(value => value !== id));
+    selectTab(id);
+    setAdding(false);
+  };
+  const hideLink = (id: string) => {
+    setHiddenLinks([...hidden, id]);
+    if (tab?.id === id) selectTab(openTabs.find(item => item.id !== id)?.id ?? '');
+  };
+  const externalSetup = (cancel: () => void) => (
+    <McpSetup workspaceId={workspaceId} kind="planning" planId={planId} onCreated={showLink} onCancel={cancel} />
+  );
+  const onMcpCompleted = useCallback((name: string, path?: string) => {
+    if (name === 'board_edit') onDocumentChange('board.json');
+    if (name === 'plan_patch' || name === 'plan_repair') onDocumentChange(path || 'plan.md');
+  }, [onDocumentChange]);
   const refresh = useCallback(async () => {
     const generation = ++latestRequest.current;
     try { const result = await apiRequest<PlanningConversation[]>(base, { cache: 'no-store' }); if (alive.current && generation === latestRequest.current) { setConversations(result); setLoading(false); setError(''); } }
@@ -349,7 +398,13 @@ function PlanningChatTabs({ workspaceId, planId, onDocumentChange, onClose, onEx
     void poll(); const timer = setInterval(() => void poll(), 1_500);
     return () => { disposed = true; controller.abort(); clearInterval(timer); };
   }, [base, openIds, selected?.id, statuses]);
-  useEffect(() => { if (selected && selected.id !== selectedId) usePlanningChatStore.getState().select(planKey, selected.id); }, [selected, selectedId, planKey]);
+  useEffect(() => {
+    // The independent MCP and native lists may finish in either order.
+    if (tab && !loading && !selectedId?.startsWith('mcp:') && tab.id !== selectedId) usePlanningChatStore.getState().select(planKey, tab.id);
+  }, [tab?.id, selectedId, planKey, loading]);
+  useEffect(() => {
+    if (tab) document.getElementById('planning-tab-' + tab.id)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [tab?.id]);
   useEffect(() => { if (selected && selected.id !== 'default') usePlanningChatStore.getState().update(planKey, { catalogId: selected.catalogId, reasoning: selected.reasoning || '' }); }, [selected?.id, selected?.catalogId, selected?.reasoning, planKey]);
   const merge = useCallback((conversation: PlanningConversation) => { latestRequest.current++; setConversations(items => [...items.filter(item => item.id !== conversation.id), conversation].sort((a, b) => a.createdAt.localeCompare(b.createdAt))); }, []);
   const create = async (model: DiscoveredModel, reasoning?: string) => {
@@ -358,7 +413,7 @@ function PlanningChatTabs({ workspaceId, planId, onDocumentChange, onClose, onEx
     const conversation = await apiRequest<PlanningConversation>(base, { method: 'POST', body: JSON.stringify({ id, catalogId: model.catalogId, ...(reasoning ? { reasoning } : {}), title: `${planningCliName(model.runtimeType)} chat` }) });
     if (!alive.current) return;
     const initial = usePlanningChatStore.getState().plans[planKey];
-    if (!selected && initial?.draft) usePlanningChatStore.getState().update(planningChatKey(workspaceId, planId, conversation.id), { draft: initial.draft, editContext: initial.editContext });
+    if (!tab && initial?.draft) usePlanningChatStore.getState().update(planningChatKey(workspaceId, planId, conversation.id), { draft: initial.draft, editContext: initial.editContext });
     merge(conversation); usePlanningChatStore.getState().select(planKey, conversation.id); usePlanningChatStore.getState().acknowledgeCreation(fingerprint, id); setAdding(false);
   };
   const patch = async (conversation: PlanningConversation, values: Record<string, unknown>) => {
@@ -378,19 +433,19 @@ function PlanningChatTabs({ workspaceId, planId, onDocumentChange, onClose, onEx
   const onState = useCallback((id: string, status: string) => setStatuses(previous => previous[id] === status ? previous : { ...previous, [id]: status }), []);
   return <aside aria-label="Planning assistant" className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl bg-background text-foreground">
     <header className="flex h-12 shrink-0 items-center gap-2.5 border-b border-border/70 px-4">
-      <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary"><Sparkles className="h-3.5 w-3.5" /></span><h2 className="min-w-0 flex-1 truncate text-xs font-semibold">Plan assistant</h2><span className="text-[10px] tabular-nums text-muted-foreground">{open.length ? `${open.length} chat${open.length === 1 ? '' : 's'}` : 'Your CLI, your context'}</span>
-      {conversations.length > 0 && <DropdownMenu><DropdownMenuTrigger asChild><Button variant="ghost" size="icon" className="h-7 w-7" aria-label="Chat actions"><MoreHorizontal className="h-3.5 w-3.5" /></Button></DropdownMenuTrigger><DropdownMenuContent align="end" className="max-h-80 w-60 overflow-y-auto">{selected && <DropdownMenuItem onSelect={() => { setRenaming(selected); setTitle(selected.title); }}>Rename chat</DropdownMenuItem>}{closed.length > 0 && <><DropdownMenuSeparator /><DropdownMenuLabel className="text-xs font-normal text-muted-foreground">Closed chats · history is kept</DropdownMenuLabel>{closed.map(item => <DropdownMenuItem key={item.id} onSelect={() => { void patch(item, { closed: false }).then(() => usePlanningChatStore.getState().select(planKey, item.id)).catch(cause => setError(errorText(cause))); }}><History className="h-3.5 w-3.5" /><span className="truncate">{item.title}</span></DropdownMenuItem>)}</>}</DropdownMenuContent></DropdownMenu>}
+      <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary"><Sparkles className="h-3.5 w-3.5" /></span><h2 className="min-w-0 flex-1 truncate text-xs font-semibold">Plan assistant</h2><span className="text-[10px] tabular-nums text-muted-foreground">{openTabs.length ? `${openTabs.length} chat${openTabs.length === 1 ? '' : 's'}` : 'Choose an agent'}</span>
+      {(selected || closed.length > 0) && <DropdownMenu><DropdownMenuTrigger asChild><Button variant="ghost" size="icon" className="h-7 w-7" aria-label="Chat actions"><MoreHorizontal className="h-3.5 w-3.5" /></Button></DropdownMenuTrigger><DropdownMenuContent align="end" className="max-h-80 w-60 overflow-y-auto">{selected && <DropdownMenuItem onSelect={() => { setRenaming(selected); setTitle(selected.title); }}>Rename chat</DropdownMenuItem>}{closed.length > 0 && <><DropdownMenuSeparator /><DropdownMenuLabel className="text-xs font-normal text-muted-foreground">Closed chats · history is kept</DropdownMenuLabel>{closed.map(item => <DropdownMenuItem key={item.id} onSelect={() => { void patch(item, { closed: false }).then(() => usePlanningChatStore.getState().select(planKey, item.id)).catch(cause => setError(errorText(cause))); }}><History className="h-3.5 w-3.5" /><span className="truncate">{item.title}</span></DropdownMenuItem>)}</>}</DropdownMenuContent></DropdownMenu>}
       {onExpand && <Button variant="ghost" size="icon" className="h-7 w-7" aria-label={expanded ? 'Collapse assistant' : 'Expand assistant'} onClick={onExpand}>{expanded ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}</Button>}
       {onClose && <Button variant="ghost" size="icon" className="h-7 w-7" aria-label="Close assistant" onClick={onClose}><X className="h-3.5 w-3.5" /></Button>}
     </header>
-    {(open.length > 0 || closed.length > 0) && (
+    {(openTabs.length > 0 || closedTabs.length > 0) && (
       <div className="flex shrink-0 items-end gap-1 border-b border-border bg-muted/35 px-2 pt-2">
         <div role="tablist" aria-label="Planning chats" className="flex min-w-0 flex-1 items-end gap-1 overflow-x-auto">
-          {open.map((conversation, index) => (
+          {openTabs.map((conversation, index) => (
             <div
               key={conversation.id}
               className={`group relative flex min-w-24 max-w-44 shrink-0 items-center rounded-t-xl border border-b-0 ${
-                selected?.id === conversation.id
+                tab?.id === conversation.id
                   ? 'border-border bg-background text-foreground'
                   : 'border-transparent text-muted-foreground hover:bg-muted/70'
               }`}
@@ -399,13 +454,14 @@ function PlanningChatTabs({ workspaceId, planId, onDocumentChange, onClose, onEx
                 type="button"
                 role="tab"
                 id={`planning-tab-${conversation.id}`}
-                aria-selected={selected?.id === conversation.id}
+                aria-selected={tab?.id === conversation.id}
                 aria-controls={`planning-chat-${conversation.id}`}
-                tabIndex={selected?.id === conversation.id ? 0 : -1}
-                title={`${conversation.title} · ${planningCliName(conversation.runtimeType)} · Double click to rename`}
+                tabIndex={tab?.id === conversation.id ? 0 : -1}
+                title={'link' in conversation ? `${conversation.title} · MCP · ${conversation.link.connected ? 'Connected' : conversation.link.status}` : `${conversation.title} · ${planningCliName(conversation.runtimeType)} · Double click to rename`}
                 className="flex h-9 min-w-0 flex-1 items-center gap-2 rounded-tl-xl pl-3 pr-1 text-xs outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                onClick={() => usePlanningChatStore.getState().select(planKey, conversation.id)}
+                onClick={() => selectTab(conversation.id)}
                 onDoubleClick={() => {
+                  if ('link' in conversation) return;
                   setRenaming(conversation);
                   setTitle(conversation.title);
                 }}
@@ -416,14 +472,16 @@ function PlanningChatTabs({ workspaceId, planId, onDocumentChange, onClose, onEx
                       event.key === 'Home'
                         ? 0
                         : event.key === 'End'
-                        ? open.length - 1
-                        : (index + (event.key === 'ArrowRight' ? 1 : -1) + open.length) % open.length;
-                    usePlanningChatStore.getState().select(planKey, open[nextIndex].id);
-                    document.getElementById(`planning-tab-${open[nextIndex].id}`)?.focus();
+                        ? openTabs.length - 1
+                        : (index + (event.key === 'ArrowRight' ? 1 : -1) + openTabs.length) % openTabs.length;
+                    selectTab(openTabs[nextIndex].id);
+                    document.getElementById(`planning-tab-${openTabs[nextIndex].id}`)?.focus();
                   }
                 }}
               >
-                <RuntimeBrandIcon runtimeId={conversation.runtimeType} className="h-3.5 w-3.5 shrink-0" />
+                {'link' in conversation
+                  ? <Unplug aria-label="External MCP" className={`size-3.5 shrink-0 ${conversation.link.connected ? 'text-emerald-600 dark:text-emerald-400' : 'text-muted-foreground'}`} />
+                  : <RuntimeBrandIcon runtimeId={conversation.runtimeType} className="h-3.5 w-3.5 shrink-0" />}
                 <span className="truncate">{conversation.title}</span>
                 {statuses[conversation.id] === 'running' && <Loader2 className="h-3 w-3 shrink-0 animate-spin text-primary" />}
               </button>
@@ -431,15 +489,15 @@ function PlanningChatTabs({ workspaceId, planId, onDocumentChange, onClose, onEx
                 type="button"
                 aria-label={`Close ${conversation.title}`}
                 disabled={pending}
-                title="Close tab · history is kept"
+                title={'link' in conversation ? 'Close tab · connection stays available in Integrations' : 'Close tab · history is kept'}
                 className="mr-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-md opacity-60 transition-opacity hover:bg-accent hover:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring"
-                onClick={() => void close(conversation)}
+                onClick={() => 'link' in conversation ? hideLink(conversation.id) : void close(conversation)}
               >
                 <X className="h-3 w-3" />
               </button>
             </div>
           ))}
-          {!open.length && (
+          {!openTabs.length && (
             <span className="pb-2 text-xs text-muted-foreground">All chats closed. Reopen below or add a new chat.</span>
           )}
         </div>
@@ -449,12 +507,12 @@ function PlanningChatTabs({ workspaceId, planId, onDocumentChange, onClose, onEx
           variant="ghost"
           className="mb-0.5 h-8 w-8 shrink-0 rounded-lg"
           aria-label="New planning chat"
-          title="New chat · choose a CLI"
+          title="New chat · choose an agent"
           onClick={() => setAdding(true)}
         >
           <Plus className="h-4 w-4" />
         </Button>
-        {closed.length > 0 && (
+        {closedTabs.length > 0 && (
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button
@@ -466,13 +524,17 @@ function PlanningChatTabs({ workspaceId, planId, onDocumentChange, onClose, onEx
                 title="Reopen closed chat"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
-                <span>Closed ({closed.length})</span>
+                <span>Closed ({closedTabs.length})</span>
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-60">
               <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">Reopen closed chat</DropdownMenuLabel>
               <DropdownMenuSeparator />
-              {closed.map(item => (
+              {closedTabs.map(item => 'link' in item ? (
+                <DropdownMenuItem key={item.id} onSelect={() => showLink(item.link)}>
+                  <Unplug className="size-3.5 shrink-0" /><span className="truncate">{item.title}</span>
+                </DropdownMenuItem>
+              ) : (
                 <DropdownMenuItem
                   key={item.id}
                   className="flex items-center justify-between gap-2"
@@ -502,7 +564,16 @@ function PlanningChatTabs({ workspaceId, planId, onDocumentChange, onClose, onEx
         </button>
       </div>
     )}
-    {loading ? (
+    {external ? (
+      <div role="tabpanel" id={'planning-chat-' + tab.id} aria-labelledby={'planning-tab-' + tab.id} className="flex min-h-0 flex-1">
+        <ExternalMcpChat key={external.id} id={external.id} title={external.title} mode={external.mode}
+          compact onCompleted={onMcpCompleted} externalDraft={externalDraft}
+          onDraftAccepted={() => {
+            const store = usePlanningChatStore.getState();
+            if (store.plans[draftKey]?.draft === externalDraft) store.update(draftKey, { draft: '', editContext: undefined });
+          }} />
+      </div>
+    ) : loading ? (
       <div role="status" className="flex flex-1 items-center justify-center gap-2 text-xs text-muted-foreground">
         <Loader2 className="h-4 w-4 animate-spin" />Loading your chats…
       </div>
@@ -557,13 +628,13 @@ function PlanningChatTabs({ workspaceId, planId, onDocumentChange, onClose, onEx
           </div>
         )}
         <div className="mb-6">
-          <h3 className="text-base font-semibold tracking-tight">Start with your preferred CLI.</h3>
-          <p className="mt-2 text-xs leading-6 text-muted-foreground">Each chat keeps its own conversation and model. Your plan and research stay alongside it.</p>
+          <h3 className="text-base font-semibold tracking-tight">Start with your preferred agent.</h3>
+          <p className="mt-2 text-xs leading-6 text-muted-foreground">Each agent has its own chat history alongside your plan and research.</p>
         </div>
-        <PlanningCliSetup onCreate={create} />
+        <PlanningCliSetup onCreate={create} externalSetup={externalSetup} />
       </div>
     )}
-    <Dialog open={adding} onOpenChange={setAdding}><DialogContent className="flex max-h-[85vh] flex-col overflow-hidden sm:max-w-lg"><DialogHeader><DialogTitle>New planning chat</DialogTitle><DialogDescription>Choose a CLI and model, just like Manual. This chat starts with its own history.</DialogDescription></DialogHeader><div className="min-h-0 overflow-y-auto"><PlanningCliSetup onCreate={create} onCancel={() => setAdding(false)} initialRuntime={selected?.runtimeType} /></div></DialogContent></Dialog>
+    <Dialog open={adding} onOpenChange={setAdding}><DialogContent className="flex max-h-[85vh] flex-col overflow-hidden sm:max-w-lg"><DialogHeader><DialogTitle>New planning chat</DialogTitle><DialogDescription>Choose a model or connect an external agent to this plan.</DialogDescription></DialogHeader><div className="min-h-0 overflow-y-auto"><PlanningCliSetup onCreate={create} externalSetup={externalSetup} onCancel={() => setAdding(false)} initialRuntime={selected?.runtimeType} /></div></DialogContent></Dialog>
     <Dialog open={Boolean(closing)} onOpenChange={value => { if (!value && !pending) setClosing(undefined); }}><DialogContent className="sm:max-w-md"><DialogHeader><DialogTitle>Stop and close this chat?</DialogTitle><DialogDescription>{closing?.title} is still working. Stopping keeps its conversation and any completed document updates.</DialogDescription></DialogHeader><DialogFooter><Button variant="outline" disabled={pending} onClick={() => setClosing(undefined)}>Keep working</Button><Button disabled={pending} onClick={() => closing && void close(closing, true)}>{pending && <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />}Stop and close</Button></DialogFooter></DialogContent></Dialog>
     <Dialog open={Boolean(renaming)} onOpenChange={value => { if (!value && !pending) setRenaming(undefined); }}><DialogContent className="sm:max-w-md"><DialogHeader><DialogTitle>Rename chat</DialogTitle><DialogDescription>Keep this conversation easy to find.</DialogDescription></DialogHeader><form onSubmit={event => { event.preventDefault(); if (!renaming || !title.trim() || busy.current) return; busy.current = true; setPending(true); void patch(renaming, { title: title.trim() }).then(() => setRenaming(undefined)).catch(cause => setError(errorText(cause))).finally(() => { busy.current = false; setPending(false); }); }}><Input aria-label="Chat name" value={title} onChange={event => setTitle(event.target.value)} maxLength={200} autoFocus /><DialogFooter className="mt-4"><Button type="submit" disabled={pending || !title.trim()}>Save name</Button></DialogFooter></form></DialogContent></Dialog>
   </aside>;
