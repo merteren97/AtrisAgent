@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { groupActivity, McpActivity, McpReview, type McpJob } from './mcp-activity';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import { ArrowUp, Check, Copy, Globe2, Laptop, Loader2, PlugZap, RefreshCw, ShieldCheck, Square, Unplug } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { apiRequest } from '@/lib/api-client';
@@ -11,7 +12,9 @@ interface Snapshot {
   client?: string; connected: boolean; lastSeen?: number;
   pending?: { id: string; code: string; client: string };
   messages: { seq: number; author: string; body: string; sent: number; delivered: number }[];
-  jobs: { path?:string; id: string; name: string; state: string; args?: string; result?: string }[];
+  jobs: McpJob[];
+  readSession?: boolean;
+  readContext?: string;
 }
 
 const accessLabels: Record<string,string> = {
@@ -45,7 +48,7 @@ export function ConnectionChoice({ mode, change, access, setAccess, kind='manual
         {Object.entries(choices).map(([key,label])=><option key={key} value={key}>{label}</option>)}
       </select>
     </label>
-    <p className="mt-4 flex gap-2 text-xs leading-5 text-muted-foreground"><ShieldCheck className="size-4 shrink-0 text-primary" />{kind==='worker'?'The client receives assigned tasks. Non-builders can only read files. ':kind==='planning'?'Access is limited to this plan. ':''}You review workspace actions. Approved data goes to the connected client.</p>
+    <p className="mt-4 flex gap-2 text-xs leading-5 text-muted-foreground"><ShieldCheck className="size-4 shrink-0 text-primary" />{kind==='worker'?'The client receives assigned tasks. Non-builders can only read files. ':kind==='planning'?'Access is limited to this plan. ':''}Review actions individually or allow reads for the session. Approved data goes to the connected client.</p>
   </fieldset>;
 }
 
@@ -116,6 +119,7 @@ export function ExternalMcpChat({ id, mode, title, compact=false, externalDraft,
       setData(result);
       setPollError('');
       setConfirm(false);
+      if (action === 'allowReads' || action === 'stop') setExpanded(false);
       if (action === 'send') { setDraft(''); draftId.current = crypto.randomUUID(); }
     } catch (err) { setError(String(err)); }
     finally { setBusy(false); }
@@ -136,36 +140,48 @@ export function ExternalMcpChat({ id, mode, title, compact=false, externalDraft,
   useEffect(() => { setCopied(''); setConfirm(false); }, [data?.url]);
   const pair = data?.pending;
   const pending = data?.jobs.filter(job => job.state === 'pending') ?? [];
-  const operation = pending[pending.length-1];
-  const review = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (pair || operation) review.current?.scrollIntoView({block:'nearest'});
-  }, [pair?.id, operation?.id, last]);
-  const decisions = (action: string, key: string) => <div className="mt-3 flex gap-2">
-    <Button size="sm" disabled={busy} onClick={() => void act(action, { id:key, allow:true })}>Allow once</Button>
-    <Button size="sm" variant="outline" disabled={busy} onClick={() => void act(action, { id:key, allow:false })}>Deny</Button>
-  </div>;
+  const groups = groupActivity(data?.jobs ?? [], data?.messages[0]?.seq);
+  const activity = (seq: number | null) => <McpActivity jobs={groups.get(seq)} busy={busy} cancel={id=>void act('cancel',{id})} />;
+  const scope = data?.kind === 'planning' ? 'this plan' : data?.kind === 'worker' ? 'the current assignment' : 'this workspace, including files, plans and mission status';
+  const sessionNotice = data?.readSession || (data?.kind === 'worker' && !data.assignment) ? undefined :
+    'Allow the connected client to read ' + scope + ' without asking again. Changes still need approval. Access ends on stop or re-pairing.';
+  const allowReads = connected && !pollError && !pair && data?.readContext
+    ? (ids:string[], session:boolean)=>void act('allowReads',{ids,session,context:data.readContext})
+    : undefined;
+  const disconnect = linked && !stopped ? <Button size="sm" variant="outline" disabled={busy} onClick={()=>void act('detach')}>Detach</Button> : data && (stopped ?
+    <Button size="sm" disabled={busy} onClick={()=>void act('start')}><PlugZap className="size-4" />Start</Button> :
+    <Button size="sm" variant="outline" disabled={busy} onClick={()=>void act('stop')}><Square className="size-3" />Stop</Button>);
   return <section aria-label="External MCP chat" className="flex min-h-0 min-w-0 flex-1 flex-col bg-background text-foreground">
-    <header className="flex items-center gap-3 border-b border-border px-5 py-3">
-      <Unplug className="size-5 shrink-0 text-primary" />
+    <header className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2">
+      <Unplug className="size-4 shrink-0 text-primary" />
       <h1 className="min-w-0 flex-1 truncate text-sm font-semibold">{title}</h1>
       <span role="status" className="flex items-center gap-2 text-xs capitalize">
         {waiting ? <Loader2 className="size-3 animate-spin motion-reduce:animate-none" /> : <span className={`size-2 rounded-full ${connected ? 'bg-emerald-500' : stopped ? 'bg-muted-foreground' : 'bg-amber-500'}`} />}{status}
       </span>
-      {compact && connected && <Button type="button" size="sm" className="h-6 px-1 text-xs" variant="ghost" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded?'Hide':'Details'}</Button>}
+      {data?.readSession && <Button type="button" size="sm" variant="secondary" disabled={busy} onClick={()=>void act('revokeReads')}><ShieldCheck />Revoke reads</Button>}
+      {connected && <>
+        <Button type="button" size="sm" variant="ghost" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded?'Hide':'Details'}</Button>
+        {disconnect}
+      </>}
     </header>
     <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className={'mx-auto flex w-full max-w-3xl flex-col '+(compact?'gap-3 p-3':'gap-5 p-5')}>
-        {(!compact || !connected || expanded) && <div className={'rounded-2xl border border-border bg-card '+(compact?'p-3':'p-5')}>
+      <div className={'mx-auto flex w-full max-w-3xl flex-col '+(compact?'gap-3 p-3':'gap-4 p-5')}>
+        {(!connected || expanded) && <div className={'rounded-2xl border border-border bg-card p-3 '+(connected?'sticky top-0 z-10 max-h-56 overflow-y-auto':'')}>
           <div className="flex flex-wrap items-center gap-3">
             {remote ? <Globe2 className="size-5 text-primary" /> : <Laptop className="size-5 text-primary" />}
             <div className="min-w-0 flex-1"><h2 className="truncate text-sm font-semibold">{remote ? 'Quick Tunnel' : 'Local MCP'}</h2>
               <p className="mt-1 break-words text-xs text-muted-foreground">{connected ? data?.client || 'Authorized client' : remote ? 'Cloudflare · Experimental' : 'This computer only'}{data?.access && ' \u00b7 ' + accessLabels[data.access]}</p>
             </div>
-            {connected && !compact && <Button size="sm" variant="ghost" onClick={() => setExpanded(!expanded)}>{expanded ? 'Hide' : 'Details'}</Button>}
-            {linked && !stopped ? <Button size="sm" variant="outline" disabled={busy} onClick={()=>void act('detach')}>Detach</Button> : data && (stopped ? <Button size="sm" disabled={busy} onClick={() => void act('start')}><PlugZap className="size-4" />Start</Button> :
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => void act('stop')}><Square className="size-3" />Stop</Button>)}
+            {!connected && disconnect}
           </div>
+          {allowReads && sessionNotice && !pending.some(job=>job.readEligible) && <div className="mt-3 space-y-2 border-t border-border pt-3 text-xs">
+            <p className="leading-5 text-muted-foreground">{sessionNotice}</p>
+            <Button size="sm" variant="outline" disabled={busy} onClick={()=>allowReads([],true)}>Allow reads for session</Button>
+          </div>}
+          {remote && !stopped && <details className="mt-3 text-xs leading-5">
+            <summary className="cursor-pointer font-medium">Gemini permissions</summary>
+            <p className="mt-1 text-muted-foreground">In Gemini, open Customize → Connectors → AtrisAgent → App actions. For trusted read actions, select <strong>Always allow</strong> where available. Gemini still asks before writes. These settings are separate from AtrisAgent approvals.</p>
+          </details>}
           {linked && (!connected || expanded) && <p className="mt-2 break-words text-xs leading-5 text-muted-foreground">Shared connection. Ask the agent to use session_list and session_call for this session. Detach to revoke access to this chat only.</p>}
           {waiting && <p className="mt-4 text-xs text-muted-foreground">{data?.status === 'starting' ? 'Preparing your connection…' : 'Trying to restore the same address…'}</p>}
           {data?.error && <p role="alert" className="mt-3 break-words text-sm text-destructive">{data.error}</p>}
@@ -192,29 +208,26 @@ export function ExternalMcpChat({ id, mode, title, compact=false, externalDraft,
           <p className="text-xs text-muted-foreground">The client checks for this task with worker_next and responds with worker_complete.{data.assignment.queued>0 && ' In queue: '+data.assignment.queued}</p>
           <Button size="sm" variant="outline" disabled={busy} onClick={()=>void act('cancelWorker',{id:data.assignment?.assignmentId})}>Cancel task</Button>
         </div>}
-        {(pair || operation) && <div ref={review} className="space-y-3">
-        {pair && <div className="rounded-xl border border-primary/40 bg-primary/5 p-4 text-sm"><strong>Verify {pair.client}</strong><p>Only allow access if the code matches your browser.</p><code className="mt-2 block text-lg tracking-widest">{pair.code}</code>{decisions('pair',pair.id)}</div>}
-        {operation && <div className="rounded-xl border border-primary/40 bg-primary/5 p-4 text-sm">
-          <h2 className="font-semibold">Review request · {pending.length} pending</h2>
-          <p className="mt-2 break-all">{operation.name === 'workspace_run_command' ? 'Run project command' : operation.name==='workspace_read_file' ? 'Read file' : operation.name.replace(/_/g,' ')}</p>
-          <pre className="my-2 max-h-52 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-background p-3 text-xs">{operation.name === 'workspace_run_command' ? JSON.parse(operation.args!).command : operation.name==='workspace_read_file' ? JSON.parse(operation.args!).path : JSON.stringify(JSON.parse(operation.args!),null,2)}</pre>
-          <p className="text-xs text-muted-foreground">{['mission_start','planning_handoff'].includes(operation.name) ? 'The default team will run this mission under your workspace policy. Stopping this connection will not stop the mission.' : operation.name === 'workspace_run_command' ? 'Project scripts run as your local user. The output is shared with the client.' : 'Review the request carefully. The result is shared with the connected client.'}</p>
-          {decisions('decide',operation.id)}
-        </div>}
-        </div>}
-        {data?.jobs.filter(j=>j.state!=='pending').map(j=><details className="break-all text-xs" key={j.id}>
-          <summary className="cursor-pointer">{j.name} · {j.state}</summary>
-          {j.state==='running' && j.name==='workspace_run_command' && <Button size="sm" variant="outline" onClick={()=>void act('cancel',{id:j.id})}>Cancel command</Button>}
-          <pre className="mt-2 whitespace-pre-wrap">{j.result}</pre>
-        </details>)}
-        {data && !data.messages.length && <div className="py-6 text-center text-sm text-muted-foreground"><PlugZap className="mx-auto mb-3 size-6" />Messages are saved here until the agent checks this chat.</div>}
-        {data?.messages.map(m=><article key={m.seq} className={`max-w-[90%] rounded-2xl px-4 py-3 text-sm ${m.author==='user'?'self-end bg-primary/10':'self-start bg-muted'}`}>
+        {activity(null)}
+        {data && !data.messages.length && !data.jobs.length && <div className="py-6 text-center text-sm text-muted-foreground"><PlugZap className="mx-auto mb-3 size-6" />Messages are saved here until the agent checks this chat.</div>}
+        {data?.messages.map(m=><Fragment key={m.seq}><article className={`max-w-[90%] rounded-2xl px-4 py-3 text-sm ${m.author==='user'?'self-end bg-primary/10':'self-start bg-muted'}`}>
           <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{m.body}</p>
           <footer className="mt-1 text-xs text-muted-foreground">{m.author==='user' ? m.delivered?'Fetched by agent':'Waiting for agent' : 'External agent'} · {new Date(m.sent).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})}</footer>
-        </article>)}
+        </article>{activity(m.seq)}</Fragment>)}
         <div ref={end} />
       </div>
     </div>
+    {(pair || pending.length > 0) && <div className="mx-auto max-h-[45%] w-full max-w-3xl overflow-y-auto px-3 py-1">
+      {pair ? <div className="rounded-xl border border-primary/40 bg-primary/5 p-4 text-sm">
+        <strong className="break-all">Verify {pair.client}</strong>
+        <p>Only allow access if the code matches your browser.</p>
+        <code className="mt-2 block text-lg tracking-widest">{pair.code}</code>
+        <div className="mt-3 flex gap-2">
+          <Button size="sm" disabled={busy} onClick={()=>void act('pair',{id:pair.id,allow:true})}>Allow once</Button>
+          <Button size="sm" variant="outline" disabled={busy} onClick={()=>void act('pair',{id:pair.id,allow:false})}>Deny</Button>
+        </div>
+      </div> : <McpReview key={pending[pending.length-1]?.id} pending={pending} busy={busy} allowReads={allowReads} sessionNotice={sessionNotice} decide={(id,allow)=>void act('decide',{id,allow})} />}
+    </div>}
     <div className={'mx-auto w-full max-w-3xl '+(compact?'p-3 pt-1':'p-5 pt-2')}>
       {(error || pollError) && <p role="alert" className="mb-2 break-words text-sm text-destructive">{error || pollError}</p>}
       <form className="flex items-end gap-3 rounded-2xl border border-border bg-card p-3 focus-within:border-primary" onSubmit={e=>{e.preventDefault(); if(draft.trim()) void act('send',{id:draftId.current,text:draft});}}>

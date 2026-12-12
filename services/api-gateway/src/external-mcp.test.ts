@@ -72,7 +72,42 @@ test('manual MCP: approval, exactly-once retries, scoped mission, rotation, dura
   const document=await call('task_status',{operationId:'readplan'});
   assert.equal(document.state,'completed',document.result);
   assert.match(document.result,/# Test/);
+  const tools=(await client.listTools()).tools;
+  assert.equal(tools.find(t=>t.name==='workspace_read_file')?.annotations?.readOnlyHint,true);
+  assert(!tools.find(t=>t.name==='session_call')?.annotations?.readOnlyHint);
+  const read=(operationId:string)=>call('workspace_read_file',{operationId,path:'file.txt'});
+  assert.equal((await read('r1')).state,'pending');
+  assert.equal((await read('r2')).state,'pending');
+  const context=(await send({action:'revokeReads'})).readContext;
+  assert(context);
+  const batch={action:'allowReads',ids:['r1','r2'],context,session:false};
+  await assert.rejects(send({...batch,context:'stale'}));
+  await assert.rejects(send({...batch,ids:['r1','missing']}));
+  assert.equal((await read('r1')).state,'pending');
+  const approved=await send(batch);
+  assert.equal(approved.readSession,false);
+  assert.equal(approved.jobs.find((j: {id:string})=>j.id==='r1').afterSeq,2);
+  assert.equal((await read('r1')).state,'completed');
+  assert.equal((await read('r2')).state,'completed');
+  assert.equal((await read('r3')).state,'pending');
+  const granted=await send({...batch,ids:['r3'],session:true});
+  assert.equal(granted.readSession,true);
+  assert.equal(JSON.parse((await read('r4')).result).content,'hello');
+  const [tree,files]=await Promise.all([
+    call('workspace_tree',{operationId:'tree',path:'.',depth:2}),
+    call('workspace_read_files',{operationId:'files',paths:['file.txt']}),
+  ]);
+  assert.equal(tree.state,'completed');
+  assert.equal(JSON.parse(files.result).files[0].content,'hello');
+  assert.equal((await call('workspace_write_file',{...args,operationId:'newedit',path:'other.txt'})).state,'pending');
+  await send({action:'decide',id:'newedit',allow:false});
+  await send({action:'revokeReads'});
+  assert.equal((await read('r5')).state,'pending');
+  await send({...batch,ids:[],session:true});
+  assert.equal((await read('r5')).state,'pending');
+  await send({action:'decide',id:'r5',allow:false});
   await call('mission_start',{operationId:'plan',request:'Run tests'});
+  await assert.rejects(send({...batch,ids:['plan']}));
   assert.equal(launched,0);
   await send({action:'decide',id:'plan',allow:true});
   assert.equal(launched,1);
@@ -93,7 +128,7 @@ test('manual MCP: approval, exactly-once retries, scoped mission, rotation, dura
     assert((await client.callTool({name:'session_call',arguments:{sessionId,name,arguments:params}})).isError);
   await denied(planning.id,'workspace_read_file',{operationId:'no',path:'file.txt'});
   await denied(planning.id,'plan_read',{operationId:'no',planId:'other',path:'plan.md'});
-  await scoped(planning.id,'plan_read',{operationId:'doc',path:'plan.md'});
+  assert.equal((await scoped(planning.id,'plan_read',{operationId:'doc',path:'plan.md'})).state,'pending');
   await send({action:'decide',id:'doc',allow:true},base+'/'+planning.id+'/mcp');
   assert.match((await scoped(planning.id,'task_status',{operationId:'doc'})).result,/# Test/);
   await scoped(control.id,'chat_send',{operationId:'reply',text:'Separate chat'});
@@ -109,10 +144,17 @@ test('manual MCP: approval, exactly-once retries, scoped mission, rotation, dura
   const current=await scoped(worker.id,'worker_next');
   assert.equal(current.queued,1);
   await denied(worker.id,'workspace_write_file',{...args,path:'new.txt',assignmentId:current.assignmentId});
+  const workerEndpoint=base+'/'+worker.id+'/mcp';
+  const workerContext=(await send({action:'revokeReads'},workerEndpoint)).readContext;
+  assert(workerContext);
+  await send({...batch,context:workerContext,session:true,ids:[]},workerEndpoint);
+  assert.equal((await scoped(worker.id,'workspace_read_file',{assignmentId:current.assignmentId,operationId:'first',path:'file.txt'})).state,'completed');
   await scoped(worker.id,'worker_complete',{assignmentId:current.assignmentId,answer:'Reviewed'});
   assert.equal(await first,'Reviewed');
   await denied(worker.id,'worker_complete',{assignmentId:current.assignmentId,answer:'Wrong task'});
   const next=await scoped(worker.id,'worker_next');
+  assert.equal((await scoped(worker.id,'workspace_read_file',{assignmentId:next.assignmentId,operationId:'second',path:'file.txt'})).state,'pending');
+  await send({action:'decide',id:'second',allow:false},workerEndpoint);
   await scoped(worker.id,'workspace_write_file',{...args,path:'new.txt',assignmentId:next.assignmentId});
   assert(!existsSync(join(dir,'new.txt')));
   await send({action:'decide',id:'edit',allow:true},base+'/'+worker.id+'/mcp');
@@ -124,6 +166,8 @@ test('manual MCP: approval, exactly-once retries, scoped mission, rotation, dura
   for(const child of [planning,worker,control]) manual.remove(child.id);
   const rotated=await send({action:'regenerate'});
   assert.notEqual(rotated.bearer,bearer);
+  assert.equal(rotated.readSession,false);
+  assert.notEqual(rotated.readContext,context);
   assert.equal(rotated.messages.length,2);
   assert.equal(rotated.messages[0].delivered,1);
   assert.equal((await fetch(rotated.url,{headers:{authorization:'Bearer '+bearer}})).status,401);
