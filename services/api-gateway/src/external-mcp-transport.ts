@@ -9,6 +9,13 @@ import type { AuthorizationParams, OAuthServerProvider } from '@modelcontextprot
 import type { OAuthClientInformationFull } from '@modelcontextprotocol/sdk/shared/auth.js';
 import { InvalidClientMetadataError, InvalidGrantError, InvalidRequestError, InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 
+type TransportArgs = Parameters<StreamableHTTPServerTransport['handleRequest']>;
+
+// Express and the SDK can resolve different Node declarations for the same HTTP objects.
+function isNodeExchange(pair: [unknown, unknown]): pair is [TransportArgs[0], TransportArgs[1]] {
+  return pair[0] instanceof IncomingMessage && pair[1] instanceof ServerResponse;
+}
+
 interface ExternalOptions {
   remote: boolean;
   tools: () => ReadonlyArray<{ name: string; inputSchema: object }>;
@@ -193,8 +200,8 @@ export async function openExternalMcp(options: ExternalOptions) {
       if (err) return next(err);
       if (!authenticated()) return void res.sendStatus(403);
       if (!req.is('application/json') || Array.isArray(req.body)) return void res.sendStatus(400);
-      // Express and the MCP SDK can resolve different Node HTTP declarations.
-      if (!(req instanceof IncomingMessage) || !(res instanceof ServerResponse)) {
+      const exchange: [unknown, unknown] = [req, res];
+      if (!isNodeExchange(exchange)) {
         return next(new TypeError('Expected a native Node HTTP request and response'));
       }
       lastSeen = Date.now();
@@ -211,7 +218,7 @@ export async function openExternalMcp(options: ExternalOptions) {
         }
       });
       res.once('close', () => {void server.close().catch(() => {});});
-      void server.connect(transport).then(() => transport.handleRequest(req,res,req.body)).catch(next);
+      void server.connect(transport).then(() => transport.handleRequest(...exchange, req.body)).catch(next);
     });
   });
   app.use((_req,res) => res.sendStatus(404));
