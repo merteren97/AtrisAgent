@@ -41,6 +41,8 @@ const INTEGRATIONS: Integration[] = [
   { id: 'godot', name: 'Godot MCP', kind: 'Editor', description: 'Connect a Godot project to your agent workflows.', requirement: 'Godot and compatible MCP integration', icon: Braces },
 ];
 
+import { McpConnections } from '../manual/mcp-connections';
+
 export function IntegrationsView() {
   const [connection, setConnection] = useState<PlaywrightConnection | null>(null);
   const [loading, setLoading] = useState(true);
@@ -156,6 +158,7 @@ export function IntegrationsView() {
           <p className="mt-1 text-xs leading-5 text-muted-foreground">Install and manage integration components with guided setup.</p>
         </div>
 
+        <McpConnections />
         <section aria-labelledby="integration-catalog" className="mt-7">
           <div className="mb-4 flex items-baseline justify-between gap-4">
             <div><h2 id="integration-catalog" className="text-sm font-semibold">Integration catalog</h2><p className="mt-1 text-xs text-muted-foreground">Accounts, editors and tools for your workflow.</p></div>

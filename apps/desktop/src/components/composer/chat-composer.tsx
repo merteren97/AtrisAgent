@@ -105,9 +105,13 @@ function ComposerAttachmentChip({
   );
 }
 
+import { resolveWorkerBindings, useExternalRouting } from '@/stores/external-routing-store';
+
 // A single mounted composer preserves drafts, attachments and controls throughout a turn.
 export function ChatComposer() {
   const { preferences, updatePreferences, scopeKey, workspaceId, missionId, draft: message, setDraft: setMessage, customized } = useOrchestratorPreferences();
+  const routing = useExternalRouting(state => workspaceId ? state.routes[workspaceId] : undefined);
+  const externalMcpRoles = resolveWorkerBindings(routing, preferences.teamTemplate, preferences.agentProfileIds);
   const attachmentState = useOrchestratorAttachments(scopeKey, workspaceId);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -215,6 +219,7 @@ export function ChatComposer() {
 
       const options: StartMissionOptions = {
         teamTemplate: submittedPreferences.teamTemplate,
+        externalMcpRoles,
         agentProfileIds: submittedPreferences.agentProfileIds,
         trustMode: submittedPreferences.trustMode,
         automationSettings: submittedPreferences.automationSettings,
@@ -551,6 +556,7 @@ export function ChatComposer() {
         <div className="mt-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
           <div className="flex min-w-0 flex-wrap items-center gap-1">
             <TierRoutingPopover />
+            {Object.keys(externalMcpRoles).length > 0 && <span className="max-w-48 truncate text-[11px] font-medium text-primary" title="Workspace MCP assignments override native worker routing">MCP · {Object.keys(externalMcpRoles).filter(key => !key.startsWith('profile:')).join(', ') || 'Specialist profiles'}</span>}
             <Button
               type="button"
               variant="ghost"

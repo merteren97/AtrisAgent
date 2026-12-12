@@ -37,7 +37,7 @@ export interface ManualAgent {
   autoName?: boolean;
   nameSourceId?: string;
 }
-export interface ManualConversation { id: string; workspaceId: string; title: string; createdAt: string; agents: ManualAgent[] }
+export interface ManualConversation { id: string; workspaceId: string; title: string; createdAt: string; agents: ManualAgent[]; mcpMode?: 'local' | 'remote' }
 export interface ManualQuestion { id: string; questions: Array<{ header: string; question: string; options: Array<{ label: string; description?: string }>; multiple?: boolean; custom?: boolean }>; deliveryError?: string }
 export interface ManualMessage {
   id: string;
@@ -123,11 +123,21 @@ export class ManualConversationStore {
        CREATE TABLE IF NOT EXISTS manual_automatic_titles (
          conversation_id TEXT PRIMARY KEY REFERENCES manual_conversations(id) ON DELETE CASCADE,
          source_id TEXT);
+       CREATE TABLE IF NOT EXISTS manual_mcp (
+         conversation_id TEXT PRIMARY KEY REFERENCES manual_conversations(id) ON DELETE CASCADE,
+         mode TEXT NOT NULL CHECK(mode IN ('local','remote')),
+         access TEXT NOT NULL CHECK(access IN ('read','edit','build','delegate')));
+       CREATE TABLE IF NOT EXISTS external_scopes (
+         chat TEXT PRIMARY KEY REFERENCES manual_mcp(conversation_id) ON DELETE CASCADE,
+         root TEXT REFERENCES manual_mcp(conversation_id) ON DELETE SET NULL,
+         kind TEXT NOT NULL CHECK(kind IN ('manual','planning','worker','orchestrator')),
+         plan_id TEXT);
+       CREATE INDEX IF NOT EXISTS external_scopes_root ON external_scopes(root);
        CREATE TABLE IF NOT EXISTS manual_change_workspaces (
          conversation_id TEXT PRIMARY KEY REFERENCES manual_conversations(id) ON DELETE CASCADE);`);
   }
   list(workspaceId: string): ManualConversation[] {
-    const rows = this.sqlite.prepare('SELECT id, workspace_id AS workspaceId, title, created_at AS createdAt FROM manual_conversations WHERE workspace_id = ? ORDER BY created_at DESC').all(workspaceId) as Omit<ManualConversation, 'agents'>[];
+    const rows = this.sqlite.prepare('SELECT id, workspace_id AS workspaceId, title, created_at AS createdAt, mode AS mcpMode FROM manual_conversations LEFT JOIN manual_mcp ON conversation_id=id WHERE workspace_id = ? AND NOT EXISTS (SELECT 1 FROM external_scopes s WHERE s.chat=id AND s.kind<>\'manual\') ORDER BY created_at DESC').all(workspaceId) as Omit<ManualConversation, 'agents'>[];
     if (!rows.length) return [];
     const agentsByConversation = new Map<string, ManualAgent[]>();
     const agentRows = this.sqlite.prepare(`SELECT a.conversation_id AS conversationId, a.record
@@ -143,18 +153,19 @@ export class ManualConversationStore {
       }
       list.push(JSON.parse(row.record) as ManualAgent);
     }
-    return rows.map(row => ({ ...row, agents: agentsByConversation.get(row.id) || [] }));
+    return rows.map(({mcpMode, ...row}) => ({ ...row, ...(mcpMode ? {mcpMode} : {}), agents: agentsByConversation.get(row.id) || [] }));
   }
   listAllConversations(workspaceId?: string): Array<ManualConversation & { workspaceName: string }> {
     const sql = workspaceId
       ? `SELECT mc.id, mc.workspace_id AS workspaceId, w.name AS workspaceName, mc.title, mc.created_at AS createdAt
          FROM manual_conversations mc
          JOIN workspaces w ON w.id = mc.workspace_id
-         WHERE mc.workspace_id = ?
+         WHERE mc.workspace_id = ? AND NOT EXISTS (SELECT 1 FROM external_scopes s WHERE s.chat=mc.id AND s.kind<>'manual')
          ORDER BY mc.created_at DESC`
       : `SELECT mc.id, mc.workspace_id AS workspaceId, w.name AS workspaceName, mc.title, mc.created_at AS createdAt
          FROM manual_conversations mc
          JOIN workspaces w ON w.id = mc.workspace_id
+         WHERE NOT EXISTS (SELECT 1 FROM external_scopes s WHERE s.chat=mc.id AND s.kind<>'manual')
          ORDER BY mc.created_at DESC`;
     const rows = (workspaceId
       ? this.sqlite.prepare(sql).all(workspaceId)
@@ -850,11 +861,23 @@ export function installManualConversations(app: Application, sqlite: Database.Da
     const liveMode = req.body.liveChanges === true;
     const workspaceId = required(req.body.workspaceId, 'project');
     const title = req.body.title === undefined ? undefined : required(req.body.title, 'title');
+    if (req.body.mcpMode === 'local' || req.body.mcpMode === 'remote') {
+      return res.json(sqlite.transaction(() => {
+        const access = req.body.mcpAccess ?? 'read';
+        if (!['read','edit','build','delegate'].includes(access)) return fail('Invalid MCP access.');
+        const existing = sqlite.prepare('SELECT mode,access FROM manual_conversations LEFT JOIN manual_mcp ON conversation_id=id WHERE id=?').get(id) as {mode:string;access:string} | undefined;
+        if (existing && (existing.mode !== req.body.mcpMode || existing.access !== access)) return fail('Conversation identity conflict.', 409);
+        const conversation = store.create(workspaceId, title, id);
+        if (!existing) sqlite.prepare('INSERT INTO manual_mcp VALUES (?,?,?)').run(id, req.body.mcpMode, access);
+        return { ...conversation, mcpMode: req.body.mcpMode };
+      })());
+    }
     res.json(liveMode || req.body.isolated === true
       ? await store.createWithReview(workspaceId, title, id, liveMode)
       : store.create(workspaceId, title, id));
   }));
   app.post('/api/manual/conversations/:conversationId/agents', route(async (req, res) => {
+    if (sqlite.prepare('SELECT 1 FROM manual_mcp WHERE conversation_id=?').get(req.params.conversationId)) return fail('External conversations cannot host terminals.', 409);
     const conversation = store.conversation(idParam(req, 'conversationId'));
     const batch = Array.isArray(req.body.agents);
     const inputs = batch ? req.body.agents : [req.body];

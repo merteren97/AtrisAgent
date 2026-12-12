@@ -121,6 +121,7 @@ export interface TimelineItem {
 }
 
 export interface StartMissionOptions extends OrchestratorRequestOptions {
+  externalMcpRoles?: Record<string, string>;
   /** UI-only immutable refs. Only attachmentIds cross the request boundary. */
   attachments?: AttachmentRef[];
   model?: string;
@@ -993,6 +994,7 @@ export function buildMissionRequestBody(request: string, workspaceId: string | u
     orchestratorReasoningLevel: options?.orchestratorReasoningLevel,
     reasoningLevel: options?.reasoningLevel || undefined,
     teamTemplate: options?.teamTemplate,
+    ...(options?.externalMcpRoles !== undefined ? { externalMcpRoles: options.externalMcpRoles } : {}),
     trustMode: options?.trustMode,
     executionMode,
     // Balanced missions can publish draft files while tests run. Explicit review mode still stages them.

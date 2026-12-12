@@ -43,6 +43,9 @@ import {
   type DesktopAgentProfileRoutePolicy,
 } from '@/components/composer/agent-profile-selector';
 import { useAccountStore, type DiscoveredModel as DesktopDiscoveredModel } from '@/stores/account-store';
+import { WorkerRuntimePicker } from '@/components/orchestrator/external-orchestrator';
+import { useMcpLinks } from '@/components/manual/mcp-connections';
+import { useExternalRouting, workerRole, type ExternalBindings } from '@/stores/external-routing-store';
 import { useWorkspaceStore } from '@/stores/workspace-store';
 
 const ROLE_UI: Record<AgentRole, { icon: typeof Brain; badgeColor: string; label: string; access: TeamRole['accessLevel']; capabilities: string[] }> = {
@@ -236,12 +239,23 @@ export function AgentsView() {
   const draftModels = discoveredModels.filter((model) => modelSupportsProfileRole(model, profileDraft.role) && (!profileDraft.accountProfileId || model.accountProfileId === profileDraft.accountProfileId));
   const draftModel = discoveredModels.find((model) => model.catalogId === profileDraft.modelCatalogId);
   const draftReasoningLevels = PROFILE_REASONING_LEVELS.filter((level) => draftModel ? draftModel.supportedReasoning.includes(level) : draftModels.some((model) => model.supportedReasoning.includes(level)));
-  const profileValidation = validateAgentProfileDraft(profileDraft, accounts, discoveredModels, editingProfile?.routePolicy);
+  const [profileWorker, setProfileWorker] = useState('');
+  const [teamWorkers, setTeamWorkers] = useState<ExternalBindings>({});
+  const externalProfile = workerRole(profileDraft.role) && Boolean(profileWorker);
+  const profileValidation = externalProfile ? (profileDraft.name.trim() ? null : 'Give this specialist a name.') : validateAgentProfileDraft(profileDraft, accounts, discoveredModels, editingProfile?.routePolicy);
   const profilesByRole = useMemo(() => new Map(
     PROFILE_ROLES.map((role) => [role, profiles.filter((profile) => profile.role === role)] as const),
   ), [profiles]);
   const workspaces = useWorkspaceStore((state) => state.workspaces);
   const activeWorkspaceId = useWorkspaceStore((state) => state.activeWorkspaceId);
+  const mcpLinks = useMcpLinks(activeWorkspaceId || undefined);
+  const externalRoutes = useExternalRouting(state => activeWorkspaceId ? state.routes[activeWorkspaceId] : undefined);
+  const projectName = workspaces.find(workspace => workspace.id === activeWorkspaceId)?.name || 'this workspace';
+  const workerName = (id: string) => mcpLinks.find(link => link.id === id && link.kind === 'worker')?.title || 'Unavailable';
+  useEffect(() => {
+    setProfileEditorOpen(false);
+    setEditorOpen(false);
+  }, [activeWorkspaceId]);
   const [bindingScope, setBindingScope] = useState<ProfileBindingScope>('global');
   const [bindingScopeId, setBindingScopeId] = useState('global');
   const [bindings, setBindings] = useState<Partial<Record<AgentRole, string>>>({});
@@ -380,6 +394,7 @@ export function AgentsView() {
 
   const openCreate = () => {
     setError(null);
+    setTeamWorkers({});
     setEditingTemplate(null);
     setDraft(draftFromTemplate());
     setEditorOpen(true);
@@ -387,6 +402,7 @@ export function AgentsView() {
 
   const openEdit = (template: TeamTemplate) => {
     setError(null);
+    setTeamWorkers(externalRoutes?.teams[template.id] || {});
     setEditingTemplate(template);
     setDraft(draftFromTemplate(template));
     setEditorOpen(true);
@@ -402,11 +418,11 @@ export function AgentsView() {
         description: draft.description.trim(),
         roles: rolesFromDraft(draft.roles).map((role) => editingTemplate?.roles.find((existing) => existing.role === role.role) || role),
       });
-      if (editingTemplate) {
-        await apiRequest(`/team-templates/${editingTemplate.id}`, { method: 'PATCH', body: payload });
-      } else {
-        await apiRequest('/team-templates', { method: 'POST', body: payload });
-      }
+      const saved = editingTemplate
+        ? await apiRequest<TeamTemplate>(`/team-templates/${editingTemplate.id}`, { method: 'PATCH', body: payload })
+        : await apiRequest<TeamTemplate>('/team-templates', { method: 'POST', body: payload });
+      if (activeWorkspaceId) useExternalRouting.getState().saveTeam(activeWorkspaceId, editingTemplate?.id ?? saved.id,
+        Object.fromEntries(draft.roles.filter(workerRole).map(role => [role, teamWorkers[role] || ''])));
       setEditorOpen(false);
       await loadTemplates();
     } catch (cause: any) {
@@ -435,6 +451,7 @@ export function AgentsView() {
     setError(null);
     try {
       await apiRequest(`/team-templates/${deleteTarget.id}`, { method: 'DELETE' });
+      if (activeWorkspaceId) useExternalRouting.getState().saveTeam(activeWorkspaceId, deleteTarget.id, {});
       setDeleteTarget(null);
       await loadTemplates();
     } catch (cause: any) {
@@ -446,6 +463,7 @@ export function AgentsView() {
 
   const openCreateProfile = () => {
     setProfileEditorError(null);
+    setProfileWorker('');
     setEditingProfile(null);
     setProfileDraft(emptyAgentProfileDraft());
     setProfileEditorOpen(true);
@@ -454,6 +472,7 @@ export function AgentsView() {
 
   const openEditProfile = (profile: DesktopAgentProfile) => {
     setProfileEditorError(null);
+    setProfileWorker(externalRoutes?.profiles[profile.id] || '');
     setEditingProfile(profile);
     setProfileDraft(profileDraftFrom(profile));
     setProfileEditorOpen(true);
@@ -469,10 +488,11 @@ export function AgentsView() {
       const path = editing
         ? `/agent-profiles/${encodeURIComponent(editingProfile!.id)}`
         : '/agent-profiles';
-      await apiRequest(path, {
+      const saved = await apiRequest<DesktopAgentProfile>(path, {
         method: editing ? 'PATCH' : 'POST',
         body: JSON.stringify(toAgentProfilePayload(profileDraft, !editing, editingProfile?.routePolicy)),
       });
+      if (activeWorkspaceId) useExternalRouting.getState().saveProfile(activeWorkspaceId, editingProfile?.id ?? saved.id, externalProfile ? profileWorker : undefined);
       setProfileEditorOpen(false);
       await loadProfiles();
     } catch (cause: any) {
@@ -489,6 +509,7 @@ export function AgentsView() {
     setProfileError(null);
     try {
       await apiRequest(`/agent-profiles/${encodeURIComponent(target.id)}`, { method: 'DELETE' });
+      if (activeWorkspaceId) useExternalRouting.getState().saveProfile(activeWorkspaceId, target.id);
       setProfileDeleteTarget(null);
       await loadProfiles();
       await loadBindings(bindingScope, bindingScopeId);
@@ -546,7 +567,7 @@ export function AgentsView() {
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-1"><button type="button" onClick={() => openEditProfile(profile)} className="min-w-0 break-words text-left text-sm font-medium hover:underline focus-visible:outline-ring">{profile.name}</button><Badge variant="outline" className="text-[10px]">{config.label}</Badge></div>
                       <p className="mt-1 break-words text-xs text-muted-foreground">{profile.specialty || profile.description || 'Custom instructions for repeat work'}</p>
-                      <div className="mt-2 flex items-start gap-1.5 text-[11px] text-muted-foreground"><Route className="mt-0.5 h-3 w-3 shrink-0" /><span className="break-words">{profileRouteSummary(profile, accounts, discoveredModels)}</span></div>
+                      <div className="mt-2 flex items-start gap-1.5 text-[11px] text-muted-foreground"><Route className="mt-0.5 h-3 w-3 shrink-0" /><span className="break-words">{externalRoutes?.profiles[profile.id] ? 'External MCP · ' + workerName(externalRoutes.profiles[profile.id]) : profileRouteSummary(profile, accounts, discoveredModels)}</span></div>
                     </div>
                     <DropdownMenu>
                       <DropdownMenuTrigger asChild><Button variant="ghost" size="icon" className="h-8 w-8 shrink-0" aria-label={`Actions for ${profile.name}`}><MoreHorizontal className="h-4 w-4" /></Button></DropdownMenuTrigger>
@@ -670,7 +691,7 @@ export function AgentsView() {
                   </div>
                 </CardHeader>
                 <CardContent className="space-y-2">
-                  <div className="flex flex-wrap gap-1.5">{template.roles.map((role) => <Badge key={`${template.id}-${role.role}`} variant="secondary" className="text-xs">{profileRoleLabel(role.role)}</Badge>)}</div>
+                  <div className="flex flex-wrap gap-1.5">{template.roles.map((role) => <Badge key={`${template.id}-${role.role}`} variant="secondary" className="text-xs">{profileRoleLabel(role.role)}{externalRoutes?.teams[template.id]?.[role.role] && ' · MCP'}</Badge>)}</div>
                   <div className="flex justify-end gap-2 pt-2">
                     <Button variant="outline" size="sm" onClick={() => openEdit(template)}><Pencil className="mr-2 h-4 w-4" />Edit</Button>
                   </div>
@@ -711,6 +732,10 @@ export function AgentsView() {
               <Label htmlFor="agent-profile-instructions">Instructions</Label>
               <textarea id="agent-profile-instructions" value={profileDraft.instructions} onChange={(event) => setProfileDraft((current) => ({ ...current, instructions: event.target.value }))} rows={5} className="w-full resize-y rounded-md border border-input bg-background px-3 py-2 text-sm outline-none placeholder:text-muted-foreground focus:border-primary focus:ring-2 focus:ring-primary/20" placeholder="A short, task-focused operating brief for this role." />
             </div>
+            {activeWorkspaceId && workerRole(profileDraft.role) && <div className="min-w-0 space-y-2 rounded-xl border border-border p-3 sm:col-span-2">
+              <WorkerRuntimePicker workspace={activeWorkspaceId} links={mcpLinks} label={profileRoleLabel(profileDraft.role)} value={profileWorker} onChange={setProfileWorker} />
+              <p className="text-xs text-muted-foreground">External routing applies only to {projectName} on this device. Other workspaces keep the default model preferences.</p>
+            </div>}
             <details className="min-w-0 rounded-xl border border-border sm:col-span-2">
               <summary className="cursor-pointer rounded-xl p-3 text-sm font-medium focus-visible:outline-ring">Advanced options <span className="ml-1 font-normal text-muted-foreground">Description, capabilities &amp; routing</span></summary>
               <div className="space-y-4 p-3 pt-0">
@@ -718,6 +743,7 @@ export function AgentsView() {
                 <div className="space-y-2"><Label htmlFor="agent-profile-description">Description</Label><Input id="agent-profile-description" value={profileDraft.description} onChange={(event) => setProfileDraft((current) => ({ ...current, description: event.target.value }))} placeholder="A short summary of this specialist" /></div>
                 <div className="space-y-2"><Label htmlFor="agent-profile-capabilities">Capabilities</Label><Input id="agent-profile-capabilities" value={profileDraft.capabilities} onChange={(event) => setProfileDraft((current) => ({ ...current, capabilities: event.target.value }))} placeholder="research, documentation" /><p className="text-xs text-muted-foreground">Comma-separated labels. Permissions still follow the safety role.</p></div>
               </div>
+              {!externalProfile && <>
               <div className="border-t border-border pt-3"><h3 className="text-sm font-medium">Route preference</h3><p className="mt-1 text-xs leading-relaxed text-muted-foreground">Availability is checked at run time. A fixed route cannot silently switch to an unrelated route.</p></div>
               {(accountError || modelCatalogError) && <div role="alert" className="space-y-2 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive"><p className="break-words">{accountError || modelCatalogError}</p><Button type="button" variant="outline" size="sm" disabled={accountLoading} onClick={() => void fetchAccounts({ refreshModels: true })}>Retry accounts &amp; models</Button></div>}
               <div className="grid gap-3 sm:grid-cols-2">
@@ -753,13 +779,14 @@ export function AgentsView() {
                 </div>
               </div>
               {accountLoading && <p role="status" className="text-xs text-muted-foreground">Refreshing accounts and models…</p>}
+              </>}
               </div>
             </details>
           </fieldset>
           {(profileEditorError || (profileDraft.name.trim() && profileValidation)) && <p id="profile-editor-error" role="alert" className="break-words rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive">{profileEditorError || profileValidation}</p>}
           <DialogFooter>
             <Button type="button" variant="ghost" disabled={profileSaving} onClick={() => setProfileEditorOpen(false)}>Cancel</Button>
-            <Button type="submit" disabled={profileSaving || Boolean(profileValidation) || (accountLoading && Boolean(profileDraft.accountProfileId || profileDraft.modelCatalogId || profileDraft.reasoningLevel))} aria-describedby={profileEditorError || (profileDraft.name.trim() && profileValidation) ? 'profile-editor-error' : undefined}>{profileSaving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-4 w-4" />}{editingProfile ? 'Save changes' : 'Create specialist'}</Button>
+            <Button type="submit" disabled={profileSaving || Boolean(profileValidation) || (!externalProfile && accountLoading && Boolean(profileDraft.accountProfileId || profileDraft.modelCatalogId || profileDraft.reasoningLevel))} aria-describedby={profileEditorError || (profileDraft.name.trim() && profileValidation) ? 'profile-editor-error' : undefined}>{profileSaving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-4 w-4" />}{editingProfile ? 'Save changes' : 'Create specialist'}</Button>
           </DialogFooter>
           </form>
         </DialogContent>
@@ -774,15 +801,23 @@ export function AgentsView() {
       </Dialog>
 
       <Dialog open={editorOpen} onOpenChange={setEditorOpen}>
-        <DialogContent className="sm:max-w-xl">
+        <DialogContent className="sm:max-w-2xl">
           <DialogHeader><DialogTitle>{editingTemplate ? 'Edit team template' : 'Create team template'}</DialogTitle><DialogDescription>Choose the reusable roles AtrisAgent may schedule. Model routes can be assigned automatically or overridden from chat.</DialogDescription></DialogHeader>
-          <div className="space-y-4 py-2">
+          <div className="max-h-[calc(100vh-17rem)] space-y-4 overflow-y-auto px-1 py-2">
+            <div className="grid gap-3 sm:grid-cols-2">
             <div className="space-y-2"><Label htmlFor="team-template-name">Name</Label><Input id="team-template-name" value={draft.name} onChange={(event) => setDraft((current) => ({ ...current, name: event.target.value }))} placeholder="Frontend delivery team" /></div>
             <div className="space-y-2"><Label htmlFor="team-template-description">Description</Label><Input id="team-template-description" value={draft.description} onChange={(event) => setDraft((current) => ({ ...current, description: event.target.value }))} placeholder="Orchestration, implementation, review and QA" /></div>
-            <div className="space-y-2"><Label>Roles</Label><div className="grid gap-2 sm:grid-cols-2">{ALL_ROLES.map((role) => {
+            </div>
+            <div className="space-y-2"><Label>Roles</Label><div className="grid gap-2 sm:grid-cols-3">{ALL_ROLES.map((role) => {
               const config = ROLE_UI[role]; const Icon = config.icon; const selected = draft.roles.includes(role);
               return <button key={role} type="button" aria-pressed={selected} onClick={() => setDraft((current) => ({ ...current, roles: selected ? current.roles.filter((item) => item !== role) : [...current.roles, role] }))} className={cn('flex items-center gap-3 rounded-xl border p-3 text-left transition-colors focus-visible:outline-ring', selected ? 'border-primary/40 bg-primary/10' : 'border-border hover:bg-muted/50')}><Icon className="h-4 w-4" /><div><div className="text-sm font-medium">{config.label}</div><div className="text-[11px] text-muted-foreground">{config.access.replaceAll('_', ' ')}</div></div></button>;
             })}</div></div>
+            {activeWorkspaceId && draft.roles.some(workerRole) && <div className="space-y-2 rounded-xl border border-border p-3">
+              <p className="text-sm font-medium">Worker runtimes</p>
+              <p className="text-xs text-muted-foreground">External assignments apply only to {projectName} on this device. Specialist overrides take precedence.</p>
+              {draft.roles.filter(workerRole).map(role => <WorkerRuntimePicker key={role} workspace={activeWorkspaceId} links={mcpLinks} label={ROLE_UI[role].label}
+                value={teamWorkers[role]} onChange={value => setTeamWorkers(previous => ({ ...previous, [role]: value }))} />)}
+            </div>}
           </div>
           {error && <p role="alert" className="break-words text-sm text-destructive">{error}</p>}
           <DialogFooter><Button variant="ghost" onClick={() => setEditorOpen(false)}>Cancel</Button><Button disabled={saving || !draft.name.trim() || draft.roles.length === 0} onClick={() => void saveTemplate()}>{saving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}{editingTemplate ? 'Save changes' : 'Create'}</Button></DialogFooter>

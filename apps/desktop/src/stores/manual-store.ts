@@ -11,7 +11,7 @@ export interface ManualAgent {
   codexPermissionMode?: CodexPermissionMode;
   autoName?: boolean;
 }
-export interface ManualConversation { id: string; workspaceId: string; title: string; createdAt: string; agents: ManualAgent[] }
+export interface ManualConversation { id: string; workspaceId: string; title: string; createdAt: string; agents: ManualAgent[]; mcpMode?: 'local' | 'remote' }
 export interface ManualToolSubagent {
   conversationId?: string;
   role?: string;
@@ -178,7 +178,7 @@ interface ManualState {
   clearQueuedPrompts: (agentId: string) => void;
   forgetWorkspace: (workspaceId: string, knownConversations?: ManualConversation[]) => void;
   refresh: (workspaceId: string) => Promise<void>;
-  create: (workspaceId: string, title: string | undefined, id: string, isolated?: boolean) => Promise<ManualConversation>;
+  create: (workspaceId: string, title: string | undefined, id: string, isolated?: boolean, mcpMode?: ManualConversation['mcpMode'], mcpAccess?: string) => Promise<ManualConversation>;
   rename: (conversation: ManualConversation, title: string) => Promise<void>;
   applyNaming: (naming?: ManualNamingUpdate) => void;
   addAgent: (conversationId: string, name: string | undefined, catalogId: string, id: string, reasoning?: string) => Promise<ManualAgent>;
@@ -305,8 +305,8 @@ export const useManualStore = create<ManualState>()(persist((set, get) => ({
       });
     } catch (error) { if (fetchVersions.get(workspaceId) === version) set({ error: error instanceof Error ? error.message : 'Could not load manual conversations.' }); }
   },
-  create: async (workspaceId, title, id, isolated = false) => {
-    const conversation = await apiRequest<ManualConversation>('/manual/conversations', { method: 'POST', body: JSON.stringify({ workspaceId, title, id, isolated }), timeoutMs: 60_000 });
+  create: async (workspaceId, title, id, isolated = false, mcpMode, mcpAccess) => {
+    const conversation = await apiRequest<ManualConversation>('/manual/conversations', { method: 'POST', body: JSON.stringify({ workspaceId, title, id, isolated, mcpMode, mcpAccess }), timeoutMs: 60_000 });
     // Invalidate older hydration before merging this authoritative write response.
     fetchVersions.set(workspaceId, (fetchVersions.get(workspaceId) || 0) + 1);
     set(state => ({ conversations: { ...state.conversations, [workspaceId]: [conversation, ...(state.conversations[workspaceId] || []).filter(c => c.id !== conversation.id)] } }));
