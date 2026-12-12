@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
-import { createServer } from 'node:http';
+import { createServer, IncomingMessage, ServerResponse } from 'node:http';
 import express, { type ErrorRequestHandler } from 'express';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -193,6 +193,10 @@ export async function openExternalMcp(options: ExternalOptions) {
       if (err) return next(err);
       if (!authenticated()) return void res.sendStatus(403);
       if (!req.is('application/json') || Array.isArray(req.body)) return void res.sendStatus(400);
+      // Express and the MCP SDK can resolve different Node HTTP declarations.
+      if (!(req instanceof IncomingMessage) || !(res instanceof ServerResponse)) {
+        return next(new TypeError('Expected a native Node HTTP request and response'));
+      }
       lastSeen = Date.now();
       const server = new Server({name:'atrisagent',version:'1.0.0'}, {capabilities:{tools:{}}});
       const transport = new StreamableHTTPServerTransport({sessionIdGenerator:undefined, enableJsonResponse:true});
