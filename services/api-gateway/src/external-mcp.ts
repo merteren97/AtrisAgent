@@ -2,7 +2,7 @@ import { connectionRegistry, linkAllows, workerQueue, type Link } from './mcp-li
 import type { Application } from 'express';
 import type Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
-import { redactSensitiveValue } from '@atris-agent-code/event-bus';
+import { redactSensitiveString, redactSensitiveValue } from '@atris-agent-code/event-bus';
 import type { PlanningStore } from './planning-store';
 import { PLANNING_MCP_TOOLS, executePlanningMcpTool } from './planning-mcp-tools';
 import { openExternalMcp } from './external-mcp-transport';
@@ -115,7 +115,7 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
   const job = (chat:string,id:string) => db.prepare('SELECT id,name,args,state,result FROM external_jobs WHERE chat=? AND id=?').get(chat,id) as Job|undefined;
   function message(chat:string,author:string,body:unknown,operation:unknown) {
     const key = requireText(operation,100);
-    const value = safe(requireText(body));
+    const value = redactSensitiveString(requireText(body));
     db.prepare('INSERT OR IGNORE INTO external_messages(chat,author,body,sent,delivered,operation) VALUES(?,?,?,?,?,?)')
       .run(chat,author,value,Date.now(),Number(author!=='user'),key);
     const row = db.prepare('SELECT seq,body FROM external_messages WHERE chat=? AND author=? AND operation=?').get(chat,author,key) as {seq:number;body:string};

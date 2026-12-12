@@ -105,7 +105,10 @@ function inputPayload(value: PlanningHandoffInput): { input: PlanningHandoffInpu
   if (Buffer.byteLength(JSON.stringify(options)) > MAX_OPTIONS_BYTES) fail('Handoff options exceed the size limit.', 413);
   if (catalogId && options.modelCatalogId !== undefined && options.modelCatalogId !== catalogId) fail('Conflicting model selections.');
   if (reasoning && options.reasoningLevel !== undefined && options.reasoningLevel !== reasoning) fail('Conflicting reasoning selections.');
-  const input = { id: value.id.toLowerCase(), target: value.target, catalogId, reasoning, options };
+  // Rebuild the directory name from the validated UUID bytes before snapshot access.
+  const hex = Buffer.from(value.id.replaceAll('-', ''), 'hex').toString('hex');
+  const id = [hex.slice(0,8), hex.slice(8,12), hex.slice(12,16), hex.slice(16,20), hex.slice(20)].join('-');
+  const input: PlanningHandoffInput = { id, target: value.target === 'manual' ? 'manual' : 'orchestrator', catalogId, reasoning, options };
   return { input, payload: JSON.stringify(canonical(inputForJson(input))) };
 }
 function inputForJson(input: PlanningHandoffInput) {
@@ -395,9 +398,12 @@ export function installPlanningHandoffRoutes(app: Application, options: Planning
 
   async function submit(workspaceId: string, planId: string, request: PlanningHandoffInput) {
     const { input, payload } = inputPayload(request);
-    const key = JSON.stringify([workspaceId, planId, input.id]);
+    checkFence(workspaceId);
+    const workspace = store.workspace(workspaceId);
+    const plan = store.get(workspace.id, planId);
+    const key = JSON.stringify([workspace.id, plan.id, input.id]);
     const previous = locks.get(key) ?? Promise.resolve();
-    const operation = previous.catch(() => undefined).then(() => handoff(workspaceId, planId, input, payload));
+    const operation = previous.catch(() => undefined).then(() => handoff(workspace.id, plan.id, input, payload));
     locks.set(key, operation);
     try { return await operation; }
     finally { if (locks.get(key) === operation) locks.delete(key); }

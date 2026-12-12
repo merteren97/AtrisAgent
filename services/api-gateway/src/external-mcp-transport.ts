@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import { createServer, IncomingMessage, ServerResponse } from 'node:http';
+import rateLimit from 'express-rate-limit';
 import express, { type ErrorRequestHandler } from 'express';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -170,8 +171,10 @@ export async function openExternalMcp(options: ExternalOptions) {
   let publicOrigin = '';
   let issuer: ReturnType<typeof createIssuer> | undefined;
   let lastSeen: number | undefined;
-  let windowStart = Date.now();
-  let requests = 0;
+  const limitRequests = rateLimit({
+    windowMs: 60_000, limit: 300, keyGenerator: () => 'session',
+    standardHeaders: 'draft-7', legacyHeaders: false,
+  });
   let closed = false;
   app.use((req, res, next) => {
     res.set({'Cache-Control':'no-store', 'Referrer-Policy':'no-referrer',
@@ -181,15 +184,17 @@ export async function openExternalMcp(options: ExternalOptions) {
     const expected = options.remote ? publicOrigin : origin;
     if (!expected || req.headers.host !== new URL(expected).host || (req.headers.origin && req.headers.origin !== expected) ||
       (options.remote && req.headers['x-forwarded-proto'] !== 'https')) return void res.sendStatus(403);
-    if (Date.now() - windowStart >= 60000) {windowStart = Date.now(); requests = 0;}
-    if (++requests > 300) return void res.set('Retry-After','15').sendStatus(429);
+    next();
+  });
+  app.use(limitRequests);
+  app.use((req, res, next) => {
     if (issuer) return issuer.router(req,res,next);
     next();
   });
   app.all('/mcp', (req,res,next) => {
-    const auth = req.headers.authorization?.match(/^Bearer ([A-Za-z0-9_-]{43})$/i)?.[1];
+    const auth = req.headers.authorization?.match(/^Bearer ([A-Za-z0-9_-]{43})$/i)?.[1] ?? '';
     const active = issuer;
-    const authenticated = () => !closed && active === issuer && !!auth &&
+    const authenticated = () => !closed && active === issuer &&
       (active ? active.verify(auth) : hash && valid(auth,hash));
     if (!authenticated()) {
       const discovery = issuer ? ` resource_metadata="${publicOrigin}/.well-known/oauth-protected-resource/mcp"` : '';
