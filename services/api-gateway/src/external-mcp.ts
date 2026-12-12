@@ -1,7 +1,7 @@
 import { connectionRegistry, linkAllows, workerQueue, type Link } from './mcp-links';
 import type { Application } from 'express';
 import type Database from 'better-sqlite3';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { redactSensitiveString, redactSensitiveValue } from '@atris-agent-code/event-bus';
 import type { PlanningStore } from './planning-store';
 import { PLANNING_MCP_TOOLS, executePlanningMcpTool } from './planning-mcp-tools';
@@ -18,6 +18,7 @@ type Dependencies = {
 };
 type Job = { id:string; name:string; args:string; state:string; result:string|null };
 type Live = {
+  readGrants: Map<string,string>;
   transport?: Awaited<ReturnType<typeof openExternalMcp>>;
   tunnel?: QuickTunnel;
   status:string; url?:string; error?:string; changed?:boolean;
@@ -33,13 +34,20 @@ const requests = [
   tool('mission_start','Delegate a request to the local orchestrator using the default team',{request:str}),
   tool('mission_status','Check a mission in the connected workspace',{missionId:str}),
 ];
+// New tools require individual review unless explicitly classified here.
+const readable = new Set([
+  'workspace_list_files','workspace_search','workspace_read_file','workspace_read_files','workspace_tree',
+  'plan_list','plan_read','board_read','plan_history_list','mission_status',
+]);
 const tools = [
   tool('chat_history','Read shared messages in order. Pass the last seq as after. Check during work for new instructions.',{after:{type:'integer',minimum:0}},[]),
   tool('chat_send','Post progress or an answer to the shared conversation. Reuse operationId on retries.',{text:str,operationId:str}),
   tool('task_status','Check a previously requested operation for approval, completion and results.',{operationId:str}),
   tool('task_list','Resume after reconnection. List recent operations and states.'),
   ...requests.map(({name,description,inputSchema:s}) => ({
-    name,description:description+' Requires desktop approval. Supply a unique operationId, reuse on retry and poll task_status.',
+    name,description:description+(readable.has(name)?' May require desktop approval.':' Requires desktop approval.')+
+      ' Supply a unique operationId, reuse on retry and poll task_status only if pending or running.',
+    ...(readable.has(name) ? {annotations:{readOnlyHint:true,openWorldHint:false}} : {}),
     inputSchema:{...s, properties:{...s.properties,operationId:{type:'string',maxLength:100}},required:[...('required' in s ? s.required || [] : []),'operationId']},
   })),
 ];
@@ -77,6 +85,9 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
       chat TEXT NOT NULL REFERENCES manual_mcp(conversation_id) ON DELETE CASCADE,
       id TEXT NOT NULL, name TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL, result TEXT,
       PRIMARY KEY(chat,id));
+    CREATE TABLE IF NOT EXISTS external_activity (
+      chat TEXT NOT NULL, id TEXT NOT NULL, after_seq INTEGER, context TEXT,
+      PRIMARY KEY(chat,id), FOREIGN KEY(chat,id) REFERENCES external_jobs(chat,id) ON DELETE CASCADE);
     UPDATE external_jobs SET state='interrupted', result='Check workspace before trying again.' WHERE state='running';
   `);
   const live = new Map<string,Live>();
@@ -85,9 +96,18 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
   const session=registry.get;
   const assignments=workerQueue(session,(chat,assignment)=>{
     if(!db.open) return;
+    abortReads(chat);
     running.get(chat)?.abort();
     db.prepare("UPDATE external_jobs SET state='cancelled' WHERE chat=? AND state='pending' AND json_extract(args,'$.assignmentId')=?").run(chat,assignment);
   });
+  function readContext(link:Link) {
+    const state=live.get(link.rootId);
+    const auth=state?.transport?.authorizationId();
+    const assignment=assignments.info(link.id)?.assignmentId;
+    if(!auth || state?.status!=='ready' || (link.kind==='worker' && !assignment)) return undefined;
+    return createHash('sha256').update(JSON.stringify([auth,link.rootId,link.id,link.workspaceId,
+      link.cwd,link.access,link.kind,link.planId,assignment])).digest('hex');
+  }
   function shared(chat:string,name:string,input:Args) {
     const root=session(chat);
     if(root.id!==root.rootId) throw Error('Connection replaced.');
@@ -108,6 +128,10 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
   }
   function stop(chat:string) {
     const current = live.get(chat);
+    for(const target of reads.keys()) {
+      try { if(session(target).rootId===chat) abortReads(target); }
+      catch { abortReads(target); }
+    }
     live.delete(chat);
     current?.transport?.close();
     current?.tunnel?.stop();
@@ -129,7 +153,7 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
     if(link.kind==='worker') {
       if(name==='worker_next') return assignments.info(chat)??{state:'waiting'};
       if(name==='worker_complete') {
-        if(running.has(chat)||db.prepare("SELECT 1 FROM external_jobs WHERE chat=? AND state='pending'").get(chat)) throw Error('Resolve pending operations first.');
+        if(reads.has(chat)||running.has(chat)||db.prepare("SELECT 1 FROM external_jobs WHERE chat=? AND state='pending'").get(chat)) throw Error('Resolve pending operations first.');
         assignments.end(chat,args.assignmentId,requireText(args.answer,64000));
         return {state:'submitted'};
       }
@@ -163,8 +187,17 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
       } else validateAction(link.cwd,name,args);
     }
     if(encoded.length>100000) throw Error('Request too large.');
-    if(db.prepare("SELECT 1 FROM external_jobs WHERE chat=? AND state='pending' LIMIT 1 OFFSET 9").get(chat)) throw Error('Approval queue full.');
-    db.prepare("INSERT INTO external_jobs VALUES(?,?,?,?,'pending',NULL)").run(chat,id,name,encoded);
+    if(db.prepare("SELECT 1 FROM external_jobs WHERE chat=? AND state IN ('pending','running') LIMIT 1 OFFSET 9").get(chat))
+      throw Error('Operation queue full.');
+    const context=readContext(link);
+    db.transaction(()=>{
+      db.prepare("INSERT INTO external_jobs VALUES(?,?,?,?,'pending',NULL)").run(chat,id,name,encoded);
+      db.prepare('INSERT INTO external_activity VALUES(?,?,(SELECT max(seq) FROM external_messages WHERE chat=?),?)')
+        .run(chat,id,chat,context??null);
+    })();
+    if(context && readable.has(name) && live.get(link.rootId)?.readGrants.get(chat)===context && !running.has(chat)) {
+      return runRead(chat,job(chat,id)!,context);
+    }
     return {operationId:id,state:'pending'};
   }
   async function start(chat:string,regenerate:boolean) {
@@ -172,7 +205,7 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
     const {mode}=root;
     if(live.has(chat)&&!regenerate) return;
     stop(chat);
-    const state:Live={status:'starting',changed:regenerate};
+    const state:Live={readGrants:new Map(),status:'starting',changed:regenerate};
     live.set(chat,state);
     try {
       const transport=await openExternalMcp({remote:mode==='remote',tools:()=>[...sharedTools,...available(root)],call:async(name,args)=>{
@@ -244,10 +277,55 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
         return executeAction(cwd,item.name,args,signal);
     }
   }
+  const reads=new Map<string,Set<AbortController>>();
+  function abortReads(chat:string) {
+    for(const controller of reads.get(chat)??[]) controller.abort();
+  }
+  async function runRead(chat:string,item:Job,context:string) {
+    const active=reads.get(chat)??new Set<AbortController>();
+    const controller=new AbortController();
+    db.prepare("UPDATE external_jobs SET state='running' WHERE chat=? AND id=?").run(chat,item.id);
+    active.add(controller);
+    reads.set(chat,active);
+    let state='completed', result:string;
+    try {
+      if(context!==readContext(session(chat))) throw Error('Read authorization expired.');
+      result=safe(await execute(chat,item,controller.signal));
+      if(controller.signal.aborted || context!==readContext(session(chat))) throw Error('Read authorization expired.');
+    } catch(error) {
+      state=controller.signal.aborted?'cancelled':'failed';
+      result=safe(String(error));
+    } finally {
+      active.delete(controller);
+      if(!active.size) reads.delete(chat);
+    }
+    if(db.open) db.prepare('UPDATE external_jobs SET state=?,result=? WHERE chat=? AND id=?').run(state,result,chat,item.id);
+    return {operationId:item.id,state,result};
+  }
+  function allowReads(chat:string,body:Args) {
+    const link=session(chat);
+    const state=live.get(link.rootId);
+    const context=readContext(link);
+    const {ids}=body;
+    if(!context || body.context!==context || !state?.transport?.snapshot().connected || running.has(chat))
+      throw Error('Connection changed or busy. Refresh and retry.');
+    if(!Array.isArray(ids) || ids.length>10 || new Set(ids).size!==ids.length ||
+      typeof body.session!=='boolean' || (!ids.length && !body.session)) throw Error('Invalid read selection.');
+    // Validate the entire displayed selection before granting anything.
+    const selected=ids.map(id=>{
+      const item=job(chat,requireText(id,100));
+      if(item?.state!=='pending' || !readable.has(item.name) || !linkAllows(link,item.name) ||
+        !db.prepare('SELECT 1 FROM external_activity WHERE chat=? AND id=? AND context=?').get(chat,id,context))
+        throw Error('Read request changed. Refresh and retry.');
+      return item;
+    });
+    if(body.session) state.readGrants.set(chat,context);
+    return Promise.all(selected.map(item=>runRead(chat,item,context)));
+  }
   function decide(chat:string,id:string,allow:boolean) {
     const item=job(chat,id);
     if(item?.state!=='pending') throw Error('Request no longer pending.');
-    if(allow && running.has(chat)) throw Error('Wait for the current operation to finish.');
+    if(allow && (running.has(chat)||reads.has(chat))) throw Error('Wait for the current operation to finish.');
     db.prepare('UPDATE external_jobs SET state=? WHERE chat=? AND id=?').run(allow?'running':'denied',chat,id);
     if(!allow) return;
     const controller=new AbortController();
@@ -264,12 +342,22 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
   function snapshot(chat:string) {
     const link=session(chat);
     const state=live.get(link.rootId);
+    const context=readContext(link);
     return {
+      readContext:context,
+      readSession:!!context && state?.readGrants.get(chat)===context,
       kind:link.kind,rootId:link.rootId,assignment:assignments.info(chat),
       access:session(chat).access, status:state?.status??'stopped', error:state?.error, changed:state?.changed,
       url:state?.url ? state.url+'/mcp':undefined, ...state?.transport?.snapshot(),
       messages:db.prepare('SELECT * FROM (SELECT seq,author,body,sent,delivered FROM external_messages WHERE chat=? ORDER BY seq DESC LIMIT 100) ORDER BY seq').all(chat),
-      jobs:db.prepare("SELECT id,name,state,json_extract(args,'$.path') path,CASE WHEN state='pending' THEN args END args,substr(result,1,600) result FROM external_jobs WHERE chat=? ORDER BY state='pending' DESC, state='running' DESC, rowid DESC LIMIT 30").all(chat),
+      jobs:db.prepare(`SELECT j.id,name,state,json_extract(args,'$.path') path,a.after_seq afterSeq,
+        CASE WHEN state='pending' THEN args END args,substr(result,1,600) result,
+        a.context=? AS currentContext FROM external_jobs j LEFT JOIN external_activity a USING(chat,id)
+        WHERE j.chat=? ORDER BY state='pending' DESC,state='running' DESC,j.rowid DESC LIMIT 30`)
+        .all(context??null,chat).map(row=>{
+          const {currentContext,...item}=row as Job & {currentContext:number};
+          return {...item,readEligible:!!currentContext && readable.has(item.name)};
+        }),
     };
   }
   function summary(link:Link) {
@@ -306,8 +394,15 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
         switch(action) {
           case 'start': case 'regenerate': await start(rootId,action==='regenerate'); break;
           case 'stop': stop(rootId); break;
+          case 'allowReads': await allowReads(chat,req.body); break;
+          case 'revokeReads':
+            live.get(rootId)?.readGrants.delete(chat);
+            abortReads(chat);
+            break;
           case 'detach':
             if(chat===rootId) throw Error('This is the main connection.');
+            live.get(rootId)?.readGrants.delete(chat);
+            abortReads(chat);
             db.prepare('UPDATE external_scopes SET root=NULL WHERE chat=?').run(chat);
             break;
           case 'cancelWorker': assignments.end(chat,id); break;

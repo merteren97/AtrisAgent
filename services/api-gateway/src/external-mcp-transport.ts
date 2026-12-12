@@ -44,12 +44,12 @@ function createIssuer(origin: string) {
   const clients = new Map<string, OAuthClientInformationFull>();
   let pending: Pairing | undefined;
   let exchange: {request: Pairing; hash: Buffer; expires: number} | undefined;
-  let grant: {client: string; clientId: string; access: Buffer; refresh: Buffer; expires: number} | undefined;
+  let grant: {id:string; client: string; clientId: string; access: Buffer; refresh: Buffer; expires: number} | undefined;
   const current = () => pending && pending.expires > Date.now() ? pending : undefined;
-  const issue = (request: {client: string; clientId: string}) => {
+  const issue = (request: {id:string; client: string; clientId: string}) => {
     const access = secret();
     const refresh = secret();
-    grant = { client: request.client, clientId: request.clientId, access: digest(access), refresh: digest(refresh),
+    grant = { id:request.id, client: request.client, clientId: request.clientId, access: digest(access), refresh: digest(refresh),
       expires: Date.now() + 3600000 };
     return {access_token: access, refresh_token: refresh, token_type: 'Bearer', expires_in: 3600, scope};
   };
@@ -144,6 +144,7 @@ function createIssuer(origin: string) {
   }));
   return {
     router,
+    authorizationId: () => grant && grant.expires > Date.now() ? grant.id : undefined,
     verify: (token:string) => !!grant && grant.expires > Date.now() && valid(token, grant.access),
     snapshot() {
       const request = current();
@@ -165,6 +166,7 @@ export async function openExternalMcp(options: ExternalOptions) {
   app.disable('x-powered-by');
   app.set('query parser', 'simple');
   const health = secret();
+  const localSession = secret();
   const bearer = options.remote ? undefined : secret();
   const hash = bearer && digest(bearer);
   let origin = '';
@@ -243,6 +245,7 @@ export async function openExternalMcp(options: ExternalOptions) {
   origin = 'http://127.0.0.1:' + address.port;
   return {
     origin,
+    authorizationId: () => options.remote ? issuer?.authorizationId() : localSession,
     setPublicOrigin(url:string) {
       if (!options.remote || closed || url === publicOrigin) return;
       if (url && !/^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/.test(url)) throw new Error('Unexpected tunnel URL');

@@ -47,6 +47,16 @@ async function run() {
         }
         if(body.action==='stop') {data.status='stopped';delete data.url;}
         if(body.action==='send') data.messages.push({seq:1,author:'user',body:body.text,sent:Date.now(),delivered:0});
+        if(body.action==='allowReads'){
+          assert.equal(body.context,'test');
+          if(body.session) data.readSession=true;
+          for(const id of body.ids) {
+            const job=data.jobs.find(j=>j.id===id);
+            assert(job.readEligible);
+            job.state='completed';
+          }
+        }
+        if(body.action==='revokeReads') data.readSession=false;
         if(body.action==='decide') data.jobs[0].state=body.allow?'completed':'denied';
         return r.fulfill({json:data});
       }
@@ -103,6 +113,34 @@ async function run() {
     data.client='Example MCP client';
     data.messages[0].delivered=1;
     data.messages.push({seq:2,author:'agent',body:'I’m ready to check the login flow. Please review the test command.',sent:Date.now()});
+    data.readContext='test';
+    data.jobs=Array.from({length:29},(_,i)=>({id:'j'+i,afterSeq:1,state:'completed',
+      name:i<23?'workspace_list_files':i<28?'workspace_read_file':'plan_list',path:'docs',result:'done'}));
+    const summary=page.locator('details[data-mcp-activity] > summary').filter({hasText:'29 actions'});
+    await summary.waitFor();
+    assert((await summary.boundingBox()).height<=40);
+    await shot('grouped');
+    await summary.click();
+    assert.equal(await page.locator('details[data-mcp-activity][open] details').count(),29);
+    await summary.click();
+    await button('Details').click();
+    await page.getByText('Gemini permissions',{exact:true}).click();
+    await page.getByText(/In Gemini, open/).waitFor();
+    await button('Hide').click();
+    data.jobs=Array.from({length:4},(_,i)=>({id:'r'+i,afterSeq:2,state:'pending',readEligible:true,
+      name:'workspace_read_file',args:JSON.stringify({path:'docs/'+i+'.md'})}));
+    await button('Allow 4 reads').waitFor();
+    await shot('batch');
+    assert(await button('Allow 4 reads').evaluate(el=>{
+      const rect=el.getBoundingClientRect();
+      return el.contains(document.elementFromPoint(rect.left+8,rect.bottom-2));
+    }));
+    await button('Allow 4 reads').click();
+    await page.getByText('4 actions',{exact:true}).waitFor();
+    await button('Details').click();
+    await button('Allow reads for session').click();
+    await button('Revoke reads').click();
+    await button('Revoke reads').waitFor({state:'hidden'});
     data.jobs=[{id:'test',name:'workspace_run_command',state:'pending',args:JSON.stringify({command:'npm test'})}];
     await page.setViewportSize({width:1024,height:800});
     await page.evaluate(()=>document.documentElement.classList.remove('dark'));

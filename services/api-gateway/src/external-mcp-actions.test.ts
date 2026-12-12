@@ -30,7 +30,7 @@ test('policy rejects unsafe paths, links, special files, non-enumerated argument
   await assert.rejects(run('run_command', { command: 'npm test && whoami' }), /Invalid/);
   await assert.rejects(run('run_command', { command: 'npm test', cwd: temp }), /Unknown/);
   await assert.rejects(run('not_a_tool', {}), /Unknown/);
-  assert.equal(new Set(actionTools.map(tool => tool.name)).size, 7);
+  assert.equal(new Set(actionTools.map(tool => tool.name)).size, 9);
 });
 
 test('edits use exact revisions, unique matching, exclusive creation and cancellation', async t => {
@@ -98,4 +98,41 @@ test('cancellation stops an already running approved script', { timeout: 15_000 
   const output = run('run_command', { command: 'npm test' }, controller.signal);
   const timeout = setTimeout(() => controller.abort(), 700);
   try { await assert.rejects(output, /cancelled/); } finally { clearTimeout(timeout); }
+});
+
+test('tree observes depth and visibility, including nested links and restricted directories', async t => {
+  const { root, run, temp } = fixture(t);
+  const docs = path.join(root, 'docs');
+  fs.mkdirSync(path.join(docs, 'pages'), { recursive: true });
+  fs.mkdirSync(path.join(docs, 'dist'));
+  fs.symlinkSync(temp, path.join(docs, 'outside'), 'junction');
+  fs.writeFileSync(path.join(docs, '.env'), 'private');
+  fs.writeFileSync(path.join(docs, 'pages', 'intro.md'), 'intro');
+  const tree = async (depth: unknown) => {
+    const result = await run('tree', { path: '.', depth }) as { entries: { path: string }[] };
+    return result.entries.map(entry => entry.path).sort();
+  };
+  assert.deepEqual(await tree(1), ['docs', 'source.ts']);
+  assert.deepEqual(await tree(2), ['docs', 'docs/pages', 'source.ts']);
+  assert.deepEqual(await tree(4), ['docs', 'docs/pages', 'docs/pages/intro.md', 'source.ts']);
+  for (const depth of [undefined, '2', 0, 1.5, 5]) await assert.rejects(tree(depth), /Invalid/);
+  await assert.rejects(run('tree', { path: 'docs/outside', depth: 2 }), /Linked/);
+  await assert.rejects(run('tree', { path: '.', depth: 2 }, AbortSignal.abort()), /abort/i);
+});
+
+test('batch reads validate every file and reject the whole batch on unsafe or over-budget content', async t => {
+  const { root, run } = fixture(t);
+  const note = path.join(root, 'note.md');
+  fs.writeFileSync(note, 'second');
+  const paths = ['source.ts', 'note.md'];
+  const files = await Promise.all(paths.map(path => run('read_file', { path })));
+  assert.deepEqual(await run('read_files', { paths }), { files });
+  for (const invalid of [[], Array(9).fill('source.ts'), ['source.ts', 1], ['source.ts', '.env'], ['source.ts', '../bad']]) {
+    assert.throws(() => validateAction(root, 'workspace_read_files', { paths: invalid }));
+  }
+  fs.writeFileSync(note, 'token=abcdefghijklmn');
+  await assert.rejects(run('read_files', { paths }), /sensitive/);
+  fs.writeFileSync(note, 'é'.repeat(32 * 1024));
+  assert.throws(() => validateAction(root, 'workspace_read_files', { paths }), /Combined/);
+  await assert.rejects(run('read_files', { paths }), /Combined/);
 });
