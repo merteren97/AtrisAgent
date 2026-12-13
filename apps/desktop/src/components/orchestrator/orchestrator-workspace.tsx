@@ -8,6 +8,7 @@ import { useMissionStore } from '@/stores/mission-store';
 import { useAgentStore } from '@/stores/agent-store';
 import { useSettingsStore } from '@/stores/settings-store';
 import { cn } from '@/lib/utils';
+import { useI18n } from '@/stores/language-store';
 
 const LazySchematicCanvas = lazy(() =>
   import('./schematic-canvas').then((module) => ({ default: module.SchematicCanvas })),
@@ -18,6 +19,7 @@ const MIN_SPLIT_RATIO = 28;
 const MAX_SPLIT_RATIO = 72;
 
 export function OrchestratorWorkspace() {
+  const { t } = useI18n();
   const activeMissionId = useMissionStore((state) => state.activeMissionId);
   const missions = useMissionStore((state) => state.missions);
   const agents = useAgentStore((state) => state.agents);
@@ -131,7 +133,7 @@ export function OrchestratorWorkspace() {
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {/* Compact top workspace bar */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card/40 px-3 py-1.5">
-        <div className="flex items-center gap-1 rounded-lg border border-border/70 bg-muted/30 p-0.5" role="group" aria-label="Workspace layout">
+        <div className="flex items-center gap-1 rounded-lg border border-border/70 bg-muted/30 p-0.5" role="group" aria-label={t('Workspace layout')}>
           {([
             { id: 'chat', label: 'Chat', icon: MessageSquare },
             { id: 'split', label: 'Split', icon: Columns2 },
@@ -151,7 +153,7 @@ export function OrchestratorWorkspace() {
               )}
             >
               <preset.icon className="h-3.5 w-3.5" />
-              <span>{preset.label}</span>
+              <span>{t(preset.label)}</span>
             </button>
           ))}
         </div>
@@ -166,7 +168,11 @@ export function OrchestratorWorkspace() {
               className="h-7 gap-1.5 border-amber-500/40 bg-amber-500/10 px-2.5 text-xs text-amber-700 hover:bg-amber-500/20 hover:text-amber-800 dark:text-amber-300 dark:hover:text-amber-200"
             >
               <ShieldAlert className="h-3.5 w-3.5" />
-              <span>{pendingApprovals.length} Pending Approval{pendingApprovals.length === 1 ? '' : 's'}</span>
+              <span>
+                {pendingApprovals.length === 1
+                  ? t('{count} Pending Approval', { count: pendingApprovals.length })
+                  : t('{count} Pending Approvals', { count: pendingApprovals.length })}
+              </span>
             </Button>
           )}
 
@@ -174,11 +180,11 @@ export function OrchestratorWorkspace() {
             <div className="flex items-center gap-2 text-xs text-muted-foreground">
               <span className="inline-flex items-center gap-1">
                 <Users className="h-3.5 w-3.5" />
-                <span>{runningWorkers} active</span>
+                <span>{t('{count} active', { count: runningWorkers })}</span>
               </span>
               {mission?.status && (
                 <Badge variant="outline" className="h-5 px-2 text-[10px] capitalize">
-                  {mission.status.replace(/_/g, ' ')}
+                  {t(mission.status.replace(/_/g, ' '))}
                 </Badge>
               )}
             </div>
@@ -200,7 +206,7 @@ export function OrchestratorWorkspace() {
               fallback={
                 <div className="flex flex-1 items-center justify-center text-xs text-muted-foreground" role="status">
                   <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                  Loading orchestration schematic…
+                  {t('Loading orchestration schematic…')}
                 </div>
               }
             >
@@ -217,7 +223,7 @@ export function OrchestratorWorkspace() {
                   onClick={() => setLayoutPreset('split', { missionId: activeMissionId ?? undefined, manual: true })}
                 >
                   <Columns2 className="h-3.5 w-3.5" />
-                  Open Split Inspector
+                  {t('Open Split Inspector')}
                 </Button>
               </div>
             )}
@@ -229,7 +235,7 @@ export function OrchestratorWorkspace() {
             role="separator"
             tabIndex={0}
             aria-orientation="vertical"
-            aria-label="Resize schematic and chat panes"
+            aria-label={t('Resize schematic and chat panes')}
             aria-valuenow={Math.round(splitPercent)}
             aria-valuemin={MIN_SPLIT_RATIO}
             aria-valuemax={MAX_SPLIT_RATIO}

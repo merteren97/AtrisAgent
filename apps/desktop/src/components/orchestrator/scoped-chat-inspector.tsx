@@ -49,6 +49,7 @@ import {
   type GraphTaskBrief,
 } from '@/stores/orchestration-graph-store';
 import { useWorkspaceStore } from '@/stores/workspace-store';
+import { useI18n } from '@/stores/language-store';
 
 export type ScopedInspectorSubTab = 'chat' | 'diff' | 'artifacts' | 'console';
 
@@ -64,15 +65,16 @@ function asRuntimeType(value?: string | null): RuntimeType | null {
   return value && KNOWN_RUNTIMES.has(value) ? (value as RuntimeType) : null;
 }
 
-function formatAgentLabel(id: string, agents: GraphAgent[]): string {
-  if (!id) return 'Unknown';
+function formatAgentLabel(id: string, agents: GraphAgent[], t: (key: string) => string): string {
+  if (!id) return t('Unknown');
   const found = agents.find((a) => a.id === id);
   if (found) return found.displayName || found.role || id;
-  if (id.startsWith('orchestrator')) return 'Orchestrator';
+  if (id.startsWith('orchestrator')) return t('Orchestrator');
   return id;
 }
 
 function SupervisorDecisionFeed({ decisions }: { decisions: GraphSupervisorDecision[] }) {
+  const { t, locale } = useI18n();
   if (!decisions.length) return null;
   const ordered = [...decisions].reverse();
   const latest = ordered[0];
@@ -82,11 +84,11 @@ function SupervisorDecisionFeed({ decisions }: { decisions: GraphSupervisorDecis
         <ChevronRight className="h-3.5 w-3.5 shrink-0 transition-transform group-open:rotate-90" />
         <Sparkles className="h-3.5 w-3.5 shrink-0 text-primary" />
         <span className="shrink-0 font-medium text-foreground">
-          Supervisor Decisions ({decisions.length})
+          {t('Supervisor Decisions ({count})', { count: decisions.length })}
         </span>
         {latest && (
           <span className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground group-open:hidden">
-            [{latest.kind.replace(/_/g, ' ')}] {latest.summary}
+            [{t(latest.kind.replace(/_/g, ' '))}] {latest.summary}
           </span>
         )}
       </summary>
@@ -99,12 +101,12 @@ function SupervisorDecisionFeed({ decisions }: { decisions: GraphSupervisorDecis
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
                 <Badge variant="outline" className="h-4 px-1.5 text-[9px] uppercase">
-                  {decision.kind.replace(/_/g, ' ')}
+                  {t(decision.kind.replace(/_/g, ' '))}
                 </Badge>
-                <span className="text-[10px] text-muted-foreground">Epoch {decision.epoch}</span>
+                <span className="text-[10px] text-muted-foreground">{t('Epoch {epoch}', { epoch: decision.epoch })}</span>
               </div>
               <span className="text-[10px] text-muted-foreground">
-                {new Date(decision.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                {new Date(decision.timestamp).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
               </span>
             </div>
             {decision.summary && (
@@ -118,13 +120,14 @@ function SupervisorDecisionFeed({ decisions }: { decisions: GraphSupervisorDecis
 }
 
 function TaskBriefSection({ brief }: { brief: GraphTaskBrief }) {
+  const { t } = useI18n();
   return (
     <details className="group rounded-xl border border-border/70 bg-card/60 px-3 py-2 text-xs">
       <summary className="flex cursor-pointer list-none items-center gap-2 select-none text-muted-foreground hover:text-foreground">
         <ChevronRight className="h-3.5 w-3.5 shrink-0 transition-transform group-open:rotate-90" />
         <FileText className="h-3.5 w-3.5 shrink-0 text-primary" />
         <span className="font-semibold uppercase tracking-wider text-[10px] text-foreground">
-          Task Brief
+          {t('Task Brief')}
         </span>
         {brief.accessMode && (
           <Badge variant="outline" className="h-4 px-1.5 text-[9px]">
@@ -133,7 +136,7 @@ function TaskBriefSection({ brief }: { brief: GraphTaskBrief }) {
         )}
         {typeof brief.revisionRound === 'number' && brief.revisionRound > 0 && (
           <Badge variant="secondary" className="h-4 px-1.5 text-[9px]">
-            Rev {brief.revisionRound}
+            {t('Rev {round}', { round: brief.revisionRound })}
           </Badge>
         )}
         {brief.objective && (
@@ -145,34 +148,34 @@ function TaskBriefSection({ brief }: { brief: GraphTaskBrief }) {
       <div className="mt-2.5 space-y-2 border-t border-border/50 pt-2 text-[11px]">
         {brief.objective && (
           <div>
-            <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Objective</div>
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">{t('Objective')}</div>
             <p className="mt-0.5 whitespace-pre-wrap text-foreground/90">{brief.objective}</p>
           </div>
         )}
         {brief.rationale && (
           <div>
-            <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Rationale</div>
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">{t('Rationale')}</div>
             <p className="mt-0.5 whitespace-pre-wrap text-muted-foreground">{brief.rationale}</p>
           </div>
         )}
         {brief.scope && (brief.scope.allowedPaths?.length || brief.scope.forbiddenPaths?.length || brief.scope.nonGoals?.length) ? (
           <div className="space-y-1">
-            <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Scope</div>
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">{t('Scope')}</div>
             {brief.scope.allowedPaths?.length ? (
               <p className="text-muted-foreground">
-                <span className="font-medium text-foreground/80">Allowed: </span>
+                <span className="font-medium text-foreground/80">{t('Allowed:')} </span>
                 <span className="font-mono text-[10px]">{brief.scope.allowedPaths.join(', ')}</span>
               </p>
             ) : null}
             {brief.scope.forbiddenPaths?.length ? (
               <p className="text-muted-foreground">
-                <span className="font-medium text-foreground/80">Forbidden: </span>
+                <span className="font-medium text-foreground/80">{t('Forbidden:')} </span>
                 <span className="font-mono text-[10px]">{brief.scope.forbiddenPaths.join(', ')}</span>
               </p>
             ) : null}
             {brief.scope.nonGoals?.length ? (
               <p className="text-muted-foreground">
-                <span className="font-medium text-foreground/80">Non-goals: </span>
+                <span className="font-medium text-foreground/80">{t('Non-goals:')} </span>
                 {brief.scope.nonGoals.join('; ')}
               </p>
             ) : null}
@@ -180,7 +183,7 @@ function TaskBriefSection({ brief }: { brief: GraphTaskBrief }) {
         ) : null}
         {brief.deliverables?.length ? (
           <div>
-            <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Deliverables</div>
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">{t('Deliverables')}</div>
             <ul className="mt-0.5 list-disc space-y-0.5 pl-4 text-foreground/90">
               {brief.deliverables.map((item, idx) => <li key={idx}>{item}</li>)}
             </ul>
@@ -188,7 +191,7 @@ function TaskBriefSection({ brief }: { brief: GraphTaskBrief }) {
         ) : null}
         {brief.acceptanceCriteria?.length ? (
           <div>
-            <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Acceptance Criteria</div>
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">{t('Acceptance Criteria')}</div>
             <ul className="mt-0.5 list-disc space-y-0.5 pl-4 text-foreground/90">
               {brief.acceptanceCriteria.map((item, idx) => <li key={idx}>{item}</li>)}
             </ul>
@@ -196,7 +199,7 @@ function TaskBriefSection({ brief }: { brief: GraphTaskBrief }) {
         ) : null}
         {brief.context?.relevantFiles?.length ? (
           <div>
-            <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Relevant Files</div>
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">{t('Relevant Files')}</div>
             <p className="mt-0.5 font-mono text-[10px] text-muted-foreground">
               {brief.context.relevantFiles.join(', ')}
             </p>
@@ -204,7 +207,7 @@ function TaskBriefSection({ brief }: { brief: GraphTaskBrief }) {
         ) : null}
         {brief.context?.establishedFacts?.length ? (
           <div>
-            <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Established Facts</div>
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">{t('Established Facts')}</div>
             <ul className="mt-0.5 list-disc space-y-0.5 pl-4 text-muted-foreground">
               {brief.context.establishedFacts.map((item, idx) => <li key={idx}>{item}</li>)}
             </ul>
@@ -212,7 +215,7 @@ function TaskBriefSection({ brief }: { brief: GraphTaskBrief }) {
         ) : null}
         {brief.escalationConditions?.length ? (
           <div>
-            <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Escalation Conditions</div>
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">{t('Escalation Conditions')}</div>
             <ul className="mt-0.5 list-disc space-y-0.5 pl-4 text-muted-foreground">
               {brief.escalationConditions.map((item, idx) => <li key={idx}>{item}</li>)}
             </ul>
@@ -239,6 +242,7 @@ function WorkerScopedChat({
   agentId: string | null;
   taskId: string | null;
 }) {
+  const { t, locale } = useI18n();
   const snapshot = useOrchestrationGraphStore((state) => state.snapshotsByMission[missionId]);
   const hydrateMissionGraph = useOrchestrationGraphStore((state) => state.hydrateMissionGraph);
   const timeline = useMissionStore((state) => state.timeline);
@@ -388,7 +392,7 @@ function WorkerScopedChat({
       });
       await hydrateMissionGraph(missionId);
     } catch (cause) {
-      setApprovalError(cause instanceof Error ? cause.message : 'Approval decision failed.');
+      setApprovalError(cause instanceof Error ? cause.message : t('Approval decision failed.'));
     } finally {
       setApprovalBusy(null);
     }
@@ -416,7 +420,7 @@ function WorkerScopedChat({
       });
       await hydrateMissionGraph(missionId);
     } catch (cause) {
-      setSendError(cause instanceof Error ? cause.message : 'Failed to send directive to worker.');
+      setSendError(cause instanceof Error ? cause.message : t('Failed to send directive to worker.'));
     } finally {
       setSending(false);
     }
@@ -436,8 +440,8 @@ function WorkerScopedChat({
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 min-w-0">
             {displayedAttempt && (
               <span>
-                Attempt #{displayedAttempt.attemptNumber} ·{' '}
-                <span className="capitalize text-foreground/80">{displayedAttempt.status}</span>
+                {t('Attempt #{number}', { number: displayedAttempt.attemptNumber })} ·{' '}
+                <span className="capitalize text-foreground/80">{t(displayedAttempt.status)}</span>
               </span>
             )}
             {displayedAttempt?.worktreePath && (
@@ -447,11 +451,11 @@ function WorkerScopedChat({
               </span>
             )}
             {displayedAttempt?.routeReasoningLevel && (
-              <span>Reasoning: <strong className="font-medium text-foreground/80">{displayedAttempt.routeReasoningLevel}</strong></span>
+              <span>{t('Reasoning:')} <strong className="font-medium text-foreground/80">{t(displayedAttempt.routeReasoningLevel)}</strong></span>
             )}
           </div>
           {taskAttempts.length > 1 && (
-            <div className="flex items-center gap-1 shrink-0" role="group" aria-label="Switch attempt">
+            <div className="flex items-center gap-1 shrink-0" role="group" aria-label={t('Switch attempt')}>
               {taskAttempts.map((att) => {
                 const active = displayedAttempt?.id === att.id;
                 const isFailed = ['failed', 'error', 'cancelled'].includes((att.status || '').toLowerCase());
@@ -460,7 +464,7 @@ function WorkerScopedChat({
                     key={att.id}
                     type="button"
                     onClick={() => setSelectedAttemptId(att.id)}
-                    title={`Attempt #${att.attemptNumber} (${att.status})`}
+                    title={t('Attempt #{number} ({status})', { number: att.attemptNumber, status: t(att.status) })}
                     className={cn(
                       'rounded border px-1.5 py-0.5 text-[10px] font-medium transition-colors',
                       active
@@ -487,7 +491,7 @@ function WorkerScopedChat({
               <div className="flex min-w-0 items-center gap-2">
                 <ShieldAlert className="h-4 w-4 shrink-0 text-amber-400" />
                 <span className="min-w-0 truncate font-medium text-foreground">
-                  {approval.description || `${approval.type.replace(/_/g, ' ')} approval required`}
+                  {approval.description || t('{type} approval required', { type: approval.type.replace(/_/g, ' ') })}
                 </span>
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
@@ -499,7 +503,7 @@ function WorkerScopedChat({
                   onClick={() => void decideApproval(approval.id, 'approved')}
                 >
                   {approvalBusy === approval.id ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <Check className="mr-1 h-3 w-3" />}
-                  Approve
+                  {t('Approve')}
                 </Button>
                 <Button
                   type="button"
@@ -510,7 +514,7 @@ function WorkerScopedChat({
                   onClick={() => void decideApproval(approval.id, 'rejected')}
                 >
                   <X className="mr-1 h-3 w-3" />
-                  Reject
+                  {t('Reject')}
                 </Button>
               </div>
             </div>
@@ -525,7 +529,7 @@ function WorkerScopedChat({
           {graphTask?.description && (
             <div className="rounded-xl border border-border/70 bg-card/60 p-3 text-xs">
               <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-                Task Assignment
+                {t('Task Assignment')}
               </div>
               <p className="font-medium text-foreground">{graphTask.title}</p>
               <p className="mt-1 whitespace-pre-wrap text-muted-foreground">{graphTask.description}</p>
@@ -538,11 +542,11 @@ function WorkerScopedChat({
             <div className="space-y-1.5">
               <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
                 <MessageSquareText className="h-3 w-3" />
-                Agent Messages ({workerMessages.length})
+                {t('Agent Messages ({count})', { count: workerMessages.length })}
               </div>
               {workerMessages.map((msg) => {
-                const fromLabel = formatAgentLabel(msg.fromAgentId, snapshot?.agents || []);
-                const toLabel = formatAgentLabel(msg.toAgentId, snapshot?.agents || []);
+                const fromLabel = formatAgentLabel(msg.fromAgentId, snapshot?.agents || [], t);
+                const toLabel = formatAgentLabel(msg.toAgentId, snapshot?.agents || [], t);
                 return (
                   <div key={msg.id} className="rounded-lg border border-border/70 bg-muted/30 px-3 py-2 text-xs">
                     <div className="flex items-center justify-between gap-2 text-[10px] text-muted-foreground">
@@ -552,11 +556,11 @@ function WorkerScopedChat({
                       <div className="flex items-center gap-1.5">
                         {msg.kind && (
                           <Badge variant="outline" className="h-4 px-1.5 text-[9px] capitalize">
-                            {msg.kind.replace(/_/g, ' ')}
+                            {t(msg.kind.replace(/_/g, ' '))}
                           </Badge>
                         )}
                         <span>
-                          {new Date(msg.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                          {new Date(msg.createdAt).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' })}
                         </span>
                       </div>
                     </div>
@@ -570,13 +574,13 @@ function WorkerScopedChat({
           {workerDirectives.length > 0 && (
             <div className="space-y-1.5">
               <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-                Directives
+                {t('Directives')}
               </div>
               {workerDirectives.map((dir) => (
                 <div key={dir.id} className="rounded-lg border border-primary/20 bg-primary/5 px-3 py-2 text-xs">
                   <div className="flex items-center justify-between gap-2 text-[10px] text-muted-foreground">
-                    <span className="font-medium text-primary">You → Worker</span>
-                    <Badge variant="outline" className="h-4 px-1.5 text-[9px] capitalize">{dir.status}</Badge>
+                    <span className="font-medium text-primary">{t('You → Worker')}</span>
+                    <Badge variant="outline" className="h-4 px-1.5 text-[9px] capitalize">{t(dir.status)}</Badge>
                   </div>
                   <p className="mt-1 whitespace-pre-wrap text-foreground/90">{dir.content}</p>
                 </div>
@@ -589,8 +593,8 @@ function WorkerScopedChat({
               <Bot className="mb-2 h-7 w-7 opacity-30" />
               <p>
                 {effectiveAgentId
-                  ? 'No transcript events recorded for this worker yet.'
-                  : 'No worker has been assigned to this task yet.'}
+                  ? t('No transcript events recorded for this worker yet.')
+                  : t('No worker has been assigned to this task yet.')}
               </p>
             </div>
           ) : (
@@ -650,7 +654,7 @@ function WorkerScopedChat({
           {displayedAttempt?.resultSummary && (
             <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3 text-xs">
               <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-emerald-400">
-                Attempt #{displayedAttempt.attemptNumber} Summary
+                {t('Attempt #{number} Summary', { number: displayedAttempt.attemptNumber })}
               </div>
               <MarkdownContent content={displayedAttempt.resultSummary} cwd={activeWorkspace?.path} />
             </div>
@@ -663,7 +667,7 @@ function WorkerScopedChat({
             <div className="rounded-xl border border-destructive/30 bg-destructive/5 p-3 text-xs text-destructive">
               <div className="mb-1 flex items-center gap-1.5 font-semibold">
                 <AlertCircle className="h-3.5 w-3.5" />
-                Attempt #{displayedAttempt.attemptNumber} Error
+                {t('Attempt #{number} Error', { number: displayedAttempt.attemptNumber })}
               </div>
               <p className="whitespace-pre-wrap">{displayedAttempt.error}</p>
             </div>
@@ -675,7 +679,7 @@ function WorkerScopedChat({
       <div className="shrink-0 border-t border-border bg-background p-3">
         <div className="rounded-xl border border-input bg-card p-2.5 shadow-sm focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-ring/15">
           <textarea
-            aria-label="Send directive to worker"
+            aria-label={t('Send directive to worker')}
             rows={2}
             disabled={!effectiveAgentId || sending}
             value={draft}
@@ -686,10 +690,10 @@ function WorkerScopedChat({
             onKeyDown={handleKeyDown}
             placeholder={
               !effectiveAgentId
-                ? 'Waiting for a worker to be assigned…'
+                ? t('Waiting for a worker to be assigned…')
                 : canLiveSteer
-                  ? 'Steer this active worker mid-turn…'
-                  : 'Queue a directive for this worker…'
+                  ? t('Steer this active worker mid-turn…')
+                  : t('Queue a directive for this worker…')
             }
             className="block w-full resize-none bg-transparent text-xs leading-5 outline-none placeholder:text-muted-foreground disabled:opacity-60"
           />
@@ -698,12 +702,12 @@ function WorkerScopedChat({
               {canLiveSteer ? (
                 <Badge variant="secondary" className="gap-1 bg-amber-500/15 text-[10px] text-amber-700 dark:text-amber-400">
                   <Zap className="h-2.5 w-2.5" />
-                  Live Steer
+                  {t('Live Steer')}
                 </Badge>
               ) : (
                 <Badge variant="outline" className="gap-1 text-[10px] text-muted-foreground">
                   <Clock3 className="h-2.5 w-2.5" />
-                  Queue Directive
+                  {t('Queue Directive')}
                 </Badge>
               )}
               {runtimeId && (
@@ -718,14 +722,14 @@ function WorkerScopedChat({
               onClick={() => void sendWorkerDirective()}
             >
               {sending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
-              Send
+              {t('Send')}
             </Button>
           </div>
         </div>
         {sendError && <p role="alert" className="mt-1.5 text-xs text-destructive">{sendError}</p>}
         {deliveryNotice && (
           <p role="status" className="mt-1.5 text-[11px] text-muted-foreground">
-            Delivered as <strong>{deliveryNotice.effective === 'live_steer' ? 'Live Steer' : 'Queued Directive'}</strong>
+            {t('Delivered as')} <strong>{deliveryNotice.effective === 'live_steer' ? t('Live Steer') : t('Queued Directive')}</strong>
             {deliveryNotice.reason ? ` · ${deliveryNotice.reason}` : ''}
           </p>
         )}
@@ -743,6 +747,7 @@ export function ScopedChatInspector({
   activeSubTab?: ScopedInspectorSubTab;
   onSubTabChange?: (tab: ScopedInspectorSubTab) => void;
 }) {
+  const { t } = useI18n();
   const [internalSubTab, setInternalSubTab] = useState<ScopedInspectorSubTab>('chat');
   const activeSubTab = controlledSubTab ?? internalSubTab;
   const setSubTab = onSubTabChange ?? setInternalSubTab;
@@ -783,7 +788,7 @@ export function ScopedChatInspector({
   const workerDisplayName = selectedGraphAgent?.displayName
     || selectedStoreAgent?.displayName
     || selectedTask?.title
-    || (selectedGraphAgent?.role ? `${selectedGraphAgent.role} worker` : 'Worker');
+    || (selectedGraphAgent?.role ? t('{role} worker', { role: selectedGraphAgent.role }) : t('Worker'));
   const workerRuntime = asRuntimeType(
     selectedLatestAttempt?.routeAdapterId || selectedGraphAgent?.runtimeAdapterId,
   );
@@ -811,7 +816,7 @@ export function ScopedChatInspector({
                 onClick={() => selectNode(null, null)}
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
-                Back to Orchestrator
+                {t('Back to Orchestrator')}
               </Button>
               <span className="h-4 w-px bg-border" />
               {workerRuntime ? (
@@ -829,12 +834,12 @@ export function ScopedChatInspector({
               )}
               {workerModel && (
                 <Badge variant="secondary" className="hidden h-5 max-w-[140px] truncate px-1.5 text-[10px] sm:inline-flex">
-                  {workerModel}
+                  {workerModel === 'External MCP' ? t('External MCP') : workerModel}
                 </Badge>
               )}
               {workerStatus && (
                 <Badge variant={statusBadgeVariant(workerStatus)} className="h-5 px-1.5 text-[10px] capitalize">
-                  {workerStatus}
+                  {t(workerStatus)}
                 </Badge>
               )}
             </>
@@ -844,11 +849,11 @@ export function ScopedChatInspector({
                 <Sparkles className="h-3.5 w-3.5" />
               </div>
               <span className="truncate text-xs font-semibold text-foreground">
-                {mission ? mission.title : 'Orchestrator (Mission)'}
+                {mission ? mission.title : t('Orchestrator (Mission)')}
               </span>
               {mission?.status && (
                 <Badge variant={statusBadgeVariant(mission.status)} className="h-5 px-1.5 text-[10px] capitalize">
-                  {mission.status.replace(/_/g, ' ')}
+                  {t(mission.status.replace(/_/g, ' '))}
                 </Badge>
               )}
             </>
@@ -857,7 +862,7 @@ export function ScopedChatInspector({
 
         <WorkerInbox />
         {/* Sub-tabs */}
-        <nav aria-label="Inspector sections" className="flex items-center gap-0.5 rounded-lg border border-border/70 bg-muted/30 p-0.5">
+        <nav aria-label={t('Inspector sections')} className="flex items-center gap-0.5 rounded-lg border border-border/70 bg-muted/30 p-0.5">
           {([
             { id: 'chat', label: 'Chat', icon: MessageSquare },
             { id: 'diff', label: 'Diff & Review', icon: FileCode2 },
@@ -877,9 +882,9 @@ export function ScopedChatInspector({
               )}
             >
               <tab.icon className="h-3 w-3 shrink-0" />
-              <span className="hidden xl:inline">{tab.label}</span>
+              <span className="hidden xl:inline">{t(tab.label)}</span>
               <span className="xl:hidden">
-                {tab.id === 'diff' ? 'Diff' : tab.id === 'artifacts' ? 'Checks' : tab.label}
+                {tab.id === 'diff' ? t('Diff') : tab.id === 'artifacts' ? t('Checks') : t(tab.label)}
               </span>
             </button>
           ))}

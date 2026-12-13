@@ -7,6 +7,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { useI18n } from '@/stores/language-store';
 
 const OPTIONS = [
   { id: 'system', label: 'System', icon: Laptop },
@@ -15,6 +16,7 @@ const OPTIONS = [
 ] as const;
 
 export function ThemeToggle({ compact = false }: { compact?: boolean }) {
+  const { t } = useI18n();
   const { theme = 'system', setTheme } = useTheme();
   const selected = OPTIONS.find((option) => option.id === theme) || OPTIONS[0];
   const Icon = selected.icon;
@@ -26,11 +28,11 @@ export function ThemeToggle({ compact = false }: { compact?: boolean }) {
           variant="outline"
           size={compact ? 'icon' : 'sm'}
           className={compact ? 'relative h-7 w-7' : 'h-9 min-w-28 justify-between gap-2'}
-          aria-label={`Theme: ${selected.label}`}
+          aria-label={t('Theme: {label}', { label: t(selected.label) })}
         >
           <span className="flex items-center gap-2">
             <Icon className="h-4 w-4" />
-            {!compact && <span>{selected.label}</span>}
+            {!compact && <span>{t(selected.label)}</span>}
           </span>
           {!compact && <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />}
         </Button>
@@ -41,8 +43,8 @@ export function ThemeToggle({ compact = false }: { compact?: boolean }) {
           return (
             <DropdownMenuItem key={option.id} onClick={() => setTheme(option.id)} className="cursor-pointer">
               <OptionIcon className="h-4 w-4" />
-              <span>{option.label}</span>
-              {theme === option.id && <span className="ml-auto text-xs text-primary">Active</span>}
+              <span>{t(option.label)}</span>
+              {theme === option.id && <span className="ml-auto text-xs text-primary">{t('Active')}</span>}
             </DropdownMenuItem>
           );
         })}

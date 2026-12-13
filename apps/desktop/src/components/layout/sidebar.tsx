@@ -65,6 +65,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel,
 import { useAuthSession } from '@/lib/auth-session';
 import { needsMissionAttention, missionStatusLabel } from '@/lib/mission-display';
 import { COLOR_PALETTES, normalizeColorPalette } from '@/lib/theme-palettes';
+import { useI18n, t as translateGlobal } from '@/stores/language-store';
 
 interface SidebarItemProps {
   icon: ReactNode;
@@ -119,14 +120,14 @@ function missionStateIcon(mission: Mission) {
 }
 
 export function conversationDeleteActionLabel(mission: Pick<Mission, 'deletionState'>): string {
-  if (mission.deletionState?.status === 'pending') return 'Check deletion status…';
-  if (mission.deletionState?.status === 'retryable') return 'Retry conversation deletion…';
-  return 'Delete conversation…';
+  if (mission.deletionState?.status === 'pending') return translateGlobal('Check deletion status…');
+  if (mission.deletionState?.status === 'retryable') return translateGlobal('Retry conversation deletion…');
+  return translateGlobal('Delete conversation…');
 }
 
 export function conversationDeleteStatusLabel(mission: Pick<Mission, 'deletionState'>): string | null {
-  if (mission.deletionState?.status === 'pending') return 'Deleting…';
-  if (mission.deletionState?.status === 'retryable') return 'Delete failed · retry';
+  if (mission.deletionState?.status === 'pending') return translateGlobal('Deleting…');
+  if (mission.deletionState?.status === 'retryable') return translateGlobal('Delete failed · retry');
   return null;
 }
 
@@ -154,7 +155,7 @@ function agentStatusDot(agent: AgentInstance, missionCancelled = false) {
 function agentTitle(agent: AgentInstance): string {
   if (agent.displayName) return agent.displayName;
   if (agent.specialty) return agent.specialty;
-  if (agent.role.toLowerCase() === 'qa') return 'QA Agent';
+  if (agent.role.toLowerCase() === 'qa') return translateGlobal('QA Agent');
   return `${agent.role.charAt(0).toUpperCase()}${agent.role.slice(1)}`;
 }
 
@@ -181,7 +182,7 @@ function SidebarAgentTree({
         onClick={(event) => { event.stopPropagation(); onSelect(agent); }}
         className={`flex w-full items-center gap-1.5 rounded-md py-1 pr-1.5 text-[11px] transition-colors ${selectedAgentId === agent.id ? 'bg-primary/10 text-sidebar-foreground' : 'text-sidebar-muted hover:bg-sidebar-accent hover:text-sidebar-foreground'}`}
         style={{ paddingLeft: `${8 + depth * 13}px` }}
-        title={`${agentTitle(agent)} · ${missionCancelled && !['completed', 'failed'].includes(agent.status) ? 'cancelled' : agent.status}`}
+        title={`${agentTitle(agent)} · ${missionCancelled && !['completed', 'failed'].includes(agent.status) ? translateGlobal('cancelled') : translateGlobal(agent.status)}`}
       >
         <span className="flex h-4 w-4 shrink-0 items-center justify-center">{agentRoleIcon(agent.role)}</span>
         <span className="min-w-0 flex-1 truncate text-left">{agentTitle(agent)}</span>
@@ -204,6 +205,7 @@ function SidebarAgentTree({
 }
 
 export function Sidebar() {
+  const { t } = useI18n();
   const manualMode = useManualStore(state => state.mode);
   const manualConversations = useManualStore(state => state.conversations);
   const manualActiveByWorkspace = useManualStore(state => state.activeByWorkspace);
@@ -333,11 +335,11 @@ export function Sidebar() {
       if (document.querySelector('[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]')) return;
       if ((event.target as HTMLElement | null)?.closest('[aria-label="Planning assistant panel"]')) return;
       toggleSidebar();
-      requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('button[aria-label="Workspaces"]')?.focus());
+      requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(`button[aria-label="${t('Workspaces')}"]`)?.focus());
     };
     window.addEventListener('keydown', dismissOverlay);
     return () => window.removeEventListener('keydown', dismissOverlay);
-  }, [sidebarCollapsed, toggleSidebar]);
+  }, [sidebarCollapsed, toggleSidebar, t]);
 
   useEffect(() => {
     if (activeWorkspaceId) void useManualStore.getState().refresh(activeWorkspaceId);
@@ -816,22 +818,22 @@ export function Sidebar() {
 
   return (
     <aside
-      aria-label="Project navigation"
+      aria-label={t('Project navigation')}
       data-collapsed={sidebarCollapsed}
       className="workspace-sidebar relative z-40 flex shrink-0 select-none bg-sidebar"
       style={{ '--workspace-pane-width': `${sidebarWidth}px` } as CSSProperties}
     >
       <div className="workspace-rail flex w-[60px] shrink-0 flex-col items-center border-r border-sidebar-border/40 bg-sidebar-accent/15 px-2 pb-3 pt-2">
-        <nav aria-label="Main navigation" className="flex w-full flex-col gap-1">
-          {sidebarCollapsed && <SidebarItem collapsed icon={<SquarePen className="h-4 w-4" />} label="New conversation" onClick={() => activeWorkspaceId ? handleNewChat() : setIsWorkspaceDialogOpen(true)} />}
-          <SidebarItem collapsed icon={<Search className="h-4 w-4" />} label="Search conversations" onClick={() => setCommandPaletteOpen(true)} />
+        <nav aria-label={t('Main navigation')} className="flex w-full flex-col gap-1">
+          {sidebarCollapsed && <SidebarItem collapsed icon={<SquarePen className="h-4 w-4" />} label={t('New conversation')} onClick={() => activeWorkspaceId ? handleNewChat() : setIsWorkspaceDialogOpen(true)} />}
+          <SidebarItem collapsed icon={<Search className="h-4 w-4" />} label={t('Search conversations')} onClick={() => setCommandPaletteOpen(true)} />
           <div className="my-1 border-t border-sidebar-border/70" />
-          <SidebarItem collapsed icon={<House className="h-4 w-4" />} label="Home" isActive={activeView === 'chat' && manual.mode === 'choose'} onClick={() => { manual.setMode('choose'); setActiveView('chat'); }} />
-          <SidebarItem collapsed icon={<PanelLeftOpen className="h-4 w-4" />} label="Workspaces" expanded={!sidebarCollapsed} controls="workspace-list-pane" onClick={toggleSidebar} />
+          <SidebarItem collapsed icon={<House className="h-4 w-4" />} label={t('Home')} isActive={activeView === 'chat' && manual.mode === 'choose'} onClick={() => { manual.setMode('choose'); setActiveView('chat'); }} />
+          <SidebarItem collapsed icon={<PanelLeftOpen className="h-4 w-4" />} label={t('Workspaces')} expanded={!sidebarCollapsed} controls="workspace-list-pane" onClick={toggleSidebar} />
           <SidebarItem
             collapsed
             icon={<Activity className="h-4 w-4" />}
-            label="Activity"
+            label={t('Activity')}
             isActive={dockOpen && dockTab === 'activity'}
             railBadge={
               activityCounts.attention > 0 ? (
@@ -852,25 +854,25 @@ export function Sidebar() {
                 {browserActive && (
                   <span
                     className="absolute -right-1 -top-1 h-2 w-2 rounded-full bg-emerald-500 ring-2 ring-sidebar"
-                    aria-label="Page active"
+                    aria-label={t('Page active')}
                   />
                 )}
               </span>
             }
-            label="Browser"
+            label={t('Browser')}
             isActive={dockOpen && dockTab === 'browser'}
             onClick={() => useRightDockStore.getState().toggleBrowser()}
           />
-          <SidebarItem collapsed icon={<BarChart2 className="h-4 w-4" />} label="Insights" isActive={activeView === 'dashboard'} onClick={() => setActiveView('dashboard')} />
-          <SidebarItem collapsed icon={<UsersRound className="h-4 w-4" />} label="Teams & specialists" isActive={activeView === 'agents'} onClick={() => setActiveView('agents')} />
-          <SidebarItem collapsed icon={<Plug className="h-4 w-4" />} label="Integrations" isActive={activeView === 'integrations'} onClick={() => setActiveView('integrations')} />
+          <SidebarItem collapsed icon={<BarChart2 className="h-4 w-4" />} label={t('Insights')} isActive={activeView === 'dashboard'} onClick={() => setActiveView('dashboard')} />
+          <SidebarItem collapsed icon={<UsersRound className="h-4 w-4" />} label={t('Teams & specialists')} isActive={activeView === 'agents'} onClick={() => setActiveView('agents')} />
+          <SidebarItem collapsed icon={<Plug className="h-4 w-4" />} label={t('Integrations')} isActive={activeView === 'integrations'} onClick={() => setActiveView('integrations')} />
         </nav>
         <div className="mt-auto flex w-full flex-col gap-1 border-t border-sidebar-border/70 pt-2">
           <DropdownMenu>
             <Tooltip delayDuration={0}>
               <TooltipTrigger asChild>
                 <DropdownMenuTrigger asChild>
-                  <button type="button" aria-label="Account menu" className="relative mx-auto flex h-10 w-10 items-center justify-center rounded-lg text-sidebar-foreground hover:bg-sidebar-accent">
+                  <button type="button" aria-label={t('Account menu')} className="relative mx-auto flex h-10 w-10 items-center justify-center rounded-lg text-sidebar-foreground hover:bg-sidebar-accent">
                     <span className="flex h-7 w-7 items-center justify-center overflow-hidden rounded-full border border-sidebar-border bg-sidebar-accent">
                       {session.user?.avatarUrl ? <img src={session.user.avatarUrl} alt="" className="h-full w-full object-cover" /> : <User className="h-4 w-4" />}
                     </span>
@@ -878,41 +880,41 @@ export function Sidebar() {
                   </button>
                 </DropdownMenuTrigger>
               </TooltipTrigger>
-              <TooltipContent side="right">Account and appearance</TooltipContent>
+              <TooltipContent side="right">{t('Account and appearance')}</TooltipContent>
             </Tooltip>
             <DropdownMenuContent side="right" align="end" className="w-56">
               <DropdownMenuLabel className="min-w-0">
-                <span className="block truncate">{session.user?.name || session.user?.username || 'AtrisHub account'}</span>
+                <span className="block truncate">{session.user?.name || session.user?.username || t('AtrisHub account')}</span>
                 <span className="block truncate text-xs font-normal text-muted-foreground">{session.user?.email || 'AtrisHub'}</span>
-                <span className="mt-2 flex items-center gap-1.5 text-[11px] font-normal text-muted-foreground"><span className={`h-1.5 w-1.5 rounded-full ${serviceOnline ? 'bg-emerald-500' : 'bg-destructive'}`} />{serviceOnline ? 'Local service ready' : 'Local service offline'}</span>
+                <span className="mt-2 flex items-center gap-1.5 text-[11px] font-normal text-muted-foreground"><span className={`h-1.5 w-1.5 rounded-full ${serviceOnline ? 'bg-emerald-500' : 'bg-destructive'}`} />{serviceOnline ? t('Local service ready') : t('Local service offline')}</span>
               </DropdownMenuLabel>
               <DropdownMenuSeparator />
-              <DropdownMenuItem onSelect={() => setActiveView('accounts')}><KeyRound />Accounts & models</DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => setActiveView('settings')}><Settings />Settings</DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => setActiveView('accounts')}><KeyRound />{t('Accounts & models')}</DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => setActiveView('settings')}><Settings />{t('Settings')}</DropdownMenuItem>
               <DropdownMenuSub>
-                <DropdownMenuSubTrigger><Sun />Appearance</DropdownMenuSubTrigger>
+                <DropdownMenuSubTrigger><Sun />{t('Appearance')}</DropdownMenuSubTrigger>
                 <DropdownMenuSubContent className="w-48">
                   <DropdownMenuRadioGroup value={theme || 'system'} onValueChange={setTheme}>
-                    <DropdownMenuRadioItem value="system"><Laptop className="mr-2 h-4 w-4" />System</DropdownMenuRadioItem>
-                    <DropdownMenuRadioItem value="light"><Sun className="mr-2 h-4 w-4" />Light</DropdownMenuRadioItem>
-                    <DropdownMenuRadioItem value="dark"><Moon className="mr-2 h-4 w-4" />Dark</DropdownMenuRadioItem>
+                    <DropdownMenuRadioItem value="system"><Laptop className="mr-2 h-4 w-4" />{t('System')}</DropdownMenuRadioItem>
+                    <DropdownMenuRadioItem value="light"><Sun className="mr-2 h-4 w-4" />{t('Light')}</DropdownMenuRadioItem>
+                    <DropdownMenuRadioItem value="dark"><Moon className="mr-2 h-4 w-4" />{t('Dark')}</DropdownMenuRadioItem>
                   </DropdownMenuRadioGroup>
                   <DropdownMenuSeparator />
-                  <DropdownMenuLabel className="text-xs text-muted-foreground">Color palette</DropdownMenuLabel>
+                  <DropdownMenuLabel className="text-xs text-muted-foreground">{t('Color palette')}</DropdownMenuLabel>
                   <DropdownMenuRadioGroup value={colorPalette} onValueChange={(value) => setColorPalette(normalizeColorPalette(value))}>
                     {COLOR_PALETTES.map((palette) => (
                       <DropdownMenuRadioItem key={palette.id} value={palette.id}>
                         <span className="mr-2 h-3.5 w-3.5 rounded-full border border-border/60" style={{ backgroundColor: palette[resolvedTheme === 'light' ? 'light' : 'dark'].accent }} />
-                        {palette.label}
+                        {t(palette.label)}
                       </DropdownMenuRadioItem>
                     ))}
                   </DropdownMenuRadioGroup>
                   <DropdownMenuSeparator />
-                  <DropdownMenuItem onSelect={() => setActiveView('settings')}>All appearance settings…</DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => setActiveView('settings')}>{t('All appearance settings…')}</DropdownMenuItem>
                 </DropdownMenuSubContent>
               </DropdownMenuSub>
               <DropdownMenuSeparator />
-              <DropdownMenuItem disabled={isLoggingOut} onSelect={() => void logout()} className="text-destructive focus:text-destructive"><LogOut />{isLoggingOut ? 'Signing out…' : 'Sign out'}</DropdownMenuItem>
+              <DropdownMenuItem disabled={isLoggingOut} onSelect={() => void logout()} className="text-destructive focus:text-destructive"><LogOut />{isLoggingOut ? t('Signing out…') : t('Sign out')}</DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
         </div>
@@ -921,18 +923,18 @@ export function Sidebar() {
       <div id="workspace-list-pane" className="workspace-pane relative flex min-h-0 min-w-0 flex-1 flex-col bg-sidebar">
         <div className="absolute -right-[3px] bottom-0 top-0 z-20 w-[6px] cursor-col-resize bg-transparent hover:bg-primary/40" onMouseDown={handleDrag} />
         <div data-tauri-drag-region className="flex h-14 shrink-0 items-center justify-between border-b border-sidebar-border/40 px-4">
-          <span data-tauri-drag-region className="text-sm font-semibold text-sidebar-foreground">Workspaces</span>
-          <Button size="icon" variant="ghost" className="h-8 w-8 text-sidebar-muted" aria-label="Hide workspaces" onClick={toggleSidebar}><PanelLeftClose className="h-4 w-4" /></Button>
+          <span data-tauri-drag-region className="text-sm font-semibold text-sidebar-foreground">{t('Workspaces')}</span>
+          <Button size="icon" variant="ghost" className="h-8 w-8 text-sidebar-muted" aria-label={t('Hide workspaces')} onClick={toggleSidebar}><PanelLeftClose className="h-4 w-4" /></Button>
         </div>
       <div className="mb-1 mt-2 flex items-center justify-between px-3">
-        <p className="flex items-center gap-2 px-1 text-[11px] font-semibold tracking-wide text-sidebar-muted">Projects <span className="text-[10px] font-normal tabular-nums">{workspaces.length}</span>{attentionCount > 0 && <Badge variant="secondary" className="h-4 px-1 text-[9px]">{attentionCount} need attention</Badge>}</p>
+        <p className="flex items-center gap-2 px-1 text-[11px] font-semibold tracking-wide text-sidebar-muted">{t('Projects')} <span className="text-[10px] font-normal tabular-nums">{workspaces.length}</span>{attentionCount > 0 && <Badge variant="secondary" className="h-4 px-1 text-[9px]">{t('{count} need attention', { count: attentionCount })}</Badge>}</p>
         <Tooltip delayDuration={0}>
           <TooltipTrigger asChild>
-            <Button variant="ghost" size="icon" aria-label="Open project" onClick={() => setIsWorkspaceDialogOpen(true)} className="h-6 w-6 text-sidebar-muted hover:text-sidebar-foreground">
+            <Button variant="ghost" size="icon" aria-label={t('Open project')} onClick={() => setIsWorkspaceDialogOpen(true)} className="h-6 w-6 text-sidebar-muted hover:text-sidebar-foreground">
               <Plus className="h-3.5 w-3.5" />
             </Button>
           </TooltipTrigger>
-          <TooltipContent side="right">Open project</TooltipContent>
+          <TooltipContent side="right">{t('Open project')}</TooltipContent>
         </Tooltip>
       </div>
 
@@ -941,24 +943,24 @@ export function Sidebar() {
           <div role="alert" className="mt-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-[10px] text-destructive">
             <p>{workspaceError}</p>
             <Button type="button" variant="outline" size="sm" className="mt-2 h-6 text-[10px]" onClick={() => void fetchWorkspaces()} disabled={workspacesLoading}>
-              Retry
+              {t('Retry')}
             </Button>
           </div>
         )}
         {workspacesLoading && workspaces.length === 0 && !sidebarCollapsed && (
           <div role="status" className="mt-2 flex items-center gap-2 rounded-lg border border-sidebar-border px-3 py-3 text-[10px] text-sidebar-muted">
-            <Loader2 className="h-3 w-3 animate-spin" /> Loading projects…
+            <Loader2 className="h-3 w-3 animate-spin" /> {t('Loading projects…')}
           </div>
         )}
         {workspaces.length === 0 && !sidebarCollapsed && !workspacesLoading && !workspaceError && (
           <button type="button" onClick={() => setIsWorkspaceDialogOpen(true)} className="mt-2 w-full rounded-lg border border-dashed border-sidebar-border px-3 py-4 text-center text-[11px] text-sidebar-muted hover:border-primary/40 hover:text-sidebar-foreground">
-            Open your first project
+            {t('Open your first project')}
           </button>
         )}
 
         {!sidebarCollapsed && pinnedWorkspaces.length > 0 && (
           <div className="mb-1 mt-1 px-2 text-[10px] font-semibold uppercase tracking-wider text-sidebar-muted/80">
-            Pinned
+            {t('Pinned')}
           </div>
         )}
 
@@ -1009,7 +1011,7 @@ export function Sidebar() {
                 {!sidebarCollapsed && (
                   <NavigationRowActions
                     name={workspace.name}
-                    deleteLabel="Remove workspace…"
+                    deleteLabel={t('Remove workspace…')}
                     onDelete={() => setNavigationDelete({ kind: 'workspace', id: workspace.id, name: workspace.name })}
                     isPinned={isPinned}
                     onTogglePin={() => {
@@ -1033,8 +1035,8 @@ export function Sidebar() {
                   <button
                     type="button"
                     data-no-drag="true"
-                    title="Unpin workspace"
-                    aria-label={`Unpin ${workspace.name}`}
+                    title={t('Unpin workspace')}
+                    aria-label={t('Unpin {name}', { name: workspace.name })}
                     onClick={(event) => {
                       event.stopPropagation();
                       captureWorkspaceRects();
@@ -1050,11 +1052,11 @@ export function Sidebar() {
                     <TooltipTrigger asChild>
                       <button type="button" data-no-drag="true" onClick={(event) => { event.stopPropagation(); handleNewChat(workspace.id); }}
                         className="mr-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-sidebar-muted transition-colors hover:bg-sidebar-accent hover:text-primary"
-                        aria-label={`New chat in ${workspace.name}`}>
+                        aria-label={t('New chat in {name}', { name: workspace.name })}>
                         <SquarePen className="h-3.5 w-3.5" />
                       </button>
                     </TooltipTrigger>
-                    <TooltipContent side="right">New chat · Ctrl/Cmd+N</TooltipContent>
+                    <TooltipContent side="right">{t('New chat · Ctrl/Cmd+N')}</TooltipContent>
                   </Tooltip>
                 )}
               </div>
@@ -1062,16 +1064,16 @@ export function Sidebar() {
               {!sidebarCollapsed && isActiveWorkspace && !isDragging && (
                 <div className="ml-3 mb-3 pl-2">
                   <div className="mb-1 mt-2 flex h-7 items-center justify-between px-2">
-                     <button type="button" aria-expanded={!planning.groups[`${workspace.id}:manual`]} aria-controls={`manual-group-${workspace.id}`} onClick={() => planning.toggleGroup(workspace.id, 'manual')} className="navigation-section-title rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><ChevronRight className={`h-3 w-3 transition-transform ${planning.groups[`${workspace.id}:manual`] ? '' : 'rotate-90'}`} /><TerminalSquare className="h-3.5 w-3.5 text-primary" />Manual <span className="font-normal tabular-nums">{(manual.conversations[workspace.id] || []).length}</span>{(manual.conversations[workspace.id] || []).some(conversation => conversation.agents.some(agent => manualActivity[agent.id]?.state === 'attention')) && <span className="h-1.5 w-1.5 rounded-full bg-amber-500" aria-label="Agent needs attention" />}</button>
-                    <button type="button" aria-label="New manual conversation" className="rounded p-1 hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring" onClick={() => { manual.setMode('manual'); manual.setCreating(true); setActiveView('chat'); }}><Plus className="h-3 w-3" /></button>
+                     <button type="button" aria-expanded={!planning.groups[`${workspace.id}:manual`]} aria-controls={`manual-group-${workspace.id}`} onClick={() => planning.toggleGroup(workspace.id, 'manual')} className="navigation-section-title rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><ChevronRight className={`h-3 w-3 transition-transform ${planning.groups[`${workspace.id}:manual`] ? '' : 'rotate-90'}`} /><TerminalSquare className="h-3.5 w-3.5 text-primary" />{t('Manual')} <span className="font-normal tabular-nums">{(manual.conversations[workspace.id] || []).length}</span>{(manual.conversations[workspace.id] || []).some(conversation => conversation.agents.some(agent => manualActivity[agent.id]?.state === 'attention')) && <span className="h-1.5 w-1.5 rounded-full bg-amber-500" aria-label={t('Agent needs attention')} />}</button>
+                    <button type="button" aria-label={t('New manual conversation')} className="rounded p-1 hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring" onClick={() => { manual.setMode('manual'); manual.setCreating(true); setActiveView('chat'); }}><Plus className="h-3 w-3" /></button>
                   </div>
                   <div id={`manual-group-${workspace.id}`} hidden={Boolean(planning.groups[`${workspace.id}:manual`])}>
                   {(manual.conversations[workspace.id] || []).map(conversation => <ManualConversationRow key={conversation.id} conversation={conversation} onRename={() => setConversationRename({kind:'manual',conversation})} onDelete={() => setNavigationDelete({kind:'manual',conversation})} active={manual.mode === 'manual' && manual.activeByWorkspace[workspace.id] === conversation.id} onSelect={() => { manual.select(conversation); setActiveView('chat'); }} />)}
                   </div>
-                  {manual.error && <button className="px-2 py-1 text-left text-xs text-destructive" onClick={() => void manual.refresh(workspace.id)}>Manual history unavailable · Retry</button>}
+                  {manual.error && <button className="px-2 py-1 text-left text-xs text-destructive" onClick={() => void manual.refresh(workspace.id)}>{t('Manual history unavailable · Retry')}</button>}
                   <div className="mb-1 mt-3 flex h-7 items-center justify-between px-2">
-                     <button type="button" aria-expanded={!planning.groups[`${workspace.id}:orchestrator`]} aria-controls={`orchestrator-group-${workspace.id}`} onClick={() => planning.toggleGroup(workspace.id, 'orchestrator')} className="navigation-section-title rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><ChevronRight className={`h-3 w-3 transition-transform ${planning.groups[`${workspace.id}:orchestrator`] ? '' : 'rotate-90'}`} /><Workflow className="h-3.5 w-3.5 text-primary" />Orchestrator <span className="font-normal tabular-nums">{workspaceMissions.length}</span>{workspaceMissions.some(mission => needsMissionAttention(mission.status)) && <span className="h-1.5 w-1.5 rounded-full bg-amber-500" aria-label="Mission needs attention" />}</button>
-                    <button type="button" aria-label="New orchestrated conversation" className="rounded p-1 text-sidebar-muted hover:bg-sidebar-accent hover:text-sidebar-foreground" onClick={() => { handleNewChat(workspace.id); manual.setMode('orchestrator'); }}><Plus className="h-3 w-3" /></button>
+                     <button type="button" aria-expanded={!planning.groups[`${workspace.id}:orchestrator`]} aria-controls={`orchestrator-group-${workspace.id}`} onClick={() => planning.toggleGroup(workspace.id, 'orchestrator')} className="navigation-section-title rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><ChevronRight className={`h-3 w-3 transition-transform ${planning.groups[`${workspace.id}:orchestrator`] ? '' : 'rotate-90'}`} /><Workflow className="h-3.5 w-3.5 text-primary" />{t('Orchestrator')} <span className="font-normal tabular-nums">{workspaceMissions.length}</span>{workspaceMissions.some(mission => needsMissionAttention(mission.status)) && <span className="h-1.5 w-1.5 rounded-full bg-amber-500" aria-label={t('Mission needs attention')} />}</button>
+                    <button type="button" aria-label={t('New orchestrated conversation')} className="rounded p-1 text-sidebar-muted hover:bg-sidebar-accent hover:text-sidebar-foreground" onClick={() => { handleNewChat(workspace.id); manual.setMode('orchestrator'); }}><Plus className="h-3 w-3" /></button>
                   </div>
 
                   <div id={`orchestrator-group-${workspace.id}`} hidden={Boolean(planning.groups[`${workspace.id}:orchestrator`])}>
@@ -1081,7 +1083,7 @@ export function Sidebar() {
                       onClick={() => { handleNewChat(workspace.id); manual.setMode('orchestrator'); }}
                       className="w-full rounded-md border border-dashed border-sidebar-border/70 px-2 py-2 text-left text-[10px] leading-relaxed text-sidebar-muted transition-colors hover:border-primary/30 hover:text-sidebar-foreground"
                     >
-                      Start an orchestrated conversation
+                      {t('Start an orchestrated conversation')}
                     </button>
                   ) : workspaceMissions.map((mission) => {
                     const isActiveMission = manual.mode === 'orchestrator' && mission.id === activeMissionId;
@@ -1104,14 +1106,14 @@ export function Sidebar() {
                              disabled={deletionPending}
                               aria-current={isActiveMission ? 'page' : undefined}
                               className="flex min-w-0 flex-1 items-center gap-2 px-2.5 py-2 text-xs disabled:cursor-wait disabled:opacity-80"
-                             title={`${mission.title} · ${deletionStatusLabel || mission.status}`}
+                             title={`${mission.title} · ${deletionStatusLabel || missionStatusLabel(mission.status)}`}
                           >
                             <span className="flex h-4 w-4 shrink-0 items-center justify-center">{missionStateIcon(mission)}</span>
                             <span className="min-w-0 flex-1 text-left">
                               <span className="block truncate">{mission.title}</span>
                               <span className={`mt-0.5 block truncate text-[11px] ${deletionStatusLabel ? 'text-destructive' : 'text-sidebar-muted'}`}>
                                 {deletionStatusLabel || missionStatusLabel(mission.status)}
-                                {!deletionStatusLabel && isActiveMission && missionAgents.length > 0 && ` · ${runningAgents > 0 ? `${runningAgents} active` : `${missionAgents.length} agents`}`}
+                                {!deletionStatusLabel && isActiveMission && missionAgents.length > 0 && ` · ${runningAgents > 0 ? t('{count} active', { count: runningAgents }) : t('{count} agents', { count: missionAgents.length })}`}
                               </span>
                             </span>
                           </button>
@@ -1121,7 +1123,7 @@ export function Sidebar() {
 
                         {isActiveMission && rootAgents.length > 0 && (
                           <details className="ml-3 mt-1 rounded-lg border border-sidebar-border/50 bg-sidebar-accent/20 px-2 py-1">
-                            <summary className="cursor-pointer py-1 text-[11px] text-sidebar-muted hover:text-sidebar-foreground">Team · {activeMissionAgents.length} agents</summary>
+                            <summary className="cursor-pointer py-1 text-[11px] text-sidebar-muted hover:text-sidebar-foreground">{t('Team · {count} agents', { count: activeMissionAgents.length })}</summary>
                             {rootAgents.map((agent) => (
                               <SidebarAgentTree
                                 key={agent.id}
@@ -1140,13 +1142,13 @@ export function Sidebar() {
                   })}
                   </div>
                   <div className="mb-1 mt-3 flex h-7 items-center justify-between px-2">
-                    <div className="flex min-w-0 items-center gap-1"><button type="button" aria-label="Toggle planning group" aria-expanded={!planning.groups[`${workspace.id}:planning`]} aria-controls={`planning-group-${workspace.id}`} className="rounded p-0.5 text-sidebar-muted focus-visible:ring-2 focus-visible:ring-ring" onClick={() => planning.toggleGroup(workspace.id, 'planning')}><ChevronRight className={`h-3 w-3 transition-transform ${planning.groups[`${workspace.id}:planning`] ? '' : 'rotate-90'}`} /></button><button type="button" className="navigation-section-title rounded focus-visible:ring-2 focus-visible:ring-ring" onClick={() => { planning.select(workspace.id, null); manual.setMode('planning'); setActiveView('chat'); }}><BookOpen className="h-3.5 w-3.5 text-primary" />Planning <span className="font-normal tabular-nums">{(planning.plans[workspace.id] || []).filter(plan => !plan.archivedAt).length}</span></button></div>
-                    <button type="button" aria-label="New plan" className="rounded p-1 text-sidebar-muted hover:bg-sidebar-accent hover:text-sidebar-foreground" onClick={() => { manual.setMode('planning'); planning.setCreating(true); setActiveView('chat'); }}><Plus className="h-3 w-3" /></button>
+                    <div className="flex min-w-0 items-center gap-1"><button type="button" aria-label={t('Toggle planning group')} aria-expanded={!planning.groups[`${workspace.id}:planning`]} aria-controls={`planning-group-${workspace.id}`} className="rounded p-0.5 text-sidebar-muted focus-visible:ring-2 focus-visible:ring-ring" onClick={() => planning.toggleGroup(workspace.id, 'planning')}><ChevronRight className={`h-3 w-3 transition-transform ${planning.groups[`${workspace.id}:planning`] ? '' : 'rotate-90'}`} /></button><button type="button" className="navigation-section-title rounded focus-visible:ring-2 focus-visible:ring-ring" onClick={() => { planning.select(workspace.id, null); manual.setMode('planning'); setActiveView('chat'); }}><BookOpen className="h-3.5 w-3.5 text-primary" />{t('Planning')} <span className="font-normal tabular-nums">{(planning.plans[workspace.id] || []).filter(plan => !plan.archivedAt).length}</span></button></div>
+                    <button type="button" aria-label={t('New plan')} className="rounded p-1 text-sidebar-muted hover:bg-sidebar-accent hover:text-sidebar-foreground" onClick={() => { manual.setMode('planning'); planning.setCreating(true); setActiveView('chat'); }}><Plus className="h-3 w-3" /></button>
                   </div>
                   <div id={`planning-group-${workspace.id}`} hidden={Boolean(planning.groups[`${workspace.id}:planning`])}>
                     {(planning.plans[workspace.id] || []).filter(plan => !plan.archivedAt).sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt)).slice(0, 8).map(plan => <button type="button" key={plan.id} aria-current={manual.mode === 'planning' && planning.activeByWorkspace[workspace.id] === plan.id ? 'page' : undefined} className={`mb-0.5 flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-xs transition-colors hover:bg-sidebar-accent ${manual.mode === 'planning' && planning.activeByWorkspace[workspace.id] === plan.id ? 'bg-primary/10 text-sidebar-foreground' : 'text-sidebar-muted'}`} onClick={() => { planning.select(workspace.id, plan.id); manual.setMode('planning'); setActiveView('chat'); }}><FileText className="h-3.5 w-3.5 shrink-0" /><span className="min-w-0 flex-1 truncate text-left">{plan.title}</span>{plan.status === 'ready' && <Check className="h-3 w-3 shrink-0 text-primary" />}</button>)}
-                    <button type="button" className="w-full rounded-md px-3 py-2 text-left text-[11px] text-sidebar-muted hover:text-sidebar-foreground" onClick={() => { planning.select(workspace.id, null); manual.setMode('planning'); setActiveView('chat'); }}>All plans…</button>
-                    {planning.errors[workspace.id] && <button className="px-3 py-1 text-left text-[11px] text-destructive" onClick={() => void planning.refresh(workspace.id)}>Plans unavailable · Retry</button>}
+                    <button type="button" className="w-full rounded-md px-3 py-2 text-left text-[11px] text-sidebar-muted hover:text-sidebar-foreground" onClick={() => { planning.select(workspace.id, null); manual.setMode('planning'); setActiveView('chat'); }}>{t('All plans…')}</button>
+                    {planning.errors[workspace.id] && <button className="px-3 py-1 text-left text-[11px] text-destructive" onClick={() => void planning.refresh(workspace.id)}>{t('Plans unavailable · Retry')}</button>}
                   </div>
                 </div>
               )}

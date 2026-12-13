@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { History, Loader2, RefreshCw, RotateCcw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { t } from '@/stores/language-store';
+import { useI18n } from '@/stores/language-store';
 import {
   listPlanHistory,
   planApi,
@@ -16,9 +16,9 @@ import {
 import { apiRequest } from '@/lib/api-client';
 import { PlanningDiffView } from './planning-diff-view';
 
-function formatTimestamp(iso: string): string {
+function formatTimestamp(iso: string, locale: string): string {
   try {
-    return new Date(iso).toLocaleString(undefined, {
+    return new Date(iso).toLocaleString(locale, {
       month: 'short',
       day: 'numeric',
       hour: '2-digit',
@@ -41,6 +41,7 @@ export function PlanningHistoryPanel({
   filterPath?: string;
   onRestored?: (kind: 'board' | 'document', path: string) => void;
 }) {
+  const { t, locale } = useI18n();
   const [entries, setEntries] = useState<PlanningHistoryEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -60,11 +61,11 @@ export function PlanningHistoryPanel({
         setSelectedId(list[0].id);
       }
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Could not load .history/ snapshots.');
+      setError(cause instanceof Error ? cause.message : t('Could not load .history/ snapshots.'));
     } finally {
       setLoading(false);
     }
-  }, [workspaceId, planId, filterPath, selectedId]);
+  }, [workspaceId, planId, filterPath, selectedId, t]);
 
   useEffect(() => {
     void loadList();
@@ -98,7 +99,7 @@ export function PlanningHistoryPanel({
         }
       } catch (cause) {
         if (!cancelled) {
-          setError(cause instanceof Error ? cause.message : 'Could not read snapshot.');
+          setError(cause instanceof Error ? cause.message : t('Could not read snapshot.'));
         }
       } finally {
         if (!cancelled) setLoadingDetail(false);
@@ -107,7 +108,7 @@ export function PlanningHistoryPanel({
     return () => {
       cancelled = true;
     };
-  }, [workspaceId, planId, selectedId]);
+  }, [workspaceId, planId, selectedId, t]);
 
   const handleRestore = async () => {
     if (!detail || restoring) return;
@@ -118,7 +119,7 @@ export function PlanningHistoryPanel({
       onRestored?.(detail.kind, detail.targetPath);
       await loadList();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Could not restore snapshot.');
+      setError(cause instanceof Error ? cause.message : t('Could not restore snapshot.'));
     } finally {
       setRestoring(false);
     }
@@ -129,12 +130,12 @@ export function PlanningHistoryPanel({
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/70 px-5 py-2.5">
         <div className="flex items-center gap-2 text-xs font-medium">
           <History className="h-3.5 w-3.5 text-primary" />
-          <span>.history/ snapshots</span>
+          <span>{t('.history/ snapshots')}</span>
           <span className="tabular-nums text-muted-foreground">({entries.length})</span>
         </div>
         <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" disabled={loading} onClick={() => void loadList()}>
           <RefreshCw className={`mr-1.5 h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
-          Refresh
+          {t('Refresh')}
         </Button>
       </div>
 
@@ -147,14 +148,14 @@ export function PlanningHistoryPanel({
       {loading && !entries.length ? (
         <div role="status" className="flex flex-1 items-center justify-center gap-2 text-xs text-muted-foreground">
           <Loader2 className="h-4 w-4 animate-spin" />
-          Loading history…
+          {t('Loading history…')}
         </div>
       ) : !entries.length ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
           <History className="h-6 w-6 text-muted-foreground" />
           <p className="text-sm font-medium">{t('No history snapshots yet')}</p>
           <p className="max-w-sm text-xs text-muted-foreground">
-            Snapshots are created automatically whenever the board or documents are saved.
+            {t('Snapshots are created automatically whenever the board or documents are saved.')}
           </p>
         </div>
       ) : (
@@ -174,10 +175,10 @@ export function PlanningHistoryPanel({
                   >
                     <div className="flex items-center justify-between gap-2">
                       <Badge variant="outline" className="text-[10px] capitalize">
-                        {entry.kind}
+                        {entry.kind === 'board' ? t('Board') : t('Document')}
                       </Badge>
                       <span className="truncate font-mono text-[10px] tabular-nums text-muted-foreground">
-                        {formatTimestamp(entry.createdAt)}
+                        {formatTimestamp(entry.createdAt, locale)}
                       </span>
                     </div>
                     <span className="truncate text-xs font-medium text-foreground" title={entry.targetPath}>
@@ -198,7 +199,7 @@ export function PlanningHistoryPanel({
             {loadingDetail ? (
               <div role="status" className="flex flex-1 items-center justify-center gap-2 text-xs text-muted-foreground">
                 <Loader2 className="h-4 w-4 animate-spin" />
-                Loading snapshot…
+                {t('Loading snapshot…')}
               </div>
             ) : detail ? (
               <>
@@ -206,7 +207,7 @@ export function PlanningHistoryPanel({
                   <div className="min-w-0">
                     <h3 className="truncate text-sm font-semibold">{detail.targetPath}</h3>
                     <p className="mt-0.5 text-[11px] tabular-nums text-muted-foreground">
-                      Snapshot from {formatTimestamp(detail.createdAt)}
+                      {t('Snapshot from {timestamp}', { timestamp: formatTimestamp(detail.createdAt, locale) })}
                       {detail.source ? ` · ${detail.source}` : ''}
                     </p>
                   </div>
@@ -223,8 +224,8 @@ export function PlanningHistoryPanel({
                   <PlanningDiffView
                     before={currentText}
                     after={detail.content || (detail.board ? JSON.stringify(detail.board, null, 2) : '')}
-                    beforeLabel="Current saved"
-                    afterLabel="Snapshot"
+                    beforeLabel={t('Current saved')}
+                    afterLabel={t('Snapshot')}
                     maxHeightClass="max-h-[58vh]"
                   />
                 </div>

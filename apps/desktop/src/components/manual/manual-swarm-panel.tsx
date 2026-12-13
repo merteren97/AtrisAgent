@@ -4,6 +4,7 @@ import { ChevronDown, ChevronUp, Loader2, MessageSquareText, Square, Users } fro
 import { Button } from '@/components/ui/button';
 import { RuntimeBrandIcon } from '@/components/runtime/runtime-brand-icon';
 import { apiRequest } from '@/lib/api-client';
+import { useI18n } from '@/stores/language-store';
 import type { ManualSwarmMember, ManualSwarmSummary } from '@/stores/manual-store';
 
 const KNOWN_RUNTIMES = new Set<string>([
@@ -59,6 +60,7 @@ export function ManualSwarmPanel({
   onOpenBoard: () => void;
   onInspectWorker: (conversationId: string, label: string) => void;
 }) {
+  const { t } = useI18n();
   const [collapsed, setCollapsed] = useState(false);
   const [stoppingId, setStoppingId] = useState<string | null>(null);
   const [stopError, setStopError] = useState<string | null>(null);
@@ -71,14 +73,14 @@ export function ManualSwarmPanel({
   const stoppedCount = workers.filter((m) => !m.failed && (m.state === 'stopped' || m.state === 'killed')).length;
 
   const counts = [
-    workingCount ? `${workingCount} working` : null,
-    waitingCount ? `${waitingCount} waiting` : null,
-    doneCount ? `${doneCount} done` : null,
-    failedCount ? `${failedCount} failed` : null,
-    stoppedCount ? `${stoppedCount} stopped` : null,
+    workingCount ? t('{count} working', { count: workingCount }) : null,
+    waitingCount ? t('{count} waiting', { count: waitingCount }) : null,
+    doneCount ? t('{count} done', { count: doneCount }) : null,
+    failedCount ? t('{count} failed', { count: failedCount }) : null,
+    stoppedCount ? t('{count} stopped', { count: stoppedCount }) : null,
   ].filter(Boolean).join(' · ');
 
-  const title = swarm.title || swarm.goal?.title || 'Active Swarm';
+  const title = swarm.title || swarm.goal?.title || t('Active Swarm');
 
   const handleStopWorker = async (member: ManualSwarmMember) => {
     if (!agentId || stoppingId) return;
@@ -132,7 +134,7 @@ export function ManualSwarmPanel({
             className="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
             onClick={onOpenOverview}
           >
-            Roster
+            {t('Roster')}
           </Button>
           <Button
             type="button"
@@ -142,7 +144,7 @@ export function ManualSwarmPanel({
             onClick={onOpenBoard}
           >
             <MessageSquareText className="h-3 w-3 text-primary" />
-            Board ({swarm.totalBoardCount})
+            {t('Board ({count})', { count: swarm.totalBoardCount })}
           </Button>
         </div>
       </div>
@@ -158,7 +160,7 @@ export function ManualSwarmPanel({
           {swarm.members.map((member) => {
             const isCoordinator = member.role === 'coordinator';
             const modelBadge = shortModel(member.model);
-            const statusText = memberStatusLabel(member);
+            const statusText = t(memberStatusLabel(member));
             const runtime = asRuntimeType(member.runtimeType);
             const managedWorking = Boolean(agentId) && isManagedWorker(member) && member.state === 'working';
             const stopping = stoppingId === member.conversationId;
@@ -203,15 +205,15 @@ export function ManualSwarmPanel({
                   <span className="font-medium">{member.name}</span>
                   {isCoordinator && (
                     <span className="rounded bg-primary/15 px-1 text-[9px] font-medium text-primary">
-                      coord
+                      {t('coord')}
                     </span>
                   )}
                   {member.failed && (
                     <span
-                      title={member.error || 'Worker failed'}
+                      title={member.error || t('Worker failed')}
                       className="rounded bg-destructive/20 px-1 py-0.2 text-[9px] font-semibold text-destructive"
                     >
-                      Failed
+                      {t('Failed')}
                     </span>
                   )}
                   {modelBadge && (
@@ -227,8 +229,8 @@ export function ManualSwarmPanel({
                   <button
                     type="button"
                     disabled={stopping}
-                    title={`Stop ${member.name}`}
-                    aria-label={`Stop ${member.name}`}
+                    title={t('Stop {name}', { name: member.name })}
+                    aria-label={t('Stop {name}', { name: member.name })}
                     onClick={(event) => {
                       event.stopPropagation();
                       void handleStopWorker(member);
@@ -240,7 +242,7 @@ export function ManualSwarmPanel({
                     ) : (
                       <Square className="h-2.5 w-2.5 fill-current" />
                     )}
-                    <span>Stop</span>
+                    <span>{t('Stop')}</span>
                   </button>
                 )}
               </div>

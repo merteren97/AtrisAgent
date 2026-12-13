@@ -10,6 +10,7 @@ import {
   MoreHorizontal,
   Send,
   TerminalSquare,
+  Trash2,
   Workflow,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -26,13 +27,17 @@ import { useMissionStore } from '@/stores/mission-store';
 import { useOrchestratorPreferencesStore } from '@/stores/orchestrator-preferences-store';
 import { useSettingsStore } from '@/stores/settings-store';
 import {
+  boardApi,
   planApi,
   planSyncDotClass,
   planSyncLabel,
   sharedPlanningWorkspace,
   usePlanningStore,
+  type DocumentVersion,
   type PlanExecutionRecord,
   type PlanSyncState,
+  type PlanningBoard,
+  type PlanningBoardVersion,
   type PlanningFile,
   type PlanningSource,
 } from '@/stores/planning-store';
@@ -40,16 +45,18 @@ import { PlanningBoardView } from './planning-board';
 import { PlanningDocumentEditor } from './planning-document';
 import { PlanningMedia } from './planning-media';
 import { ShareTriggerButton } from './planning-sharing';
-import { t } from '@/stores/language-store';
+import { useI18n } from '@/stores/language-store';
 
 type LinkedPlan = {
   title: string;
   status?: 'draft' | 'ready';
   role: 'owner' | 'editor' | 'viewer';
   revision: number;
+  updatedAt?: string;
   assets?: PlanningFile[];
   research: Array<{ path: string; markdown: string }>;
   markdown: string;
+  board?: Omit<PlanningBoard, 'planId' | 'updatedAt'> | null;
   memberCount?: number;
   memberPreview?: Array<{ email: string; name?: string | null; avatarUrl?: string | null }>;
 };
@@ -57,9 +64,9 @@ type LinkedPlan = {
 const selectClass =
   'h-9 min-w-0 w-full rounded-lg border border-input bg-background px-3 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring';
 
-const timeLabel = (iso: string) => {
+const timeLabel = (iso: string, locale: string) => {
   try {
-    return new Date(iso).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+    return new Date(iso).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' });
   } catch {
     return '';
   }
@@ -104,6 +111,7 @@ function Editor({
   localPlanId?: string | null;
   onBack: () => void;
 }) {
+  const { t, locale } = useI18n();
   const store = usePlanningStore();
   const [plan, setPlan] = useState<LinkedPlan | null>(null);
   const [path, setPath] = useState('board');
@@ -111,6 +119,8 @@ function Editor({
   const [syncState, setSyncState] = useState<PlanSyncState>('synced');
   const [error, setError] = useState('');
   const [uploading, setUploading] = useState(false);
+  const [shareDialogOpen, setShareDialogOpen] = useState(false);
+  const [shareConfirmStop, setShareConfirmStop] = useState(false);
 
   // Living plan executions & handoff
   const [executions, setExecutions] = useState<PlanExecutionRecord[]>([]);
@@ -138,24 +148,78 @@ function Editor({
     }
   }, [base]);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (): Promise<LinkedPlan | null> => {
     const generation = ++request.current;
     try {
       const data = await apiRequest<LinkedPlan>(base);
-      if (generation !== request.current) return;
+      if (generation !== request.current) return null;
       setPlan(data);
       setError('');
+      return data;
     } catch (cause) {
-      if (generation !== request.current) return;
+      if (generation !== request.current) return null;
       if (cause instanceof ApiError && [401, 403, 404].includes(cause.status)) {
         setPlan(null);
         if (cause.status === 403 || cause.status === 404) {
           usePlanningStore.getState().clearWorkspaceDrafts(workspaceId, planId);
         }
       }
-      setError(cause instanceof Error ? cause.message : 'The shared plan is unavailable.');
+      setError(cause instanceof Error ? cause.message : t('The shared plan is unavailable.'));
+      return null;
     }
-  }, [base, workspaceId, planId]);
+  }, [base, workspaceId, planId, t]);
+
+  const mirrorCloudToLocal = useCallback(
+    async (data: LinkedPlan, kind: 'board' | 'document', docPath?: string) => {
+      if (!localPlanId || data.role === 'viewer') return;
+      try {
+        const localBase = planApi(rawWorkspaceId, localPlanId);
+        if (kind === 'board' && data.board) {
+          const localBoardVer = await apiRequest<PlanningBoardVersion | null>(
+            boardApi(rawWorkspaceId, localPlanId),
+          ).catch(() => null);
+          await apiRequest(boardApi(rawWorkspaceId, localPlanId), {
+            method: 'PUT',
+            body: JSON.stringify({
+              board: {
+                ...data.board,
+                planId: localPlanId,
+                updatedAt: data.updatedAt || new Date().toISOString(),
+              },
+              expectedRevision: localBoardVer?.revision ?? null,
+            }),
+          });
+        } else if (kind === 'document') {
+          const targetPath = docPath || 'plan.md';
+          const content =
+            targetPath === 'plan.md'
+              ? data.markdown
+              : data.research.find((note) => note.path === targetPath)?.markdown;
+          if (content === undefined) return;
+          const query = new URLSearchParams({ path: targetPath }).toString();
+          const localDoc = await apiRequest<DocumentVersion>(`${localBase}/document?${query}`).catch(() => null);
+          if (localDoc?.content === content) return;
+          await apiRequest(`${localBase}/document?${query}`, {
+            method: 'PUT',
+            body: JSON.stringify({ content, expectedRevision: localDoc?.revision ?? null }),
+          });
+        }
+      } catch {
+        // Best-effort mirror to local plan so cloud saves never fail on local disk issues
+      }
+    },
+    [localPlanId, rawWorkspaceId],
+  );
+
+  const handleCloudSaved = useCallback(
+    async (kind: 'board' | 'document', docPath?: string) => {
+      const data = await refresh();
+      if (data) {
+        await mirrorCloudToLocal(data, kind, docPath);
+      }
+    },
+    [refresh, mirrorCloudToLocal],
+  );
 
   useEffect(() => {
     const tick = () => {
@@ -201,7 +265,7 @@ function Editor({
       await refresh();
       open(added.path);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'The file could not be uploaded.');
+      setError(cause instanceof Error ? cause.message : t('The file could not be uploaded.'));
     } finally {
       setUploading(false);
     }
@@ -213,7 +277,7 @@ function Editor({
       await apiRequest(base + '/link', { method: 'DELETE' }).catch(() => undefined);
       onBack();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Could not leave this plan.');
+      setError(cause instanceof Error ? cause.message : t('Could not leave this plan.'));
     }
   };
 
@@ -280,7 +344,7 @@ function Editor({
       useSettingsStore.getState().setActiveView('chat');
       setExecutionOpen(false);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Could not launch work from this shared plan.');
+      setError(cause instanceof Error ? cause.message : t('Could not launch work from this shared plan.'));
     } finally {
       setHandoffPending(false);
     }
@@ -294,7 +358,7 @@ function Editor({
         const conversation = (useManualStore.getState().conversations[rawWorkspaceId] || []).find(
           (item) => item.id === run.targetId,
         );
-        if (!conversation) throw new Error('The linked Manual conversation is unavailable.');
+        if (!conversation) throw new Error(t('The linked Manual conversation is unavailable.'));
         useManualStore.getState().select(conversation);
       } else {
         await useMissionStore.getState().fetchMissions(rawWorkspaceId);
@@ -303,7 +367,7 @@ function Editor({
       }
       useSettingsStore.getState().setActiveView('chat');
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Could not open linked run.');
+      setError(cause instanceof Error ? cause.message : t('Could not open linked run.'));
     }
   };
 
@@ -314,7 +378,7 @@ function Editor({
         const conversation = (useManualStore.getState().conversations[rawWorkspaceId] || []).find(
           (item) => item.id === latestRun.targetId,
         );
-        if (!conversation) throw new Error('The linked Manual conversation is unavailable.');
+        if (!conversation) throw new Error(t('The linked Manual conversation is unavailable.'));
         const agentId = conversation.agents?.[0]?.id;
         if (agentId) {
           useManualStore
@@ -327,7 +391,7 @@ function Editor({
         useManualStore.getState().select(conversation);
         useSettingsStore.getState().setActiveView('chat');
       } catch (cause) {
-        setError(cause instanceof Error ? cause.message : 'Could not open Manual conversation.');
+        setError(cause instanceof Error ? cause.message : t('Could not open Manual conversation.'));
       }
     } else {
       setTarget('orchestrator');
@@ -345,25 +409,25 @@ function Editor({
 
   return (
     <section
-      aria-label="Linked planning workspace"
+      aria-label={t('Linked planning workspace')}
       className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background"
     >
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-3.5 py-2">
         <div className="flex min-w-[min(9rem,100%)] flex-1 items-center gap-2">
           <Tooltip delayDuration={300}>
             <TooltipTrigger asChild>
-              <Button size="icon" variant="ghost" className="h-7 w-7 shrink-0" aria-label="All plans" onClick={onBack}>
+              <Button size="icon" variant="ghost" className="h-7 w-7 shrink-0" aria-label={t('All plans')} onClick={onBack}>
                 <ArrowLeft className="h-4 w-4" />
               </Button>
             </TooltipTrigger>
-            <TooltipContent side="bottom">All plans</TooltipContent>
+            <TooltipContent side="bottom">{t('All plans')}</TooltipContent>
           </Tooltip>
           <div className="min-w-0">
-            <h1 className="truncate text-sm font-semibold">{plan?.title ?? 'Shared plan'}</h1>
+            <h1 className="truncate text-sm font-semibold">{plan?.title ?? t('Shared plan')}</h1>
             {plan && (
               <span className="mt-0.5 flex items-center gap-1.5 text-[10px] text-muted-foreground">
                 <span className={`h-1.5 w-1.5 rounded-full ${planSyncDotClass(syncState)}`} />
-                {planSyncLabel(syncState)} · {readOnly ? 'Can view' : plan.role === 'owner' ? 'Owner' : 'Can edit'}
+                {t(planSyncLabel(syncState))} · {readOnly ? t('Can view') : plan.role === 'owner' ? t('Owner') : t('Can edit')}
               </span>
             )}
           </div>
@@ -371,7 +435,7 @@ function Editor({
 
         {plan && (
           <div className="flex shrink-0 items-center gap-1">
-            <nav aria-label="Shared plan views" className="mr-1 flex items-center gap-0.5 rounded-lg bg-muted/50 p-0.5">
+            <nav aria-label={t('Shared plan views')} className="mr-1 flex items-center gap-0.5 rounded-lg bg-muted/50 p-0.5">
               <Button
                 size="sm"
                 variant={path === 'board' ? 'secondary' : 'ghost'}
@@ -405,7 +469,7 @@ function Editor({
                 planStatus === 'ready' ? 'bg-primary/10 text-primary' : 'bg-muted text-muted-foreground'
               }`}
             >
-              {planStatus === 'ready' ? 'Ready' : 'Draft'}
+              {planStatus === 'ready' ? t('Ready') : t('Draft')}
             </span>
 
             {/* Share avatar stack / button */}
@@ -418,6 +482,13 @@ function Editor({
               }
               sharedPlanId={planId}
               role={plan.role}
+              origin="shared"
+              open={shareDialogOpen}
+              onOpenChange={(nextOpen) => {
+                setShareDialogOpen(nextOpen);
+                if (!nextOpen) setShareConfirmStop(false);
+              }}
+              initialConfirmStop={shareConfirmStop}
               memberPreview={plan.memberPreview}
               memberCount={plan.memberCount}
               onStoppedSharing={onBack}
@@ -429,33 +500,44 @@ function Editor({
               <Tooltip delayDuration={300}>
                 <TooltipTrigger asChild>
                   <DropdownMenuTrigger asChild>
-                    <Button size="icon" variant="ghost" aria-label="Plan actions" className="h-7 w-7">
+                    <Button size="icon" variant="ghost" aria-label={t('Plan actions')} className="h-7 w-7">
                       <MoreHorizontal className="h-4 w-4" />
                     </Button>
                   </DropdownMenuTrigger>
                 </TooltipTrigger>
-                <TooltipContent side="bottom">More actions</TooltipContent>
+                <TooltipContent side="bottom">{t('More actions')}</TooltipContent>
               </Tooltip>
               <DropdownMenuContent align="end">
-                <DropdownMenuItem
-                  onSelect={() => {
-                    void apiRequest(base + '/link', { method: 'DELETE' })
-                      .then(onBack)
-                      .catch((cause) => setError(cause instanceof Error ? cause.message : 'Could not unlink this plan.'));
-                  }}
-                >
-                  <Link2Off className="mr-2 h-3.5 w-3.5" />
-                  Unlink from workspace
-                </DropdownMenuItem>
-                {plan.role !== 'owner' && (
+                {plan.role === 'owner' ? (
+                  <DropdownMenuItem
+                    className="text-destructive focus:text-destructive"
+                    onSelect={() => {
+                      setShareConfirmStop(true);
+                      setShareDialogOpen(true);
+                    }}
+                  >
+                    <Trash2 className="mr-2 h-3.5 w-3.5" />
+                    {t('Stop sharing')}
+                  </DropdownMenuItem>
+                ) : (
                   <>
+                    <DropdownMenuItem
+                      onSelect={() => {
+                        void apiRequest(base + '/link', { method: 'DELETE' })
+                          .then(onBack)
+                          .catch((cause) => setError(cause instanceof Error ? cause.message : t('Could not unlink this plan.')));
+                      }}
+                    >
+                      <Link2Off className="mr-2 h-3.5 w-3.5" />
+                      {t('Unlink from workspace')}
+                    </DropdownMenuItem>
                     <DropdownMenuSeparator />
                     <DropdownMenuItem
                       className="text-destructive focus:text-destructive"
                       onSelect={() => void leavePlan()}
                     >
                       <LogOut className="mr-2 h-3.5 w-3.5" />
-                      Leave plan
+                      {t('Leave plan')}
                     </DropdownMenuItem>
                   </>
                 )}
@@ -474,10 +556,10 @@ function Editor({
                   onClick={() => setExecutionOpen(true)}
                 >
                   <Workflow className="h-3.5 w-3.5 shrink-0" />
-                  <span className="hidden sm:inline">Put plan to work</span>
+                  <span className="hidden sm:inline">{t('Put plan to work')}</span>
                 </Button>
               </TooltipTrigger>
-              <TooltipContent side="bottom">Put plan to work</TooltipContent>
+              <TooltipContent side="bottom">{t('Put plan to work')}</TooltipContent>
             </Tooltip>
           </div>
         )}
@@ -487,21 +569,21 @@ function Editor({
       {executions.length > 0 && (
         <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border/60 bg-muted/20 px-4 py-1.5 text-[11px] text-muted-foreground">
           <Workflow className="h-3 w-3 shrink-0" />
-          <span className="shrink-0 font-medium">Linked work</span>
+          <span className="shrink-0 font-medium">{t('Linked work')}</span>
           {executions.slice(0, 5).map((run) => (
             <button
               key={run.executionId}
               onClick={() => void openRun(run)}
               className="shrink-0 rounded-md border border-border bg-background px-2 py-0.5 hover:text-primary"
             >
-              {run.target === 'manual' ? 'Manual' : 'Orchestrator'}
-              {run.createdAt ? ` · ${timeLabel(run.createdAt)}` : ''} ↗
+              {run.target === 'manual' ? t('Manual') : t('Orchestrator')}
+              {run.createdAt ? ` · ${timeLabel(run.createdAt, locale)}` : ''} ↗
             </button>
           ))}
           {planUpdatedSinceLastRun && latestRun && (
             <div className="ml-auto flex items-center gap-1.5">
               <span className="rounded-full bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
-                Plan updated since last run
+                {t('Plan updated since last run')}
               </span>
               <Button
                 size="sm"
@@ -510,7 +592,7 @@ function Editor({
                 onClick={() => void sendUpdate(latestRun)}
               >
                 <Send className="h-3 w-3" />
-                Send update
+                {t('Send update')}
               </Button>
               <Button
                 size="sm"
@@ -521,7 +603,7 @@ function Editor({
                   setExecutionOpen(true);
                 }}
               >
-                Run updated plan
+                {t('Run updated plan')}
               </Button>
             </div>
           )}
@@ -536,19 +618,19 @@ function Editor({
       {!plan && !error && (
         <p role="status" className="flex items-center gap-2 p-5 text-sm text-muted-foreground">
           <Loader2 className="h-4 w-4 animate-spin" />
-          Loading shared plan…
+          {t('Loading shared plan…')}
         </p>
       )}
       {plan && (
         <div className="flex min-h-0 flex-1">
           {showFiles && (
-            <aside className="w-64 shrink-0 space-y-2 overflow-y-auto border-r p-3" aria-label="Shared files">
+            <aside className="w-64 shrink-0 space-y-2 overflow-y-auto border-r p-3" aria-label={t('Shared files')}>
               {!readOnly && (
                 <label className="relative flex cursor-pointer items-center gap-2 rounded-md border p-2 text-xs">
                   <FileUp className="size-4" />
-                  {uploading ? 'Uploading…' : 'Upload attachment'}
+                  {uploading ? t('Uploading…') : t('Upload attachment')}
                   <input
-                    aria-label="Upload shared attachment"
+                    aria-label={t('Upload shared attachment')}
                     type="file"
                     disabled={uploading}
                     className="absolute inset-0 cursor-pointer opacity-0"
@@ -583,7 +665,7 @@ function Editor({
               onOpenFiles={() => setShowFiles(true)}
               onOpenDocument={() => open('plan.md')}
               onStatus={setSyncState}
-              onSaved={refresh}
+              onSaved={() => void handleCloudSaved('board')}
               onFilesChanged={refresh}
             />
           ) : path.startsWith('assets/') ? (
@@ -600,7 +682,7 @@ function Editor({
               refreshKey={plan.revision}
               onStatus={setSyncState}
               onOpen={open}
-              onSaved={refresh}
+              onSaved={() => void handleCloudSaved('document', path)}
             />
           )}
         </div>
@@ -610,9 +692,9 @@ function Editor({
       <Dialog open={executionOpen} onOpenChange={(isOpen) => !handoffPending && setExecutionOpen(isOpen)}>
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
-            <DialogTitle>Put your plan to work</DialogTitle>
+            <DialogTitle>{t('Put your plan to work')}</DialogTitle>
             <DialogDescription>
-              Launch work from your current plan — you can keep editing and adding steps anytime.
+              {t('Launch work from your current plan — you can keep editing and adding steps anytime.')}
             </DialogDescription>
           </DialogHeader>
           <div className="grid grid-cols-2 gap-3">
@@ -620,15 +702,15 @@ function Editor({
               [
                 {
                   id: 'manual',
-                  label: 'Manual',
+                  label: t('Manual'),
                   icon: TerminalSquare,
-                  detail: 'Open an independent agent with the plan ready to send.',
+                  detail: t('Open an independent agent with the plan ready to send.'),
                 },
                 {
                   id: 'orchestrator',
-                  label: 'Orchestrator',
+                  label: t('Orchestrator'),
                   icon: Workflow,
-                  detail: 'Start coordinated implementation using your project defaults.',
+                  detail: t('Start coordinated implementation using your project defaults.'),
                 },
               ] as const
             ).map((item) => (
@@ -648,9 +730,9 @@ function Editor({
             ))}
           </div>
           <label className="grid gap-2 text-xs font-medium">
-            {target === 'manual' ? 'Agent model' : 'Coordinator model'}
+            {target === 'manual' ? t('Agent model') : t('Coordinator model')}
             <select
-              aria-label="Execution model"
+              aria-label={t('Execution model')}
               className={selectClass}
               value={chosenModel?.catalogId || ''}
               onChange={(event) => {
@@ -659,7 +741,7 @@ function Editor({
               }}
             >
               <option value="" disabled>
-                Select a connected model
+                {t('Select a connected model')}
               </option>
               {availableModels.map((item) => (
                 <option key={item.catalogId} value={item.catalogId}>
@@ -670,14 +752,14 @@ function Editor({
           </label>
           {chosenModel?.supportedReasoning.length ? (
             <label className="grid gap-2 text-xs font-medium">
-              Reasoning
+              {t('Reasoning')}
               <select
-                aria-label="Execution reasoning"
+                aria-label={t('Execution reasoning')}
                 className={selectClass}
                 value={reasoning}
                 onChange={(event) => setReasoning(event.target.value)}
               >
-                <option value="">Provider default</option>
+                <option value="">{t('Provider default')}</option>
                 {chosenModel.supportedReasoning.map((value) => (
                   <option key={value} value={value}>
                     {value}
@@ -688,8 +770,9 @@ function Editor({
           ) : null}
           {executions.length > 0 && (
             <p className="rounded-lg bg-muted/40 p-3 text-xs leading-5 text-muted-foreground">
-              This plan has {executions.length} linked {executions.length === 1 ? 'run' : 'runs'}. Launching starts a
-              new iteration from your latest edits.
+              {executions.length === 1
+                ? t('This plan has {count} linked run. Launching starts a new iteration from your latest edits.', { count: executions.length })
+                : t('This plan has {count} linked runs. Launching starts a new iteration from your latest edits.', { count: executions.length })}
             </p>
           )}
           {error && (
@@ -699,7 +782,7 @@ function Editor({
           )}
           <DialogFooter>
             <Button variant="outline" disabled={handoffPending} onClick={() => setExecutionOpen(false)}>
-              Cancel
+              {t('Cancel')}
             </Button>
             <Button disabled={!chosenModel || handoffPending} onClick={() => void handoff()}>
               {handoffPending ? (
@@ -707,7 +790,7 @@ function Editor({
               ) : (
                 <ArrowRight className="mr-2 h-4 w-4" />
               )}
-              {target === 'manual' ? 'Continue in Manual' : 'Start Orchestrator'}
+              {target === 'manual' ? t('Continue in Manual') : t('Start Orchestrator')}
             </Button>
           </DialogFooter>
         </DialogContent>

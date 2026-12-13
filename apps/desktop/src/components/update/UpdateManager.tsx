@@ -4,6 +4,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { useSettingsStore } from '@/stores/settings-store';
 import { useUpdateStore } from '@/stores/update-store';
+import { useI18n } from '@/stores/language-store';
 
 function formatBytes(value: number): string {
   if (value < 1024) return `${value} B`;
@@ -12,6 +13,7 @@ function formatBytes(value: number): string {
 }
 
 export function UpdateManager() {
+  const { t } = useI18n();
   const updateBehavior = useSettingsStore((state) => state.updateBehavior);
   const {
     initialize,
@@ -57,18 +59,18 @@ export function UpdateManager() {
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
             <p className="text-sm font-semibold">AtrisAgent {availableUpdate.version}</p>
-            <Badge variant="secondary" className="text-[9px] uppercase tracking-wide">Update</Badge>
+            <Badge variant="secondary" className="text-[9px] uppercase tracking-wide">{t('Update')}</Badge>
           </div>
           <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
             {status === 'downloading'
-              ? 'Downloading the signed update from GitHub Releases…'
+              ? t('Downloading the signed update from GitHub Releases…')
               : status === 'installing'
-                ? 'Download verified. Installing the update…'
+                ? t('Download verified. Installing the update…')
                 : status === 'installed'
-                  ? 'Update installed. AtrisAgent is restarting…'
+                  ? t('Update installed. AtrisAgent is restarting…')
                   : status === 'error'
-                    ? (error || 'The update could not be installed.')
-                    : `A newer version is available. You are currently on ${availableUpdate.currentVersion}.`}
+                    ? (error || t('The update could not be installed.'))
+                    : t('A newer version is available. You are currently on {version}.', { version: availableUpdate.currentVersion })}
           </p>
           {status === 'available' && availableUpdate.notes ? (
             <p className="mt-2 line-clamp-3 text-[11px] leading-relaxed text-muted-foreground/90">
@@ -81,7 +83,7 @@ export function UpdateManager() {
             type="button"
             onClick={dismissAvailableUpdate}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition hover:bg-muted hover:text-foreground"
-            aria-label="Dismiss update notification"
+            aria-label={t('Dismiss update notification')}
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -98,17 +100,17 @@ export function UpdateManager() {
           </div>
           <div className="mt-1.5 flex justify-between text-[10px] text-muted-foreground">
             <span>{formatBytes(downloadedBytes)}</span>
-            <span>{totalBytes ? `${progress}% · ${formatBytes(totalBytes)}` : 'Downloading…'}</span>
+            <span>{totalBytes ? `${progress}% · ${formatBytes(totalBytes)}` : t('Downloading…')}</span>
           </div>
         </div>
       ) : null}
 
       {status === 'available' ? (
         <div className="mt-4 flex items-center justify-end gap-2">
-          <Button variant="ghost" size="sm" onClick={dismissAvailableUpdate}>Later</Button>
+          <Button variant="ghost" size="sm" onClick={dismissAvailableUpdate}>{t('Later')}</Button>
           <Button size="sm" onClick={() => void installAvailableUpdate()}>
             <Download className="mr-2 h-3.5 w-3.5" />
-            Update now
+            {t('Update now')}
           </Button>
         </div>
       ) : null}
@@ -116,10 +118,10 @@ export function UpdateManager() {
       {status === 'error' ? (
         <div className="mt-4 flex items-center justify-between gap-3">
           <span className="text-[10px] text-muted-foreground">
-            {updateBehavior === 'automatic' ? 'Automatic update will be retried on the next launch.' : 'You can retry from Settings.'}
+            {updateBehavior === 'automatic' ? t('Automatic update will be retried on the next launch.') : t('You can retry from Settings.')}
           </span>
           <Button variant="outline" size="sm" onClick={() => void useUpdateStore.getState().checkForUpdates(true)}>
-            <RefreshCw className="mr-2 h-3.5 w-3.5" />Retry
+            <RefreshCw className="mr-2 h-3.5 w-3.5" />{t('Retry')}
           </Button>
         </div>
       ) : null}

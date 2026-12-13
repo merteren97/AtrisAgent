@@ -1,197 +1,94 @@
+import { useCallback } from 'react';
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
+import type { Language, TranslationDictionary, TranslationVars } from '@/i18n/types';
+import { coreTr } from '@/i18n/core';
+import { settingsTr } from '@/i18n/settings';
+import { chatTr } from '@/i18n/chat';
+import { manualTr } from '@/i18n/manual';
+import { orchestratorTr } from '@/i18n/orchestrator';
+import { planningTr } from '@/i18n/planning';
 
-type Language = 'en' | 'tr';
+export type { Language, TranslationVars };
 
 interface LanguageState {
   language: Language;
   setLanguage: (lang: Language) => void;
 }
 
+function normalizeLanguage(value: unknown): Language {
+  return value === 'tr' ? 'tr' : 'en';
+}
+
+function syncDocumentLanguage(lang: Language) {
+  if (typeof document !== 'undefined' && document.documentElement) {
+    document.documentElement.lang = lang;
+  }
+}
+
 export const useLanguageStore = create<LanguageState>()(
   persist(
     (set) => ({
       language: 'en',
-      setLanguage: (lang) => set({ language: lang }),
+      setLanguage: (lang) => {
+        const normalized = normalizeLanguage(lang);
+        syncDocumentLanguage(normalized);
+        set({ language: normalized });
+      },
     }),
     {
       name: 'atris-language-storage',
-    }
-  )
+      onRehydrateStorage: () => (state) => {
+        if (state) {
+          syncDocumentLanguage(normalizeLanguage(state.language));
+        }
+      },
+    },
+  ),
 );
 
-const translations: Record<Language, Record<string, string>> = {
-  en: {
-    'Edit': 'Edit',
-    'Edit with AI': 'Edit with AI',
-    'Plan repair request': 'Plan repair request',
-    'Workspaces': 'Workspaces',
-    'Active Missions': 'Active Missions',
-    'Needs Review': 'Needs Review',
-    'Pending': 'Pending',
-    'Settings': 'Settings',
-    'Projects': 'Projects',
-    'Agents': 'Agents',
-    'Developer Mode': 'Developer Mode',
-    'Active Mission': 'Active Mission',
-    'Pause': 'Pause',
-    'Play': 'Play',
-    'Stop': 'Stop',
-    'Retry': 'Retry',
-    'Start a mission...': 'Start a mission...',
-    'Model & Reasoning Selection': 'Model & Reasoning Selection',
-    'Send': 'Send',
-    'Trust Mode': 'Trust Mode',
-    'Reasoning': 'Reasoning',
-    'Account Profiles': 'Account Profiles',
-    'General': 'General',
-    'About': 'About',
-    'Language': 'Language',
-    'Select Language': 'Select Language',
-    'Add Profile': 'Add Profile',
-    'Login': 'Login',
-    'Theme': 'Theme',
-    'Save': 'Save',
-    'Cancel': 'Cancel',
-    'Close': 'Close',
-    'Connected': 'Connected',
-    'Not Configured': 'Not Configured',
-    'Board': 'Board',
-    'Document': 'Document',
-    'Files': 'Files',
-    'History': 'History',
-    'All plans': 'All plans',
-    'Plan assistant': 'Plan assistant',
-    'Put plan to work': 'Put plan to work',
-    'Overview': 'Overview',
-    'New section': 'New section',
-    'New subsection': 'New subsection',
-    'New item': 'New item',
-    'Add section': 'Add section',
-    'Add item': 'Add item',
-    'Find in plan': 'Find in plan',
-    'Restore from history': 'Restore from history',
-    'Sanitize UTF-8': 'Sanitize UTF-8',
-    'Rebuild from plan.md': 'Rebuild from plan.md',
-    'Discard corrupt draft': 'Discard corrupt draft',
-    'Corrupt section content': 'Corrupt section content',
-    'Could not load plan': 'Could not load plan',
-    'Restore version': 'Restore version',
-    'No history snapshots yet': 'No history snapshots yet',
-    'Assistant updated': 'Assistant updated',
-    'View': 'View',
-    'Preview': 'Preview',
-    'Split': 'Split',
-    'Markdown': 'Markdown',
-    'Encoding or NUL-byte corruption detected': 'Encoding or NUL-byte corruption detected',
-    'Malformed board data': 'Malformed board data',
-    'Technical details': 'Technical details',
-    'A planning file on disk contains invalid UTF-8 sequences or NUL bytes (often caused by an interrupted external write). You can sanitize the file, restore a clean snapshot from .history/, or rebuild the board from plan.md.': 'A planning file on disk contains invalid UTF-8 sequences or NUL bytes (often caused by an interrupted external write). You can sanitize the file, restore a clean snapshot from .history/, or rebuild the board from plan.md.',
-    'The board manifest or local draft could not be parsed cleanly. Restore a snapshot from .history/, rebuild from plan.md, or discard a corrupt local draft.': 'The board manifest or local draft could not be parsed cleanly. Restore a snapshot from .history/, rebuild from plan.md, or discard a corrupt local draft.',
-    'The plan data could not be loaded. Your files are preserved on disk—retry loading or recover from .history/.': 'The plan data could not be loaded. Your files are preserved on disk—retry loading or recover from .history/.'
-  },
-  tr: {
-    'Edit': 'Düzenle',
-    'Edit with AI': 'YZ ile düzenle',
-    'Plan repair request': 'Plan onarım isteği',
-    'Workspaces': 'Çalışma Alanları',
-    'Active Missions': 'Aktif Görevler',
-    'Needs Review': 'İnceleme Bekliyor',
-    'Pending': 'Bekliyor',
-    'Settings': 'Ayarlar',
-    'Projects': 'Projeler',
-    'Agents': 'Ajanlar',
-    'Developer Mode': 'Geliştirici Modu',
-    'Active Mission': 'Aktif Görev',
-    'Pause': 'Duraklat',
-    'Play': 'Oynat',
-    'Stop': 'Durdur',
-    'Retry': 'Yeniden Dene',
-    'Start a mission...': 'Bir görev başlat...',
-    'Model & Reasoning Selection': 'Model ve Akıl Yürütme Seçimi',
-    'Send': 'Gönder',
-    'Trust Mode': 'Güven Modu',
-    'Reasoning': 'Akıl Yürütme',
-    'Account Profiles': 'Hesap Profilleri',
-    'General': 'Genel',
-    'About': 'Hakkında',
-    'Language': 'Dil',
-    'Select Language': 'Dil Seç',
-    'Add Profile': 'Profil Ekle',
-    'Login': 'Giriş Yap',
-    'Theme': 'Tema',
-    'Save': 'Kaydet',
-    'Cancel': 'İptal',
-    'Show older messages': 'Geçmiş mesajları göster',
-    'Loading older messages…': 'Geçmiş mesajlar yükleniyor…',
-    'Older messages could not be loaded. Try again.': 'Geçmiş mesajlar yüklenemedi. Tekrar deneyin.',
-    'Latest messages': 'Son mesajlara dön',
-    'Live in project': 'Projeye canlı aktarım',
-    'Staged changes': 'Bekleyen değişiklikler',
-    'Loading changes…': 'Değişiklikler yükleniyor…',
-    'No changes yet': 'Henüz değişiklik yok',
-    'Verification failed': 'Doğrulama başarısız',
-    'Awaiting verification': 'Doğrulama bekleniyor',
-    'Verified': 'Doğrulandı',
-    'Conflict': 'Çakışma',
-    'Undone': 'Geri alındı',
-    'Select all': 'Tümünü seç',
-    'Undo file': 'Dosyayı geri al',
-    'Undo selected': 'Seçilenleri geri al',
-    'Undo project changes?': 'Proje değişiklikleri geri alınsın mı?',
-    'Undo changes': 'Değişiklikleri geri al',
-    'Restore the previous project versions. Files edited since publication will be kept.': 'Dosyaların projedeki önceki sürümleri geri yüklenir. Sonradan düzenlenen dosyalar korunur.',
-    'No Builder changes yet': 'Henüz Builder değişikliği yok',
-    'Builder output': 'Builder çıktısı',
-    'Changes': 'Değişiklikler',
-    'Browse files': 'Dosyalara göz at',
-    'Changed files': 'Değişen dosyalar',
-    'Review files': 'Dosyaları incele',
-    'Added': 'eklendi',
-    'Modified': 'düzenlendi',
-    'Deleted': 'silindi',
-    'Renamed': 'yeniden adlandırıldı',
-    'Close': 'Kapat',
-    'Connected': 'Bağlı',
-    'Not Configured': 'Yapılandırılmadı',
-    'Board': 'Pano',
-    'Document': 'Belge',
-    'Files': 'Dosyalar',
-    'History': 'Geçmiş',
-    'All plans': 'Tüm planlar',
-    'Plan assistant': 'Plan asistanı',
-    'Put plan to work': 'Planı çalıştır',
-    'Overview': 'Genel Bakış',
-    'New section': 'Yeni bölüm',
-    'New subsection': 'Yeni alt bölüm',
-    'New item': 'Yeni öğe',
-    'Add section': 'Bölüm ekle',
-    'Add item': 'Öğe ekle',
-    'Find in plan': 'Planda ara',
-    'Restore from history': 'Geçmişten geri yükle',
-    'Sanitize UTF-8': 'UTF-8 temizle',
-    'Rebuild from plan.md': 'plan.md üzerinden yeniden kur',
-    'Discard corrupt draft': 'Bozuk taslağı sil',
-    'Corrupt section content': 'Bozuk bölüm içeriği',
-    'Could not load plan': 'Plan yüklenemedi',
-    'Restore version': 'Sürümü geri yükle',
-    'No history snapshots yet': 'Henüz geçmiş anlık görüntüsü yok',
-    'Assistant updated': 'Asistan güncelledi',
-    'View': 'Görüntüle',
-    'Preview': 'Önizleme',
-    'Split': 'Bölünmüş',
-    'Markdown': 'Markdown',
-    'Encoding or NUL-byte corruption detected': 'Kodlama veya NUL bayt bozulması algılandı',
-    'Malformed board data': 'Bozuk pano verisi',
-    'Technical details': 'Teknik ayrıntılar',
-    'A planning file on disk contains invalid UTF-8 sequences or NUL bytes (often caused by an interrupted external write). You can sanitize the file, restore a clean snapshot from .history/, or rebuild the board from plan.md.': 'Diskteki bir planlama dosyası geçersiz UTF-8 dizileri veya NUL baytları içeriyor (genellikle kesintiye uğrayan harici bir yazma işleminden kaynaklanır). Dosyayı temizleyebilir, .history/ içinden temiz bir anlık görüntü geri yükleyebilir veya panoyu plan.md üzerinden yeniden kurabilirsiniz.',
-    'The board manifest or local draft could not be parsed cleanly. Restore a snapshot from .history/, rebuild from plan.md, or discard a corrupt local draft.': 'Pano bildirimi veya yerel taslak düzgün ayrıştırılamadı. .history/ içinden bir anlık görüntü geri yükleyin, plan.md üzerinden yeniden kurun veya bozuk yerel taslağı silin.',
-    'The plan data could not be loaded. Your files are preserved on disk—retry loading or recover from .history/.': 'Plan verileri yüklenemedi. Dosyalarınız diskte korunuyor—yeniden yüklemeyi deneyin veya .history/ içinden kurtarın.'
-  }
+syncDocumentLanguage(useLanguageStore.getState().language);
+
+const trTranslations: TranslationDictionary = {
+  ...coreTr,
+  ...settingsTr,
+  ...chatTr,
+  ...manualTr,
+  ...orchestratorTr,
+  ...planningTr,
 };
 
-export function t(key: string): string {
-  const state = useLanguageStore.getState();
-  const lang = state.language;
-  return translations[lang]?.[key] || key;
+function interpolate(template: string, vars?: TranslationVars): string {
+  if (!vars) return template;
+  return template.replace(/\{(\w+)\}/g, (match, key: string) => {
+    if (Object.prototype.hasOwnProperty.call(vars, key)) {
+      return String(vars[key]);
+    }
+    return match;
+  });
+}
+
+export function translate(lang: Language, key: string, vars?: TranslationVars): string {
+  const template = lang === 'tr' ? (trTranslations[key] ?? key) : key;
+  return interpolate(template, vars);
+}
+
+export function t(key: string, vars?: TranslationVars): string {
+  return translate(useLanguageStore.getState().language, key, vars);
+}
+
+export function useI18n() {
+  const language = useLanguageStore((state) => state.language);
+  const setLanguage = useLanguageStore((state) => state.setLanguage);
+  const tr = useCallback(
+    (key: string, vars?: TranslationVars) => translate(language, key, vars),
+    [language],
+  );
+  return {
+    language,
+    setLanguage,
+    t: tr,
+    isTurkish: language === 'tr',
+    locale: language === 'tr' ? 'tr-TR' : 'en-US',
+  };
 }

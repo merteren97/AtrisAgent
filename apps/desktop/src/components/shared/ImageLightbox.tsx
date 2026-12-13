@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { FileText, X } from 'lucide-react';
+import { useI18n } from '@/stores/language-store';
 
 export function ImageLightbox({
   file,
@@ -12,8 +13,9 @@ export function ImageLightbox({
   url?: string;
   onClose: () => void;
 }) {
+  const { t } = useI18n();
   const [objectUrl, setObjectUrl] = useState<string>();
-  const displayName = file?.name || explicitName || 'Attachment';
+  const displayName = file?.name || explicitName || t('Attachment');
 
   useEffect(() => {
     if (!file || !file.type.startsWith('image/')) {
@@ -39,14 +41,14 @@ export function ImageLightbox({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label={`Preview ${displayName}`}
+      aria-label={t('Preview {name}', { name: displayName })}
       className="fixed inset-0 z-[100] flex flex-col items-center justify-center gap-3 bg-black/85 p-6 backdrop-blur-sm"
       onClick={onClose}
     >
       <button
         type="button"
         autoFocus
-        aria-label="Close preview"
+        aria-label={t('Close preview')}
         onClick={onClose}
         className="absolute right-5 top-5 rounded-lg bg-white/10 p-2 text-white hover:bg-white/20"
       >

@@ -28,6 +28,7 @@ import {
   type GraphTaskOutcome,
 } from '@/stores/orchestration-graph-store';
 import { cn } from '@/lib/utils';
+import { useI18n } from '@/stores/language-store';
 
 export type NodeVisualStatus =
   | 'idle'
@@ -169,6 +170,7 @@ export interface OrchestratorRootNodeData extends Record<string, unknown> {
 export type OrchestratorRootFlowNode = Node<OrchestratorRootNodeData, 'orchestratorRoot'>;
 
 export function OrchestratorRootNode({ data }: NodeProps<OrchestratorRootFlowNode>) {
+  const { t } = useI18n();
   const isActive = ['running', 'planning', 'starting', 'verifying', 'revising'].includes(data.status);
   const orchestratorThought = useOrchestrationGraphStore(
     (s) => s.orchestratorThoughtByMission[data.missionId],
@@ -200,10 +202,10 @@ export function OrchestratorRootNode({ data }: NodeProps<OrchestratorRootFlowNod
           </div>
           <div className="min-w-0">
             <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-              Orchestrator
+              {t('Orchestrator')}
             </div>
             <div className="truncate text-xs font-semibold text-foreground">
-              {data.title || 'Mission Lead'}
+              {data.title || t('Mission Lead')}
             </div>
           </div>
         </div>
@@ -220,7 +222,7 @@ export function OrchestratorRootNode({ data }: NodeProps<OrchestratorRootFlowNod
           )}
         >
           {isActive && <span className="h-1.5 w-1.5 rounded-full bg-primary animate-pulse" />}
-          {data.status.replace(/_/g, ' ')}
+          {t(data.status.replace(/_/g, ' '))}
         </span>
       </div>
 
@@ -231,7 +233,7 @@ export function OrchestratorRootNode({ data }: NodeProps<OrchestratorRootFlowNod
         >
           {rootSnippetTag && (
             <span className="mr-1 font-semibold uppercase tracking-wide text-primary/90">
-              [{rootSnippetTag}]
+              [{t(rootSnippetTag)}]
             </span>
           )}
           <span className="line-clamp-2">{rootSnippet}</span>
@@ -239,9 +241,13 @@ export function OrchestratorRootNode({ data }: NodeProps<OrchestratorRootFlowNod
       )}
 
       <div className="mt-2.5 flex items-center justify-between text-[11px] text-muted-foreground border-t border-border/60 pt-2">
-        <span>{data.taskCount} delegated {data.taskCount === 1 ? 'task' : 'tasks'}</span>
+        <span>
+          {data.taskCount === 1
+            ? t('{count} delegated task', { count: data.taskCount })
+            : t('{count} delegated tasks', { count: data.taskCount })}
+        </span>
         {data.activeCount > 0 && (
-          <span className="font-medium text-primary">{data.activeCount} active</span>
+          <span className="font-medium text-primary">{t('{count} active', { count: data.activeCount })}</span>
         )}
       </div>
 
@@ -286,6 +292,7 @@ function StatusIndicator({ status }: { status: NodeVisualStatus }) {
 }
 
 export function AgentTaskNode({ data }: NodeProps<AgentTaskFlowNode>) {
+  const { t } = useI18n();
   const { missionId, task, agent, latestAttempt, pendingApproval, outcome: propOutcome, selected } = data;
   const [routeOpen, setRouteOpen] = useState(false);
   const [savingRoute, setSavingRoute] = useState(false);
@@ -303,7 +310,7 @@ export function AgentTaskNode({ data }: NodeProps<AgentTaskFlowNode>) {
   const displayName =
     agent?.displayName ||
     task.title ||
-    (task.assignedRole ? `${task.assignedRole} worker` : 'Worker Task');
+    (task.assignedRole ? t('{role} worker', { role: task.assignedRole }) : t('Worker Task'));
 
   const external = (latestAttempt?.routeAdapterId || agent?.runtimeAdapterId) === 'external_mcp';
   const hasPendingRouteSwap =
@@ -454,7 +461,7 @@ export function AgentTaskNode({ data }: NodeProps<AgentTaskFlowNode>) {
       });
       setRouteOpen(false);
     } catch (err) {
-      setRouteError(err instanceof Error ? err.message : 'Route update failed');
+      setRouteError(err instanceof Error ? err.message : t('Route update failed'));
     } finally {
       setSavingRoute(false);
     }
@@ -502,7 +509,7 @@ export function AgentTaskNode({ data }: NodeProps<AgentTaskFlowNode>) {
         <div className="mt-1.5 flex items-center gap-1.5 rounded-md border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-[10px] font-medium text-amber-600 dark:text-amber-400">
           <span className="h-1.5 w-1.5 rounded-full bg-amber-500 animate-ping" />
           <span className="truncate">
-            {pendingApproval?.description || 'Waiting for approval'}
+            {pendingApproval?.description || t('Waiting for approval')}
           </span>
         </div>
       )}
@@ -510,18 +517,18 @@ export function AgentTaskNode({ data }: NodeProps<AgentTaskFlowNode>) {
       {visualStatus === 'revising' && (
         <div className="mt-1.5 flex items-center gap-1.5 rounded-md border border-purple-500/35 bg-purple-500/10 px-2 py-1 text-[10px] font-medium text-purple-600 dark:text-purple-400">
           <RotateCcw className="h-3 w-3 shrink-0" />
-          <span className="truncate">Revision requested</span>
+          <span className="truncate">{t('Revision requested')}</span>
         </div>
       )}
 
       {visualStatus === 'env_blocked' && (
         <div
           className="mt-1.5 flex items-center gap-1.5 rounded-md border border-orange-500/35 bg-orange-500/10 px-2 py-1 text-[10px] font-medium text-orange-600 dark:text-orange-400"
-          title={outcome?.summary || 'Blocked by environment'}
+          title={outcome?.summary || t('Blocked by environment')}
         >
           <AlertTriangle className="h-3 w-3 shrink-0" />
           <span className="truncate">
-            {outcome?.summary || 'Env blocked'}
+            {outcome?.summary || t('Env blocked')}
           </span>
         </div>
       )}
@@ -535,7 +542,7 @@ export function AgentTaskNode({ data }: NodeProps<AgentTaskFlowNode>) {
             disabled={!canSwapRoute || savingRoute}
             title={
               canSwapRoute
-                ? `Click to swap task model route (${cliLabel} · ${routeModelName})`
+                ? t('Click to swap task model route ({cli} · {model})', { cli: cliLabel, model: routeModelName })
                 : `${cliLabel} · ${routeModelName}`
             }
             className={cn(
@@ -558,7 +565,7 @@ export function AgentTaskNode({ data }: NodeProps<AgentTaskFlowNode>) {
           {reasoningLevel && !external && (
             <span
               className="shrink-0 rounded border border-border/70 bg-muted/70 px-1 py-0.5 text-[9px] font-medium uppercase text-muted-foreground"
-              title={`Reasoning effort: ${reasoningLevel}`}
+              title={t('Reasoning effort: {level}', { level: reasoningLevel })}
             >
               {reasoningLevel}
             </span>
@@ -569,7 +576,7 @@ export function AgentTaskNode({ data }: NodeProps<AgentTaskFlowNode>) {
           {isIsolatedWorktree && (
             <span
               className="inline-flex items-center gap-0.5 rounded bg-secondary px-1.5 py-0.5 text-[10px] text-secondary-foreground"
-              title={task.worktreeId || latestAttempt?.worktreePath || 'Isolated worktree'}
+              title={task.worktreeId || latestAttempt?.worktreePath || t('Isolated worktree')}
             >
               <GitBranch className="h-2.5 w-2.5" />
               wt
@@ -592,7 +599,7 @@ export function AgentTaskNode({ data }: NodeProps<AgentTaskFlowNode>) {
         >
           <div className="flex items-center justify-between px-1 pb-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
             <span className="flex items-center gap-1">
-              <Cpu className="h-3 w-3" /> Swap Task Route
+              <Cpu className="h-3 w-3" /> {t('Swap Task Route')}
             </span>
             {task.assignedRole && (
               <span className="rounded bg-muted px-1.5 py-0.5 text-[9px] capitalize">
@@ -608,7 +615,7 @@ export function AgentTaskNode({ data }: NodeProps<AgentTaskFlowNode>) {
           <div className="max-h-40 overflow-y-auto space-y-0.5">
             {availableModels.length === 0 ? (
               <div className="px-2 py-2 text-[11px] text-muted-foreground">
-                No compatible connected models available.
+                {t('No compatible connected models available.')}
               </div>
             ) : (
               availableModels.map((model) => {
@@ -645,7 +652,7 @@ export function AgentTaskNode({ data }: NodeProps<AgentTaskFlowNode>) {
               {selectedModel.supportedReasoning?.length > 0 && (
                 <div>
                   <div className="mb-1 text-[10px] font-medium text-muted-foreground">
-                    Reasoning level
+                    {t('Reasoning level')}
                   </div>
                   <div className="flex flex-wrap gap-1">
                     {selectedModel.supportedReasoning.map((level) => (
@@ -664,7 +671,7 @@ export function AgentTaskNode({ data }: NodeProps<AgentTaskFlowNode>) {
                             : 'border-border bg-muted/40 text-muted-foreground hover:text-foreground',
                         )}
                       >
-                        {level}
+                        {t(level)}
                       </button>
                     ))}
                   </div>
@@ -681,7 +688,7 @@ export function AgentTaskNode({ data }: NodeProps<AgentTaskFlowNode>) {
                   }}
                   className="rounded px-2 py-1 text-[10px] text-muted-foreground hover:bg-accent hover:text-foreground"
                 >
-                  Cancel
+                  {t('Cancel')}
                 </button>
                 <button
                   type="button"
@@ -690,7 +697,7 @@ export function AgentTaskNode({ data }: NodeProps<AgentTaskFlowNode>) {
                   className="inline-flex items-center gap-1 rounded bg-primary px-2.5 py-1 text-[10px] font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
                 >
                   {savingRoute && <Loader2 className="h-2.5 w-2.5 animate-spin" />}
-                  Apply
+                  {t('Apply')}
                 </button>
               </div>
             </div>
@@ -716,6 +723,7 @@ export interface VerificationGateNodeData extends Record<string, unknown> {
 export type VerificationGateFlowNode = Node<VerificationGateNodeData, 'verificationGate'>;
 
 export function VerificationGateNode({ data }: NodeProps<VerificationGateFlowNode>) {
+  const { t } = useI18n();
   return (
     <div
       className={cn(
@@ -741,10 +749,10 @@ export function VerificationGateNode({ data }: NodeProps<VerificationGateFlowNod
         </div>
         <div className="min-w-0">
           <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-            Merge &amp; Verify Gate
+            {t('Merge & Verify Gate')}
           </div>
           <div className="truncate text-xs font-semibold capitalize">
-            {data.status} · {data.builderCount} {data.builderCount === 1 ? 'stream' : 'streams'}
+            {t(data.status)} · {data.builderCount === 1 ? t('{count} stream', { count: data.builderCount }) : t('{count} streams', { count: data.builderCount })}
           </div>
         </div>
       </div>

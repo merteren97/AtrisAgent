@@ -24,6 +24,7 @@ import { formatDurationCompact, navigateToActivityTarget } from '@/lib/activity-
 import { apiRequest } from '@/lib/api-client';
 import { cn } from '@/lib/utils';
 import { useWorkspaceStore } from '@/stores/workspace-store';
+import { useI18n, type TranslationVars } from '@/stores/language-store';
 import { RuntimeBrandIcon } from '@/components/runtime/runtime-brand-icon';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -148,36 +149,50 @@ export function formatUsd(cost: number | null | undefined): string | null {
   return `$${cost.toFixed(2)}`;
 }
 
-export function formatRelativeWhen(isoString: string, nowMs = Date.now()): string {
+export function formatRelativeWhen(
+  isoString: string,
+  nowMs = Date.now(),
+  tFn?: (key: string, vars?: TranslationVars) => string,
+  locale?: string,
+): string {
   const parsed = Date.parse(isoString);
   if (!Number.isFinite(parsed)) return '—';
   const diffMs = Math.max(0, nowMs - parsed);
   const minutes = Math.floor(diffMs / 60_000);
-  if (minutes < 1) return 'Just now';
-  if (minutes < 60) return `${minutes}m ago`;
+  if (minutes < 1) return tFn ? tFn('Just now') : 'Just now';
+  if (minutes < 60) return tFn ? tFn('{count}m ago', { count: minutes }) : `${minutes}m ago`;
   const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
+  if (hours < 24) return tFn ? tFn('{count}h ago', { count: hours }) : `${hours}h ago`;
   const days = Math.floor(hours / 24);
-  if (days < 7) return `${days}d ago`;
+  if (days < 7) return tFn ? tFn('{count}d ago', { count: days }) : `${days}d ago`;
   const date = new Date(parsed);
   const currentYear = new Date(nowMs).getUTCFullYear();
   if (date.getUTCFullYear() === currentYear) {
-    return SHORT_DAY_FORMATTER.format(new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate())));
+    const formatter = locale
+      ? new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', timeZone: 'UTC' })
+      : SHORT_DAY_FORMATTER;
+    return formatter.format(new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate())));
   }
-  return SHORT_DATE_WITH_YEAR_FORMATTER.format(date);
+  const yearFormatter = locale
+    ? new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', year: 'numeric' })
+    : SHORT_DATE_WITH_YEAR_FORMATTER;
+  return yearFormatter.format(date);
 }
 
-export function formatShortDay(dateStr: string): string {
+export function formatShortDay(dateStr: string, locale?: string): string {
+  const formatter = locale
+    ? new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', timeZone: 'UTC' })
+    : SHORT_DAY_FORMATTER;
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim());
   if (match) {
     const year = Number(match[1]);
     const month = Number(match[2]);
     const day = Number(match[3]);
-    return SHORT_DAY_FORMATTER.format(new Date(Date.UTC(year, month - 1, day)));
+    return formatter.format(new Date(Date.UTC(year, month - 1, day)));
   }
   const parsed = Date.parse(dateStr);
   if (!Number.isFinite(parsed)) return dateStr;
-  return SHORT_DAY_FORMATTER.format(new Date(parsed));
+  return formatter.format(new Date(parsed));
 }
 
 export function normalizeProviderBreakdowns(
@@ -319,8 +334,9 @@ export function getTelemetryCoveragePercent(tokenReportedRuns: number, totalRuns
 }
 
 function LoadingSkeleton() {
+  const { t } = useI18n();
   return (
-    <div className="space-y-4 animate-pulse motion-reduce:animate-none" aria-busy="true" aria-label="Loading insights">
+    <div className="space-y-4 animate-pulse motion-reduce:animate-none" aria-busy="true" aria-label={t('Loading insights')}>
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
         {Array.from({ length: 4 }).map((_, index) => (
           <Card key={index} className="gap-3 border-border/80 bg-card/75 p-4">
@@ -348,6 +364,7 @@ function LoadingSkeleton() {
 }
 
 export function AnalyticsDashboard() {
+  const { t, locale } = useI18n();
   const workspaces = useWorkspaceStore((state) => state.workspaces);
   const [range, setRange] = useState<InsightsTimeRange>('7d');
   const [sourceScope, setSourceScope] = useState<InsightsSourceScope>('all');
@@ -386,7 +403,7 @@ export function AnalyticsDashboard() {
         const message =
           cause instanceof Error && cause.message
             ? cause.message
-            : 'Could not load usage insights from the local service.';
+            : t('Could not load usage insights from the local service.');
         setError(message);
       } finally {
         if (requestSeqRef.current === requestId) {
@@ -459,20 +476,20 @@ export function AnalyticsDashboard() {
         {/* Header Bar */}
         <header className="flex flex-wrap items-start justify-between gap-4">
           <div className="min-w-0">
-            <h1 className="text-2xl font-semibold tracking-tight text-foreground">Insights</h1>
+            <h1 className="text-2xl font-semibold tracking-tight text-foreground">{t('Insights')}</h1>
             <p className="mt-0.5 text-sm text-muted-foreground">
-              Token usage, CLI distribution, and runtime activity across your projects.
+              {t('Token usage, CLI distribution, and runtime activity across your projects.')}
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             <select
-              aria-label="Workspace scope"
+              aria-label={t('Workspace scope')}
               value={workspaceId ?? ''}
               onChange={(event) => setWorkspaceId(event.target.value || null)}
               className="h-8 max-w-[220px] rounded-md border border-input bg-background px-2.5 text-xs font-medium text-foreground shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
-              <option value="">All projects</option>
+              <option value="">{t('All projects')}</option>
               {workspaces.map((workspace) => (
                 <option key={workspace.id} value={workspace.id}>
                   {workspace.name}
@@ -482,7 +499,7 @@ export function AnalyticsDashboard() {
 
             <div
               role="group"
-              aria-label="Source scope"
+              aria-label={t('Source scope')}
               className="inline-flex h-8 items-center rounded-md border border-border/80 bg-muted/60 p-0.5"
             >
               {SOURCE_SCOPE_OPTIONS.map((option) => {
@@ -500,7 +517,7 @@ export function AnalyticsDashboard() {
                         : 'text-muted-foreground hover:text-foreground',
                     )}
                   >
-                    {option.label}
+                    {t(option.label)}
                   </button>
                 );
               })}
@@ -508,7 +525,7 @@ export function AnalyticsDashboard() {
 
             <div
               role="group"
-              aria-label="Time range"
+              aria-label={t('Time range')}
               className="inline-flex h-8 items-center rounded-md border border-border/80 bg-muted/60 p-0.5"
             >
               {TIME_RANGE_OPTIONS.map((option) => {
@@ -526,7 +543,7 @@ export function AnalyticsDashboard() {
                         : 'text-muted-foreground hover:text-foreground',
                     )}
                   >
-                    {option.label}
+                    {t(option.label)}
                   </button>
                 );
               })}
@@ -538,8 +555,8 @@ export function AnalyticsDashboard() {
               className="h-8 w-8"
               onClick={() => void loadUsage()}
               disabled={loading}
-              aria-label="Refresh insights"
-              title="Refresh insights"
+              aria-label={t('Refresh insights')}
+              title={t('Refresh insights')}
             >
               <RefreshCw
                 className={cn('h-3.5 w-3.5', loading && 'animate-spin motion-reduce:animate-none')}
@@ -563,7 +580,7 @@ export function AnalyticsDashboard() {
               <span>{error}</span>
             </span>
             <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => void loadUsage()}>
-              Retry
+              {t('Retry')}
             </Button>
           </div>
         )}
@@ -575,32 +592,32 @@ export function AnalyticsDashboard() {
           <Card className="items-center gap-3 border-border/80 bg-card/75 px-6 py-14 text-center" role="alert">
             <AlertTriangle className="h-6 w-6 text-destructive" aria-hidden="true" />
             <div>
-              <p className="text-sm font-semibold text-foreground">Unable to load Insights</p>
+              <p className="text-sm font-semibold text-foreground">{t('Unable to load Insights')}</p>
               <p className="mt-1 text-xs text-muted-foreground">{error}</p>
             </div>
             <Button variant="outline" size="sm" onClick={() => void loadUsage()}>
-              Retry
+              {t('Retry')}
             </Button>
           </Card>
         ) : isGlobalEmpty ? (
           <Card className="items-center gap-3 border-border/80 bg-card/75 px-6 py-14 text-center">
             <Coins className="h-6 w-6 text-muted-foreground" aria-hidden="true" />
             <div>
-              <p className="text-sm font-semibold text-foreground">No CLI activity in this window</p>
+              <p className="text-sm font-semibold text-foreground">{t('No CLI activity in this window')}</p>
               <p className="mt-1 max-w-md text-xs text-muted-foreground">
-                Run a Manual terminal, Orchestrator mission, or Planning session to track token usage, CLI share, and runtime duration here.
+                {t('Run a Manual terminal, Orchestrator mission, or Planning session to track token usage, CLI share, and runtime duration here.')}
               </p>
             </div>
             {(range !== 'all' || workspaceId !== null) && (
               <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                 {range !== 'all' && (
                   <Button variant="outline" size="sm" onClick={() => setRange('all')}>
-                    View all time
+                    {t('View all time')}
                   </Button>
                 )}
                 {workspaceId !== null && (
                   <Button variant="outline" size="sm" onClick={() => setWorkspaceId(null)}>
-                    Show all projects
+                    {t('Show all projects')}
                   </Button>
                 )}
               </div>
@@ -609,12 +626,12 @@ export function AnalyticsDashboard() {
         ) : data ? (
           <>
             {/* Top KPI Row (4 balanced cards) */}
-            <section aria-label="Key usage metrics" className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+            <section aria-label={t('Key usage metrics')} className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
               {/* 1. Total Tokens */}
               <Card className="justify-between gap-2.5 border-border/80 bg-card/80 p-4 shadow-xs">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                    Total Tokens
+                    {t('Total Tokens')}
                   </span>
                   <span className="text-[11px] tabular-nums text-muted-foreground">
                     {formatExactNumber(totals?.totalTokens)}
@@ -622,13 +639,16 @@ export function AnalyticsDashboard() {
                 </div>
                 <p
                   className="text-2xl font-semibold tracking-tight tabular-nums text-foreground"
-                  title={`${formatExactNumber(totals?.totalTokens)} total tokens`}
+                  title={t('{count} total tokens', { count: formatExactNumber(totals?.totalTokens) })}
                 >
                   {formatTokenCount(totals?.totalTokens)}
                 </p>
                 <p className="text-xs tabular-nums text-muted-foreground">
-                  Input {formatTokenCount(totals?.inputTokens)} · Output {formatTokenCount(totals?.outputTokens)} · Cached / Thinking{' '}
-                  {formatTokenCount(cachedAndReasoning)}
+                  {t('Input {input} · Output {output} · Cached / Thinking {cached}', {
+                    input: formatTokenCount(totals?.inputTokens),
+                    output: formatTokenCount(totals?.outputTokens),
+                    cached: formatTokenCount(cachedAndReasoning),
+                  })}
                 </p>
               </Card>
 
@@ -636,11 +656,11 @@ export function AnalyticsDashboard() {
               <Card className="justify-between gap-2.5 border-border/80 bg-card/80 p-4 shadow-xs">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                    CLI Share
+                    {t('CLI Share')}
                   </span>
                   {shares.basis !== 'tokens' && shares.basis !== 'none' && (
                     <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-medium">
-                      by {shares.basis}
+                      {t('by {basis}', { basis: t(shares.basis) })}
                     </Badge>
                   )}
                 </div>
@@ -656,14 +676,14 @@ export function AnalyticsDashboard() {
                     </span>
                   </div>
                 ) : (
-                  <p className="text-lg font-semibold text-muted-foreground">No CLI share yet</p>
+                  <p className="text-lg font-semibold text-muted-foreground">{t('No CLI share yet')}</p>
                 )}
 
                 <div className="space-y-1.5">
                   <div
                     className="flex h-2 w-full overflow-hidden rounded-full bg-muted"
                     role="img"
-                    aria-label="CLI share distribution bar"
+                    aria-label={t('CLI share distribution bar')}
                   >
                     {shares.items
                       .filter((item) => item.percent > 0)
@@ -677,8 +697,8 @@ export function AnalyticsDashboard() {
                           className="h-full min-w-[3px] transition-all"
                           title={`${item.label}: ${Math.round(item.percent)}% (${
                             shares.basis === 'tokens'
-                              ? `${formatExactNumber(item.value)} tokens`
-                              : `${formatExactNumber(item.value)} ${shares.basis}`
+                              ? t('{count} tokens', { count: formatExactNumber(item.value) })
+                              : `${formatExactNumber(item.value)} ${t(shares.basis)}`
                           })`}
                         />
                       ))}
@@ -704,7 +724,7 @@ export function AnalyticsDashboard() {
               <Card className="justify-between gap-2.5 border-border/80 bg-card/80 p-4 shadow-xs">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                    Total Runtime
+                    {t('Total Runtime')}
                   </span>
                   <Clock3 className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
                 </div>
@@ -712,9 +732,11 @@ export function AnalyticsDashboard() {
                   {formatDurationCompact(totals?.totalDurationMs)}
                 </p>
                 <p className="text-xs tabular-nums text-muted-foreground">
-                  {formatExactNumber(totals?.totalRuns)} {totals?.totalRuns === 1 ? 'run' : 'runs'}
+                  {totals?.totalRuns === 1
+                    ? t('{count} run', { count: formatExactNumber(totals?.totalRuns) })
+                    : t('{count} runs', { count: formatExactNumber(totals?.totalRuns) })}
                   {(totals?.totalRuns ?? 0) > 0 && (totals?.totalDurationMs ?? 0) > 0
-                    ? ` · ~${formatDurationCompact(Math.round((totals?.totalDurationMs ?? 0) / (totals?.totalRuns ?? 1)))} avg`
+                    ? ` · ${t('~{duration} avg', { duration: formatDurationCompact(Math.round((totals?.totalDurationMs ?? 0) / (totals?.totalRuns ?? 1))) })}`
                     : ''}
                 </p>
               </Card>
@@ -723,14 +745,14 @@ export function AnalyticsDashboard() {
               <Card className="justify-between gap-2.5 border-border/80 bg-card/80 p-4 shadow-xs">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                    Telemetry &amp; Cost
+                    {t('Telemetry & Cost')}
                   </span>
                   {formattedCost ? (
                     <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-medium">
-                      Reported spend
+                      {t('Reported spend')}
                     </Badge>
                   ) : (
-                    <span className="text-[11px] tabular-nums text-muted-foreground">{coveragePercent}% coverage</span>
+                    <span className="text-[11px] tabular-nums text-muted-foreground">{t('{percent}% coverage', { percent: coveragePercent })}</span>
                   )}
                 </div>
                 <p className="text-2xl font-semibold tracking-tight tabular-nums text-foreground">
@@ -744,19 +766,22 @@ export function AnalyticsDashboard() {
                     />
                   </div>
                   <p className="text-xs tabular-nums text-muted-foreground">
-                    {formatExactNumber(totals?.tokenReportedRuns)} of {formatExactNumber(totals?.totalRuns)} runs reported tokens
+                    {t('{reported} of {total} runs reported tokens', {
+                      reported: formatExactNumber(totals?.tokenReportedRuns),
+                      total: formatExactNumber(totals?.totalRuns),
+                    })}
                   </p>
                 </div>
               </Card>
             </section>
 
             {/* Usage by CLI Section */}
-            <section aria-label="Usage by CLI" className="space-y-2.5">
+            <section aria-label={t('Usage by CLI')} className="space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h2 className="text-sm font-semibold text-foreground">Usage by CLI</h2>
+                  <h2 className="text-sm font-semibold text-foreground">{t('Usage by CLI')}</h2>
                   <p className="text-xs text-muted-foreground">
-                    Select a provider to filter the sessions table below.
+                    {t('Select a provider to filter the sessions table below.')}
                   </p>
                 </div>
                 {selectedProvider !== 'all' && (
@@ -767,7 +792,7 @@ export function AnalyticsDashboard() {
                     onClick={() => setSelectedProvider('all')}
                   >
                     <X className="h-3 w-3" aria-hidden="true" />
-                    Clear CLI filter
+                    {t('Clear CLI filter')}
                   </Button>
                 )}
               </div>
@@ -813,7 +838,7 @@ export function AnalyticsDashboard() {
 
                         {turnsOnly ? (
                           <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-[10px] font-medium">
-                            Turns &amp; duration only
+                            {t('Turns & duration only')}
                           </Badge>
                         ) : (
                           <span className="shrink-0 text-xs font-medium tabular-nums text-muted-foreground">
@@ -837,14 +862,14 @@ export function AnalyticsDashboard() {
                       <div className="grid w-full grid-cols-2 gap-x-3 gap-y-1.5 text-xs">
                         <div>
                           <span className="block text-[10px] uppercase tracking-wider text-muted-foreground">
-                            Total Tokens
+                            {t('Total Tokens')}
                           </span>
                           <span
                             className="font-semibold tabular-nums text-foreground"
                             title={
                               turnsOnly
-                                ? 'Token telemetry not reported by this CLI'
-                                : `${formatExactNumber(item.totalTokens)} tokens`
+                                ? t('Token telemetry not reported by this CLI')
+                                : t('{count} tokens', { count: formatExactNumber(item.totalTokens) })
                             }
                           >
                             {turnsOnly ? '—' : formatTokenCount(item.totalTokens)}
@@ -852,7 +877,7 @@ export function AnalyticsDashboard() {
                         </div>
                         <div>
                           <span className="block text-[10px] uppercase tracking-wider text-muted-foreground">
-                            Input / Output
+                            {t('Input / Output')}
                           </span>
                           <span className="tabular-nums text-foreground">
                             {turnsOnly
@@ -861,7 +886,7 @@ export function AnalyticsDashboard() {
                           </span>
                         </div>
                         <div className="col-span-2 flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                          <span>Cached / Reasoning</span>
+                          <span>{t('Cached / Reasoning')}</span>
                           <span className="tabular-nums text-foreground/90">
                             {turnsOnly ? '—' : formatTokenCount(cachedReasoning)}
                           </span>
@@ -871,8 +896,13 @@ export function AnalyticsDashboard() {
                       {/* Sessions / Turns / Duration footer */}
                       <div className="flex w-full flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2.5 text-[11px] tabular-nums text-muted-foreground">
                         <span>
-                          {formatExactNumber(item.sessionCount)} {item.sessionCount === 1 ? 'session' : 'sessions'} ·{' '}
-                          {formatExactNumber(item.turnCount)} {item.turnCount === 1 ? 'turn' : 'turns'}
+                          {item.sessionCount === 1
+                            ? t('{count} session', { count: formatExactNumber(item.sessionCount) })
+                            : t('{count} sessions', { count: formatExactNumber(item.sessionCount) })}{' '}
+                          ·{' '}
+                          {item.turnCount === 1
+                            ? t('{count} turn', { count: formatExactNumber(item.turnCount) })
+                            : t('{count} turns', { count: formatExactNumber(item.turnCount) })}
                         </span>
                         <span className="font-medium text-foreground/85">
                           {formatDurationCompact(item.totalDurationMs)}
@@ -890,8 +920,8 @@ export function AnalyticsDashboard() {
               {/* By Mode */}
               <Card className="gap-0 overflow-hidden border-border/80 bg-card/80 py-0 shadow-xs lg:col-span-5">
                 <div className="flex items-center justify-between border-b border-border/70 px-4 py-3">
-                  <h2 className="text-sm font-semibold text-foreground">By Mode</h2>
-                  <span className="text-[11px] text-muted-foreground">Manual · Orchestrator · Planning</span>
+                  <h2 className="text-sm font-semibold text-foreground">{t('By Mode')}</h2>
+                  <span className="text-[11px] text-muted-foreground">{t('Manual · Orchestrator · Planning')}</span>
                 </div>
                 <div className="divide-y divide-border/60 px-4 py-1">
                   {modes.map((mode) => {
@@ -905,13 +935,13 @@ export function AnalyticsDashboard() {
                         <div className="flex items-center justify-between gap-2">
                           <span className="inline-flex items-center gap-2 text-sm font-medium text-foreground">
                             <ModeIcon className="h-4 w-4 text-muted-foreground" aria-hidden="true" />
-                            {meta.label}
+                            {t(meta.label)}
                           </span>
                           <span
                             className="text-xs font-semibold tabular-nums text-foreground"
-                            title={`${formatExactNumber(mode.totalTokens)} tokens`}
+                            title={t('{count} tokens', { count: formatExactNumber(mode.totalTokens) })}
                           >
-                            {formatTokenCount(mode.totalTokens)} tokens
+                            {t('{count} tokens', { count: formatTokenCount(mode.totalTokens) })}
                           </span>
                         </div>
                         <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
@@ -922,7 +952,9 @@ export function AnalyticsDashboard() {
                         </div>
                         <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums text-muted-foreground">
                           <span>
-                            {formatExactNumber(mode.runCount)} {mode.runCount === 1 ? 'run' : 'runs'}
+                            {mode.runCount === 1
+                              ? t('{count} run', { count: formatExactNumber(mode.runCount) })
+                              : t('{count} runs', { count: formatExactNumber(mode.runCount) })}
                           </span>
                           <span>{formatDurationCompact(mode.totalDurationMs)}</span>
                         </div>
@@ -935,7 +967,7 @@ export function AnalyticsDashboard() {
               {/* Daily Token Trend */}
               <Card className="gap-0 overflow-hidden border-border/80 bg-card/80 py-0 shadow-xs lg:col-span-7">
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 px-4 py-3">
-                  <h2 className="text-sm font-semibold text-foreground">Daily Token Trend</h2>
+                  <h2 className="text-sm font-semibold text-foreground">{t('Daily Token Trend')}</h2>
                   <div className="flex flex-wrap items-center gap-3 text-[11px] text-muted-foreground">
                     {PROVIDER_ORDER.map((provider) => (
                       <span key={provider} className="inline-flex items-center gap-1">
@@ -954,17 +986,17 @@ export function AnalyticsDashboard() {
                   {dailyPoints.length === 0 || maxDailyTokens === 0 ? (
                     <div className="flex min-h-[168px] flex-col items-center justify-center text-center">
                       <p className="text-xs font-medium text-muted-foreground">
-                        No daily token trend for this range.
+                        {t('No daily token trend for this range.')}
                       </p>
                       <p className="mt-1 text-[11px] text-muted-foreground/80">
-                        Daily bars appear as CLI runs report token telemetry.
+                        {t('Daily bars appear as CLI runs report token telemetry.')}
                       </p>
                     </div>
                   ) : (
                     <div className="space-y-2">
                       <div className="flex items-center justify-between text-[11px] tabular-nums text-muted-foreground">
-                        <span>Peak: {formatTokenCount(maxDailyTokens)} tokens</span>
-                        <span>{dailyPoints.length} {dailyPoints.length === 1 ? 'day' : 'days'}</span>
+                        <span>{t('Peak: {count} tokens', { count: formatTokenCount(maxDailyTokens) })}</span>
+                        <span>{dailyPoints.length === 1 ? t('1 day') : t('{count} days', { count: dailyPoints.length })}</span>
                       </div>
 
                       <div className="relative flex h-40 items-end gap-1 border-b border-border/70 pt-3">
@@ -993,9 +1025,9 @@ export function AnalyticsDashboard() {
                           const breakdownTooltip = providerEntries
                             .map((entry) => `${PROVIDER_META[entry.provider].label}: ${formatTokenCount(entry.tokens)}`)
                             .join(' · ');
-                          const dayTooltip = `${formatShortDay(point.date)} (${point.date}): ${formatExactNumber(
-                            point.totalTokens,
-                          )} tokens${breakdownTooltip ? `\n${breakdownTooltip}` : ''}`;
+                          const dayTooltip = `${formatShortDay(point.date, locale)} (${point.date}): ${t('{count} tokens', {
+                            count: formatExactNumber(point.totalTokens),
+                          })}${breakdownTooltip ? `\n${breakdownTooltip}` : ''}`;
 
                           return (
                             <div
@@ -1033,12 +1065,12 @@ export function AnalyticsDashboard() {
 
                       {/* X-axis date ticks */}
                       <div className="flex items-center justify-between gap-2 text-[10px] tabular-nums text-muted-foreground">
-                        <span>{formatShortDay(dailyPoints[0].date)}</span>
+                        <span>{formatShortDay(dailyPoints[0].date, locale)}</span>
                         {dailyPoints.length > 2 && (
-                          <span>{formatShortDay(dailyPoints[Math.floor(dailyPoints.length / 2)].date)}</span>
+                          <span>{formatShortDay(dailyPoints[Math.floor(dailyPoints.length / 2)].date, locale)}</span>
                         )}
                         {dailyPoints.length > 1 && (
-                          <span>{formatShortDay(dailyPoints[dailyPoints.length - 1].date)}</span>
+                          <span>{formatShortDay(dailyPoints[dailyPoints.length - 1].date, locale)}</span>
                         )}
                       </div>
                     </div>
@@ -1051,7 +1083,7 @@ export function AnalyticsDashboard() {
             <Card className="gap-0 overflow-hidden border-border/80 bg-card/80 py-0 shadow-xs">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 px-4 py-3">
                 <div className="flex items-center gap-2">
-                  <h2 className="text-sm font-semibold text-foreground">Recent &amp; Highest-Usage Sessions</h2>
+                  <h2 className="text-sm font-semibold text-foreground">{t('Recent & Highest-Usage Sessions')}</h2>
                   <Badge variant="secondary" className="min-w-6 justify-center text-[10px] tabular-nums">
                     {filteredSessions.length}
                   </Badge>
@@ -1065,7 +1097,7 @@ export function AnalyticsDashboard() {
                     onClick={() => setSelectedProvider('all')}
                   >
                     <span>{PROVIDER_META[selectedProvider].label}</span>
-                    <span className="text-muted-foreground">· Clear CLI filter</span>
+                    <span className="text-muted-foreground">· {t('Clear CLI filter')}</span>
                     <X className="h-3 w-3" aria-hidden="true" />
                   </Button>
                 )}
@@ -1075,8 +1107,8 @@ export function AnalyticsDashboard() {
                 <div className="flex flex-col items-center justify-center gap-2 px-6 py-12 text-center">
                   <p className="text-xs font-medium text-muted-foreground">
                     {selectedProvider !== 'all'
-                      ? `No sessions found for ${PROVIDER_META[selectedProvider].label} in this view.`
-                      : 'No sessions recorded for this scope and time range.'}
+                      ? t('No sessions found for {provider} in this view.', { provider: PROVIDER_META[selectedProvider].label })
+                      : t('No sessions recorded for this scope and time range.')}
                   </p>
                   {selectedProvider !== 'all' && (
                     <Button
@@ -1085,7 +1117,7 @@ export function AnalyticsDashboard() {
                       className="h-7 text-xs"
                       onClick={() => setSelectedProvider('all')}
                     >
-                      Clear CLI filter
+                      {t('Clear CLI filter')}
                     </Button>
                   )}
                 </div>
@@ -1094,13 +1126,13 @@ export function AnalyticsDashboard() {
                   <table className="w-full min-w-[660px] border-collapse text-left text-xs">
                     <thead>
                       <tr className="border-b border-border/60 bg-muted/30 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                        <th className="px-4 py-2.5">Session</th>
-                        <th className="px-3 py-2.5">Mode</th>
-                        <th className="px-3 py-2.5 text-right">Input</th>
-                        <th className="px-3 py-2.5 text-right">Output</th>
-                        <th className="px-3 py-2.5 text-right">Total Tokens</th>
-                        <th className="px-3 py-2.5 text-right">Duration</th>
-                        <th className="px-4 py-2.5 text-right">When</th>
+                        <th className="px-4 py-2.5">{t('Session')}</th>
+                        <th className="px-3 py-2.5">{t('Mode')}</th>
+                        <th className="px-3 py-2.5 text-right">{t('Input')}</th>
+                        <th className="px-3 py-2.5 text-right">{t('Output')}</th>
+                        <th className="px-3 py-2.5 text-right">{t('Total Tokens')}</th>
+                        <th className="px-3 py-2.5 text-right">{t('Duration')}</th>
+                        <th className="px-4 py-2.5 text-right">{t('When')}</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-border/50">
@@ -1108,7 +1140,7 @@ export function AnalyticsDashboard() {
                         const modeMeta = MODE_META[session.mode];
                         const providerMeta = session.provider === 'mixed' ? null : PROVIDER_META[session.provider];
                         const providerColor = providerMeta?.color;
-                        const providerLabel = providerMeta?.label ?? 'Mixed CLIs';
+                        const providerLabel = providerMeta?.label ?? t('Mixed CLIs');
                         const isExternal = Boolean(session.external);
 
                         return (
@@ -1119,7 +1151,10 @@ export function AnalyticsDashboard() {
                             aria-label={
                               isExternal
                                 ? undefined
-                                : `Open ${session.title || 'Untitled session'} in ${session.workspaceName}`
+                                : t('Open {title} in {workspace}', {
+                                    title: session.title || t('Untitled session'),
+                                    workspace: session.workspaceName,
+                                  })
                             }
                             onClick={isExternal ? undefined : () => void navigateToActivityTarget(session.target)}
                             onKeyDown={isExternal ? undefined : (event) => handleSessionKeyDown(event, session)}
@@ -1148,13 +1183,13 @@ export function AnalyticsDashboard() {
                                 </span>
                                 <div className="min-w-0">
                                   <p className="truncate font-medium text-foreground">
-                                    {session.title || 'Untitled session'}
+                                    {session.title || t('Untitled session')}
                                   </p>
                                   <p className="truncate text-[11px] text-muted-foreground">
                                     {session.workspaceName}
                                     {session.model ? ` · ${session.model}` : ''}
                                     {!session.usageAvailable && session.turnCount > 0
-                                      ? ` · ${session.turnCount} ${session.turnCount === 1 ? 'turn' : 'turns'}`
+                                      ? ` · ${session.turnCount === 1 ? t('{count} turn', { count: session.turnCount }) : t('{count} turns', { count: session.turnCount })}`
                                       : ''}
                                   </p>
                                 </div>
@@ -1163,11 +1198,11 @@ export function AnalyticsDashboard() {
                             <td className="px-3 py-2.5 whitespace-nowrap">
                               <div className="flex items-center gap-1.5">
                                 <Badge variant="outline" className="text-[10px] font-medium">
-                                  {modeMeta.label}
+                                  {t(modeMeta.label)}
                                 </Badge>
                                 {isExternal && (
                                   <Badge variant="secondary" className="text-[10px] font-medium">
-                                    Local CLI
+                                    {t('Local CLI')}
                                   </Badge>
                                 )}
                               </div>
@@ -1182,8 +1217,8 @@ export function AnalyticsDashboard() {
                               className="px-3 py-2.5 text-right font-semibold tabular-nums text-foreground"
                               title={
                                 session.usageAvailable
-                                  ? `${formatExactNumber(session.totalTokens)} tokens`
-                                  : 'Token telemetry unavailable for this session'
+                                  ? t('{count} tokens', { count: formatExactNumber(session.totalTokens) })
+                                  : t('Token telemetry unavailable for this session')
                               }
                             >
                               {session.usageAvailable ? formatTokenCount(session.totalTokens) : '—'}
@@ -1195,7 +1230,7 @@ export function AnalyticsDashboard() {
                               className="px-4 py-2.5 text-right whitespace-nowrap tabular-nums text-muted-foreground"
                               title={session.recordedAt}
                             >
-                              {formatRelativeWhen(session.recordedAt)}
+                              {formatRelativeWhen(session.recordedAt, Date.now(), t, locale)}
                             </td>
                           </tr>
                         );

@@ -17,6 +17,7 @@ import { RuntimeBrandIcon, RUNTIME_BRANDS } from '@/components/runtime/runtime-b
 import { apiRequest } from '@/lib/api-client';
 import { useAccountStore, type DiscoveredModel } from '@/stores/account-store';
 import { useSettingsStore } from '@/stores/settings-store';
+import { useI18n } from '@/stores/language-store';
 import { normalizeTeamTemplates, reconcileTeamTemplateId } from '@/lib/team-template-utils';
 
 const REASONING_LEVELS: CanonicalReasoning[] = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
@@ -78,6 +79,7 @@ function isRoleCompatible(model: DiscoveredModel, role: AgentRole): boolean {
 }
 
 export function ExecutionPolicyEditor() {
+  const { t } = useI18n();
   const activeTemplateId = useSettingsStore((state) => state.teamTemplate);
   const setTeamTemplate = useSettingsStore((state) => state.setTeamTemplate);
   const accounts = useAccountStore((state) => state.accounts);
@@ -111,7 +113,7 @@ export function ExecutionPolicyEditor() {
         if (reconciledId !== activeTemplateId) setTeamTemplate(reconciledId);
       })
       .catch((cause) => {
-        if (!cancelled) setError(cause instanceof Error ? cause.message : 'Team templates could not be loaded.');
+        if (!cancelled) setError(cause instanceof Error ? cause.message : t('Team templates could not be loaded.'));
       });
     return () => { cancelled = true; };
   }, [activeTemplateId, setTeamTemplate]);
@@ -134,7 +136,7 @@ export function ExecutionPolicyEditor() {
         if (!cancelled) setDraft(draftFrom(selectedTemplate, policies));
       })
       .catch((cause) => {
-        if (!cancelled) setError(cause instanceof Error ? cause.message : 'Execution policy could not be loaded.');
+        if (!cancelled) setError(cause instanceof Error ? cause.message : t('Execution policy could not be loaded.'));
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -157,7 +159,7 @@ export function ExecutionPolicyEditor() {
       return policy.selectionMode === 'fixed' && !policy.modelCatalogId && !policy.accountProfileId && !policy.fallbackCatalogIds?.length;
     });
     if (invalidFixedRole) {
-      setError(`${roleLabel(invalidFixedRole.role)} is Fixed but has no model, account, or fallback. Configure a route before saving.`);
+      setError(t('{role} is Fixed but has no model, account, or fallback. Configure a route before saving.', { role: t(roleLabel(invalidFixedRole.role)) }));
       return;
     }
     setSaving(true);
@@ -185,7 +187,7 @@ export function ExecutionPolicyEditor() {
       setDraft(draftFrom(selectedTemplate, persisted));
       setSaved(true);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Execution policy could not be saved.');
+      setError(cause instanceof Error ? cause.message : t('Execution policy could not be saved.'));
     } finally {
       setSaving(false);
     }
@@ -211,11 +213,11 @@ export function ExecutionPolicyEditor() {
     setCatalogRefresh({ status: 'refreshing' });
     try {
       await refreshModels();
-      setCatalogRefresh({ status: 'success', message: 'Catalog refreshed successfully.' });
+      setCatalogRefresh({ status: 'success', message: t('Catalog refreshed successfully.') });
     } catch (cause) {
       setCatalogRefresh({
         status: 'error',
-        message: cause instanceof Error ? cause.message : 'Model catalog refresh failed.',
+        message: cause instanceof Error ? cause.message : t('Model catalog refresh failed.'),
       });
     }
   };
@@ -225,28 +227,28 @@ export function ExecutionPolicyEditor() {
       <CardHeader className="gap-3">
         <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
           <div>
-            <CardTitle className="flex items-center gap-2 text-base"><Route className="h-4 w-4 text-primary" /> Team execution routing</CardTitle>
-            <CardDescription className="mt-1 max-w-2xl">Use task-based automatic routing for subagents, or open a role to pin a model, reasoning level and ordered fallbacks. Fixed routes never silently switch to unlisted models.</CardDescription>
+            <CardTitle className="flex items-center gap-2 text-base"><Route className="h-4 w-4 text-primary" /> {t('Team execution routing')}</CardTitle>
+            <CardDescription className="mt-1 max-w-2xl">{t('Use task-based automatic routing for subagents, or open a role to pin a model, reasoning level and ordered fallbacks. Fixed routes never silently switch to unlisted models.')}</CardDescription>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <select aria-label="Team template for execution policy" value={templateId} onChange={(event) => setTemplateId(event.target.value)} className="h-9 min-w-48 rounded-md border border-input bg-background px-3 text-xs">
+            <select aria-label={t('Team template for execution policy')} value={templateId} onChange={(event) => setTemplateId(event.target.value)} className="h-9 min-w-48 rounded-md border border-input bg-background px-3 text-xs">
               {templates.map((template) => <option key={template.id} value={template.id}>{template.name}</option>)}
             </select>
             <Button variant="outline" size="sm" onClick={() => void refreshCatalog()} disabled={catalogRefresh.status === 'refreshing'} aria-busy={catalogRefresh.status === 'refreshing'}>
               {catalogRefresh.status === 'refreshing' ? <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="mr-2 h-3.5 w-3.5" />}
-              {catalogRefresh.status === 'refreshing' ? 'Refreshing…' : 'Refresh catalog'}
+              {catalogRefresh.status === 'refreshing' ? t('Refreshing…') : t('Refresh catalog')}
             </Button>
             <Button variant="outline" size="sm" onClick={setAllSubagentsToAuto} disabled={!selectedTemplate || loading || saving}>
               {saving ? <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" /> : <Route className="mr-2 h-3.5 w-3.5" />}
-              Set & save subagents to Auto
+              {t('Set & save subagents to Auto')}
             </Button>
-            <Button size="sm" onClick={() => void save()} disabled={!selectedTemplate || loading || saving}><Save className="mr-2 h-3.5 w-3.5" />{saving ? 'Saving…' : 'Save policy'}</Button>
+            <Button size="sm" onClick={() => void save()} disabled={!selectedTemplate || loading || saving}><Save className="mr-2 h-3.5 w-3.5" />{saving ? t('Saving…') : t('Save policy')}</Button>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-          <Badge variant="outline">Precedence: Chat → Mission → Workspace → Team → Scheduler</Badge>
-          {selectedTemplate?.id === activeTemplateId && <Badge variant="secondary">Active composer team</Badge>}
-          {saved && <span className="flex items-center gap-1 text-emerald-400"><CheckCircle2 className="h-3.5 w-3.5" />Saved</span>}
+          <Badge variant="outline">{t('Precedence: Chat → Mission → Workspace → Team → Scheduler')}</Badge>
+          {selectedTemplate?.id === activeTemplateId && <Badge variant="secondary">{t('Active composer team')}</Badge>}
+          {saved && <span className="flex items-center gap-1 text-emerald-400"><CheckCircle2 className="h-3.5 w-3.5" />{t('Saved')}</span>}
           {error && <span className="flex items-center gap-1 text-amber-400"><AlertCircle className="h-3.5 w-3.5" />{error}</span>}
           {catalogRefresh.status !== 'idle' && (
             <span
@@ -257,13 +259,13 @@ export function ExecutionPolicyEditor() {
               {catalogRefresh.status === 'refreshing' && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
               {catalogRefresh.status === 'success' && <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />}
               {catalogRefresh.status === 'error' && <AlertCircle className="h-3.5 w-3.5" aria-hidden="true" />}
-              {catalogRefresh.message || 'Refreshing model catalog…'}
+              {catalogRefresh.message || t('Refreshing model catalog…')}
             </span>
           )}
         </div>
       </CardHeader>
       <CardContent className="space-y-3">
-        {loading && <div className="rounded-xl border border-dashed border-border p-6 text-center text-xs text-muted-foreground">Loading team routing policy…</div>}
+        {loading && <div className="rounded-xl border border-dashed border-border p-6 text-center text-xs text-muted-foreground">{t('Loading team routing policy…')}</div>}
         {!loading && selectedTemplate?.roles.map((roleDefinition) => (
           <RolePolicyCard
             key={`${selectedTemplate.id}:${roleDefinition.role}`}
@@ -274,7 +276,7 @@ export function ExecutionPolicyEditor() {
             onChange={(patch) => patchRole(roleDefinition.role, patch)}
           />
         ))}
-        {!loading && !selectedTemplate && <div className="rounded-xl border border-dashed border-border p-6 text-center text-xs text-muted-foreground">No team template is available from the local service.</div>}
+        {!loading && !selectedTemplate && <div className="rounded-xl border border-dashed border-border p-6 text-center text-xs text-muted-foreground">{t('No team template is available from the local service.')}</div>}
       </CardContent>
     </Card>
   );
@@ -287,6 +289,7 @@ function RolePolicyCard({ roleDefinition, policy, accounts, models, onChange }: 
   models: DiscoveredModel[];
   onChange: (patch: Partial<RoleExecutionPolicy>) => void;
 }) {
+  const { t } = useI18n();
   const selectedModel = models.find((model) => model.catalogId === policy.modelCatalogId);
   const selectedAccount = accounts.find((account) => account.id === policy.accountProfileId);
   const initialRuntime = selectedModel?.runtimeType || selectedAccount?.runtimeType || 'all';
@@ -338,72 +341,72 @@ function RolePolicyCard({ roleDefinition, policy, accounts, models, onChange }: 
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             {displayedRuntime ? <RuntimeBrandIcon runtimeId={displayedRuntime} className="h-4 w-4 text-primary" /> : <Route className="h-4 w-4 text-muted-foreground" />}
-            <span className="text-sm font-semibold">{roleLabel(roleDefinition.role)}</span>
+            <span className="text-sm font-semibold">{t(roleLabel(roleDefinition.role))}</span>
             <Badge variant="outline" className="text-[9px]">{roleDefinition.accessLevel.replaceAll('_', ' ')}</Badge>
           </div>
-          <p className="mt-1 text-xs text-muted-foreground">{MODES.find((item) => item.id === mode)?.description}</p>
+          <p className="mt-1 text-xs text-muted-foreground">{t(MODES.find((item) => item.id === mode)?.description || '')}</p>
         </div>
-        <div className="flex shrink-0 self-start rounded-lg border border-border bg-background p-1" role="group" aria-label={`${roleLabel(roleDefinition.role)} routing mode`}>
-          {MODES.map((item) => <button key={item.id} type="button" aria-pressed={mode === item.id} onClick={() => setMode(item.id)} className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${mode === item.id ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:bg-muted hover:text-foreground'}`}>{item.label}</button>)}
+        <div className="flex shrink-0 self-start rounded-lg border border-border bg-background p-1" role="group" aria-label={t('{role} routing mode', { role: t(roleLabel(roleDefinition.role)) })}>
+          {MODES.map((item) => <button key={item.id} type="button" aria-pressed={mode === item.id} onClick={() => setMode(item.id)} className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${mode === item.id ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:bg-muted hover:text-foreground'}`}>{t(item.label)}</button>)}
         </div>
       </div>
 
       {mode !== 'auto' && (
         <button type="button" aria-expanded={detailsOpen} aria-controls={detailsOpen ? `route-details-${roleDefinition.role}` : undefined} onClick={() => setDetailsOpen(!detailsOpen)} className="mt-3 flex w-full items-center justify-between gap-3 rounded-lg border border-border/70 bg-background/40 px-3 py-2 text-left text-xs text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-          <span className="min-w-0 truncate">{selectedModel?.name || selectedAccount?.profileName || 'Choose a model or connected account'}{fallbackIds.length ? ` · ${fallbackIds.length} fallback${fallbackIds.length === 1 ? '' : 's'}` : ''}</span>
-          <span className="flex shrink-0 items-center gap-1 text-foreground">{detailsOpen ? 'Hide settings' : 'Configure route'}<ChevronDown className={`h-3.5 w-3.5 transition-transform ${detailsOpen ? 'rotate-180' : ''}`} /></span>
+          <span className="min-w-0 truncate">{selectedModel?.name || selectedAccount?.profileName || t('Choose a model or connected account')}{fallbackIds.length ? ` · ${fallbackIds.length === 1 ? t('1 fallback') : t('{count} fallbacks', { count: fallbackIds.length })}` : ''}</span>
+          <span className="flex shrink-0 items-center gap-1 text-foreground">{detailsOpen ? t('Hide settings') : t('Configure route')}<ChevronDown className={`h-3.5 w-3.5 transition-transform ${detailsOpen ? 'rotate-180' : ''}`} /></span>
         </button>
       )}
       {mode === 'fixed' && !policy.modelCatalogId && !policy.accountProfileId && !fallbackIds.length && (
-        <p role="alert" className="mt-2 text-xs text-amber-400">Choose a model or account before saving a Fixed route.</p>
+        <p role="alert" className="mt-2 text-xs text-amber-400">{t('Choose a model or account before saving a Fixed route.')}</p>
       )}
 
       {mode !== 'auto' && detailsOpen && <div id={`route-details-${roleDefinition.role}`} className="mt-4 grid gap-3 md:grid-cols-2 xl:grid-cols-4">
-        <Field label="Primary runtime filter">
+        <Field label={t('Primary runtime filter')}>
           <select value={runtimeFilter} onChange={(event) => changeRuntimeFilter(event.target.value)} className={SELECT_CLASS}>
-            <option value="all">All connected runtimes</option>
+            <option value="all">{t('All connected runtimes')}</option>
             {RUNTIME_BRANDS.map((runtime) => <option key={runtime.id} value={runtime.id}>{runtime.label}</option>)}
           </select>
         </Field>
-        <Field label="Primary account">
+        <Field label={t('Primary account')}>
           <select value={policy.accountProfileId || ''} onChange={(event) => {
             const account = accounts.find((item) => item.id === event.target.value);
             if (account) setRuntimeFilter(account.runtimeType);
             onChange({ accountProfileId: account?.id, modelCatalogId: undefined, reasoningLevel: undefined, fallbackCatalogIds: [] });
           }} className={SELECT_CLASS}>
-            <option value="">Any eligible account</option>
+            <option value="">{t('Any eligible account')}</option>
             {accountOptions.map((account) => <option key={account.id} value={account.id}>{account.profileName} · {account.runtimeType}</option>)}
           </select>
         </Field>
-        <Field label="Primary model">
+        <Field label={t('Primary model')}>
           <select value={policy.modelCatalogId || ''} onChange={(event) => {
             const model = models.find((item) => item.catalogId === event.target.value);
             if (model) setRuntimeFilter(model.runtimeType);
             onChange({ modelCatalogId: model?.catalogId, accountProfileId: model?.accountProfileId || policy.accountProfileId, reasoningLevel: model?.defaultReasoning || policy.reasoningLevel, fallbackCatalogIds: fallbackIds.filter((id) => id !== model?.catalogId) });
           }} className={SELECT_CLASS}>
-            <option value="">Scheduler choice within account</option>
-            {modelOptions.map((model) => <option key={model.catalogId} value={model.catalogId}>{model.name} · {model.accountName}{model.available ? '' : ' · unavailable'}</option>)}
+            <option value="">{t('Scheduler choice within account')}</option>
+            {modelOptions.map((model) => <option key={model.catalogId} value={model.catalogId}>{model.name} · {model.accountName}{model.available ? '' : ` · ${t('unavailable')}`}</option>)}
           </select>
         </Field>
-        <Field label="Reasoning">
+        <Field label={t('Reasoning')}>
           <select value={policy.reasoningLevel || ''} onChange={(event) => onChange({ reasoningLevel: event.target.value ? event.target.value as CanonicalReasoning : undefined })} className={SELECT_CLASS}>
-            <option value="">Role/model default</option>
-            {reasoningOptions.map((level) => <option key={level} value={level}>{titleReasoning(level)}</option>)}
+            <option value="">{t('Role/model default')}</option>
+            {reasoningOptions.map((level) => <option key={level} value={level}>{t(titleReasoning(level))}</option>)}
           </select>
         </Field>
       </div>}
 
       {mode !== 'auto' && detailsOpen && <div className="mt-4 rounded-lg border border-border/60 bg-background/50 p-3">
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-          <div><div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Ordered fallback routes</div><div className="mt-0.5 text-[10px] text-muted-foreground">{mode === 'fixed' ? 'Only the primary route and these exact fallbacks may run; fallbacks may cross account/runtime boundaries.' : mode === 'prefer' ? 'These explicit fallbacks are preferred before the scheduler broadens to other compatible routes.' : 'Auto mode delegates the complete route decision to the scheduler.'}</div></div>
-          <select aria-label={`${roleLabel(roleDefinition.role)} fallback model`} value="" onChange={(event) => { if (event.target.value) onChange({ fallbackCatalogIds: [...fallbackIds, event.target.value] }); }} className="h-8 min-w-52 rounded-md border border-input bg-background px-2 text-xs">
-            <option value="">+ Add fallback route</option>
+          <div><div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">{t('Ordered fallback routes')}</div><div className="mt-0.5 text-[10px] text-muted-foreground">{mode === 'fixed' ? t('Only the primary route and these exact fallbacks may run; fallbacks may cross account/runtime boundaries.') : mode === 'prefer' ? t('These explicit fallbacks are preferred before the scheduler broadens to other compatible routes.') : t('Auto mode delegates the complete route decision to the scheduler.')}</div></div>
+          <select aria-label={t('{role} fallback model', { role: t(roleLabel(roleDefinition.role)) })} value="" onChange={(event) => { if (event.target.value) onChange({ fallbackCatalogIds: [...fallbackIds, event.target.value] }); }} className="h-8 min-w-52 rounded-md border border-input bg-background px-2 text-xs">
+            <option value="">{t('+ Add fallback route')}</option>
             {availableFallbacks.map((model) => <option key={model.catalogId} value={model.catalogId}>{model.name} · {model.accountName} · {model.runtimeType}</option>)}
           </select>
         </div>
         <div className="mt-2 flex flex-wrap gap-1.5">
-          {fallbackModels.map((model, index) => <Badge key={model.catalogId} variant="secondary" className="gap-1 py-1 text-[10px]"><span>{index + 1}.</span><RuntimeBrandIcon runtimeId={model.runtimeType} className="h-3 w-3" />{model.name}<span className="text-muted-foreground">· {model.accountName}</span><button type="button" onClick={() => onChange({ fallbackCatalogIds: fallbackIds.filter((id) => id !== model.catalogId) })} aria-label={`Remove ${model.name} fallback`}><X className="h-3 w-3" /></button></Badge>)}
-          {!fallbackModels.length && <span className="flex items-center gap-1 text-[10px] text-muted-foreground"><Plus className="h-3 w-3" />No explicit fallbacks</span>}
+          {fallbackModels.map((model, index) => <Badge key={model.catalogId} variant="secondary" className="gap-1 py-1 text-[10px]"><span>{index + 1}.</span><RuntimeBrandIcon runtimeId={model.runtimeType} className="h-3 w-3" />{model.name}<span className="text-muted-foreground">· {model.accountName}</span><button type="button" onClick={() => onChange({ fallbackCatalogIds: fallbackIds.filter((id) => id !== model.catalogId) })} aria-label={t('Remove {model} fallback', { model: model.name })}><X className="h-3 w-3" /></button></Badge>)}
+          {!fallbackModels.length && <span className="flex items-center gap-1 text-[10px] text-muted-foreground"><Plus className="h-3 w-3" />{t('No explicit fallbacks')}</span>}
         </div>
       </div>}
     </div>

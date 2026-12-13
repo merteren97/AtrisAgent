@@ -24,6 +24,7 @@ import { useMissionStore } from '@/stores/mission-store';
 import { useRightDockStore } from '@/stores/right-dock-store';
 import { useSettingsStore } from '@/stores/settings-store';
 import { orderWorkspaces, useWorkspaceStore } from '@/stores/workspace-store';
+import { useI18n } from '@/stores/language-store';
 
 interface PaletteItem {
   id: string;
@@ -47,6 +48,7 @@ function modeLabel(mode: ActivityMode): string {
 }
 
 export function CommandPalette() {
+  const { t } = useI18n();
   const { commandPaletteOpen, setCommandPaletteOpen, setActiveView } = useSettingsStore(useShallow((state) => ({
     commandPaletteOpen: state.commandPaletteOpen,
     setCommandPaletteOpen: state.setCommandPaletteOpen,
@@ -96,22 +98,22 @@ export function CommandPalette() {
     );
 
     const staticItems: PaletteItem[] = [
-      { id: 'view-chat', title: 'Go to Chat', icon: Activity, type: 'View', onSelect: () => setActiveView('chat') },
-      { id: 'view-dashboard', title: 'Go to Insights', icon: Activity, type: 'View', onSelect: () => setActiveView('dashboard') },
-      { id: 'view-agents', title: 'Go to Agents', icon: Bot, type: 'View', onSelect: () => setActiveView('agents') },
-      { id: 'view-accounts', title: 'Go to Accounts & Models', icon: Settings, type: 'View', onSelect: () => setActiveView('accounts') },
-      { id: 'view-integrations', title: 'Go to Integrations', icon: Plug, type: 'View', onSelect: () => setActiveView('integrations') },
-      { id: 'view-settings', title: 'Go to Settings', icon: Settings, type: 'View', onSelect: () => setActiveView('settings') },
-      { id: 'dock-activity', title: 'Toggle Activity', icon: Activity, type: 'Panel', onSelect: () => useRightDockStore.getState().toggleActivity() },
-      { id: 'dock-browser', title: 'Toggle Browser', icon: Globe, type: 'Panel', onSelect: () => useRightDockStore.getState().toggleBrowser() },
+      { id: 'view-chat', title: t('Go to Chat'), icon: Activity, type: t('View'), onSelect: () => setActiveView('chat') },
+      { id: 'view-dashboard', title: t('Go to Insights'), icon: Activity, type: t('View'), onSelect: () => setActiveView('dashboard') },
+      { id: 'view-agents', title: t('Go to Agents'), icon: Bot, type: t('View'), onSelect: () => setActiveView('agents') },
+      { id: 'view-accounts', title: t('Go to Accounts & Models'), icon: Settings, type: t('View'), onSelect: () => setActiveView('accounts') },
+      { id: 'view-integrations', title: t('Go to Integrations'), icon: Plug, type: t('View'), onSelect: () => setActiveView('integrations') },
+      { id: 'view-settings', title: t('Go to Settings'), icon: Settings, type: t('View'), onSelect: () => setActiveView('settings') },
+      { id: 'dock-activity', title: t('Toggle Activity'), icon: Activity, type: t('Panel'), onSelect: () => useRightDockStore.getState().toggleActivity() },
+      { id: 'dock-browser', title: t('Toggle Browser'), icon: Globe, type: t('Panel'), onSelect: () => useRightDockStore.getState().toggleBrowser() },
     ];
 
     const orderedWorkspaces = orderWorkspaces(workspaces, workspaceOrder, pinnedWorkspaceIds);
     const workspaceItems: PaletteItem[] = orderedWorkspaces.map((ws) => ({
       id: `ws-${ws.id}`,
-      title: `Switch to ${ws.name}`,
+      title: t('Switch to {name}', { name: ws.name }),
       icon: Folder,
-      type: 'Workspace',
+      type: t('Workspace'),
       onSelect: () => {
         setActiveWorkspace(ws.id);
         useManualStore.getState().setMode('choose');
@@ -124,7 +126,7 @@ export function CommandPalette() {
       title: item.title,
       subtitle: item.workspaceName,
       icon: modeIcon(item.mode),
-      type: modeLabel(item.mode),
+      type: t(modeLabel(item.mode)),
       onSelect: () => { void navigateToActivityTarget(item.target); },
     }));
 
@@ -134,7 +136,7 @@ export function CommandPalette() {
         id: `mission-${m.id}`,
         title: m.title,
         icon: File,
-        type: 'Orchestrator',
+        type: t('Orchestrator'),
         onSelect: () => {
           setActiveWorkspace(m.workspaceId);
           useManualStore.getState().setMode('orchestrator');
@@ -151,7 +153,7 @@ export function CommandPalette() {
       || item.type.toLowerCase().includes(lowered)
       || (item.subtitle && item.subtitle.toLowerCase().includes(lowered))
     ));
-  }, [activityItems, missions, pinnedWorkspaceIds, query, setActiveMission, setActiveView, setActiveWorkspace, workspaceOrder, workspaces]);
+  }, [activityItems, missions, pinnedWorkspaceIds, query, setActiveMission, setActiveView, setActiveWorkspace, t, workspaceOrder, workspaces]);
 
   useEffect(() => {
     setSelectedIndex(0);
@@ -179,7 +181,7 @@ export function CommandPalette() {
           <input
             ref={inputRef}
             className="flex-1 bg-transparent border-none outline-none text-base placeholder:text-muted-foreground text-foreground"
-            placeholder="Type a command or search..."
+            placeholder={t('Type a command or search...')}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={handleKeyDown}
@@ -187,14 +189,14 @@ export function CommandPalette() {
           <div className="flex items-center gap-1 text-[10px] text-muted-foreground">
             <kbd className="bg-muted px-1.5 py-0.5 rounded border border-border font-sans">↑</kbd>
             <kbd className="bg-muted px-1.5 py-0.5 rounded border border-border font-sans">↓</kbd>
-            <span className="ml-1">to navigate</span>
+            <span className="ml-1">{t('to navigate')}</span>
             <kbd className="bg-muted px-1.5 py-0.5 rounded border border-border font-sans ml-2">↵</kbd>
-            <span className="ml-1">to select</span>
+            <span className="ml-1">{t('to select')}</span>
           </div>
         </div>
         <ScrollArea className="max-h-[350px]">
           {items.length === 0 ? (
-            <div className="p-8 text-center text-sm text-muted-foreground">No results found.</div>
+            <div className="p-8 text-center text-sm text-muted-foreground">{t('No results found.')}</div>
           ) : (
             <div className="p-2 space-y-1">
               {items.map((item, index) => {

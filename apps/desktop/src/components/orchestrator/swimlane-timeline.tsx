@@ -15,6 +15,7 @@ import {
   type MissionGraphSnapshot,
 } from '@/stores/orchestration-graph-store';
 import { cn } from '@/lib/utils';
+import { useI18n } from '@/stores/language-store';
 
 interface SwimlaneTimelineProps {
   snapshot: MissionGraphSnapshot;
@@ -52,6 +53,7 @@ export function SwimlaneTimeline({
   selectedNodeId,
   onSelectScope,
 }: SwimlaneTimelineProps) {
+  const { t } = useI18n();
   const { agents, attempts, approvals, dependencies } = snapshot;
   const outcomeByTaskId = useOrchestrationGraphStore((s) => s.outcomeByTaskId);
   const tasks = selectActivePlanTasks(snapshot);
@@ -59,7 +61,7 @@ export function SwimlaneTimeline({
   if (tasks.length === 0) {
     return (
       <div className="flex h-full items-center justify-center p-6 text-xs text-muted-foreground">
-        No delegated worker tracks yet.
+        {t('No delegated worker tracks yet.')}
       </div>
     );
   }
@@ -93,8 +95,8 @@ export function SwimlaneTimeline({
   return (
     <div className="h-full overflow-y-auto p-4 space-y-2">
       <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground pb-1 border-b border-border/60">
-        <span>Worker / Worktree Track</span>
-        <span>Wall-Clock Execution</span>
+        <span>{t('Worker / Worktree Track')}</span>
+        <span>{t('Wall-Clock Execution')}</span>
       </div>
 
       {tasks.map((task) => {
@@ -120,13 +122,13 @@ export function SwimlaneTimeline({
 
         const waitStateLabel =
           visualStatus === 'waiting_approval'
-            ? 'Awaiting approval'
+            ? t('Awaiting approval')
             : visualStatus === 'env_blocked'
-              ? 'Env blocked'
+              ? t('Env blocked')
               : visualStatus === 'revising'
-                ? 'Revising'
+                ? t('Revising')
                 : visualStatus === 'idle' && hasUnmetDependency
-                  ? 'Waiting for dependency'
+                  ? t('Waiting for dependency')
                   : null;
 
         const modelName =
@@ -176,7 +178,7 @@ export function SwimlaneTimeline({
                 <span className="truncate">{shortModelLabel(modelName)}</span>
                 {taskAttempts.length > 1 && (
                   <span className="rounded bg-muted px-1 text-[9px] font-medium">
-                    {taskAttempts.length} attempts
+                    {t('{count} attempts', { count: taskAttempts.length })}
                   </span>
                 )}
                 {(task.worktreeId || agent?.worktreeId) && (
@@ -213,7 +215,7 @@ export function SwimlaneTimeline({
                   )}
                 >
                   <span className="truncate">
-                    {waitStateLabel || fallbackDuration || visualStatus.replace(/_/g, ' ')}
+                    {waitStateLabel || fallbackDuration || t(visualStatus.replace(/_/g, ' '))}
                   </span>
                 </div>
               ) : (
@@ -242,8 +244,8 @@ export function SwimlaneTimeline({
                       key={attempt.id}
                       style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
                       title={[
-                        `Attempt #${attempt.attemptNumber}`,
-                        attempt.status,
+                        t('Attempt #{number}', { number: attempt.attemptNumber }),
+                        t(attempt.status),
                         attemptDuration,
                         attempt.error,
                       ]

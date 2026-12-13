@@ -12,10 +12,12 @@ import {
 } from '@/stores/right-dock-store';
 import { useSettingsStore } from '@/stores/settings-store';
 import { cn } from '@/lib/utils';
+import { useI18n } from '@/stores/language-store';
 import { DockChanges } from './ChangesPanel';
 import { ChangesTab } from '@/components/inspector/changes-tab';
 
 export function RightDock() {
+  const { t } = useI18n();
   useActivityMonitor();
 
   const open = useRightDockStore((state) => state.open);
@@ -55,7 +57,7 @@ export function RightDock() {
 
   return (
     <aside
-      aria-label="Side panel"
+      aria-label={t('Side panel')}
       aria-hidden={!open || undefined}
       onKeyDown={(event) => {
         if (event.key !== 'Escape' || !open) return;
@@ -81,7 +83,7 @@ export function RightDock() {
       {open && !isOverlay && (
         <div
           role="separator"
-          aria-label="Resize side panel"
+          aria-label={t('Resize side panel')}
           aria-orientation="vertical"
           aria-valuemin={RIGHT_DOCK_MIN_WIDTH}
           aria-valuemax={RIGHT_DOCK_MAX_WIDTH}
@@ -111,7 +113,7 @@ export function RightDock() {
       <header className="flex min-w-0 shrink-0 items-center justify-between gap-1.5 border-b border-border bg-card px-2.5 py-1.5">
         <div
           role="tablist"
-          aria-label="Right dock sections"
+          aria-label={t('Right dock sections')}
           className="inline-flex min-w-0 items-center rounded-lg border border-border bg-muted/40 p-0.5"
         >
           <button
@@ -127,7 +129,7 @@ export function RightDock() {
             )}
           >
             <Activity className="h-3.5 w-3.5 shrink-0" />
-            <span className={cn('truncate', isCompact && activeTab !== 'activity' && 'sr-only')}>Activity</span>
+            <span className={cn('truncate', isCompact && activeTab !== 'activity' && 'sr-only')}>{t('Activity')}</span>
             {counts.attention > 0 ? (
               <span className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-amber-500/20 px-1 text-[10px] font-semibold tabular-nums text-amber-600 dark:text-amber-400">
                 {counts.attention}
@@ -152,22 +154,22 @@ export function RightDock() {
             )}
           >
             <Globe className="h-3.5 w-3.5 shrink-0" />
-            <span className={cn('truncate', isCompact && activeTab !== 'browser' && 'sr-only')}>Browser</span>
+            <span className={cn('truncate', isCompact && activeTab !== 'browser' && 'sr-only')}>{t('Browser')}</span>
             {browserUrl && (
-              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" aria-label="Page active" />
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" aria-label={t('Page active')} />
             )}
           </button>
           <button
             type="button"
             role="tab"
             aria-selected={activeTab === 'changes'}
-            title="Changes"
+            title={t('Changes')}
             onClick={() => setTab('changes')}
             className={cn('inline-flex min-w-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
               activeTab === 'changes' ? 'bg-background text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground')}
           >
             <FileDiff className="h-3.5 w-3.5 shrink-0" />
-            <span className={cn('truncate', isCompact && activeTab !== 'changes' && 'sr-only')}>Changes</span>
+            <span className={cn('truncate', isCompact && activeTab !== 'changes' && 'sr-only')}>{t('Changes')}</span>
           </button>
         </div>
 
@@ -177,8 +179,8 @@ export function RightDock() {
             variant="ghost"
             size="icon"
             className="h-6 w-6 text-muted-foreground hover:text-foreground"
-            aria-label={expanded ? 'Restore side panel size' : 'Expand side panel'}
-            title={expanded ? 'Restore size' : 'Expand'}
+            aria-label={expanded ? t('Restore side panel size') : t('Expand side panel')}
+            title={expanded ? t('Restore size') : t('Expand')}
             onClick={() => setExpanded(!expanded)}
           >
             {expanded ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
@@ -188,8 +190,8 @@ export function RightDock() {
             variant="ghost"
             size="icon"
             className="h-6 w-6 text-muted-foreground hover:text-foreground"
-            aria-label="Close side panel"
-            title="Close"
+            aria-label={t('Close side panel')}
+            title={t('Close')}
             onClick={closeDock}
           >
             <X className="h-3.5 w-3.5" />

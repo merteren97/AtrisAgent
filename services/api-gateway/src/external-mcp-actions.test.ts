@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { actionTools, executeAction, validateAction } from './external-mcp-actions';
+import { actionTools, executeAction, isGitMutating, validateAction } from './external-mcp-actions';
 
 function fixture(t: TestContext) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'external mcp '));
@@ -30,7 +30,7 @@ test('policy rejects unsafe paths, links, special files, non-enumerated argument
   await assert.rejects(run('run_command', { command: 'npm test && whoami' }), /Invalid/);
   await assert.rejects(run('run_command', { command: 'npm test', cwd: temp }), /Unknown/);
   await assert.rejects(run('not_a_tool', {}), /Unknown/);
-  assert.equal(new Set(actionTools.map(tool => tool.name)).size, 9);
+  assert.equal(new Set(actionTools.map(tool => tool.name)).size, 10);
 });
 
 test('edits use exact revisions, unique matching, exclusive creation and cancellation', async t => {
@@ -135,4 +135,100 @@ test('batch reads validate every file and reject the whole batch on unsafe or ov
   fs.writeFileSync(note, 'é'.repeat(32 * 1024));
   assert.throws(() => validateAction(root, 'workspace_read_files', { paths }), /Combined/);
   await assert.rejects(run('read_files', { paths }), /Combined/);
+});
+
+test('workspace_git runs safe subcommands and rejects dangerous flags or metacharacters', async t => {
+  const { root, run } = fixture(t);
+  execFileSync('git', ['init', '--quiet'], { cwd: root });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: root });
+  execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: root });
+
+  const status = await run('git', { subcommand: 'status', args: ['--short'] }) as { exitCode: number; output: string };
+  assert.equal(status.exitCode, 0);
+  assert.match(status.output, /\?\? source\.ts/);
+
+  const statusNoArgs = await run('git', { subcommand: 'status' }) as { exitCode: number; output: string };
+  assert.equal(statusNoArgs.exitCode, 0);
+
+  const added = await run('git', { subcommand: 'add', args: ['source.ts'] }) as { exitCode: number };
+  assert.equal(added.exitCode, 0);
+  const committed = await run('git', { subcommand: 'commit', args: ['-m', 'initial commit'] }) as { exitCode: number; output: string };
+  assert.equal(committed.exitCode, 0, committed.output);
+  const log = await run('git', { subcommand: 'log', args: ['--oneline', '-n', '1'] }) as { exitCode: number; output: string };
+  assert.equal(log.exitCode, 0);
+  assert.match(log.output, /initial commit/);
+
+  // Disallowed subcommands
+  for (const subcommand of ['reset', 'clean', 'config', 'rebase', 'filter-branch']) {
+    assert.throws(() => validateAction(root, 'workspace_git', { subcommand }), /Invalid/);
+  }
+  // Disallowed flags, refspecs, metacharacters, traversal
+  for (const args of [
+    ['-c', 'core.pager=evil'],
+    ['--config-env=foo=BAR'],
+    ['--exec=evil'],
+    ['--upload-pack=evil'],
+    ['--receive-pack=evil'],
+    ['--ext-diff'],
+    ['--textconv'],
+    ['--output=out.txt'],
+    ['--force'],
+    ['-f'],
+    ['--hard'],
+    ['--mirror'],
+    ['--delete'],
+    ['-D', 'main'],
+    ['-C', '..'],
+    ['../outside'],
+    ['main;whoami'],
+    ['$(whoami)'],
+    ['a\nb'],
+    Array(13).fill('--short'),
+  ]) {
+    assert.throws(() => validateAction(root, 'workspace_git', { subcommand: 'status', args }));
+  }
+  assert.throws(() => validateAction(root, 'workspace_git', { subcommand: 'push', args: ['origin', '+main'] }), /refspec/);
+  assert.throws(() => validateAction(root, 'workspace_git', { subcommand: 'push', args: ['origin', ':main'] }), /refspec/);
+
+  // Read-only vs mutating classification
+  assert.equal(isGitMutating({ subcommand: 'status' }), false);
+  assert.equal(isGitMutating({ subcommand: 'branch', args: ['-a'] }), false);
+  assert.equal(isGitMutating({ subcommand: 'branch', args: ['new-branch'] }), true);
+  assert.equal(isGitMutating({ subcommand: 'remote', args: ['-v'] }), false);
+  assert.equal(isGitMutating({ subcommand: 'remote', args: ['add', 'origin', 'https://example.com/repo.git'] }), true);
+  assert.equal(isGitMutating({ subcommand: 'tag', args: ['-l'] }), false);
+  assert.equal(isGitMutating({ subcommand: 'tag', args: ['v1.0.0'] }), true);
+  assert.equal(isGitMutating({ subcommand: 'commit', args: ['-m', 'msg'] }), true);
+  assert.equal(isGitMutating({ subcommand: 'push' }), true);
+});
+
+test('generalized workspace_run_command runs safe single commands and blocks shells/chaining/denylist', async t => {
+  const { root, run } = fixture(t);
+  const nodeOut = await run('run_command', { command: 'node -e "console.log(\'hello from node\')"' }) as { exitCode: number; output: string };
+  assert.equal(nodeOut.exitCode, 0, nodeOut.output);
+  assert.match(nodeOut.output, /hello from node/);
+
+  const gitVer = await run('run_command', { command: 'git --version' }) as { exitCode: number; output: string };
+  assert.equal(gitVer.exitCode, 0, gitVer.output);
+  assert.match(gitVer.output, /git version/i);
+
+  for (const unsafe of [
+    'node -e "1" && whoami',
+    'node -e "1" || whoami',
+    'node -e "1"; whoami',
+    'node -e "1" | cat',
+    'node -e "`whoami`"',
+    'node -e "$(whoami)"',
+    'node -e "1" > out.txt',
+    'cmd /c whoami',
+    'powershell -Command Get-ChildItem',
+    'sh -c id',
+    'curl https://example.com',
+    'wget https://example.com',
+    'sudo rm -rf /',
+    './local-bin --help',
+    'node -e "unclosed',
+  ]) {
+    assert.throws(() => validateAction(root, 'workspace_run_command', { command: unsafe }), /Invalid/);
+  }
 });

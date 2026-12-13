@@ -23,6 +23,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { apiRequest } from '@/lib/api-client';
 import { cn } from '@/lib/utils';
+import { useI18n } from '@/stores/language-store';
 import { approvalDecisionFor, type ApprovalDecision } from '@/stores/mission-store';
 
 interface EventCardProps {
@@ -50,6 +51,7 @@ function asNumber(value: unknown): number | undefined {
 }
 
 export const EventCard = memo(function EventCard({ eventType, content, timestamp, agentRole, metadata = {} }: EventCardProps) {
+  const { t } = useI18n();
   const [decision, setDecision] = useState<'approved' | 'rejected' | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -64,20 +66,20 @@ export const EventCard = memo(function EventCard({ eventType, content, timestamp
         <CardHeader
           icon={<FileText className="h-4 w-4 text-primary" />}
           iconClass="bg-primary/20"
-          title="Mission plan generated"
+          title={t('Mission plan generated')}
           timestamp={timestamp}
-          badge="Orchestrator"
+          badge={t('Orchestrator')}
         />
         <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground/80">
-          {content || asString(metadata.summary) || 'The Orchestrator created an execution plan.'}
+          {content || asString(metadata.summary) || t('The Orchestrator created an execution plan.')}
         </p>
         {tasks.length > 0 && (
           <div className="space-y-1.5 rounded-lg border border-border/50 bg-background/60 p-3 text-xs">
             <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-              Execution steps
+              {t('Execution steps')}
             </div>
             {tasks.map((task, index) => {
-              const title = asString(task.title) || asString(task.description) || `Task ${index + 1}`;
+              const title = asString(task.title) || asString(task.description) || t('Task {index}', { index: index + 1 });
               const dependencies = Array.isArray(task.dependencies)
                 ? task.dependencies.filter((item): item is string => typeof item === 'string')
                 : [];
@@ -87,7 +89,7 @@ export const EventCard = memo(function EventCard({ eventType, content, timestamp
                   <span className="min-w-0 flex-1 truncate text-foreground/90">{title}</span>
                   {dependencies.length > 0 && (
                     <Badge variant="secondary" className="h-4 shrink-0 py-0 text-[9px]">
-                      Depends on {dependencies.length}
+                      {t('Depends on {count}', { count: dependencies.length })}
                     </Badge>
                   )}
                 </div>
@@ -98,18 +100,18 @@ export const EventCard = memo(function EventCard({ eventType, content, timestamp
         <div className="flex flex-wrap items-center gap-2">
           {asString(metadata.planId) && (
             <Badge variant="outline" className="text-[10px] text-muted-foreground">
-              Plan {asString(metadata.planId)!.slice(0, 8)}
+              {t('Plan {id}', { id: asString(metadata.planId)!.slice(0, 8) })}
             </Badge>
           )}
           {asNumber(metadata.taskCount) !== undefined && (
             <span className="flex items-center gap-1.5 rounded-md border border-border bg-background/50 px-2 py-1 text-xs text-muted-foreground">
               <ListTodo className="h-3.5 w-3.5" />
-              {asNumber(metadata.taskCount)} tasks
+              {t('{count} tasks', { count: asNumber(metadata.taskCount)! })}
             </span>
           )}
         </div>
         <p className="text-[11px] text-muted-foreground">
-          A separate approval card is shown when the selected trust mode requires plan approval.
+          {t('A separate approval card is shown when the selected trust mode requires plan approval.')}
         </p>
       </Card>
     );
@@ -128,15 +130,19 @@ export const EventCard = memo(function EventCard({ eventType, content, timestamp
       && (!lifecycleStatus || lifecycleStatus === 'pending');
     const isPlanApproval = approvalType === 'plan' || approvalType === 'plan_approval';
     const isWorkerRouteApproval = approvalType === 'worker_route';
-    const decisionLabel = effectiveDecision === 'approved' ? 'Approved' : 'Rejected';
+    const decisionLabel = effectiveDecision === 'approved' ? t('Approved') : t('Rejected');
     const title = effectiveDecision
-      ? `${isWorkerRouteApproval ? 'Subagent model selection' : isPlanApproval ? 'Execution plan' : normalizedType} ${effectiveDecision}`
-      : isWorkerRouteApproval ? 'Confirm subagent model selection'
-        : isPlanApproval ? 'Execution plan approval required' : `${normalizedType} approval required`;
+      ? isWorkerRouteApproval
+        ? (effectiveDecision === 'approved' ? t('Subagent model selection approved') : t('Subagent model selection rejected'))
+        : isPlanApproval
+          ? (effectiveDecision === 'approved' ? t('Execution plan approved') : t('Execution plan rejected'))
+          : (effectiveDecision === 'approved' ? t('{type} approved', { type: normalizedType }) : t('{type} rejected', { type: normalizedType }))
+      : isWorkerRouteApproval ? t('Confirm subagent model selection')
+        : isPlanApproval ? t('Execution plan approval required') : t('{type} approval required', { type: normalizedType });
 
     const handleDecision = async (nextDecision: 'approved' | 'rejected') => {
       if (!approvalId) {
-        setSubmitError('This approval event does not include a persisted approval ID. Refresh the mission timeline.');
+        setSubmitError(t('This approval event does not include a persisted approval ID. Refresh the mission timeline.'));
         return;
       }
       setIsSubmitting(true);
@@ -148,7 +154,7 @@ export const EventCard = memo(function EventCard({ eventType, content, timestamp
         });
         setDecision(nextDecision);
       } catch (error) {
-        setSubmitError(error instanceof Error ? error.message : 'The approval decision could not be submitted.');
+        setSubmitError(error instanceof Error ? error.message : t('The approval decision could not be submitted.'));
       } finally {
         setIsSubmitting(false);
       }
@@ -163,7 +169,7 @@ export const EventCard = memo(function EventCard({ eventType, content, timestamp
           timestamp={timestamp}
         />
         <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground/80">
-          {content || asString(metadata.description) || 'The runtime requested permission for a restricted operation.'}
+          {content || asString(metadata.description) || t('The runtime requested permission for a restricted operation.')}
         </p>
         {submitError && !effectiveDecision && (
           <div className="rounded-md border border-destructive/30 bg-destructive/10 p-2 text-xs text-destructive">
@@ -183,14 +189,14 @@ export const EventCard = memo(function EventCard({ eventType, content, timestamp
           ) : isPendingApproval ? (
             <>
               <Button size="sm" disabled={isSubmitting || !approvalId} onClick={() => void handleDecision('approved')}>
-                <Check className="mr-1.5 h-4 w-4" />{isWorkerRouteApproval ? 'Use proposed models' : 'Approve'}
+                <Check className="mr-1.5 h-4 w-4" />{isWorkerRouteApproval ? t('Use proposed models') : t('Approve')}
               </Button>
               <Button size="sm" variant="outline" disabled={isSubmitting || !approvalId} onClick={() => void handleDecision('rejected')}>
-                <X className="mr-1.5 h-4 w-4" />{isWorkerRouteApproval ? 'Stop this run' : 'Reject'}
+                <X className="mr-1.5 h-4 w-4" />{isWorkerRouteApproval ? t('Stop this run') : t('Reject')}
               </Button>
             </>
           ) : (
-            <Badge variant="outline">{isApprovalResponse ? 'Decision recorded' : 'Approval unavailable'}</Badge>
+            <Badge variant="outline">{isApprovalResponse ? t('Decision recorded') : t('Approval unavailable')}</Badge>
           )}
         </div>
       </Card>
@@ -205,17 +211,17 @@ export const EventCard = memo(function EventCard({ eventType, content, timestamp
         <CardHeader
           icon={<RotateCcw className="h-4 w-4 text-amber-400" />}
           iconClass="bg-amber-500/20"
-          title="Revision returned to Builder"
+          title={t('Revision returned to Builder')}
           timestamp={timestamp}
-          badge="Reviewer → same Builder"
+          badge={t('Reviewer → same Builder')}
         />
         {(attempt !== undefined || maxAttempts !== undefined) && (
           <Badge variant="secondary" className="w-fit text-[10px]">
-            Attempt {attempt ?? '—'} / {maxAttempts ?? '—'}
+            {t('Attempt {attempt} / {maxAttempts}', { attempt: attempt ?? '—', maxAttempts: maxAttempts ?? '—' })}
           </Badge>
         )}
         <div className="rounded-lg border border-amber-500/20 bg-background/50 p-3 text-sm leading-relaxed text-amber-200">
-          {content || asString(metadata.reason) || 'The Builder must revise and resubmit the same task.'}
+          {content || asString(metadata.reason) || t('The Builder must revise and resubmit the same task.')}
         </div>
       </Card>
     );
@@ -232,7 +238,7 @@ export const EventCard = memo(function EventCard({ eventType, content, timestamp
         <CardHeader
           icon={<Code2 className="h-4 w-4 text-primary" />}
           iconClass="bg-primary/10"
-          title={eventType === 'changes_applied' ? 'Changes applied' : 'Workspace change'}
+          title={eventType === 'changes_applied' ? t('Changes applied') : t('Workspace change')}
           timestamp={timestamp}
         />
         <p className="text-sm text-foreground/80">{content}</p>
@@ -242,7 +248,7 @@ export const EventCard = memo(function EventCard({ eventType, content, timestamp
           </div>
         )}
         {diff && <pre className="max-h-52 overflow-auto rounded-lg border border-white/10 bg-zinc-950 p-3 text-[11px] text-zinc-300">{diff}</pre>}
-        {checkpointId && <Badge variant="outline" className="w-fit text-[10px]">Checkpoint {checkpointId.slice(0, 8)}</Badge>}
+        {checkpointId && <Badge variant="outline" className="w-fit text-[10px]">{t('Checkpoint {id}', { id: checkpointId.slice(0, 8) })}</Badge>}
       </Card>
     );
   }
@@ -255,14 +261,14 @@ export const EventCard = memo(function EventCard({ eventType, content, timestamp
         <CardHeader
           icon={<GitCompare className="h-4 w-4 text-indigo-400" />}
           iconClass="bg-indigo-500/20"
-          title={selectedCandidateId ? 'Candidate selected' : 'Candidate evaluation'}
+          title={selectedCandidateId ? t('Candidate selected') : t('Candidate evaluation')}
           timestamp={timestamp}
-          badge="Isolated worktrees"
+          badge={t('Isolated worktrees')}
         />
-        <p className="text-sm text-foreground/80">{reason || content || 'Candidate results are being evaluated from persisted review data.'}</p>
-        {selectedCandidateId && <Badge variant="outline" className="w-fit">Candidate {selectedCandidateId.slice(0, 8)}</Badge>}
+        <p className="text-sm text-foreground/80">{reason || content || t('Candidate results are being evaluated from persisted review data.')}</p>
+        {selectedCandidateId && <Badge variant="outline" className="w-fit">{t('Candidate {id}', { id: selectedCandidateId.slice(0, 8) })}</Badge>}
         {!selectedCandidateId && (
-          <p className="text-[11px] text-muted-foreground">Selection is performed by the Orchestrator and Merge Coordinator; the UI does not invent scores.</p>
+          <p className="text-[11px] text-muted-foreground">{t('Selection is performed by the Orchestrator and Merge Coordinator; the UI does not invent scores.')}</p>
         )}
       </Card>
     );
@@ -276,27 +282,27 @@ export const EventCard = memo(function EventCard({ eventType, content, timestamp
         <CardHeader
           icon={<Award className="h-4 w-4 text-emerald-400" />}
           iconClass="bg-emerald-500/20"
-          title="Mission completed"
+          title={t('Mission completed')}
           timestamp={timestamp}
-          badge="Verified workflow"
+          badge={t('Verified workflow')}
         />
-        <p className="text-sm leading-relaxed text-foreground/90">{content || asString(metadata.summary) || 'The mission completed.'}</p>
+        <p className="text-sm leading-relaxed text-foreground/90">{content || asString(metadata.summary) || t('The mission completed.')}</p>
         {completed !== undefined && total !== undefined && (
-          <Badge variant="outline" className="w-fit border-emerald-500/30 text-emerald-400">{completed}/{total} tasks completed</Badge>
+          <Badge variant="outline" className="w-fit border-emerald-500/30 text-emerald-400">{t('{completed}/{total} tasks completed', { completed, total })}</Badge>
         )}
       </Card>
     );
   }
 
   const eventConfig: Record<string, { icon: ReactNode; color: string; label: string }> = {
-    agent_started: { icon: <Rocket className="h-3.5 w-3.5" />, color: 'text-emerald-400', label: 'Started' },
-    agent_progressed: { icon: <Rocket className="h-3.5 w-3.5" />, color: 'text-primary', label: 'Progress' },
-    check_completed: { icon: <CheckCircle2 className="h-3.5 w-3.5" />, color: 'text-emerald-400', label: 'Check' },
-    mission_failed: { icon: <XCircle className="h-3.5 w-3.5" />, color: 'text-destructive', label: 'Failed' },
-    task_failed: { icon: <XCircle className="h-3.5 w-3.5" />, color: 'text-destructive', label: 'Task failed' },
-    approval_responded: { icon: <ShieldAlert className="h-3.5 w-3.5" />, color: 'text-primary', label: 'Approval' },
-    tool_call_started: { icon: <Hammer className="h-3.5 w-3.5" />, color: 'text-muted-foreground', label: 'Tool' },
-    tool_call_completed: { icon: <Hammer className="h-3.5 w-3.5" />, color: 'text-muted-foreground', label: 'Tool' },
+    agent_started: { icon: <Rocket className="h-3.5 w-3.5" />, color: 'text-emerald-400', label: t('Started') },
+    agent_progressed: { icon: <Rocket className="h-3.5 w-3.5" />, color: 'text-primary', label: t('Progress') },
+    check_completed: { icon: <CheckCircle2 className="h-3.5 w-3.5" />, color: 'text-emerald-400', label: t('Check') },
+    mission_failed: { icon: <XCircle className="h-3.5 w-3.5" />, color: 'text-destructive', label: t('Failed') },
+    task_failed: { icon: <XCircle className="h-3.5 w-3.5" />, color: 'text-destructive', label: t('Task failed') },
+    approval_responded: { icon: <ShieldAlert className="h-3.5 w-3.5" />, color: 'text-primary', label: t('Approval') },
+    tool_call_started: { icon: <Hammer className="h-3.5 w-3.5" />, color: 'text-muted-foreground', label: t('Tool') },
+    tool_call_completed: { icon: <Hammer className="h-3.5 w-3.5" />, color: 'text-muted-foreground', label: t('Tool') },
   };
   const config = eventConfig[eventType] || {
     icon: <Rocket className="h-3.5 w-3.5" />,
@@ -315,7 +321,7 @@ export const EventCard = memo(function EventCard({ eventType, content, timestamp
           <span className="shrink-0 text-[10px] text-muted-foreground/60">{timestamp}</span>
         </div>
         <div className="mt-1 flex items-center gap-1.5">
-          {agentRole && <Badge variant="outline" className="h-4 px-1.5 text-[10px]">{ROLE_LABELS[agentRole] || agentRole}</Badge>}
+          {agentRole && <Badge variant="outline" className="h-4 px-1.5 text-[10px]">{ROLE_LABELS[agentRole] ? t(ROLE_LABELS[agentRole]) : agentRole}</Badge>}
           <Badge variant="secondary" className="h-4 px-1.5 text-[10px] capitalize">{config.label}</Badge>
         </div>
       </div>

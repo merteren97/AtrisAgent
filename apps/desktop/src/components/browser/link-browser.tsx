@@ -8,6 +8,7 @@ import { isTauriRuntime } from '@/lib/secure-storage';
 import { browserUrl, useBrowserStore } from '@/stores/browser-store';
 import { useRightDockStore } from '@/stores/right-dock-store';
 import { cn } from '@/lib/utils';
+import { useI18n } from '@/stores/language-store';
 
 type NavigationEvent = { url: string; loading: boolean };
 
@@ -18,6 +19,7 @@ const QUICK_URLS = [
 ] as const;
 
 export function LinkBrowser() {
+  const { t } = useI18n();
   const { url, requestId, open, close } = useBrowserStore();
   const dockOpen = useRightDockStore((state) => state.open);
   const activeTab = useRightDockStore((state) => state.activeTab);
@@ -192,7 +194,7 @@ export function LinkBrowser() {
     if (!raw) return;
     const next = browserUrl(/^[a-z][a-z\d+.-]*:/i.test(raw) ? raw : `https://${raw}`);
     if (!next) {
-      setError('Enter a valid HTTP or HTTPS address.');
+      setError(t('Enter a valid HTTP or HTTPS address.'));
       return;
     }
     setError('');
@@ -228,7 +230,7 @@ export function LinkBrowser() {
             variant="ghost"
             size="icon"
             className="h-7 w-7"
-            aria-label="Back"
+            aria-label={t('Back')}
             disabled={!native || !url}
             onClick={() => action('back')}
           >
@@ -239,7 +241,7 @@ export function LinkBrowser() {
             variant="ghost"
             size="icon"
             className="h-7 w-7"
-            aria-label="Forward"
+            aria-label={t('Forward')}
             disabled={!native || !url}
             onClick={() => action('forward')}
           >
@@ -250,7 +252,7 @@ export function LinkBrowser() {
             variant="ghost"
             size="icon"
             className="h-7 w-7"
-            aria-label="Reload"
+            aria-label={t('Reload')}
             disabled={!url}
             onClick={() => action('reload')}
           >
@@ -265,8 +267,8 @@ export function LinkBrowser() {
           <Globe className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
           <Input
             ref={toolbarInput}
-            aria-label="Web address"
-            placeholder="Enter http:// or https:// URL…"
+            aria-label={t('Web address')}
+            placeholder={t('Enter http:// or https:// URL…')}
             value={address}
             onChange={(event) => setAddress(event.target.value)}
             onKeyDown={(event) => {
@@ -282,12 +284,12 @@ export function LinkBrowser() {
             variant="ghost"
             size="sm"
             className="h-7 shrink-0 gap-1 px-2 text-[11px] text-muted-foreground hover:text-foreground"
-            aria-label="Close page"
-            title="Close page"
+            aria-label={t('Close page')}
+            title={t('Close page')}
             onClick={close}
           >
             <X className="h-3 w-3" />
-            <span className="hidden sm:inline">Close page</span>
+            <span className="hidden sm:inline">{t('Close page')}</span>
           </Button>
         )}
       </div>
@@ -303,14 +305,14 @@ export function LinkBrowser() {
           <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-full border border-border bg-muted/40 text-muted-foreground">
             <Globe className="h-5 w-5" />
           </div>
-          <h2 className="text-sm font-semibold text-foreground">Built-in Browser</h2>
+          <h2 className="text-sm font-semibold text-foreground">{t('Built-in Browser')}</h2>
           <p className="mt-1 max-w-[260px] text-xs leading-relaxed text-muted-foreground">
-            Open a local dev server, documentation page, or any link side-by-side with your workspace.
+            {t('Open a local dev server, documentation page, or any link side-by-side with your workspace.')}
           </p>
           <form onSubmit={navigateEmpty} className="mt-4 flex w-full max-w-xs items-center gap-1.5">
             <Input
               ref={emptyInput}
-              aria-label="Open URL"
+              aria-label={t('Open URL')}
               placeholder="http://localhost:3000"
               value={emptyAddress}
               onChange={(event) => setEmptyAddress(event.target.value)}
@@ -320,7 +322,7 @@ export function LinkBrowser() {
               className="h-8 flex-1 text-xs"
             />
             <Button type="submit" size="sm" className="h-8 shrink-0 px-3 text-xs" disabled={!emptyAddress.trim()}>
-              Open
+              {t('Open')}
             </Button>
           </form>
           <div className="mt-4 flex flex-wrap items-center justify-center gap-1.5">
@@ -343,7 +345,7 @@ export function LinkBrowser() {
               {!native && (
                 <iframe
                   key={frameRevision}
-                  title="Web page"
+                  title={t('Web page')}
                   src={url}
                   sandbox="allow-forms allow-scripts allow-same-origin allow-popups"
                   onLoad={() => setLoading(false)}
@@ -354,7 +356,7 @@ export function LinkBrowser() {
           </div>
           {!native && (
             <p className="shrink-0 border-t border-border px-3 py-1.5 text-[11px] text-muted-foreground">
-              Browser preview: some websites do not allow embedding.
+              {t('Browser preview: some websites do not allow embedding.')}
             </p>
           )}
         </>

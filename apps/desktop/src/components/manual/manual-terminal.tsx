@@ -5,6 +5,7 @@ import { FitAddon } from '@xterm/addon-fit';
 import { useTheme } from 'next-themes';
 import '@xterm/xterm/css/xterm.css';
 import { apiRequest } from '@/lib/api-client';
+import { t as translateNow, useI18n } from '@/stores/language-store';
 import { TerminalOutputFrames } from './terminal-output-frames';
 
 export interface TerminalSnapshot {
@@ -90,7 +91,7 @@ function createEngine(id: string) {
     if (disposed || snapshotEpoch !== epoch) return;
     if (snapshot.columns && snapshot.rows) size = snapshot.columns+':'+snapshot.rows;
     after = snapshot.sequence;
-    update(status === 'open' ? null : 'Agent '+status+'. Use Open agent to reconnect.');
+    update(status === 'open' ? null : translateNow('Agent {status}. Use Open agent to reconnect.', { status: translateNow(status) }));
     if (container.parentElement === parking && status !== 'open') evictIdleParkedEngines(id);
   };
   const resize = () => {
@@ -212,6 +213,7 @@ export function disposeManualTerminal(id: string) {
 }
 
 export function ManualTerminal({ id, generation = 0 }: { id: string; generation?: number }) {
+  const { t } = useI18n();
   const host = useRef<HTMLDivElement>(null);
   const [error, setError] = useState<string | null>(null);
   const { resolvedTheme, forcedTheme } = useTheme();
@@ -235,6 +237,6 @@ export function ManualTerminal({ id, generation = 0 }: { id: string; generation?
   }, [id, generation, effectiveTheme]);
   return <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-background">
     {error && <p role="status" className="shrink-0 border-b border-border px-3 py-2 text-xs text-muted-foreground">{error}</p>}
-    <div ref={host} className="min-h-0 flex-1 p-2" aria-label="Interactive agent terminal" />
+    <div ref={host} className="min-h-0 flex-1 p-2" aria-label={t('Interactive agent terminal')} />
   </div>;
 }

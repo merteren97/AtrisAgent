@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { ImageIcon, Loader2, Maximize2 } from 'lucide-react';
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
 import { useWorkspaceStore } from '@/stores/workspace-store';
+import { useI18n } from '@/stores/language-store';
 import { apiRequest } from '@/lib/api-client';
 import { isTauriRuntime } from '@/lib/secure-storage';
 import { getPlanningMediaGrant, invalidatePlanningMediaGrant } from '@/lib/planning-media-cache';
@@ -175,6 +176,7 @@ export function ChatImageThumbnail({
   planId?: string;
   className?: string;
 }) {
+  const { t } = useI18n();
   const [url, setUrl] = useState<string>();
   const [error, setError] = useState(false);
   const [open, setOpen] = useState(false);
@@ -245,7 +247,7 @@ export function ChatImageThumbnail({
       <button
         type="button"
         onClick={() => setOpen(true)}
-        aria-label={`Preview ${image.name}`}
+        aria-label={t('Preview {name}', { name: image.name })}
         title={image.path}
         className={`group relative flex min-w-0 max-w-xs flex-col overflow-hidden rounded-xl border border-border bg-card text-left transition-colors hover:border-primary/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${className}`}
       >
@@ -277,7 +279,7 @@ export function ChatImageThumbnail({
           ) : error ? (
             <div className="flex flex-col items-center gap-1 p-2 text-center text-[10px] text-muted-foreground">
               <ImageIcon className="h-5 w-5" />
-              <span>Image unavailable</span>
+              <span>{t('Image unavailable')}</span>
             </div>
           ) : (
             <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
@@ -302,7 +304,7 @@ export function ChatImageThumbnail({
           )}
           {!url && (
             <p role="status" className="py-12 text-center text-sm text-muted-foreground">
-              {error ? 'Image unavailable' : 'Loading image…'}
+              {error ? t('Image unavailable') : t('Loading image…')}
             </p>
           )}
           <p className="truncate text-xs text-muted-foreground select-all" title={image.path}>
@@ -325,9 +327,10 @@ export function ChatImageGallery({
   workspaceId?: string;
   planId?: string;
 }) {
+  const { t } = useI18n();
   if (!images.length) return null;
   return (
-    <div aria-label="Image previews" className="mt-3 flex flex-wrap gap-2.5">
+    <div aria-label={t('Image previews')} className="mt-3 flex flex-wrap gap-2.5">
       {images.map((img) => (
         <ChatImageThumbnail key={img.path} image={img} cwd={cwd} workspaceId={workspaceId} planId={planId} />
       ))}

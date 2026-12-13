@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { redactSensitiveString } from '@atris-agent-code/event-bus';
-import { ActionBroker } from '@atris-agent-code/policy-engine';
+import { ActionBroker, PolicyEngine } from '@atris-agent-code/policy-engine';
 
 type Args = Record<string, unknown>;
 type Field = { type: 'string'; maxLength: number; minLength: number; description?: string; enum?: string[] };
@@ -25,11 +25,108 @@ const field = (maxLength: number, minLength = 1): Field => ({ type: 'string', mi
 const file = { ...field(512), description: 'Workspace-relative path using forward slashes.' };
 const directory = { ...file, description: 'Workspace-relative directory or "." for root.' };
 const expectedHash = { ...field(64), description: 'Current SHA-256 from workspace_read_file.' };
-const commands = ['npm test', 'npm run build', 'npm run typecheck'];
 const limit = 64 * 1024;
-const broker = new ActionBroker();
-function tool(name: string, description: string, properties: Record<string, Rule>) {
-  return { name, description, inputSchema: { type: 'object' as const, properties, required: Object.keys(properties), additionalProperties: false } };
+const policyEngine = new PolicyEngine('balanced');
+const broker = new ActionBroker(policyEngine);
+export const GIT_READ_SUBCOMMANDS = new Set(['status', 'log', 'branch', 'diff', 'show', 'rev-parse', 'remote', 'tag']);
+export const GIT_WRITE_SUBCOMMANDS = new Set(['fetch', 'pull', 'checkout', 'switch', 'merge', 'add', 'commit', 'push', 'stash', 'restore']);
+const GIT_NETWORK_SUBCOMMANDS = new Set(['fetch', 'pull', 'push']);
+const GIT_SUBCOMMANDS = [...GIT_READ_SUBCOMMANDS, ...GIT_WRITE_SUBCOMMANDS];
+const BLOCKED_GIT_FLAGS = new Set([
+  '-c', '--config-env', '--exec', '--exec-path', '--upload-pack', '--receive-pack',
+  '--ext-diff', '--textconv', '--output', '--force', '-f', '--force-with-lease',
+  '--force-if-includes', '--hard', '--mirror', '--delete', '--git-dir', '--work-tree',
+  '--namespace', '--bare', '--paginate', '--no-replace-objects', '--super-prefix',
+]);
+const BLOCKED_COMMAND_BINS = new Set([
+  'cmd', 'powershell', 'pwsh', 'sh', 'bash', 'zsh', 'dash', 'ksh', 'wsl',
+  'mshta', 'cscript', 'wscript', 'reg', 'net', 'sc', 'runas', 'certutil', 'bitsadmin',
+  'curl', 'wget', 'sudo', 'su', 'mkfs', 'format', 'dd', 'shutdown', 'reboot',
+]);
+
+export function isGitMutating(args?: Record<string, unknown>): boolean {
+  const subcommand = typeof args?.subcommand === 'string' ? args.subcommand : '';
+  if (!GIT_READ_SUBCOMMANDS.has(subcommand)) return true;
+  const list = Array.isArray(args?.args) ? args.args.filter((v): v is string => typeof v === 'string') : [];
+  if (subcommand === 'branch') {
+    return list.some(a => !/^-(?:a|r|v|vv)$|^--(?:all|remotes|verbose|list|show-current|contains|no-contains|merged|no-merged|no-color|no-abbrev|points-at)(?:=|$)|^--(?:sort|format|color|abbrev)=/.test(a));
+  }
+  if (subcommand === 'remote') {
+    if (!list.length) return false;
+    return !(list[0] === '-v' || list[0] === '--verbose' || list[0] === 'show' || list[0] === 'get-url');
+  }
+  if (subcommand === 'tag') {
+    return list.some(a => !/^-(?:l|v|n\d*)$|^--(?:list|verify|contains|no-contains|merged|no-merged|points-at)(?:=|$)|^--(?:sort|format)=/.test(a));
+  }
+  return false;
+}
+
+function validateGitArgs(subcommand: string, rawArgs: string[]): void {
+  if (!GIT_READ_SUBCOMMANDS.has(subcommand) && !GIT_WRITE_SUBCOMMANDS.has(subcommand)) {
+    throw new Error('Invalid argument: subcommand');
+  }
+  for (const arg of rawArgs) {
+    if (/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(arg) || /(&&|\|\||[;|`]|\$\()/.test(arg)) {
+      throw new Error('Invalid argument: args');
+    }
+    if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(arg)) {
+      throw new Error('Workspace path is restricted.');
+    }
+    const flag = arg.split('=')[0].toLowerCase();
+    if (BLOCKED_GIT_FLAGS.has(flag) || arg === '-D' || arg === '-C' || /^-C.+/.test(arg) || /^-c.+=/.test(arg) || /^-[a-zA-Z]*f[a-zA-Z]*$/.test(arg)) {
+      throw new Error('Unsafe git flag is restricted.');
+    }
+    if (subcommand === 'push' && !arg.startsWith('-') && (arg.startsWith('+') || arg.startsWith(':'))) {
+      throw new Error('Unsafe git refspec is restricted.');
+    }
+  }
+}
+
+function tokenizeCommand(command: string): string[] {
+  const trimmed = command.trim();
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed) || /(&&|\|\||[;&|<>`]|\$\()/.test(trimmed)) {
+    throw new Error('Invalid command: unsafe shell syntax.');
+  }
+  const tokens: string[] = [];
+  let current = '';
+  let quote: '"' | "'" | null = null;
+  let hasToken = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      hasToken = true;
+    } else if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(current);
+        current = '';
+        hasToken = false;
+      }
+    } else {
+      current += ch;
+      hasToken = true;
+    }
+  }
+  if (quote) throw new Error('Invalid command: unclosed quote.');
+  if (hasToken) tokens.push(current);
+  if (!tokens.length || tokens.length > 33) throw new Error('Invalid command.');
+  const bin = tokens[0];
+  if (!bin || /[\\/:]/.test(bin) || bin.includes('..')) throw new Error('Invalid command: executable must be a bare command name.');
+  const baseBin = bin.toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, '');
+  if (BLOCKED_COMMAND_BINS.has(baseBin)) throw new Error('Invalid command: executable is restricted.');
+  const check = policyEngine.validateCommand(trimmed);
+  if (!check.allowed) throw new Error('Invalid command: ' + (check.reason ?? 'blocked by policy.'));
+  return tokens;
+}
+
+function tool(name: string, description: string, properties: Record<string, Rule>, required = Object.keys(properties)) {
+  return { name, description, inputSchema: { type: 'object' as const, properties, required, additionalProperties: false } };
 }
 
 export const actionTools = [
@@ -49,8 +146,12 @@ export const actionTools = [
     path: file, expectedHash, find: field(limit), replace: field(limit, 0),
   }),
   tool('workspace_git_diff', 'Show unstaged git diff for one existing workspace file.', { path: file }),
-  tool('workspace_run_command', 'Run a local npm script with explicit approval. Executes project code with local user privileges.', {
-    command: { ...field(32), enum: commands },
+  tool('workspace_git', 'Run a safe git subcommand in the workspace. Mutating/network subcommands require edit/build/delegate access and explicit approval.', {
+    subcommand: { ...field(32), enum: GIT_SUBCOMMANDS, description: 'Git subcommand to run.' },
+    args: { type: 'array', items: field(256), minItems: 0, maxItems: 12 },
+  }, ['subcommand']),
+  tool('workspace_run_command', 'Run a single local command with explicit approval (no shell chaining). Executes project code with local user privileges.', {
+    command: { ...field(512), description: 'Single command without shell chaining or redirections (e.g. "npm test", "cargo test", "dotnet test", "python -m pytest").' },
   }),
 ];
 
@@ -81,8 +182,12 @@ function checkedPath(root: string, relative: string, write = false, command?: st
 
 function resolveAction(cwd: string, name: string, args: Args) {
   const schema = actionTools.find(t => t.name === name)?.inputSchema;
-  if (!schema || Object.keys(args).some(k => !schema.required.includes(k))) throw new Error('Unknown action or argument.');
+  if (!schema || Object.keys(args).some(k => !Object.prototype.hasOwnProperty.call(schema.properties, k))) throw new Error('Unknown action or argument.');
   for (const [key, rule] of Object.entries(schema.properties)) {
+    if (args[key] === undefined) {
+      if (schema.required.includes(key)) throw new Error('Invalid argument: ' + key);
+      continue;
+    }
     if (!validArgument(rule, args[key])) throw new Error('Invalid argument: ' + key);
   }
   const write = name === 'workspace_write_file' || name === 'workspace_apply_patch';
@@ -102,12 +207,31 @@ function resolveAction(cwd: string, name: string, args: Args) {
     });
     return { root, target: root, files };
   }
+  if (name === 'workspace_git') {
+    const subcommand = String(args.subcommand);
+    const gitArgs = (args.args as string[] | undefined) ?? [];
+    validateGitArgs(subcommand, gitArgs);
+    const action = subcommand === 'push' ? 'gitPush' : (subcommand === 'commit' || subcommand === 'add') ? 'gitCommit' : isGitMutating(args) ? 'commandExecution' : 'plan';
+    broker.assertAllowed({
+      action,
+      toolName: action === 'gitPush' ? 'git_push' : action === 'gitCommit' ? 'git_commit' : action === 'commandExecution' ? 'run_command' : 'read_file',
+      profile: 'ask', role: 'builder', boundary: 'workspace',
+      command: action === 'commandExecution' ? 'git ' + subcommand : undefined,
+      workspacePath: root, path: root,
+      runtimeCapabilities: { worktreeAwareness: true, interactiveApproval: true, structuredEventStreaming: true },
+    });
+    const stat = fs.lstatSync(root, { throwIfNoEntry: false });
+    if (!stat?.isDirectory()) throw new Error('Directory not found.');
+    return { root, target: root };
+  }
+  if (name === 'workspace_run_command') {
+    tokenizeCommand(String(args.command));
+  }
   const command = name === 'workspace_git_diff' ? 'git diff --no-ext-diff --no-textconv -- ' + args.path : args.command as string | undefined;
   const target = checkedPath(root, (args.path as string | undefined) ?? '.', write, command);
   const stat = fs.lstatSync(target, { throwIfNoEntry: false });
   if (name === 'workspace_tree' || name === 'workspace_list_files' || name === 'workspace_search' || name === 'workspace_run_command') {
     if (!stat?.isDirectory()) throw new Error('Directory not found.');
-    if (command && !fs.statSync(checkedPath(root, 'package.json'), { throwIfNoEntry: false })?.isFile()) throw new Error('Missing package.json.');
   } else if (args.expectedHash === 'new') {
     if (stat || !fs.statSync(path.dirname(target), { throwIfNoEntry: false })?.isDirectory()) throw new Error('Expected a new file in an existing directory.');
   } else if (!stat?.isFile()) throw new Error('File not found.');
@@ -212,20 +336,24 @@ function executable(root: string, name: string) {
   throw new Error(name + ' is unavailable on PATH.');
 }
 
-// npm scripts run as the local user. Never pass gateway credentials, arbitrary flags or shell input.
-async function runApproved(root: string, args: Args, signal: AbortSignal) {
-  const git = !args.command;
-  let file: string;
-  let argv: string[];
-  if (git) {
-    file = executable(root, windows ? 'git.exe' : 'git');
-    argv = ['--literal-pathspecs', '-c', 'core.fsmonitor=false', 'diff', '--no-ext-diff', '--no-textconv', '--', String(args.path)];
-  } else {
-    file = executable(root, windows ? 'node.exe' : 'npm');
-    argv = String(args.command).split(' ').slice(1);
-    // A standalone Node distribution (including the packaged runtime) may not ship npm.
-    if (windows) argv.unshift(executable(root, path.join('node_modules', 'npm', 'bin', 'npm-cli.js')));
+function resolveCommandExecutable(root: string, bin: string, argv: string[]): { file: string; argv: string[] } {
+  if (windows) {
+    const lower = bin.toLowerCase().replace(/\.exe$/i, '');
+    if (lower === 'npm' || lower === 'npx') {
+      const cli = executable(root, path.join('node_modules', 'npm', 'bin', lower === 'npm' ? 'npm-cli.js' : 'npx-cli.js'));
+      return { file: executable(root, 'node.exe'), argv: [cli, ...argv] };
+    }
+    if (/\.(?:cmd|bat)$/i.test(bin)) {
+      throw new Error('Batch scripts are not allowed directly; invoke via node or npx.');
+    }
+    const candidate = /\.exe$/i.test(bin) ? bin : bin + '.exe';
+    return { file: executable(root, candidate), argv };
   }
+  return { file: executable(root, bin), argv };
+}
+
+// Approved commands run as the local user without a shell. Never pass gateway credentials or shell input.
+async function spawnApproved(root: string, file: string, argv: string[], timeoutMs: number, signal: AbortSignal) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|TEMP|TMP|TMPDIR|LOCALAPPDATA|APPDATA|USERPROFILE|HOME|LANG)$/i.test(key)));
   return new Promise<{ exitCode: number | null; output: string; truncated: boolean }>((resolve, reject) => {
@@ -251,7 +379,7 @@ async function runApproved(root: string, args: Args, signal: AbortSignal) {
         try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
       }
     }
-    const timer = setTimeout(stop, git ? 15_000 : 180_000);
+    const timer = setTimeout(stop, timeoutMs);
     signal.addEventListener('abort', stop, { once: true });
     for (const stream of [child.stdout, child.stderr]) stream.on('data', (chunk: Buffer) => {
       if (size < limit) chunks.push(chunk.subarray(0, limit - size));
@@ -266,6 +394,25 @@ async function runApproved(root: string, args: Args, signal: AbortSignal) {
       resolve({ exitCode, output, truncated: size > limit });
     });
   });
+}
+
+async function runApproved(root: string, name: string, args: Args, signal: AbortSignal) {
+  if (name === 'workspace_git_diff') {
+    const file = executable(root, windows ? 'git.exe' : 'git');
+    const argv = ['--literal-pathspecs', '-c', 'core.fsmonitor=false', 'diff', '--no-ext-diff', '--no-textconv', '--', String(args.path)];
+    return spawnApproved(root, file, argv, 15_000, signal);
+  }
+  if (name === 'workspace_git') {
+    const subcommand = String(args.subcommand);
+    const gitArgs = (args.args as string[] | undefined) ?? [];
+    const file = executable(root, windows ? 'git.exe' : 'git');
+    const argv = ['-c', 'core.fsmonitor=false', subcommand, ...gitArgs];
+    const timeoutMs = GIT_NETWORK_SUBCOMMANDS.has(subcommand) ? 60_000 : 20_000;
+    return spawnApproved(root, file, argv, timeoutMs, signal);
+  }
+  const [bin, ...rest] = tokenizeCommand(String(args.command));
+  const { file, argv } = resolveCommandExecutable(root, bin, rest);
+  return spawnApproved(root, file, argv, 180_000, signal);
 }
 
 /** Call only after gateway approval of the action and its scope. */
@@ -296,9 +443,10 @@ export async function executeAction(cwd: string, name: string, args: Args, signa
         return writeText(root, target, args);
       case 'workspace_git_diff':
         readText(target);
-        return await runApproved(root, args, signal);
+        return await runApproved(root, name, args, signal);
+      case 'workspace_git':
       case 'workspace_run_command':
-        return await runApproved(root, args, signal);
+        return await runApproved(root, name, args, signal);
       default: throw new Error('Unknown action.');
     }
   } catch (error) { safeError(error); }

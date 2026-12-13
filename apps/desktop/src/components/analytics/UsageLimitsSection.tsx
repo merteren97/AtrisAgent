@@ -13,6 +13,7 @@ import { RuntimeBrandIcon } from '@/components/runtime/runtime-brand-icon';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
+import { useI18n, type TranslationVars } from '@/stores/language-store';
 
 const QUOTA_PROVIDER_ORDER: readonly QuotaProviderId[] = ['antigravity', 'codex', 'claude_code'];
 const REFRESH_INTERVAL_MS = 60_000;
@@ -51,13 +52,17 @@ export function clampPercent(value: number): number {
   return Math.max(0, Math.min(100, value));
 }
 
-export function formatResetCountdown(resetsAt: string | null, nowMs = Date.now()): string {
+export function formatResetCountdown(
+  resetsAt: string | null,
+  nowMs = Date.now(),
+  tFn?: (key: string, vars?: TranslationVars) => string,
+): string {
   if (!resetsAt) return '';
   const targetMs = Date.parse(resetsAt);
   if (!Number.isFinite(targetMs)) return '';
 
   const diffMs = targetMs - nowMs;
-  if (diffMs < 60_000) return 'Resetting soon';
+  if (diffMs < 60_000) return tFn ? tFn('Resetting soon') : 'Resetting soon';
 
   const totalMinutes = Math.floor(diffMs / 60_000);
   const days = Math.floor(totalMinutes / (60 * 24));
@@ -65,12 +70,18 @@ export function formatResetCountdown(resetsAt: string | null, nowMs = Date.now()
   const minutes = totalMinutes % 60;
 
   if (days > 0) {
-    return hours > 0 ? `Resets in ${days}d ${hours}h` : `Resets in ${days}d`;
+    if (hours > 0) {
+      return tFn ? tFn('Resets in {days}d {hours}h', { days, hours }) : `Resets in ${days}d ${hours}h`;
+    }
+    return tFn ? tFn('Resets in {days}d', { days }) : `Resets in ${days}d`;
   }
   if (hours > 0) {
-    return minutes > 0 ? `Resets in ${hours}h ${minutes}m` : `Resets in ${hours}h`;
+    if (minutes > 0) {
+      return tFn ? tFn('Resets in {hours}h {minutes}m', { hours, minutes }) : `Resets in ${hours}h ${minutes}m`;
+    }
+    return tFn ? tFn('Resets in {hours}h', { hours }) : `Resets in ${hours}h`;
   }
-  return `Resets in ${minutes}m`;
+  return tFn ? tFn('Resets in {minutes}m', { minutes }) : `Resets in ${minutes}m`;
 }
 
 export function getQuotaTone(remainingPercent: number): QuotaTone {
@@ -102,16 +113,19 @@ export function groupQuotaWindows(windows: QuotaWindow[]): GroupedQuotaWindows[]
   return Array.from(groups.values());
 }
 
-function formatUpdatedAgo(isoString: string | undefined): string {
+function formatUpdatedAgo(
+  isoString: string | undefined,
+  t: (key: string, vars?: TranslationVars) => string,
+): string {
   if (!isoString) return '';
   const parsed = Date.parse(isoString);
   if (!Number.isFinite(parsed)) return '';
   const diffMs = Math.max(0, Date.now() - parsed);
   const minutes = Math.floor(diffMs / 60_000);
-  if (minutes < 1) return 'Updated just now';
-  if (minutes < 60) return `Updated ${minutes}m ago`;
+  if (minutes < 1) return t('Updated just now');
+  if (minutes < 60) return t('Updated {count}m ago', { count: minutes });
   const hours = Math.floor(minutes / 60);
-  return `Updated ${hours}h ago`;
+  return t('Updated {count}h ago', { count: hours });
 }
 
 function getStatusBadge(provider: ProviderUsageLimit): {
@@ -167,8 +181,9 @@ function getToneClasses(tone: QuotaTone): { text: string; bar: string } {
 }
 
 function UsageLimitsSkeleton() {
+  const { t } = useI18n();
   return (
-    <div className="grid grid-cols-1 gap-3 lg:grid-cols-3 animate-pulse motion-reduce:animate-none" aria-busy="true" aria-label="Loading plan usage limits">
+    <div className="grid grid-cols-1 gap-3 lg:grid-cols-3 animate-pulse motion-reduce:animate-none" aria-busy="true" aria-label={t('Loading plan usage limits')}>
       {Array.from({ length: 3 }).map((_, index) => (
         <Card key={index} className="gap-3 border-border/80 bg-card/75 p-4">
           <div className="flex items-center justify-between gap-2">
@@ -201,6 +216,7 @@ function UsageLimitsSkeleton() {
 }
 
 export function UsageLimitsSection() {
+  const { t, locale } = useI18n();
   const [data, setData] = useState<UsageLimitsResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
@@ -226,7 +242,7 @@ export function UsageLimitsSection() {
       const message =
         cause instanceof Error && cause.message
           ? cause.message
-          : 'Could not load plan usage limits.';
+          : t('Could not load plan usage limits.');
       setError(message);
     } finally {
       if (mountedRef.current && requestSeqRef.current === requestId) {
@@ -270,27 +286,27 @@ export function UsageLimitsSection() {
       label: QUOTA_PROVIDER_META[providerId].label,
       status: 'unavailable',
       windows: [],
-      message: 'Quota information unavailable.',
+      message: t('Quota information unavailable.'),
       fetchedAt: data?.generatedAt ?? new Date().toISOString(),
     };
   });
 
-  const updatedLabel = formatUpdatedAgo(data?.generatedAt);
+  const updatedLabel = formatUpdatedAgo(data?.generatedAt, t);
 
   return (
-    <section aria-label="Plan Usage Limits" className="space-y-2.5">
+    <section aria-label={t('Plan Usage Limits')} className="space-y-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h2 className="text-sm font-semibold text-foreground">Plan Usage Limits</h2>
+          <h2 className="text-sm font-semibold text-foreground">{t('Plan Usage Limits')}</h2>
           <p className="text-xs text-muted-foreground">
-            Remaining 5-hour and weekly quota across connected CLIs.
+            {t('Remaining 5-hour and weekly quota across connected CLIs.')}
           </p>
         </div>
 
         <div className="flex items-center gap-2">
           {data?.cached && (
             <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-medium">
-              Cached
+              {t('Cached')}
             </Badge>
           )}
           {updatedLabel && (
@@ -304,8 +320,8 @@ export function UsageLimitsSection() {
             className="h-7 w-7"
             onClick={() => void loadLimits({ refresh: true })}
             disabled={loading || refreshing}
-            aria-label="Refresh plan usage limits"
-            title="Refresh plan usage limits"
+            aria-label={t('Refresh plan usage limits')}
+            title={t('Refresh plan usage limits')}
           >
             <RefreshCw
               className={cn('h-3.5 w-3.5', (loading || refreshing) && 'animate-spin motion-reduce:animate-none')}
@@ -331,7 +347,7 @@ export function UsageLimitsSection() {
             onClick={() => void loadLimits({ refresh: true })}
             disabled={loading || refreshing}
           >
-            Retry
+            {t('Retry')}
           </Button>
         </div>
       )}
@@ -345,7 +361,7 @@ export function UsageLimitsSection() {
             <span>{error}</span>
           </span>
           <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => void loadLimits({ refresh: true })}>
-            Retry
+            {t('Retry')}
           </Button>
         </Card>
       ) : (
@@ -385,7 +401,7 @@ export function UsageLimitsSection() {
                       )}
                       {badge && (
                         <Badge variant={badge.variant} className="px-1.5 py-0 text-[10px] font-medium">
-                          {badge.label}
+                          {t(badge.label)}
                         </Badge>
                       )}
                     </div>
@@ -409,9 +425,9 @@ export function UsageLimitsSection() {
                               const remaining = clampPercent(win.remainingPercent);
                               const used = clampPercent(win.usedPercent);
                               const tone = getToneClasses(getQuotaTone(remaining));
-                              const resetText = formatResetCountdown(win.resetsAt);
+                              const resetText = formatResetCountdown(win.resetsAt, Date.now(), t);
                               const resetTitle = win.resetsAt
-                                ? new Date(win.resetsAt).toLocaleString()
+                                ? new Date(win.resetsAt).toLocaleString(locale)
                                 : undefined;
 
                               return (
@@ -421,13 +437,13 @@ export function UsageLimitsSection() {
                                       {win.label}
                                     </span>
                                     <span className={cn('shrink-0 text-xs font-semibold tabular-nums', tone.text)}>
-                                      {Math.round(remaining)}% left
+                                      {t('{percent}% left', { percent: Math.round(remaining) })}
                                     </span>
                                   </div>
 
                                   <div
                                     className="h-1.5 w-full overflow-hidden rounded-full bg-muted"
-                                    title={`${Math.round(remaining)}% remaining · ${Math.round(used)}% used`}
+                                    title={t('{remaining}% remaining · {used}% used', { remaining: Math.round(remaining), used: Math.round(used) })}
                                   >
                                     <div
                                       className={cn('h-full rounded-full transition-all', tone.bar)}
@@ -436,7 +452,7 @@ export function UsageLimitsSection() {
                                   </div>
 
                                   <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums text-muted-foreground">
-                                    <span>{Math.round(used)}% used</span>
+                                    <span>{t('{percent}% used', { percent: Math.round(used) })}</span>
                                     {resetText && (
                                       <span title={resetTitle}>{resetText}</span>
                                     )}
@@ -457,7 +473,7 @@ export function UsageLimitsSection() {
                           : getEmptyStateClasses(provider.status),
                       )}
                     >
-                      {provider.message || 'Not connected · Sign in via CLI to view quota limits.'}
+                      {provider.message || t('Not connected · Sign in via CLI to view quota limits.')}
                     </div>
                   )}
                 </Card>
@@ -470,7 +486,7 @@ export function UsageLimitsSection() {
               <RuntimeBrandIcon runtimeId="opencode" className="h-3.5 w-3.5" />
             </span>
             <span>
-              {data?.opencodeNote || 'OpenCode uses provider API keys and has no 5-hour or weekly plan limits.'}
+              {data?.opencodeNote || t('OpenCode uses provider API keys and has no 5-hour or weekly plan limits.')}
             </span>
           </div>
         </>

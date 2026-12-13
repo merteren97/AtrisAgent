@@ -20,6 +20,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { RuntimeBrandIcon } from '@/components/runtime/runtime-brand-icon';
 import { apiRequest, fetchSubagentMessages, fetchSwarmBoard } from '@/lib/api-client';
+import { useI18n } from '@/stores/language-store';
 import type {
   ManualChatSnapshot,
   ManualSwarmBoardMessage,
@@ -52,15 +53,16 @@ function isManagedWorker(member?: ManualSwarmMember): boolean {
 }
 
 function MemberStatusBadge({ member }: { member: ManualSwarmMember }) {
+  const { t } = useI18n();
   if (member.failed) {
     return (
       <Badge
         variant="destructive"
-        title={member.error || 'Worker failed'}
+        title={member.error || t('Worker failed')}
         className="text-[10px]"
       >
         <AlertCircle className="mr-1 h-2.5 w-2.5" />
-        Failed
+        {t('Failed')}
       </Badge>
     );
   }
@@ -68,7 +70,7 @@ function MemberStatusBadge({ member }: { member: ManualSwarmMember }) {
     return (
       <Badge variant="outline" className="border-primary/40 bg-primary/10 text-[10px] text-primary">
         <Loader2 className="mr-1 h-2.5 w-2.5 animate-spin" />
-        Working
+        {t('Working')}
       </Badge>
     );
   }
@@ -76,20 +78,20 @@ function MemberStatusBadge({ member }: { member: ManualSwarmMember }) {
     return (
       <Badge variant="outline" className="border-emerald-500/30 bg-emerald-500/10 text-[10px] text-emerald-400">
         <Check className="mr-1 h-2.5 w-2.5" />
-        Done
+        {t('Done')}
       </Badge>
     );
   }
   if (member.state === 'waiting') {
     return (
       <Badge variant="outline" className="border-amber-500/30 bg-amber-500/10 text-[10px] text-amber-400">
-        Waiting
+        {t('Waiting')}
       </Badge>
     );
   }
   return (
     <Badge variant="outline" className="text-[10px] text-muted-foreground">
-      {member.state === 'killed' ? 'Killed' : 'Stopped'}
+      {member.state === 'killed' ? t('Killed') : t('Stopped')}
     </Badge>
   );
 }
@@ -134,6 +136,7 @@ export function ManualSwarmInspector({
   onPopTranscript: () => void;
   onJumpTranscriptStack: (index: number) => void;
 }) {
+  const { t } = useI18n();
   const [boardMessages, setBoardMessages] = useState<ManualSwarmBoardMessage[]>([]);
   const [boardHasMore, setBoardHasMore] = useState(false);
   const [boardOldestSeq, setBoardOldestSeq] = useState<number | undefined>();
@@ -306,10 +309,10 @@ export function ManualSwarmInspector({
       setFollowUpDraft('');
       setFollowUpStatus(
         res.mode === 'live_steer'
-          ? 'Delivered as live steer'
+          ? t('Delivered as live steer')
           : res.mode === 'queued_follow_up'
-            ? 'Queued behind active turn'
-            : 'Follow-up turn started',
+            ? t('Queued behind active turn')
+            : t('Follow-up turn started'),
       );
       await refreshTranscriptNow();
     } catch (error) {
@@ -338,7 +341,7 @@ export function ManualSwarmInspector({
         <DialogHeader className="shrink-0 border-b border-border px-6 py-4">
           <DialogTitle className="flex items-center gap-2 pr-8 text-base">
             <Users className="h-4 w-4 text-primary" />
-            <span className="truncate">{swarm.title || swarm.goal?.title || 'Swarm & Subagents'}</span>
+            <span className="truncate">{swarm.title || swarm.goal?.title || t('Swarm & Subagents')}</span>
           </DialogTitle>
           {swarm.goal?.line && (
             <DialogDescription className="truncate text-xs">{swarm.goal.line}</DialogDescription>
@@ -352,10 +355,10 @@ export function ManualSwarmInspector({
         >
           <div className="shrink-0 border-b border-border/70 px-6 py-2">
             <TabsList>
-              <TabsTrigger value="overview">Overview & Roster</TabsTrigger>
-              <TabsTrigger value="board">Board Feed ({swarm.totalBoardCount})</TabsTrigger>
+              <TabsTrigger value="overview">{t('Overview & Roster')}</TabsTrigger>
+              <TabsTrigger value="board">{t('Board Feed ({count})', { count: swarm.totalBoardCount })}</TabsTrigger>
               <TabsTrigger value="transcript" disabled={!activeTarget}>
-                {activeTarget ? `Worker: ${activeTarget.label}` : 'Worker Transcript'}
+                {activeTarget ? t('Worker: {label}', { label: activeTarget.label }) : t('Worker Transcript')}
               </TabsTrigger>
             </TabsList>
           </div>
@@ -366,7 +369,7 @@ export function ManualSwarmInspector({
                 {swarm.threads && swarm.threads.length > 0 && (
                   <div className="space-y-3">
                     <h3 className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
-                      Workstreams
+                      {t('Workstreams')}
                     </h3>
                     <div className="grid gap-3 md:grid-cols-2">
                       {swarm.threads.map((thread) => (
@@ -407,7 +410,7 @@ export function ManualSwarmInspector({
                                         className="h-6 px-2 text-[11px]"
                                         onClick={() => onSelectTranscript({ conversationId: member.conversationId, label: member.name })}
                                       >
-                                        Inspect
+                                        {t('Inspect')}
                                         <ArrowRight className="ml-1 h-3 w-3" />
                                       </Button>
                                     )}
@@ -425,7 +428,7 @@ export function ManualSwarmInspector({
                 {ungroupedMembers.length > 0 && (
                   <div className="space-y-2">
                     <h3 className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
-                      Members
+                      {t('Members')}
                     </h3>
                     <div className="space-y-2">
                       {ungroupedMembers.map((member) => {
@@ -446,7 +449,7 @@ export function ManualSwarmInspector({
                               )}
                               <span className="font-medium text-foreground">{member.name}</span>
                               {member.role === 'coordinator' && (
-                                <Badge variant="secondary" className="text-[10px]">Coordinator</Badge>
+                                <Badge variant="secondary" className="text-[10px]">{t('Coordinator')}</Badge>
                               )}
                               {member.model && (
                                 <span className="text-[11px] text-muted-foreground">{member.model}</span>
@@ -481,7 +484,7 @@ export function ManualSwarmInspector({
                                 className="h-7 px-2.5 text-xs"
                                 onClick={() => onSelectTranscript({ conversationId: member.conversationId, label: member.name })}
                               >
-                                Inspect
+                                {t('Inspect')}
                                 <ArrowRight className="ml-1 h-3 w-3" />
                               </Button>
                             )}
@@ -496,7 +499,7 @@ export function ManualSwarmInspector({
                 {standaloneSubagents.length > 0 && (
                   <div className="space-y-2">
                     <h3 className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
-                      Subagents
+                      {t('Subagents')}
                     </h3>
                     <div className="space-y-2">
                       {standaloneSubagents.map((sub) => (
@@ -521,7 +524,7 @@ export function ManualSwarmInspector({
                             className="h-7 shrink-0 px-2.5 text-xs"
                             onClick={() => onSelectTranscript({ conversationId: sub.conversationId, label: sub.role })}
                           >
-                            Inspect
+                            {t('Inspect')}
                             <ArrowRight className="ml-1 h-3 w-3" />
                           </Button>
                         </div>
@@ -546,7 +549,7 @@ export function ManualSwarmInspector({
                       onClick={() => void loadBoard(boardOldestSeq)}
                     >
                       {boardLoading ? <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" /> : null}
-                      Load older messages
+                      {t('Load older messages')}
                     </Button>
                   </div>
                 )}
@@ -558,7 +561,7 @@ export function ManualSwarmInspector({
                 {!boardMessages.length && !boardLoading && !boardError && (
                   <div className="flex flex-col items-center justify-center py-12 text-xs text-muted-foreground">
                     <MessageSquareText className="mb-2 h-6 w-6 opacity-60" />
-                    No board messages recorded yet.
+                    {t('No board messages recorded yet.')}
                   </div>
                 )}
                 {boardMessages.map((msg) => {
@@ -574,7 +577,7 @@ export function ManualSwarmInspector({
                           )}
                           {isDone && (
                             <Badge variant="outline" className="border-emerald-500/30 bg-emerald-500/10 text-[10px] text-emerald-400">
-                              done
+                              {t('done')}
                             </Badge>
                           )}
                         </div>
@@ -599,7 +602,7 @@ export function ManualSwarmInspector({
                   {transcriptStack.length > 1 && (
                     <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-xs" onClick={onPopTranscript}>
                       <ArrowLeft className="mr-1 h-3 w-3" />
-                      Back
+                      {t('Back')}
                     </Button>
                   )}
                   <div className="flex min-w-0 items-center gap-1 overflow-x-auto">
@@ -671,7 +674,7 @@ export function ManualSwarmInspector({
                           ) : (
                             <Square className="h-3 w-3 fill-current" />
                           )}
-                          Stop
+                          {t('Stop')}
                         </Button>
                       )}
                     </div>
@@ -704,13 +707,13 @@ export function ManualSwarmInspector({
                           disabled={transcriptLoading}
                           onClick={() => void loadOlderTranscript()}
                         >
-                          Load older messages
+                          {t('Load older messages')}
                         </Button>
                       </div>
                     )}
                     {!transcriptSnapshot?.messages.length && !transcriptLoading && !transcriptError && (
                       <p className="py-12 text-center text-xs text-muted-foreground">
-                        No transcript messages available for this worker yet.
+                        {t('No transcript messages available for this worker yet.')}
                       </p>
                     )}
                     {(transcriptSnapshot?.messages || []).map((message, index, list) => {
@@ -726,7 +729,7 @@ export function ManualSwarmInspector({
                         >
                           {showAuthor && (
                             <p className="mb-2 text-[11px] font-medium text-muted-foreground">
-                              {message.role === 'user' ? 'Prompt / System' : activeTarget.label}
+                              {message.role === 'user' ? t('Prompt / System') : activeTarget.label}
                             </p>
                           )}
                           <ManualChatContent
@@ -740,7 +743,7 @@ export function ManualSwarmInspector({
                             swarm={swarm}
                             readOnly
                             onOpenSubagent={(childConvId, label) =>
-                              onPushTranscript({ conversationId: childConvId, label: label || 'Subagent' })
+                              onPushTranscript({ conversationId: childConvId, label: label || t('Subagent') })
                             }
                           />
                         </article>
@@ -754,7 +757,7 @@ export function ManualSwarmInspector({
                     <div className="mx-auto max-w-3xl">
                       <div className="rounded-xl border border-input bg-card p-2 shadow-sm focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-ring/15">
                         <textarea
-                          aria-label={`Send follow-up or steer ${activeTarget.label}`}
+                          aria-label={t('Send follow-up or steer {label}', { label: activeTarget.label })}
                           rows={2}
                           disabled={sendingFollowUp || activeMember?.state === 'killed'}
                           value={followUpDraft}
@@ -765,16 +768,16 @@ export function ManualSwarmInspector({
                           onKeyDown={handleFollowUpKeyDown}
                           placeholder={
                             activeMember?.state === 'killed'
-                              ? 'This worker was stopped/killed. Spawn a new worker to continue.'
+                              ? t('This worker was stopped/killed. Spawn a new worker to continue.')
                               : activeMember?.state === 'working'
-                                ? `Steer ${activeTarget.label} mid-turn or queue a follow-up…`
-                                : `Send a follow-up message to ${activeTarget.label}…`
+                                ? t('Steer {label} mid-turn or queue a follow-up…', { label: activeTarget.label })
+                                : t('Send a follow-up message to {label}…', { label: activeTarget.label })
                           }
                           className="block w-full resize-none bg-transparent text-xs leading-5 outline-none placeholder:text-muted-foreground disabled:opacity-60"
                         />
                         <div className="mt-1.5 flex items-center justify-between gap-2 border-t border-border/60 pt-1.5">
                           <span className="text-[10px] text-muted-foreground">
-                            {followUpStatus || (activeMember?.state === 'working' ? 'Worker active · live steer or queued follow-up' : 'Starts a follow-up turn')}
+                            {followUpStatus || (activeMember?.state === 'working' ? t('Worker active · live steer or queued follow-up') : t('Starts a follow-up turn'))}
                           </span>
                           <Button
                             type="button"
@@ -792,7 +795,7 @@ export function ManualSwarmInspector({
                             ) : (
                               <Send className="h-3.5 w-3.5" />
                             )}
-                            Send
+                            {t('Send')}
                           </Button>
                         </div>
                       </div>

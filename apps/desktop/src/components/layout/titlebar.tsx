@@ -8,7 +8,7 @@ import { useMissionStore } from '@/stores/mission-store';
 import { useWorkspaceStore } from '@/stores/workspace-store';
 import { useSettingsStore } from '@/stores/settings-store';
 import { useManualStore } from '@/stores/manual-store';
-import { useLanguageStore, t } from '@/stores/language-store';
+import { useI18n, t as translateGlobal } from '@/stores/language-store';
 import { canRetryMission, isMissionCancellable, missionStatusLabel } from '@/lib/mission-display';
 
 type WindowAction = 'move' | 'minimize' | 'maximize' | 'close';
@@ -26,7 +26,7 @@ function getErrorMessage(error: unknown): string {
   try {
     return JSON.stringify(error);
   } catch {
-    return 'Unknown window error';
+    return translateGlobal('Unknown window error');
   }
 }
 
@@ -37,7 +37,7 @@ export function Titlebar() {
   const [feedback, setFeedback] = useState<string | null>(null);
   const [pendingAction, setPendingAction] = useState<'stop' | 'retry' | null>(null);
   const feedbackTimerRef = useRef<number | null>(null);
-  useLanguageStore((s) => s.language);
+  const { t } = useI18n();
 
   const {
     missions,
@@ -71,12 +71,12 @@ export function Titlebar() {
   const canCancelBeforeStart = Boolean(activeMission && ['draft', 'queued', 'starting'].includes(activeMission.status));
   const canRetry = Boolean(activeMission && hydratedMissionId === activeMission.id
     && canRetryMission(activeMission.status, activeTasks.map((task) => task.status), activeMission.recovery));
-  const viewTitle = activeView === 'dashboard' ? 'Insights'
-    : activeView === 'agents' ? 'Teams & specialists'
-      : activeView === 'integrations' ? 'Integrations'
-        : activeView === 'accounts' ? 'Accounts'
-          : activeView === 'settings' ? 'Settings'
-            : manualMode === 'choose' ? 'Workspace overview' : manualMode === 'manual' ? 'Manual workspace' : manualMode === 'planning' ? 'Planning workspace' : activeMission?.title || 'New orchestrated conversation';
+  const viewTitle = activeView === 'dashboard' ? t('Insights')
+    : activeView === 'agents' ? t('Teams & specialists')
+      : activeView === 'integrations' ? t('Integrations')
+        : activeView === 'accounts' ? t('Accounts')
+          : activeView === 'settings' ? t('Settings')
+            : manualMode === 'choose' ? t('Workspace overview') : manualMode === 'manual' ? t('Manual workspace') : manualMode === 'planning' ? t('Planning workspace') : activeMission?.title || t('New orchestrated conversation');
 
   useEffect(() => () => {
     if (feedbackTimerRef.current !== null) {
@@ -176,7 +176,7 @@ export function Titlebar() {
 
       <div data-no-drag className="atris-no-drag relative z-10 flex h-full shrink-0 items-center gap-1 bg-background px-1">
         {showMissionControls && canStop && (
-          <Button variant="ghost" size="icon" className="h-7 w-7 shrink-0" onClick={() => void runMissionAction('stop')} disabled={Boolean(pendingAction)} title={canCancelBeforeStart ? 'Cancel' : t('Stop')} aria-label={canCancelBeforeStart ? 'Cancel mission' : 'Stop mission'}>
+          <Button variant="ghost" size="icon" className="h-7 w-7 shrink-0" onClick={() => void runMissionAction('stop')} disabled={Boolean(pendingAction)} title={canCancelBeforeStart ? t('Cancel') : t('Stop')} aria-label={canCancelBeforeStart ? t('Cancel mission') : t('Stop mission')}>
             <Square className="h-3.5 w-3.5" />
           </Button>
         )}
@@ -188,7 +188,7 @@ export function Titlebar() {
             onClick={() => void runMissionAction('retry')}
             disabled={Boolean(pendingAction)}
             title={activeMission?.recovery?.label || t('Retry')}
-            aria-label={activeMission?.recovery?.description || 'Retry failed mission tasks'}
+            aria-label={activeMission?.recovery?.description || t('Retry failed mission tasks')}
           >
             <RotateCcw className="h-3.5 w-3.5" />
           </Button>
@@ -199,8 +199,8 @@ export function Titlebar() {
             size="icon"
             className="h-7 w-7 shrink-0"
             onClick={() => openInspector()}
-            title="Mission Workbench"
-            aria-label="Open Mission Workbench"
+            title={t('Mission Workbench')}
+            aria-label={t('Open Mission Workbench')}
           >
             <Layers3 className="h-3.5 w-3.5" />
           </Button>
@@ -212,8 +212,8 @@ export function Titlebar() {
           size="icon"
           className="h-9 w-10 shrink-0 rounded-md"
           onClick={() => void runWindowAction('minimize').catch((error) => reportWindowError('minimize', error))}
-          aria-label="Minimize window"
-          title="Minimize"
+          aria-label={t('Minimize window')}
+          title={t('Minimize')}
         >
           <Minus className="h-4 w-4" />
         </Button>
@@ -223,8 +223,8 @@ export function Titlebar() {
           size="icon"
           className="h-9 w-10 shrink-0 rounded-md"
           onClick={() => void runWindowAction('maximize').catch((error) => reportWindowError('maximize', error))}
-          aria-label="Maximize or restore window"
-          title="Maximize or restore"
+          aria-label={t('Maximize or restore window')}
+          title={t('Maximize or restore')}
         >
           <Maximize className="h-3.5 w-3.5" />
         </Button>
@@ -234,8 +234,8 @@ export function Titlebar() {
           size="icon"
           className="h-9 w-10 shrink-0 rounded-md hover:bg-destructive hover:text-destructive-foreground"
           onClick={() => void runWindowAction('close').catch((error) => reportWindowError('close', error))}
-          aria-label="Close window"
-          title="Close AtrisAgent"
+          aria-label={t('Close window')}
+          title={t('Close AtrisAgent')}
         >
           <X className="h-4 w-4" />
         </Button>

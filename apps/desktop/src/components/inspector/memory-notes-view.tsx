@@ -4,6 +4,7 @@ import { Badge } from '@/components/ui/badge';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { cn } from '@/lib/utils';
 import type { MemoryNode, MemoryNodeStatus, MemoryNodeType } from '@/stores/memory-store';
+import { useI18n } from '@/stores/language-store';
 
 export function memoryTypeLabel(type: MemoryNodeType): string {
   return type === 'project'
@@ -41,6 +42,7 @@ export function MemoryNotesView({
   selectedNodeId: string | null;
   onSelect: (nodeId: string) => void;
 }) {
+  const { t } = useI18n();
   const ordered = useMemo(() => [...nodes].sort((a, b) => {
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
     if (a.importance !== b.importance) return b.importance - a.importance;
@@ -53,8 +55,8 @@ export function MemoryNotesView({
         {ordered.length === 0 ? (
           <div className="flex min-h-48 flex-col items-center justify-center text-center text-muted-foreground">
             <ListTree className="mb-2 h-6 w-6 opacity-50" />
-            <p className="text-xs font-medium text-foreground">No memory nodes match this view</p>
-            <p className="mt-1 max-w-56 text-[10px]">Clear search or filters, or add a manual project memory.</p>
+            <p className="text-xs font-medium text-foreground">{t('No memory nodes match this view')}</p>
+            <p className="mt-1 max-w-56 text-[10px]">{t('Clear search or filters, or add a manual project memory.')}</p>
           </div>
         ) : ordered.slice(0, 750).map((node) => (
           <button
@@ -77,8 +79,8 @@ export function MemoryNotesView({
                 </div>
                 <div className="mt-1 line-clamp-3 text-[10px] leading-relaxed text-muted-foreground">{node.summary}</div>
                 <div className="mt-2 flex flex-wrap items-center gap-1">
-                  <Badge variant="outline" className="h-4 px-1.5 text-[8px]">{memoryTypeLabel(node.type)}</Badge>
-                  <Badge variant="outline" className={cn('h-4 px-1.5 text-[8px]', memoryStatusClass(node.status))}>{node.status}</Badge>
+                  <Badge variant="outline" className="h-4 px-1.5 text-[8px]">{t(memoryTypeLabel(node.type))}</Badge>
+                  <Badge variant="outline" className={cn('h-4 px-1.5 text-[8px]', memoryStatusClass(node.status))}>{t(node.status)}</Badge>
                   {node.tags.slice(0, 3).map((tag) => (
                     <span key={tag} className="rounded bg-muted px-1.5 py-0.5 text-[8px] text-muted-foreground">#{tag}</span>
                   ))}
@@ -87,7 +89,7 @@ export function MemoryNotesView({
             </div>
           </button>
         ))}
-        {ordered.length > 750 ? <p className="px-2 py-3 text-center text-[9px] text-muted-foreground">Showing the first 750 notes. Use search or filters to narrow the list.</p> : null}
+        {ordered.length > 750 ? <p className="px-2 py-3 text-center text-[9px] text-muted-foreground">{t('Showing the first 750 notes. Use search or filters to narrow the list.')}</p> : null}
       </div>
     </ScrollArea>
   );

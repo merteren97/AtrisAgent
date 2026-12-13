@@ -64,6 +64,7 @@ import { useMissionStore, type Mission } from '@/stores/mission-store';
 import { usePlanningStore } from '@/stores/planning-store';
 import { useRightDockStore } from '@/stores/right-dock-store';
 import { useSettingsStore } from '@/stores/settings-store';
+import { useI18n, type TranslationVars } from '@/stores/language-store';
 import { useWorkspaceStore } from '@/stores/workspace-store';
 
 type ScopeFilter = 'all' | 'project';
@@ -101,54 +102,57 @@ function ItemLeadingIcon({ item, className }: { item: ActivitySummaryItem; class
   return <ModeGlyph mode={item.mode} className={cn('shrink-0', className)} />;
 }
 
-function formatRelativeTime(iso: string, nowMs: number): string {
+type TranslateFn = (key: string, vars?: TranslationVars) => string;
+
+function formatRelativeTime(iso: string, nowMs: number, t: TranslateFn): string {
   const parsed = Date.parse(iso);
   if (!Number.isFinite(parsed)) return '';
   const seconds = Math.max(0, Math.floor((nowMs - parsed) / 1000));
-  if (seconds < 60) return 'just now';
+  if (seconds < 60) return t('just now');
   const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}m ago`;
+  if (minutes < 60) return t('{count}m ago', { count: minutes });
   const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
+  if (hours < 24) return t('{count}h ago', { count: hours });
   const days = Math.floor(hours / 24);
-  return `${days}d ago`;
+  return t('{count}d ago', { count: days });
 }
 
-function formatWaitLabel(iso: string | undefined, nowMs: number): string {
-  if (!iso) return 'Waiting';
+function formatWaitLabel(iso: string | undefined, nowMs: number, t: TranslateFn): string {
+  if (!iso) return t('Waiting');
   const parsed = Date.parse(iso);
-  if (!Number.isFinite(parsed)) return 'Waiting';
+  if (!Number.isFinite(parsed)) return t('Waiting');
   const seconds = Math.max(0, Math.floor((nowMs - parsed) / 1000));
-  if (seconds < 60) return `Waiting ${seconds}s`;
+  if (seconds < 60) return t('Waiting {count}s', { count: seconds });
   const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `Waiting ${minutes}m`;
+  if (minutes < 60) return t('Waiting {count}m', { count: minutes });
   const hours = Math.floor(minutes / 60);
-  return `Waiting ${hours}h`;
+  return t('Waiting {count}h', { count: hours });
 }
 
-function formatWaitShort(iso: string | undefined, nowMs: number): string {
-  if (!iso) return 'Wait';
+function formatWaitShort(iso: string | undefined, nowMs: number, t: TranslateFn): string {
+  if (!iso) return t('Wait');
   const parsed = Date.parse(iso);
-  if (!Number.isFinite(parsed)) return 'Wait';
+  if (!Number.isFinite(parsed)) return t('Wait');
   const seconds = Math.max(0, Math.floor((nowMs - parsed) / 1000));
-  if (seconds < 60) return `${seconds}s`;
+  if (seconds < 60) return t('{count}s', { count: seconds });
   const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}m`;
+  if (minutes < 60) return t('{count}m', { count: minutes });
   const hours = Math.floor(minutes / 60);
-  return `${hours}h`;
+  return t('{count}h', { count: hours });
 }
 
 function formatAttentionBadge(
   item: ActivitySummaryItem,
   nowMs: number,
   compact: boolean,
+  t: TranslateFn,
 ): { label: string; isError: boolean } {
   if (item.attention?.kind === 'error') {
-    return { label: 'Failed', isError: true };
+    return { label: t('Failed'), isError: true };
   }
   const timestamp = item.attention?.sinceAt || item.updatedAt;
   return {
-    label: compact ? formatWaitShort(timestamp, nowMs) : formatWaitLabel(timestamp, nowMs),
+    label: compact ? formatWaitShort(timestamp, nowMs, t) : formatWaitLabel(timestamp, nowMs, t),
     isError: false,
   };
 }
@@ -161,6 +165,7 @@ function StateGlyph({ state }: { state: ActivityState }) {
 }
 
 export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = {}) {
+  const { t } = useI18n();
   const dockOpen = useRightDockStore((state) => state.open);
   const dockTab = useRightDockStore((state) => state.activeTab);
   const dockWidth = useRightDockStore((state) => state.width);
@@ -341,7 +346,7 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
         });
         await refresh();
       } catch (cause) {
-        setActionError(cause instanceof Error ? cause.message : 'Could not dismiss item.');
+        setActionError(cause instanceof Error ? cause.message : t('Could not dismiss item.'));
       }
     }
   };
@@ -368,7 +373,7 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
       await renameItem(renameTarget.target, renameValue.trim());
       setRenameTarget(null);
     } catch (cause) {
-      setActionError(cause instanceof Error ? cause.message : 'Rename failed.');
+      setActionError(cause instanceof Error ? cause.message : t('Rename failed.'));
     } finally {
       setRenaming(false);
     }
@@ -456,7 +461,7 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
       setDeleteOtherTarget(null);
       await refresh();
     } catch (cause) {
-      setActionError(cause instanceof Error ? cause.message : 'Could not remove item.');
+      setActionError(cause instanceof Error ? cause.message : t('Could not remove item.'));
     } finally {
       setDeletingOther(false);
     }
@@ -470,7 +475,7 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
       await clearCompleted(scopeWorkspaceId, modeFilter);
       setClearConfirmOpen(false);
     } catch (cause) {
-      setActionError(cause instanceof Error ? cause.message : 'Could not clear completed items.');
+      setActionError(cause instanceof Error ? cause.message : t('Could not clear completed items.'));
     } finally {
       setClearing(false);
     }
@@ -486,7 +491,7 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
             type="button"
             variant="ghost"
             size="icon"
-            aria-label={`Actions for ${item.title}`}
+            aria-label={t('Actions for {title}', { title: item.title })}
             className={cn(
               'shrink-0 text-muted-foreground transition-opacity hover:text-foreground group-focus-within/row:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100',
               rowCompact
@@ -502,16 +507,16 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
           {canMarkSeen && (
             <DropdownMenuItem onSelect={() => void handleDismissOrMarkSeen(item)}>
               <Check className="h-3.5 w-3.5" />
-              {canDismissError ? 'Dismiss' : 'Mark as seen'}
+              {canDismissError ? t('Dismiss') : t('Mark as seen')}
             </DropdownMenuItem>
           )}
           <DropdownMenuItem onSelect={() => void togglePin(item.itemKey, !item.pinnedAt)}>
             {item.pinnedAt ? <PinOff className="h-3.5 w-3.5" /> : <Pin className="h-3.5 w-3.5" />}
-            {item.pinnedAt ? 'Unpin' : 'Pin'}
+            {item.pinnedAt ? t('Unpin') : t('Pin')}
           </DropdownMenuItem>
           <DropdownMenuItem onSelect={() => handleOpenRename(item)}>
             <Pencil className="h-3.5 w-3.5" />
-            Rename…
+            {t('Rename…')}
           </DropdownMenuItem>
           <DropdownMenuSeparator />
           <DropdownMenuItem
@@ -519,7 +524,7 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
             onSelect={() => handleRequestDelete(item)}
           >
             {item.mode === 'planning' ? <X className="h-3.5 w-3.5" /> : <Trash2 className="h-3.5 w-3.5" />}
-            {item.mode === 'planning' ? 'Remove from activity…' : 'Delete…'}
+            {item.mode === 'planning' ? t('Remove from activity…') : t('Delete…')}
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
@@ -541,14 +546,14 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
                   setSearchQuery('');
                 }
               }}
-              placeholder={compact ? 'Search…' : 'Search tasks & chats…'}
-              aria-label="Search tasks and chats"
+              placeholder={compact ? t('Search…') : t('Search tasks & chats…')}
+              aria-label={t('Search tasks and chats')}
               className="h-7 w-full min-w-0 bg-muted/30 pl-7 pr-6 text-xs"
             />
             {searchQuery && (
               <button
                 type="button"
-                aria-label="Clear search"
+                aria-label={t('Clear search')}
                 onClick={() => setSearchQuery('')}
                 className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:text-foreground"
               >
@@ -563,8 +568,8 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
             size="sm"
             disabled={!activeWorkspaceId && scope === 'all'}
             aria-pressed={scope === 'project'}
-            aria-label={scope === 'project' ? 'Scope: This project' : 'Scope: All projects'}
-            title={scope === 'project' ? 'Showing this project (click for all projects)' : 'Showing all projects (click for this project)'}
+            aria-label={scope === 'project' ? t('Scope: This project') : t('Scope: All projects')}
+            title={scope === 'project' ? t('Showing this project (click for all projects)') : t('Showing all projects (click for this project)')}
             onClick={() => setScope((prev) => (prev === 'all' ? 'project' : 'all'))}
             className={cn(
               'h-7 shrink-0 gap-1 border-border/70 text-[11px] font-medium shadow-none',
@@ -575,7 +580,7 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
             )}
           >
             <Folder className="h-3.5 w-3.5 shrink-0" />
-            {!compact && <span>{scope === 'project' ? 'Project' : 'All'}</span>}
+            {!compact && <span>{scope === 'project' ? t('Project') : t('All')}</span>}
           </Button>
 
           <DropdownMenu>
@@ -584,8 +589,8 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
                 type="button"
                 variant="outline"
                 size="sm"
-                aria-label="Filter by mode"
-                title={modeFilter === 'all' ? 'Filter by mode' : `Mode: ${modeLabel(modeFilter)}`}
+                aria-label={t('Filter by mode')}
+                title={modeFilter === 'all' ? t('Filter by mode') : t('Mode: {mode}', { mode: t(modeLabel(modeFilter)) })}
                 className={cn(
                   'relative h-7 shrink-0 gap-1 border-border/70 text-[11px] font-medium shadow-none',
                   compact ? 'w-7 px-0' : 'px-2',
@@ -599,7 +604,7 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
                 ) : (
                   <ModeGlyph mode={modeFilter} className="h-3.5 w-3.5 shrink-0" />
                 )}
-                {!compact && <span>{modeFilter === 'all' ? 'Mode' : modeLabel(modeFilter)}</span>}
+                {!compact && <span>{modeFilter === 'all' ? t('Mode') : t(modeLabel(modeFilter))}</span>}
                 {!compact && <ChevronDown className="h-3 w-3 shrink-0 opacity-60" />}
                 {modeFilter !== 'all' && (
                   <span className="absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full bg-primary" />
@@ -608,10 +613,10 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-40">
               <DropdownMenuRadioGroup value={modeFilter} onValueChange={(value) => setModeFilter(value as ModeFilter)}>
-                <DropdownMenuRadioItem value="all">All modes</DropdownMenuRadioItem>
-                <DropdownMenuRadioItem value="manual">Manual</DropdownMenuRadioItem>
-                <DropdownMenuRadioItem value="orchestrator">Orchestrator</DropdownMenuRadioItem>
-                <DropdownMenuRadioItem value="planning">Plan</DropdownMenuRadioItem>
+                <DropdownMenuRadioItem value="all">{t('All modes')}</DropdownMenuRadioItem>
+                <DropdownMenuRadioItem value="manual">{t('Manual')}</DropdownMenuRadioItem>
+                <DropdownMenuRadioItem value="orchestrator">{t('Orchestrator')}</DropdownMenuRadioItem>
+                <DropdownMenuRadioItem value="planning">{t('Plan')}</DropdownMenuRadioItem>
               </DropdownMenuRadioGroup>
             </DropdownMenuContent>
           </DropdownMenu>
@@ -621,20 +626,20 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
             variant="ghost"
             size="icon"
             className="h-7 w-7 shrink-0 text-muted-foreground hover:text-foreground"
-            aria-label="Refresh activity"
-            title="Refresh"
+            aria-label={t('Refresh activity')}
+            title={t('Refresh')}
             onClick={() => void refresh()}
           >
             <RefreshCw className={cn('h-3.5 w-3.5', (loading || refreshing) && 'animate-spin motion-reduce:animate-none')} />
           </Button>
         </div>
 
-        <div className="grid w-full grid-cols-4 rounded-lg bg-muted/40 p-0.5 text-[11px]" role="group" aria-label="Filter by status">
+        <div className="grid w-full grid-cols-4 rounded-lg bg-muted/40 p-0.5 text-[11px]" role="group" aria-label={t('Filter by status')}>
           {([
-            { id: 'all', label: 'All', count: 0 },
-            { id: 'attention', label: compact ? 'Alert' : 'Attention', count: statusCounts.attention },
-            { id: 'running', label: compact ? 'Live' : 'Active', count: statusCounts.running },
-            { id: 'done', label: 'Done', count: 0 },
+            { id: 'all', label: t('All'), count: 0 },
+            { id: 'attention', label: compact ? t('Alert') : t('Attention'), count: statusCounts.attention },
+            { id: 'running', label: compact ? t('Live') : t('Active'), count: statusCounts.running },
+            { id: 'done', label: t('Done'), count: 0 },
           ] as const).map((tab) => (
             <button
               key={tab.id}
@@ -670,7 +675,7 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
         <div role="alert" className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-destructive/5 px-3 py-2 text-xs text-destructive">
           <span className="min-w-0 truncate">{actionError || error}</span>
           <Button type="button" variant="ghost" size="sm" className="h-6 shrink-0 px-2 text-[11px]" onClick={() => { setActionError(null); void refresh(); }}>
-            Retry
+            {t('Retry')}
           </Button>
         </div>
       )}
@@ -680,28 +685,28 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
           {loading && items.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-14 text-xs text-muted-foreground" role="status">
               <Loader2 className="mb-2 h-5 w-5 animate-spin text-primary" />
-              Loading activity…
+              {t('Loading activity…')}
             </div>
           ) : filteredItems.length === 0 ? (
             <div className="flex w-full min-w-0 flex-col items-center justify-center rounded-xl border border-dashed border-border px-4 py-12 text-center">
               <Activity className="mb-2.5 h-6 w-6 text-muted-foreground/70" />
               <p className="text-xs font-medium text-foreground">
-                {items.length === 0 ? 'No recent tasks or chats' : 'No matching activity'}
+                {items.length === 0 ? t('No recent tasks or chats') : t('No matching activity')}
               </p>
               <p className="mt-1 max-w-[220px] text-[11px] leading-relaxed text-muted-foreground">
                 {items.length === 0
-                  ? 'Start a Manual, Orchestrator, or Planning conversation to track live agents and approvals here.'
-                  : 'Try clearing your search or switching scope and filters.'}
+                  ? t('Start a Manual, Orchestrator, or Planning conversation to track live agents and approvals here.')
+                  : t('Try clearing your search or switching scope and filters.')}
               </p>
             </div>
           ) : (
             <>
               {attentionItems.length > 0 && (
-                <section aria-label="Needs Attention" className="w-full min-w-0 space-y-1.5 overflow-hidden">
+                <section aria-label={t('Needs Attention')} className="w-full min-w-0 space-y-1.5 overflow-hidden">
                   <div className="flex min-w-0 items-center justify-between gap-2 px-0.5">
                     <h2 className="flex min-w-0 items-center gap-1.5 truncate text-[11px] font-semibold uppercase tracking-wider text-amber-600 dark:text-amber-400">
                       <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                      <span className="truncate">Needs Attention</span>
+                      <span className="truncate">{t('Needs Attention')}</span>
                     </h2>
                     <Badge variant="warning" className="h-4 shrink-0 px-1.5 text-[10px] tabular-nums">
                       {attentionItems.length}
@@ -709,7 +714,7 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
                   </div>
                   <div className="w-full min-w-0 space-y-1.5">
                     {attentionItems.map((item) => {
-                      const attentionBadge = formatAttentionBadge(item, now, compact);
+                      const attentionBadge = formatAttentionBadge(item, now, compact, t);
                       if (compact) {
                         return (
                           <div
@@ -788,7 +793,7 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
                                 <span className="max-w-[110px] truncate rounded bg-background/70 px-1.5 py-0.5 font-medium text-foreground/80">
                                   {item.workspaceName}
                                 </span>
-                                <span className="shrink-0">{modeLabel(item.mode)}</span>
+                                <span className="shrink-0">{t(modeLabel(item.mode))}</span>
                               </div>
                             </div>
                             {renderRowMenu(item)}
@@ -806,11 +811,11 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
               )}
 
               {runningItems.length > 0 && (
-                <section aria-label="Active Agents" className="w-full min-w-0 space-y-1.5 overflow-hidden">
+                <section aria-label={t('Active Agents')} className="w-full min-w-0 space-y-1.5 overflow-hidden">
                   <div className="flex min-w-0 items-center justify-between gap-2 px-0.5">
                     <h2 className="flex min-w-0 items-center gap-1.5 truncate text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
                       <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-emerald-500 motion-reduce:animate-none" />
-                      <span className="truncate">Active Agents</span>
+                      <span className="truncate">{t('Active Agents')}</span>
                     </h2>
                     <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">{runningItems.length}</span>
                   </div>
@@ -871,10 +876,10 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
                               <span className="max-w-[110px] truncate rounded bg-muted px-1.5 py-0.5 font-medium text-foreground/80">
                                 {item.workspaceName}
                               </span>
-                              <span className="shrink-0">{modeLabel(item.mode)}</span>
+                              <span className="shrink-0">{t(modeLabel(item.mode))}</span>
                               <span className="shrink-0">·</span>
                               <span className="min-w-0 truncate">
-                                {item.activeCount > 1 ? `${item.activeCount} active` : item.statusLabel}
+                                {item.activeCount > 1 ? t('{count} active', { count: item.activeCount }) : item.statusLabel}
                               </span>
                             </div>
                           </div>
@@ -887,10 +892,10 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
               )}
 
               {historyItems.length > 0 && (
-                <section aria-label="Pinned and History" className="w-full min-w-0 space-y-1.5 overflow-hidden">
+                <section aria-label={t('Pinned and History')} className="w-full min-w-0 space-y-1.5 overflow-hidden">
                   <div className="flex min-w-0 items-center justify-between gap-2 px-0.5">
                     <h2 className="min-w-0 truncate text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                      {compact ? 'History' : 'Pinned & History'}
+                      {compact ? t('History') : t('Pinned & History')}
                     </h2>
                     {clearableCount > 0 && (
                       <Button
@@ -900,7 +905,7 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
                         className="h-6 shrink-0 px-2 text-[11px] text-muted-foreground hover:text-foreground"
                         onClick={() => setClearConfirmOpen((prev) => !prev)}
                       >
-                        {compact ? 'Clear' : 'Clear completed'}
+                        {compact ? t('Clear') : t('Clear completed')}
                       </Button>
                     )}
                   </div>
@@ -908,7 +913,9 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
                   {clearConfirmOpen && clearableCount > 0 && (
                     <div className="flex w-full min-w-0 flex-col gap-2 rounded-xl border border-border bg-muted/40 p-2.5 text-xs">
                       <p className="text-[11px] leading-relaxed text-foreground">
-                        Clear {clearableCount} completed item{clearableCount === 1 ? '' : 's'}? Pinned and active items will be kept.
+                        {clearableCount === 1
+                          ? t('Clear {count} completed item? Pinned and active items will be kept.', { count: clearableCount })
+                          : t('Clear {count} completed items? Pinned and active items will be kept.', { count: clearableCount })}
                       </p>
                       <div className="flex justify-end gap-1.5">
                         <Button
@@ -919,7 +926,7 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
                           disabled={clearing}
                           onClick={() => setClearConfirmOpen(false)}
                         >
-                          Cancel
+                          {t('Cancel')}
                         </Button>
                         <Button
                           type="button"
@@ -930,7 +937,7 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
                           onClick={() => void handleConfirmClear()}
                         >
                           {clearing && <Loader2 className="mr-1 h-3 w-3 animate-spin" />}
-                          Clear
+                          {t('Clear')}
                         </Button>
                       </div>
                     </div>
@@ -962,19 +969,19 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
                             <div className="min-w-0 flex-1">
                               <div className="flex min-w-0 items-center gap-1">
                                 {item.pinnedAt && (
-                                  <Pin className="h-3 w-3 shrink-0 text-primary" aria-label="Pinned" />
+                                  <Pin className="h-3 w-3 shrink-0 text-primary" aria-label={t('Pinned')} />
                                 )}
                                 <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
                                   {item.title}
                                 </span>
                               </div>
                               <div className="truncate text-[10px] text-muted-foreground">
-                                {item.workspaceName} · {formatRelativeTime(item.updatedAt, now)}
+                                {item.workspaceName} · {formatRelativeTime(item.updatedAt, now, t)}
                               </div>
                             </div>
                             <div className="flex shrink-0 items-center gap-1">
                               {item.unreadCompletion && (
-                                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary" aria-label="New completion" />
+                                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary" aria-label={t('New completion')} />
                               )}
                               <StateGlyph state={item.state} />
                               {renderRowMenu(item, true)}
@@ -1008,7 +1015,7 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
                           <div className="min-w-0 flex-1">
                             <div className="flex min-w-0 items-center gap-1.5">
                               {item.pinnedAt && (
-                                <Pin className="h-3 w-3 shrink-0 text-primary" aria-label="Pinned" />
+                                <Pin className="h-3 w-3 shrink-0 text-primary" aria-label={t('Pinned')} />
                               )}
                               <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
                                 {item.title}
@@ -1016,7 +1023,7 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
                               {item.unreadCompletion && (
                                 <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-primary/15 px-1.5 py-0.5 text-[10px] font-semibold text-primary">
                                   <span className="h-1.5 w-1.5 rounded-full bg-primary" />
-                                  New
+                                  {t('New')}
                                 </span>
                               )}
                               <StateGlyph state={item.state} />
@@ -1025,7 +1032,7 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
                               <span className="max-w-[110px] truncate rounded bg-muted/70 px-1.5 py-0.5 font-medium text-foreground/75">
                                 {item.workspaceName}
                               </span>
-                              <span className="shrink-0">{modeLabel(item.mode)}</span>
+                              <span className="shrink-0">{t(modeLabel(item.mode))}</span>
                               {item.durationMs !== null && item.durationMs > 0 && (
                                 <>
                                   <span className="shrink-0">·</span>
@@ -1033,7 +1040,7 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
                                 </>
                               )}
                               <span className="shrink-0">·</span>
-                              <span className="shrink-0 tabular-nums">{formatRelativeTime(item.updatedAt, now)}</span>
+                              <span className="shrink-0 tabular-nums">{formatRelativeTime(item.updatedAt, now, t)}</span>
                             </div>
                           </div>
                           {renderRowMenu(item)}
@@ -1051,8 +1058,8 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
       <Dialog open={Boolean(renameTarget)} onOpenChange={(open) => { if (!open && !renaming) setRenameTarget(null); }}>
         <DialogContent className="sm:max-w-sm">
           <DialogHeader>
-            <DialogTitle>Rename conversation</DialogTitle>
-            <DialogDescription>Choose a clear name for this item.</DialogDescription>
+            <DialogTitle>{t('Rename conversation')}</DialogTitle>
+            <DialogDescription>{t('Choose a clear name for this item.')}</DialogDescription>
           </DialogHeader>
           <form onSubmit={(event) => void handleConfirmRename(event)}>
             <Input
@@ -1063,15 +1070,15 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
               onKeyDown={(event) => {
                 if (event.key === 'Escape') event.stopPropagation();
               }}
-              aria-label="New title"
+              aria-label={t('New title')}
             />
             <DialogFooter className="mt-4">
               <Button type="button" variant="outline" disabled={renaming} onClick={() => setRenameTarget(null)}>
-                Cancel
+                {t('Cancel')}
               </Button>
               <Button type="submit" disabled={!renameValue.trim() || renaming}>
                 {renaming ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Check className="mr-1.5 h-3.5 w-3.5" />}
-                Save
+                {t('Save')}
               </Button>
             </DialogFooter>
           </form>
@@ -1088,12 +1095,12 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle>
-              {deleteOtherTarget?.mode === 'planning' ? 'Remove from activity?' : 'Delete conversation?'}
+              {deleteOtherTarget?.mode === 'planning' ? t('Remove from activity?') : t('Delete conversation?')}
             </DialogTitle>
             <DialogDescription>
               {deleteOtherTarget?.mode === 'planning'
-                ? 'This removes the planning chat from Activity history. Your plan documents and board stay untouched.'
-                : 'Its CLI sessions will close and this conversation will be removed from AtrisAgent. Saved project memory and provider-owned history are retained.'}
+                ? t('This removes the planning chat from Activity history. Your plan documents and board stay untouched.')
+                : t('Its CLI sessions will close and this conversation will be removed from AtrisAgent. Saved project memory and provider-owned history are retained.')}
             </DialogDescription>
           </DialogHeader>
           {deleteOtherTarget && (
@@ -1103,7 +1110,7 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
           )}
           <DialogFooter>
             <Button type="button" variant="outline" disabled={deletingOther} onClick={() => setDeleteOtherTarget(null)}>
-              Cancel
+              {t('Cancel')}
             </Button>
             <Button
               type="button"
@@ -1112,7 +1119,7 @@ export function ActivityPanel({ compact: compactProp }: { compact?: boolean } = 
               onClick={() => void handleConfirmDeleteOther()}
             >
               {deletingOther && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
-              {deleteOtherTarget?.mode === 'planning' ? 'Remove' : 'Delete conversation'}
+              {deleteOtherTarget?.mode === 'planning' ? t('Remove') : t('Delete conversation')}
             </Button>
           </DialogFooter>
         </DialogContent>

@@ -7,6 +7,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { apiRequest } from '@/lib/api-client';
 import { cn } from '@/lib/utils';
+import { useI18n } from '@/stores/language-store';
 
 const COLUMNS = [
   { id: 'planned', label: 'Planned', color: 'bg-muted text-muted-foreground' },
@@ -22,6 +23,7 @@ function isCandidateTask(task: TaskItem): boolean {
 }
 
 export function BoardTab() {
+  const { t } = useI18n();
   const { activeTasks, activeMissionId, fetchMissionState } = useMissionStore();
   const [selectingCandidate, setSelectingCandidate] = useState<string | null>(null);
   const candidateTasks = activeTasks.filter(isCandidateTask);
@@ -50,8 +52,8 @@ export function BoardTab() {
             <KanbanSquare className="h-6 w-6 text-muted-foreground" />
           </div>
           <div className="space-y-1">
-            <h3 className="text-sm font-medium">Board is empty</h3>
-            <p className="max-w-[220px] text-xs text-muted-foreground">Mission tasks and agent progress will appear here.</p>
+            <h3 className="text-sm font-medium">{t('Board is empty')}</h3>
+            <p className="max-w-[220px] text-xs text-muted-foreground">{t('Mission tasks and agent progress will appear here.')}</p>
           </div>
         </div>
       </ScrollArea>
@@ -72,13 +74,13 @@ export function BoardTab() {
         <div className="mx-4 mt-4 flex items-start gap-3 rounded-xl border border-indigo-500/30 bg-indigo-500/5 p-3">
           <GitCompare className="mt-0.5 h-4 w-4 shrink-0 text-indigo-400" />
           <div className="min-w-0">
-            <p className="text-xs font-medium text-foreground">Candidate comparison</p>
+            <p className="text-xs font-medium text-foreground">{t('Candidate comparison')}</p>
             <p className="mt-1 text-[11px] text-muted-foreground">
               {candidateResolved
-                ? 'A Builder candidate was selected; the other result is preserved as superseded.'
+                ? t('A Builder candidate was selected; the other result is preserved as superseded.')
                 : canSelectCandidate
-                  ? 'Both Builder candidates and the review are complete. Select one result before QA and apply.'
-                  : 'Candidates run in separate worktrees. Selection becomes available after both results complete.'}
+                  ? t('Both Builder candidates and the review are complete. Select one result before QA and apply.')
+                  : t('Candidates run in separate worktrees. Selection becomes available after both results complete.')}
             </p>
           </div>
         </div>
@@ -91,35 +93,35 @@ export function BoardTab() {
               <div key={col.id} className="flex h-full max-h-full w-[260px] shrink-0 flex-col overflow-hidden rounded-lg border border-border bg-muted/10">
                 <div className="flex items-center justify-between border-b bg-card/50 p-3">
                   <div className="flex items-center gap-2">
-                    <h3 className="text-sm font-medium">{col.label}</h3>
+                    <h3 className="text-sm font-medium">{t(col.label)}</h3>
                     <Badge variant="secondary" className={cn('h-5 px-1.5 text-[10px]', col.color)}>{columnTasks.length}</Badge>
                   </div>
                 </div>
                 <ScrollArea className="flex-1">
                   <div className="space-y-2 p-2">
                     {columnTasks.length === 0 ? (
-                      <p className="py-4 text-center text-xs italic text-muted-foreground">Empty</p>
+                      <p className="py-4 text-center text-xs italic text-muted-foreground">{t('Empty')}</p>
                     ) : columnTasks.map((task) => (
                       <Card key={task.id} className={cn('space-y-2 p-3 transition-colors hover:border-primary/50', task.status === 'superseded' && 'opacity-55')}>
                         <div className="flex items-start justify-between gap-2">
                           <h4 className="text-sm font-medium leading-tight">{task.title}</h4>
-                          {task.status === 'superseded' && <Badge variant="outline" className="text-[9px]">Not selected</Badge>}
+                          {task.status === 'superseded' && <Badge variant="outline" className="text-[9px]">{t('Not selected')}</Badge>}
                         </div>
                         {canSelectCandidate && isCandidateTask(task) && (
                           <Button size="sm" variant="outline" className="h-7 w-full border-indigo-500/30 text-[11px] text-indigo-300" onClick={() => void selectCandidate(task.id)} disabled={Boolean(selectingCandidate)}>
                             {selectingCandidate === task.id ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <GitCompare className="mr-1 h-3 w-3" />}
-                            Select this candidate
+                            {t('Select this candidate')}
                           </Button>
                         )}
                         <div className="mt-2 flex items-center justify-between border-t border-border/50 pt-2">
-                          {task.assignedRole ? <Badge variant="outline" className="h-4 px-1 py-0 text-[10px] font-normal">{task.assignedRole}</Badge> : <span className="text-[10px] text-muted-foreground">Unassigned</span>}
-                          <span className="text-[10px] capitalize text-muted-foreground">{task.status.replaceAll('_', ' ')}</span>
+                          {task.assignedRole ? <Badge variant="outline" className="h-4 px-1 py-0 text-[10px] font-normal">{task.assignedRole}</Badge> : <span className="text-[10px] text-muted-foreground">{t('Unassigned')}</span>}
+                          <span className="text-[10px] capitalize text-muted-foreground">{t(task.status.replaceAll('_', ' '))}</span>
                         </div>
                         <div className="text-[9px] text-muted-foreground">
-                          <span className="font-medium text-foreground/80">Attempt route:</span>{' '}
+                          <span className="font-medium text-foreground/80">{t('Attempt route:')}</span>{' '}
                           {task.effectiveRoute
-                            ? [task.effectiveRoute.adapterId, task.effectiveRoute.runtimeModelId || task.effectiveRoute.modelCatalogId].filter(Boolean).join(' / ') || 'Persisted route'
-                            : 'Not exposed by API'}
+                            ? [task.effectiveRoute.adapterId, task.effectiveRoute.runtimeModelId || task.effectiveRoute.modelCatalogId].filter(Boolean).join(' / ') || t('Persisted route')
+                            : t('Not exposed by API')}
                         </div>
                       </Card>
                     ))}

@@ -8,6 +8,7 @@ import { cn } from '@/lib/utils';
 import { useMissionStore } from '@/stores/mission-store';
 import { useSettingsStore, type TimelineDetailMode } from '@/stores/settings-store';
 import { DEFAULT_TIMELINE_WINDOW, growTimelineWindow, tailWindow } from '@/lib/timeline-window';
+import { useI18n } from '@/stores/language-store';
 
 type FilterType = 'all' | 'agents' | 'tools' | 'coordination' | 'errors';
 
@@ -28,6 +29,7 @@ function isNearBottom(viewport: HTMLElement): boolean {
 }
 
 export function ActivityTab() {
+  const { t } = useI18n();
   const timeline = useMissionStore((state) => state.timeline);
   const activeMissionId = useMissionStore((state) => state.activeMissionId);
   const detailMode = useSettingsStore((state) => state.timelineDetailMode);
@@ -105,8 +107,8 @@ export function ActivityTab() {
     return (
       <div className="flex h-full flex-col items-center justify-center p-6 text-center text-muted-foreground">
         <Activity className="mb-3 h-10 w-10 opacity-20" />
-        <h3 className="mb-1 text-sm font-medium text-foreground">No activity yet</h3>
-        <p className="text-xs">Agent delegation, tools, messages, verification, and mission events appear here.</p>
+        <h3 className="mb-1 text-sm font-medium text-foreground">{t('No activity yet')}</h3>
+        <p className="text-xs">{t('Agent delegation, tools, messages, verification, and mission events appear here.')}</p>
       </div>
     );
   }
@@ -149,19 +151,19 @@ export function ActivityTab() {
                   : 'text-muted-foreground hover:bg-accent/50',
               )}
             >
-              {value}
+              {t(value)}
             </button>
           ))}
         </div>
-        <div className="ml-auto flex shrink-0 rounded-md border border-border/70 bg-background/50 p-0.5" aria-label="Timeline detail">
+        <div className="ml-auto flex shrink-0 rounded-md border border-border/70 bg-background/50 p-0.5" aria-label={t('Timeline detail')}>
           {(['summary', 'activity', 'telemetry'] as TimelineDetailMode[]).map((mode) => <button
             key={mode}
             type="button"
             onClick={() => setDetailMode(mode)}
             aria-pressed={detailMode === mode}
-            title={`${mode} timeline detail`}
+            title={t('{mode} timeline detail', { mode: t(mode) })}
             className={cn('rounded px-1.5 py-0.5 text-[8px] capitalize', detailMode === mode ? 'bg-accent text-foreground' : 'text-muted-foreground hover:text-foreground')}
-          >{mode}</button>)}
+          >{t(mode)}</button>)}
         </div>
       </div>
 
@@ -174,7 +176,7 @@ export function ActivityTab() {
           <div className="flex flex-col gap-3 p-3">
             {timelineWindow.hiddenCount > 0 && (
               <Button type="button" variant="outline" size="sm" className="mx-auto h-7 text-[10px]" onClick={loadOlder}>
-                Load {Math.min(DEFAULT_TIMELINE_WINDOW, timelineWindow.hiddenCount)} older events
+                {t('Load {count} older events', { count: Math.min(DEFAULT_TIMELINE_WINDOW, timelineWindow.hiddenCount) })}
               </Button>
             )}
             {timelineWindow.items.map((item) => (
@@ -184,7 +186,7 @@ export function ActivityTab() {
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex min-w-0 items-center gap-2">
                         <Badge variant="secondary" className={cn('h-4 max-w-[150px] truncate border-transparent px-1.5 text-[9px] font-medium', getEventColor(item.eventType))}>
-                          {item.eventType === 'agent_thought' ? 'progress summary' : item.eventType || item.type}
+                          {item.eventType === 'agent_thought' ? t('progress summary') : item.eventType || item.type}
                         </Badge>
                         {item.agentRole && (
                           <Badge variant="outline" className="h-4 px-1.5 text-[9px] capitalize text-muted-foreground">
@@ -206,7 +208,7 @@ export function ActivityTab() {
               </div>
             ))}
             {!filteredTimeline.length && (
-              <div className="py-8 text-center text-[10px] text-muted-foreground">No events match this filter.</div>
+              <div className="py-8 text-center text-[10px] text-muted-foreground">{t('No events match this filter.')}</div>
             )}
           </div>
         </ScrollArea>
@@ -217,10 +219,10 @@ export function ActivityTab() {
             size="sm"
             className="absolute bottom-3 right-3 z-10 h-7 rounded-full border border-border/80 bg-card/95 px-2.5 text-[10px] shadow-md backdrop-blur-sm"
             onClick={jumpToLatest}
-            aria-label="Jump to latest activity"
+            aria-label={t('Jump to latest activity')}
           >
             <ArrowDown className="h-3.5 w-3.5" />
-            <span>New activity</span>
+            <span>{t('New activity')}</span>
           </Button>
         )}
       </div>

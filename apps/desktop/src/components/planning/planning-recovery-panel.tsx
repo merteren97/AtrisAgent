@@ -1,10 +1,13 @@
 import { Component, useState, type ErrorInfo, type ReactNode } from 'react';
 import { AlertTriangle, FileWarning, History, Loader2, RefreshCw, Sparkles, Trash2, Wrench } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { t } from '@/stores/language-store';
+import { t as translateGlobal, useI18n, type TranslationVars } from '@/stores/language-store';
 import { repairPlan, type PlanningRepairMode } from '@/stores/planning-store';
 
-function explainPlanningError(error: string): { title: string; description: string } {
+function explainPlanningError(
+  error: string,
+  t: (key: string, vars?: TranslationVars) => string,
+): { title: string; description: string } {
   const lower = error.toLowerCase();
   if (lower.includes('nul bytes') || lower.includes('utf-8') || lower.includes('utf-16')) {
     return {
@@ -53,9 +56,10 @@ export function PlanningRecoveryPanel({
   onDiscardDraft?: () => void;
   onRebuildFromPlan?: () => Promise<void> | void;
 }) {
+  const { t } = useI18n();
   const [busyMode, setBusyMode] = useState<PlanningRepairMode | 'rebuild_cb' | null>(null);
   const [repairError, setRepairError] = useState('');
-  const info = explainPlanningError(error);
+  const info = explainPlanningError(error, t);
 
   const runRepair = async (mode: PlanningRepairMode) => {
     setBusyMode(mode);
@@ -65,7 +69,7 @@ export function PlanningRecoveryPanel({
       onRecovered?.();
       onRetry();
     } catch (cause) {
-      setRepairError(cause instanceof Error ? cause.message : 'Repair failed.');
+      setRepairError(cause instanceof Error ? cause.message : t('Repair failed.'));
     } finally {
       setBusyMode(null);
     }
@@ -179,6 +183,7 @@ export function CorruptNodeNotice({
   onRepaired: () => void;
   onOpenHistory?: () => void;
 }) {
+  const { t } = useI18n();
   const [busy, setBusy] = useState(false);
   const [repairError, setRepairError] = useState('');
 
@@ -189,7 +194,7 @@ export function CorruptNodeNotice({
       await repairPlan(workspaceId, planId, { mode: 'sanitize', nodeId });
       onRepaired();
     } catch (cause) {
-      setRepairError(cause instanceof Error ? cause.message : 'Could not repair node.');
+      setRepairError(cause instanceof Error ? cause.message : t('Could not repair node.'));
     } finally {
       setBusy(false);
     }
@@ -233,7 +238,7 @@ export class PlanningCardErrorBoundary extends Component<
   state = { hasError: false, message: '' };
 
   static getDerivedStateFromError(error: Error) {
-    return { hasError: true, message: error.message || 'Render error' };
+    return { hasError: true, message: error.message || translateGlobal('Render error') };
   }
 
   componentDidCatch(_error: Error, _info: ErrorInfo) {
@@ -244,7 +249,7 @@ export class PlanningCardErrorBoundary extends Component<
     if (this.state.hasError) {
       return (
         <div role="alert" className="rounded-xl border border-destructive/30 bg-destructive/5 p-4 text-xs text-destructive">
-          <p className="font-medium">{this.props.title ? `Could not render “${this.props.title}”` : 'Could not render card'}</p>
+          <p className="font-medium">{this.props.title ? translateGlobal('Could not render “{title}”', { title: this.props.title }) : translateGlobal('Could not render card')}</p>
           <p className="mt-1 opacity-85">{this.state.message}</p>
         </div>
       );

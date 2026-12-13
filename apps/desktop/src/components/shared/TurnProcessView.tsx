@@ -13,6 +13,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { useI18n } from '@/stores/language-store';
 import {
   ArtifactPreviewDialog,
   findMatchingArtifact,
@@ -117,11 +118,12 @@ function resolveLiveState(
 }
 
 function StateIndicator({ state }: { state: EnrichedState }) {
+  const { t } = useI18n();
   if (state === 'working' || state === 'running') {
     return (
       <span className="inline-flex items-center gap-1 text-[10px] font-medium text-primary">
-        <Loader2 aria-label="Running" className="h-3 w-3 animate-spin" />
-        Working
+        <Loader2 aria-label={t('Running')} className="h-3 w-3 animate-spin" />
+        {t('Working')}
       </span>
     );
   }
@@ -129,15 +131,15 @@ function StateIndicator({ state }: { state: EnrichedState }) {
     return (
       <span className="inline-flex items-center gap-1 text-[10px] font-medium text-amber-400">
         <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-amber-400" />
-        Waiting
+        {t('Waiting')}
       </span>
     );
   }
   if (state === 'failed') {
     return (
       <span className="inline-flex items-center gap-1 text-[10px] font-medium text-destructive">
-        <AlertCircle aria-label="Failed" className="h-3 w-3" />
-        Failed
+        <AlertCircle aria-label={t('Failed')} className="h-3 w-3" />
+        {t('Failed')}
       </span>
     );
   }
@@ -145,22 +147,23 @@ function StateIndicator({ state }: { state: EnrichedState }) {
     return (
       <span className="inline-flex items-center gap-1 text-[10px] text-muted-foreground">
         <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-muted-foreground/60" />
-        {state === 'killed' ? 'Killed' : 'Stopped'}
+        {state === 'killed' ? t('Killed') : t('Stopped')}
       </span>
     );
   }
   return (
     <span className="inline-flex items-center gap-1 text-[10px] font-medium text-emerald-400">
-      <Check aria-label="Completed" className="h-3 w-3" />
-      Done
+      <Check aria-label={t('Completed')} className="h-3 w-3" />
+      {t('Done')}
     </span>
   );
 }
 
 function ToolStatusIcon({ status }: { status: SharedToolItem['status'] }) {
-  if (status === 'running') return <Loader2 aria-label="Running" className="h-3.5 w-3.5 shrink-0 animate-spin text-primary" />;
-  if (status === 'failed') return <AlertCircle aria-label="Failed" className="h-3.5 w-3.5 shrink-0 text-destructive" />;
-  return <Check aria-label="Completed" className="h-3.5 w-3.5 shrink-0 text-emerald-500" />;
+  const { t } = useI18n();
+  if (status === 'running') return <Loader2 aria-label={t('Running')} className="h-3.5 w-3.5 shrink-0 animate-spin text-primary" />;
+  if (status === 'failed') return <AlertCircle aria-label={t('Failed')} className="h-3.5 w-3.5 shrink-0 text-destructive" />;
+  return <Check aria-label={t('Completed')} className="h-3.5 w-3.5 shrink-0 text-emerald-500" />;
 }
 
 export function SubagentActivityCards({
@@ -172,6 +175,7 @@ export function SubagentActivityCards({
   swarm?: SharedSwarmSummary;
   onOpenSubagent?: (conversationId: string, label?: string) => void;
 }) {
+  const { t } = useI18n();
   if (!subagents.length) return null;
 
   const memberByConv = new Map<string, SharedSwarmMember>();
@@ -186,26 +190,26 @@ export function SubagentActivityCards({
   }
 
   return (
-    <div className="space-y-1.5" aria-label="Subagents">
-      {subagents.map((t) => {
-        const convId = t.subagent?.conversationId;
+    <div className="space-y-1.5" aria-label={t('Subagents')}>
+      {subagents.map((tool) => {
+        const convId = tool.subagent?.conversationId;
         const member = convId
           ? memberByConv.get(convId.toLowerCase())
-          : (t.subagent?.role ? memberByName.get(t.subagent.role.toLowerCase()) : undefined);
+          : (tool.subagent?.role ? memberByName.get(tool.subagent.role.toLowerCase()) : undefined);
         const subagentMeta = convId ? subagentByConv.get(convId.toLowerCase()) : undefined;
-        const liveState = resolveLiveState(t, member, subagentMeta);
-        const label = member?.name || t.subagent?.role || t.summary;
+        const liveState = resolveLiveState(tool, member, subagentMeta);
+        const label = member?.name || tool.subagent?.role || tool.summary;
         const badge = [
-          member?.workspaceMode ? `swarm · ${member.workspaceMode}` : t.subagent?.typeName,
-          member?.model || t.subagent?.model,
+          member?.workspaceMode ? `swarm · ${member.workspaceMode}` : tool.subagent?.typeName,
+          member?.model || tool.subagent?.model,
         ].filter(Boolean).join(' · ');
-        const isSwarm = t.name === 'swarm' || Boolean(member) || (t.subagent?.typeName || '').startsWith('swarm');
+        const isSwarm = tool.name === 'swarm' || Boolean(member) || (tool.subagent?.typeName || '').startsWith('swarm');
         const Icon = isSwarm ? Users : Bot;
-        const hasExpandable = Boolean(t.detail || t.output);
+        const hasExpandable = Boolean(tool.detail || tool.output);
 
         return (
           <details
-            key={t.id}
+            key={tool.id}
             className="group rounded-xl border border-border/70 bg-card/70 px-3 py-2 text-xs transition-colors open:border-border"
           >
             <summary className="flex cursor-pointer list-none items-center justify-between gap-2 select-none">
@@ -220,9 +224,9 @@ export function SubagentActivityCards({
                     {badge}
                   </span>
                 )}
-                {t.detail && (
+                {tool.detail && (
                   <span className="hidden min-w-0 flex-1 truncate text-muted-foreground/80 sm:inline group-open:hidden">
-                    {t.detail}
+                    {tool.detail}
                   </span>
                 )}
               </div>
@@ -240,7 +244,7 @@ export function SubagentActivityCards({
                       onOpenSubagent(convId, label);
                     }}
                   >
-                    Inspect
+                    {t('Inspect')}
                     <ArrowRight className="ml-1 h-3 w-3" />
                   </Button>
                 )}
@@ -249,23 +253,23 @@ export function SubagentActivityCards({
 
             {hasExpandable && (
               <div className="mt-2 space-y-2 border-t border-border/50 pt-2 text-xs">
-                {t.detail && (
+                {tool.detail && (
                   <div>
                     <div className="mb-0.5 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
-                      Assignment
+                      {t('Assignment')}
                     </div>
                     <p className="whitespace-pre-wrap break-words leading-relaxed text-foreground/90">
-                      {t.detail}
+                      {tool.detail}
                     </p>
                   </div>
                 )}
-                {t.output && (
+                {tool.output && (
                   <div>
                     <div className="mb-0.5 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
-                      Output
+                      {t('Output')}
                     </div>
                     <pre className="max-h-36 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-muted/40 p-2 font-mono text-[11px] text-muted-foreground">
-                      {t.output}
+                      {tool.output}
                     </pre>
                   </div>
                 )}
@@ -279,6 +283,7 @@ export function SubagentActivityCards({
 }
 
 export function SwarmCoordinationGroup({ tools }: { tools: TurnProcessToolItem[] }) {
+  const { t } = useI18n();
   if (!tools.length) return null;
   return (
     <details className="group rounded-xl border border-border/60 bg-muted/20 px-3 py-2 text-xs">
@@ -286,17 +291,17 @@ export function SwarmCoordinationGroup({ tools }: { tools: TurnProcessToolItem[]
         <ChevronRight className="h-3.5 w-3.5 shrink-0 transition-transform group-open:rotate-90" />
         <MessageSquareText className="h-3.5 w-3.5 shrink-0" />
         <span className="font-medium text-foreground/90">
-          Swarm coordination ({tools.length})
+          {t('Swarm coordination ({count})', { count: tools.length })}
         </span>
         <span className="min-w-0 flex-1 truncate text-muted-foreground/80 group-open:hidden">
-          {tools.map((t) => t.summary || t.name).join(' · ')}
+          {tools.map((tool) => tool.summary || tool.name).join(' · ')}
         </span>
       </summary>
       <div className="mt-2 space-y-1 border-l-2 border-border/60 pl-3">
-        {tools.map((t) => (
-          <div key={t.id} className="flex items-center justify-between gap-2">
-            <span className="min-w-0 truncate text-muted-foreground">{t.summary || t.name}</span>
-            <ToolStatusIcon status={t.status} />
+        {tools.map((tool) => (
+          <div key={tool.id} className="flex items-center justify-between gap-2">
+            <span className="min-w-0 truncate text-muted-foreground">{tool.summary || tool.name}</span>
+            <ToolStatusIcon status={tool.status} />
           </div>
         ))}
       </div>
@@ -323,19 +328,20 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
   openArtifact?: TArtifact | null;
   onOpenArtifact?: (artifact: TArtifact | null) => void;
 }) {
+  const { t } = useI18n();
   const [internalArtifact, setInternalArtifact] = useState<TArtifact | null>(null);
   const isControlled = onOpenArtifact !== undefined;
   const activeArtifact = isControlled ? (controlledArtifact ?? null) : internalArtifact;
   const setActiveArtifact = isControlled ? onOpenArtifact : setInternalArtifact;
 
   const trimmedThinking = thinking?.trim() ? thinking : undefined;
-  const subagents = (tools || []).filter((t) => isSubagentTool(t));
-  const artifacts = (tools || []).filter((t) => Boolean(t.artifact));
+  const subagents = (tools || []).filter((tool) => isSubagentTool(tool));
+  const artifacts = (tools || []).filter((tool) => Boolean(tool.artifact));
   const coordinationTools = (tools || []).filter(
-    (t) => !isSubagentTool(t) && !t.artifact && isSwarmCoordinationTool(t),
+    (tool) => !isSubagentTool(tool) && !tool.artifact && isSwarmCoordinationTool(tool),
   );
   const otherTools = (tools || []).filter(
-    (t) => !isSubagentTool(t) && !t.artifact && !isSwarmCoordinationTool(t),
+    (tool) => !isSubagentTool(tool) && !tool.artifact && !isSwarmCoordinationTool(tool),
   );
 
   if (!trimmedThinking && !subagents.length && !coordinationTools.length && !otherTools.length && !artifacts.length) {
@@ -345,8 +351,8 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
   const firstThinkingLine = trimmedThinking
     ? trimmedThinking.split(/\r?\n/).map((line) => line.trim()).find(Boolean) || ''
     : '';
-  const tokenLabel = thinkingTokens
-    ? ` · ${thinkingTokens >= 1000 ? `${(thinkingTokens / 1000).toFixed(1)}k` : thinkingTokens} tokens`
+  const tokenCountText = thinkingTokens
+    ? (thinkingTokens >= 1000 ? `${(thinkingTokens / 1000).toFixed(1)}k` : String(thinkingTokens))
     : '';
 
   return (
@@ -357,7 +363,7 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
             <ChevronRight className="h-3.5 w-3.5 shrink-0 transition-transform group-open:rotate-90" />
             <Brain className="h-3.5 w-3.5 shrink-0 text-primary/80" />
             <span className="shrink-0 font-medium text-foreground/90">
-              Thought{tokenLabel}
+              {thinkingTokens ? t('Thought · {count} tokens', { count: tokenCountText }) : t('Thought')}
             </span>
             {firstThinkingLine && (
               <span className="min-w-0 flex-1 truncate text-muted-foreground/80 group-open:hidden">
@@ -381,14 +387,14 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
 
       {otherTools.length > 0 && (
         otherTools.length <= 2 ? (
-          <div className="space-y-1 rounded-xl border border-border/60 bg-muted/20 px-3 py-2 text-xs" aria-label="Tool calls">
-            {otherTools.map((t) => (
-              <div key={t.id} className="flex items-center justify-between gap-2">
+          <div className="space-y-1 rounded-xl border border-border/60 bg-muted/20 px-3 py-2 text-xs" aria-label={t('Tool calls')}>
+            {otherTools.map((tool) => (
+              <div key={tool.id} className="flex items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-2 text-muted-foreground">
                   <Wrench className="h-3 w-3 shrink-0" />
-                  <span className="truncate">{t.summary || t.name}</span>
+                  <span className="truncate">{tool.summary || tool.name}</span>
                 </div>
-                <ToolStatusIcon status={t.status} />
+                <ToolStatusIcon status={tool.status} />
               </div>
             ))}
           </div>
@@ -397,16 +403,16 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
             <summary className="flex cursor-pointer list-none items-center gap-2 select-none text-muted-foreground hover:text-foreground">
               <ChevronRight className="h-3.5 w-3.5 shrink-0 transition-transform group-open:rotate-90" />
               <Wrench className="h-3.5 w-3.5 shrink-0" />
-              <span className="font-medium text-foreground/90">{otherTools.length} tool calls</span>
+              <span className="font-medium text-foreground/90">{t('{count} tool calls', { count: otherTools.length })}</span>
               <span className="min-w-0 flex-1 truncate text-muted-foreground/80 group-open:hidden">
-                {otherTools.map((t) => t.summary || t.name).join(' · ')}
+                {otherTools.map((tool) => tool.summary || tool.name).join(' · ')}
               </span>
             </summary>
             <div className="mt-2 space-y-1 border-l-2 border-border/60 pl-3">
-              {otherTools.map((t) => (
-                <div key={t.id} className="flex items-center justify-between gap-2">
-                  <span className="min-w-0 truncate text-muted-foreground">{t.summary || t.name}</span>
-                  <ToolStatusIcon status={t.status} />
+              {otherTools.map((tool) => (
+                <div key={tool.id} className="flex items-center justify-between gap-2">
+                  <span className="min-w-0 truncate text-muted-foreground">{tool.summary || tool.name}</span>
+                  <ToolStatusIcon status={tool.status} />
                 </div>
               ))}
             </div>
@@ -415,11 +421,11 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
       )}
 
       {artifacts.length > 0 && (
-        <div className="space-y-2" aria-label="Artifacts">
-          {artifacts.map((t) => {
-            const artifact = t.artifact!;
+        <div className="space-y-2" aria-label={t('Artifacts')}>
+          {artifacts.map((tool) => {
+            const artifact = tool.artifact!;
             return (
-              <div key={t.id} className="rounded-xl border border-primary/30 bg-primary/5 p-3 text-xs">
+              <div key={tool.id} className="rounded-xl border border-primary/30 bg-primary/5 p-3 text-xs">
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex min-w-0 items-start gap-2.5">
                     <FileText className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
@@ -438,7 +444,7 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
                       className="h-7 shrink-0 px-2.5 text-xs"
                       onClick={() => setActiveArtifact(artifact)}
                     >
-                      View document
+                      {t('View document')}
                     </Button>
                   )}
                 </div>
