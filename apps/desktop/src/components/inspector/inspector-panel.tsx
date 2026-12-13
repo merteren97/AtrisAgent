@@ -15,6 +15,7 @@ import { ChecksTab } from './checks-tab';
 import { MemoryTab } from './memory-tab';
 import { ArtifactsTab } from './artifacts-tab';
 import { ActivityTab } from './activity-tab';
+import { useI18n } from '@/stores/language-store';
 
 const sections = [
   { label: 'Plan', icon: ClipboardList, description: 'Direction and execution', views: [{ id: 'plan', label: 'Overview', component: PlanTab }, { id: 'board', label: 'Tasks', component: BoardTab }] },
@@ -23,6 +24,7 @@ const sections = [
 ] as const;
 
 export function InspectorPanel() {
+  const { t } = useI18n();
   const { inspectorCollapsed, inspectorTab, setInspectorTab } = useSettingsStore();
   const dockOpen = useRightDockStore((state) => state.open);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -39,7 +41,7 @@ export function InspectorPanel() {
           'absolute right-0 top-1/2 z-10 h-12 w-8 -translate-y-1/2 rounded-l-lg rounded-r-none border-r-0 bg-card shadow-sm',
           dockOpen && 'hidden',
         )}
-        aria-label="Open Mission Workbench"
+        aria-label={t('Open Mission Workbench')}
       >
         <PanelRightOpen className="h-4 w-4 text-muted-foreground" />
       </Button>
@@ -49,21 +51,21 @@ export function InspectorPanel() {
       <DialogPrimitive.Content id="mission-workbench" aria-describedby="workbench-description" onCloseAutoFocus={event => { event.preventDefault(); triggerRef.current?.focus(); }} className="fixed inset-3 z-[110] flex min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-2xl outline-none sm:inset-5 lg:inset-y-3 lg:left-auto lg:right-3 lg:w-[min(760px,calc(100vw-2rem))]">
         <header className="flex shrink-0 items-center justify-between gap-4 border-b border-border px-5 py-5 sm:px-8">
           <div className="min-w-0">
-            <p className="mb-1 text-xs font-medium text-muted-foreground">Orchestrator</p>
-            <DialogPrimitive.Title className="text-xl font-semibold tracking-tight sm:text-2xl">Mission Workbench</DialogPrimitive.Title>
-            <DialogPrimitive.Description id="workbench-description" className="mt-1 text-sm text-muted-foreground">Follow the plan, coordinate your team, and review the results.</DialogPrimitive.Description>
+            <p className="mb-1 text-xs font-medium text-muted-foreground">{t('Orchestrator')}</p>
+            <DialogPrimitive.Title className="text-xl font-semibold tracking-tight sm:text-2xl">{t('Mission Workbench')}</DialogPrimitive.Title>
+            <DialogPrimitive.Description id="workbench-description" className="mt-1 text-sm text-muted-foreground">{t('Follow the plan, coordinate your team, and review the results.')}</DialogPrimitive.Description>
           </div>
-          <DialogPrimitive.Close asChild><Button variant="outline" size="icon" className="h-10 w-10 shrink-0 rounded-xl" aria-label="Close inspector"><X className="h-4 w-4" /></Button></DialogPrimitive.Close>
+          <DialogPrimitive.Close asChild><Button variant="outline" size="icon" className="h-10 w-10 shrink-0 rounded-xl" aria-label={t('Close inspector')}><X className="h-4 w-4" /></Button></DialogPrimitive.Close>
         </header>
         <div className="flex min-h-0 flex-1 flex-col sm:flex-row">
-          <nav aria-label="Workbench sections" className="flex shrink-0 gap-1 border-b border-border bg-muted/15 p-3 sm:w-56 sm:flex-col sm:border-b-0 sm:border-r sm:p-4">
+          <nav aria-label={t('Workbench sections')} className="flex shrink-0 gap-1 border-b border-border bg-muted/15 p-3 sm:w-56 sm:flex-col sm:border-b-0 sm:border-r sm:p-4">
             {sections.map(item => <button type="button" key={item.label} aria-current={section.label === item.label ? 'page' : undefined} onClick={() => setInspectorTab(item.views[0].id)} className={cn('flex min-w-0 flex-1 items-center gap-3 rounded-xl px-3 py-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:flex-none', section.label === item.label ? 'bg-primary/10 text-primary' : 'text-muted-foreground hover:bg-accent hover:text-foreground')}>
-              <item.icon className="h-5 w-5 shrink-0" /><span className="min-w-0"><span className="block text-sm font-medium">{item.label}</span><span className="mt-0.5 hidden text-xs leading-5 text-muted-foreground sm:block">{item.description}</span></span>
+              <item.icon className="h-5 w-5 shrink-0" /><span className="min-w-0"><span className="block text-sm font-medium">{t(item.label)}</span><span className="mt-0.5 hidden text-xs leading-5 text-muted-foreground sm:block">{t(item.description)}</span></span>
             </button>)}
           </nav>
           <Tabs.Root value={inspectorTab} onValueChange={value => setInspectorTab(value as InspectorTab)} className="flex min-h-0 min-w-0 flex-1 flex-col">
-            <Tabs.List aria-label={section.label + ' views'} className="flex shrink-0 gap-1 overflow-x-auto border-b border-border px-4 py-3 sm:px-6">
-              {section.views.map(view => <Tabs.Trigger key={view.id} value={view.id} className="shrink-0 rounded-lg px-4 py-2 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring data-[state=active]:bg-accent data-[state=active]:text-foreground">{view.label}</Tabs.Trigger>)}
+            <Tabs.List aria-label={t('{section} views', { section: t(section.label) })} className="flex shrink-0 gap-1 overflow-x-auto border-b border-border px-4 py-3 sm:px-6">
+              {section.views.map(view => <Tabs.Trigger key={view.id} value={view.id} className="shrink-0 rounded-lg px-4 py-2 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring data-[state=active]:bg-accent data-[state=active]:text-foreground">{t(view.label)}</Tabs.Trigger>)}
             </Tabs.List>
             {sections.flatMap(item => item.views.map(view => <Tabs.Content key={view.id} value={view.id} className="m-0 min-h-0 min-w-0 flex-1 overflow-auto p-2 outline-none sm:p-4"><view.component /></Tabs.Content>))}
           </Tabs.Root>

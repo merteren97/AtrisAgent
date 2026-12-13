@@ -6,6 +6,7 @@ import { MarkdownContent } from './markdown-content';
 import type { AttachmentRef } from '@atris-agent-code/domain';
 import { apiRequest } from '@/lib/api-client';
 import { AttachmentLightbox } from '@/components/orchestrator/orchestrator-attachments';
+import { useI18n } from '@/stores/language-store';
 import { canPreviewAttachment } from '@/stores/orchestrator-attachments-store';
 import {
   ContextMenu,
@@ -45,8 +46,9 @@ export function messageAttachments(metadata?: Record<string, unknown>, workspace
 }
 
 function SentAttachment({ id, workspaceId, name: initialName, mimeType: initialMime }: MessageAttachment) {
+  const { t } = useI18n();
   const [url, setUrl] = useState<string>();
-  const [details, setDetails] = useState({ name: initialName || 'Attached file', mimeType: initialMime || '' });
+  const [details, setDetails] = useState({ name: initialName || t('Attached file'), mimeType: initialMime || '' });
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
   const [requested, setRequested] = useState(false);
@@ -73,21 +75,22 @@ function SentAttachment({ id, workspaceId, name: initialName, mimeType: initialM
         setUrl(objectUrl);
         setLoaded(true);
       }).catch((error: unknown) => {
-        if (!controller.signal.aborted) setError(error instanceof Error ? error.message : 'Attachment unavailable.');
+        if (!controller.signal.aborted) setError(error instanceof Error ? error.message : t('Attachment unavailable.'));
       });
     return () => { controller.abort(); if (objectUrl) URL.revokeObjectURL(objectUrl); };
-  }, [id, workspaceId, initialName, initialMime, requested, retry]);
+  }, [id, workspaceId, initialName, initialMime, requested, retry, t]);
   return <div className="max-w-full">
-    <button ref={trigger} type="button" aria-label={`Preview ${details.name}`} title={error || details.name} onClick={() => { setOpen(true); if (initialMime && !image) setRequested(true); if (error) setRetry((value) => value + 1); }} className="flex max-w-full flex-col gap-1 overflow-hidden rounded-lg border border-border bg-card p-1 text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+    <button ref={trigger} type="button" aria-label={t('Preview {name}', { name: details.name })} title={error || details.name} onClick={() => { setOpen(true); if (initialMime && !image) setRequested(true); if (error) setRetry((value) => value + 1); }} className="flex max-w-full flex-col gap-1 overflow-hidden rounded-lg border border-border bg-card p-1 text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
       {image && url ? <img src={url} alt={details.name} className="max-h-40 max-w-52 object-contain" /> : <span className="flex items-center gap-2 px-2 py-1"><FileText className="h-4 w-4 shrink-0" /><span className="truncate text-xs">{details.name}</span></span>}
-      {error ? <span role="status" className="px-2 pb-1 text-xs text-destructive">Unavailable · click to retry</span>
-        : !loaded && (!initialMime || image) ? <span role="status" className="px-2 pb-1 text-xs text-muted-foreground">Loading attachment…</span> : null}
+      {error ? <span role="status" className="px-2 pb-1 text-xs text-destructive">{t('Unavailable · click to retry')}</span>
+        : !loaded && (!initialMime || image) ? <span role="status" className="px-2 pb-1 text-xs text-muted-foreground">{t('Loading attachment…')}</span> : null}
     </button>
-    <AttachmentLightbox name={details.name} url={url} image={image} open={open} onOpenChange={setOpen} status={error || (!loaded ? 'Loading attachment…' : undefined)} returnFocusRef={trigger} />
+    <AttachmentLightbox name={details.name} url={url} image={image} open={open} onOpenChange={setOpen} status={error || (!loaded ? t('Loading attachment…') : undefined)} returnFocusRef={trigger} />
   </div>;
 }
 
 export const MessageCard = memo(function MessageCard({ role, content, timestamp, deliveryState, metadata, workspaceId }: MessageCardProps) {
+  const { t } = useI18n();
   const isUser = role === 'user';
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'error'>('idle');
   const resetCopyStateTimer = useRef<number | null>(null);
@@ -139,11 +142,11 @@ export const MessageCard = memo(function MessageCard({ role, content, timestamp,
             isUser ? 'max-w-[82%] items-end' : 'w-full max-w-[94%] items-start',
           )}>
             <div className="flex items-center gap-2 px-1">
-              <span className="text-xs font-semibold text-foreground/80">{isUser ? 'You' : 'Orchestrator'}</span>
+              <span className="text-xs font-semibold text-foreground/80">{isUser ? t('You') : t('Orchestrator')}</span>
               <span className="text-[10px] text-muted-foreground">{timestamp}</span>
               {deliveryState && <span className="flex items-center gap-1 text-[9px] capitalize text-muted-foreground">
                 {(deliveryState === 'queued' || deliveryState === 'starting') && <Loader2 className="h-2.5 w-2.5 animate-spin" />}
-                {deliveryState === 'starting' ? 'starting' : deliveryState}
+                {t(deliveryState === 'starting' ? 'starting' : deliveryState)}
               </span>}
             </div>
             <div className={cn(
@@ -158,7 +161,7 @@ export const MessageCard = memo(function MessageCard({ role, content, timestamp,
                     <MarkdownContent content={content} />
                     {chatImages.length > 0 && <ChatImageGallery images={chatImages} />}
                   </>}
-              {attachments.length > 0 && <div aria-label="Sent attachments" className="mt-2 flex flex-wrap gap-2">
+              {attachments.length > 0 && <div aria-label={t('Sent attachments')} className="mt-2 flex flex-wrap gap-2">
                 {attachments.map((attachment) => <SentAttachment key={`${attachment.workspaceId}:${attachment.id}`} {...attachment} />)}
               </div>}
             </div>
@@ -172,11 +175,11 @@ export const MessageCard = memo(function MessageCard({ role, content, timestamp,
         </div>
       </ContextMenuTrigger>
       <ContextMenuContent className="w-52">
-        <ContextMenuLabel>{isUser ? 'Your message' : 'Orchestrator message'}</ContextMenuLabel>
+        <ContextMenuLabel>{isUser ? t('Your message') : t('Orchestrator message')}</ContextMenuLabel>
         <ContextMenuSeparator />
         <ContextMenuItem onSelect={() => void handleCopy()}>
           {copyState === 'copied' ? <Check className="text-emerald-400" /> : <Copy />}
-          <span>{copyState === 'copied' ? 'Copied' : copyState === 'error' ? 'Try copy again' : 'Copy message'}</span>
+          <span>{copyState === 'copied' ? t('Copied') : copyState === 'error' ? t('Try copy again') : t('Copy message')}</span>
         </ContextMenuItem>
       </ContextMenuContent>
     </ContextMenu>

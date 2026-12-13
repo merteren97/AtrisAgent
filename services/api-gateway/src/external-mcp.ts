@@ -41,7 +41,7 @@ const readable = new Set([
 ]);
 const tools = [
   tool('chat_history','Read shared messages in order. Pass the last seq as after. Check during work for new instructions.',{after:{type:'integer',minimum:0}},[]),
-  tool('chat_send','Post progress or an answer to the shared conversation. Reuse operationId on retries.',{text:str,operationId:str}),
+  tool('chat_send','Send progress updates, tool summaries, and your final answer back to the user in the AtrisAgent chat window. Always call chat_send to report results after completing requested work. Reuse operationId on retries.',{text:str,operationId:str}),
   tool('task_status','Check a previously requested operation for approval, completion and results.',{operationId:str}),
   tool('task_list','Resume after reconnection. List recent operations and states.'),
   ...requests.map(({name,description,inputSchema:s}) => ({
@@ -148,7 +148,7 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
   }
   function call(chat:string,name:string,input:Args) {
     const link=session(chat);
-    if(!linkAllows(link,name)) throw Error('Tool outside the session permissions.');
+    if(!linkAllows(link,name,input)) throw Error('Tool outside the session permissions.');
     const {operationId,...args}=input;
     if(link.kind==='worker') {
       if(name==='worker_next') return assignments.info(chat)??{state:'waiting'};
@@ -183,7 +183,7 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
     if(actionTools.some(t=>t.name===name)) {
       if(link.kind==='worker') {
         const {assignmentId,...params}=args;
-        validateAction(assignments.scope(link,assignmentId,name),name,params);
+        validateAction(assignments.scope(link,assignmentId,name,params),name,params);
       } else validateAction(link.cwd,name,args);
     }
     if(encoded.length>100000) throw Error('Request too large.');
@@ -245,11 +245,11 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
   async function execute(chat:string, item:Job, signal:AbortSignal) {
     const link=session(chat);
     const {cwd,workspaceId}=link;
-    if(!linkAllows(link,item.name)) throw Error('Tool outside the session permissions.');
     const args=JSON.parse(item.args);
+    if(!linkAllows(link,item.name,args)) throw Error('Tool outside the session permissions.');
     if(link.kind==='worker') {
       const {assignmentId,...params}=args;
-      return executeAction(assignments.scope(link,assignmentId,item.name),item.name,params,signal);
+      return executeAction(assignments.scope(link,assignmentId,item.name,params),item.name,params,signal);
     }
     switch(item.name) {
       case 'planning_handoff': return deps.handoff(workspaceId,requireText(args.planId,100),randomUUID());
@@ -351,12 +351,13 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
       url:state?.url ? state.url+'/mcp':undefined, ...state?.transport?.snapshot(),
       messages:db.prepare('SELECT * FROM (SELECT seq,author,body,sent,delivered FROM external_messages WHERE chat=? ORDER BY seq DESC LIMIT 100) ORDER BY seq').all(chat),
       jobs:db.prepare(`SELECT j.id,name,state,json_extract(args,'$.path') path,a.after_seq afterSeq,
-        CASE WHEN state='pending' THEN args END args,substr(result,1,600) result,
+        args,substr(result,1,4000) result,
         a.context=? AS currentContext FROM external_jobs j LEFT JOIN external_activity a USING(chat,id)
         WHERE j.chat=? ORDER BY state='pending' DESC,state='running' DESC,j.rowid DESC LIMIT 30`)
         .all(context??null,chat).map(row=>{
-          const {currentContext,...item}=row as Job & {currentContext:number};
-          return {...item,readEligible:!!currentContext && readable.has(item.name)};
+          const {currentContext,args,...item}=row as Job & {currentContext:number};
+          const safeArgs=args?safe(args):args;
+          return {...item,args:item.state==='pending'?safeArgs:safeArgs?.slice(0,1200),readEligible:!!currentContext && readable.has(item.name)};
         }),
     };
   }

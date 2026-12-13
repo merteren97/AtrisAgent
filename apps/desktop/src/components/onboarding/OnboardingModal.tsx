@@ -4,8 +4,10 @@ import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
 import { useSettingsStore } from '@/stores/settings-store';
 import { ShieldCheck, Activity } from 'lucide-react';
+import { useI18n } from '@/stores/language-store';
 
 export function OnboardingModal() {
+  const { t } = useI18n();
   const { hasSeenOnboarding, setHasSeenOnboarding, telemetryOptIn, setTelemetryOptIn } = useSettingsStore();
 
   const handleComplete = () => {
@@ -22,9 +24,9 @@ export function OnboardingModal() {
     }}>
       <DialogContent className="sm:max-w-[480px]">
         <DialogHeader>
-          <DialogTitle className="text-2xl font-bold tracking-tight">Welcome to AtrisAgent</DialogTitle>
+          <DialogTitle className="text-2xl font-bold tracking-tight">{t('Welcome to AtrisAgent')}</DialogTitle>
           <DialogDescription className="text-muted-foreground mt-2">
-            Before you begin your development journey, please review our privacy setup.
+            {t('Before you begin your development journey, please review our privacy setup.')}
           </DialogDescription>
         </DialogHeader>
 
@@ -32,9 +34,9 @@ export function OnboardingModal() {
           <div className="flex items-start gap-4 p-4 rounded-lg bg-muted/50 border">
             <ShieldCheck className="w-6 h-6 text-primary mt-0.5" />
             <div className="space-y-1">
-              <h4 className="font-semibold text-sm">Local-First & Secure</h4>
+              <h4 className="font-semibold text-sm">{t('Local-First & Secure')}</h4>
               <p className="text-sm text-muted-foreground">
-                AtrisAgent stores workspace data on your machine. AI requests and plans you choose to share may send selected content to the corresponding service.
+                {t('AtrisAgent stores workspace data on your machine. AI requests and plans you choose to share may send selected content to the corresponding service.')}
               </p>
             </div>
           </div>
@@ -44,7 +46,7 @@ export function OnboardingModal() {
             <div className="flex-1 space-y-1">
               <div className="flex items-center justify-between">
                 <Label htmlFor="telemetry-opt-in" className="font-semibold text-sm cursor-pointer">
-                  Share Anonymous Telemetry
+                  {t('Share Anonymous Telemetry')}
                 </Label>
                 <Switch 
                   id="telemetry-opt-in" 
@@ -53,7 +55,7 @@ export function OnboardingModal() {
                 />
               </div>
               <p className="text-sm text-muted-foreground">
-                Help us improve AtrisAgent by sending anonymous usage data (e.g., error rates, basic feature usage). No personal data or code is ever shared.
+                {t('Help us improve AtrisAgent by sending anonymous usage data (e.g., error rates, basic feature usage). No personal data or code is ever shared.')}
               </p>
             </div>
           </div>
@@ -61,7 +63,7 @@ export function OnboardingModal() {
 
         <DialogFooter>
           <Button onClick={handleComplete} className="w-full">
-            Get Started
+            {t('Get Started')}
           </Button>
         </DialogFooter>
       </DialogContent>

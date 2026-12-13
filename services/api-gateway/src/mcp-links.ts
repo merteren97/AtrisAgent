@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
 import { redactSensitiveValue } from '@atris-agent-code/event-bus';
+import { isGitMutating } from './external-mcp-actions';
 
 type Role = 'builder' | 'reviewer' | 'researcher' | 'qa';
 export type Access = 'read' | 'edit' | 'build' | 'delegate';
@@ -18,12 +19,13 @@ const select = `SELECT c.id,c.title,c.workspace_id workspaceId,w.path cwd,m.acce
   FROM manual_mcp m JOIN manual_conversations c ON c.id=m.conversation_id
   JOIN workspaces w ON w.id=c.workspace_id LEFT JOIN external_scopes s ON s.chat=c.id`;
 
-export function linkAllows(link:Link, tool:string) {
+export function linkAllows(link:Link, tool:string, args?:Record<string,unknown>) {
   if (tool.startsWith('chat_') || tool.startsWith('task_')) return true;
   if (link.kind==='planning' && !['plan_read','plan_patch','board_read','board_edit','plan_history_list','plan_repair'].includes(tool)) return false;
   if (link.kind==='worker' && !tool.startsWith('workspace_')) return tool==='worker_next'||tool==='worker_complete';
   if (tool==='mission_start' || tool==='planning_handoff') return link.access==='delegate';
   if (tool==='workspace_run_command') return link.access==='build' || link.access==='delegate';
+  if (tool==='workspace_git' && args!==undefined && isGitMutating(args)) return link.access!=='read';
   if (['workspace_write_file','workspace_apply_patch','plan_patch','plan_create','board_edit','plan_repair'].includes(tool)) return link.access!=='read';
   return true;
 }
@@ -113,10 +115,10 @@ export function workerQueue(get:(id:string)=>Link, expired:(id:string,assignment
     return {assignmentId:entry.assignment,role,taskId,missionId,title:String(redactSensitiveValue(title)),
       prompt:String(redactSensitiveValue(prompt)).slice(0,64000),queued:(queues.get(id)?.length??1)-1};
   }
-  function scope(link:Link,assignment:unknown,name:string) {
+  function scope(link:Link,assignment:unknown,name:string,args?:Record<string,unknown>) {
     const entry=current(link.id);
     if(!entry || !assignment || entry.assignment!==assignment) throw Error('Fetch the current assignment first.');
-    if(entry.work.role!=='builder' && ['workspace_write_file','workspace_apply_patch','workspace_run_command'].includes(name))
+    if(entry.work.role!=='builder' && (['workspace_write_file','workspace_apply_patch','workspace_run_command'].includes(name) || (name==='workspace_git' && isGitMutating(args))))
       throw Error('Read-only specialist.');
     return entry.work.cwd;
   }

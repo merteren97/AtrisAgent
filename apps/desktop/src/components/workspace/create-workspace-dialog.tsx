@@ -16,6 +16,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { FolderOpen, Loader2, GitBranch, AlertCircle, CheckCircle2, Pencil } from 'lucide-react';
+import { useI18n, t as translateGlobal } from '@/stores/language-store';
 
 interface CreateWorkspaceDialogProps {
   open: boolean;
@@ -34,10 +35,11 @@ interface WorkspaceInspection {
 
 function folderName(value: string): string {
   const clean = value.trim().replace(/[/\\]+$/, '');
-  return clean.split(/[/\\]/).pop() || 'Workspace';
+  return clean.split(/[/\\]/).pop() || translateGlobal('Workspace');
 }
 
 export function CreateWorkspaceDialog({ open, onOpenChange }: CreateWorkspaceDialogProps) {
+  const { t } = useI18n();
   const createWorkspace = useWorkspaceStore(state => state.createWorkspace);
   const [path, setPath] = useState('');
   const [inspection, setInspection] = useState<WorkspaceInspection | null>(null);
@@ -88,7 +90,7 @@ export function CreateWorkspaceDialog({ open, onOpenChange }: CreateWorkspaceDia
     } catch (err: any) {
       if (current !== requestId.current) return;
       setCustomName(folderName(trimmed));
-      setError(typeof err === 'string' ? err : err?.message || 'Could not inspect this project folder.');
+      setError(typeof err === 'string' ? err : err?.message || t('Could not inspect this project folder.'));
     } finally {
       if (current === requestId.current) setIsInspecting(false);
     }
@@ -99,12 +101,12 @@ export function CreateWorkspaceDialog({ open, onOpenChange }: CreateWorkspaceDia
     setIsInspecting(true);
     setError(null);
     try {
-      const selected = await openDialog({ directory: true, multiple: false, title: 'Open project folder' });
+      const selected = await openDialog({ directory: true, multiple: false, title: t('Open project folder') });
       if (current !== requestId.current || !selected) return;
       const selectedPath = Array.isArray(selected) ? selected[0] : selected;
       if (selectedPath) await inspectPath(String(selectedPath), current);
     } catch (err: any) {
-      if (current === requestId.current) setError(err?.message || 'The native folder picker could not be opened.');
+      if (current === requestId.current) setError(err?.message || t('The native folder picker could not be opened.'));
     } finally {
       if (current === requestId.current) setIsInspecting(false);
     }
@@ -125,12 +127,12 @@ export function CreateWorkspaceDialog({ open, onOpenChange }: CreateWorkspaceDia
         inspection.isGit,
       );
       if (current !== requestId.current) return;
-      if (!workspace) throw new Error(useWorkspaceStore.getState().error || 'Workspace could not be opened.');
+      if (!workspace) throw new Error(useWorkspaceStore.getState().error || t('Workspace could not be opened.'));
       useManualStore.setState({ creating: false, mode: 'choose' });
       useSettingsStore.getState().setActiveView('chat');
       handleOpenChange(false);
     } catch (err: any) {
-      if (current === requestId.current) setError(err?.message || 'Workspace could not be opened.');
+      if (current === requestId.current) setError(err?.message || t('Workspace could not be opened.'));
     } finally {
       if (current === requestId.current) setIsOpening(false);
     }
@@ -145,10 +147,10 @@ export function CreateWorkspaceDialog({ open, onOpenChange }: CreateWorkspaceDia
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-base font-semibold">
             <FolderOpen className="h-4 w-4 text-primary" />
-            Open project
+            {t('Open project')}
           </DialogTitle>
           <DialogDescription className="text-xs text-muted-foreground">
-            Choose a local project folder. AtrisAgent will inspect the repository and remember it as a workspace.
+            {t('Choose a local project folder. AtrisAgent will inspect the repository and remember it as a workspace.')}
           </DialogDescription>
         </DialogHeader>
 
@@ -163,9 +165,9 @@ export function CreateWorkspaceDialog({ open, onOpenChange }: CreateWorkspaceDia
               {isInspecting ? <Loader2 className="h-4 w-4 animate-spin text-primary" /> : <FolderOpen className="h-4 w-4 text-primary" />}
             </span>
             <span className="min-w-0 flex-1">
-              <span className="block text-sm font-medium">{inspection ? 'Choose a different folder' : 'Choose project folder'}</span>
+              <span className="block text-sm font-medium">{inspection ? t('Choose a different folder') : t('Choose project folder')}</span>
               <span className="mt-0.5 block truncate text-[11px] text-muted-foreground">
-                {inspection?.path || path || 'Browse your local filesystem'}
+                {inspection?.path || path || t('Browse your local filesystem')}
               </span>
             </span>
           </button>
@@ -181,11 +183,11 @@ export function CreateWorkspaceDialog({ open, onOpenChange }: CreateWorkspaceDia
                   setError(null);
                 }}
                 onKeyDown={(event) => { if (event.key === 'Enter') void inspectPath(path); }}
-                placeholder="Or paste an absolute project path…"
+                placeholder={t('Or paste an absolute project path…')}
                 className="h-9 bg-background font-mono text-[11px]"
               />
               <Button variant="outline" size="sm" className="h-9" disabled={!path.trim() || isInspecting} onClick={() => void inspectPath(path)}>
-                Inspect
+                {t('Inspect')}
               </Button>
             </div>
           )}
@@ -225,27 +227,27 @@ export function CreateWorkspaceDialog({ open, onOpenChange }: CreateWorkspaceDia
                   <span className="flex items-center gap-2 text-muted-foreground"><GitBranch className="h-3.5 w-3.5" />Git</span>
                   {inspection.isGit ? (
                     <span className="flex items-center gap-2">
-                      <Badge variant="outline" className="h-5 px-1.5 text-[9px]">{inspection.branch || 'detached HEAD'}</Badge>
-                      <span className={inspection.dirty ? 'text-amber-400' : 'text-emerald-400'}>{inspection.dirty ? 'Changes present' : 'Clean'}</span>
+                      <Badge variant="outline" className="h-5 px-1.5 text-[9px]">{inspection.branch || t('detached HEAD')}</Badge>
+                      <span className={inspection.dirty ? 'text-amber-400' : 'text-emerald-400'}>{inspection.dirty ? t('Changes present') : t('Clean')}</span>
                     </span>
                   ) : (
-                    <span className="text-muted-foreground">Not a Git repository</span>
+                    <span className="text-muted-foreground">{t('Not a Git repository')}</span>
                   )}
                 </div>
 
                 <div className="flex items-center justify-between gap-3">
-                  <span className="text-muted-foreground">Detected stack</span>
+                  <span className="text-muted-foreground">{t('Detected stack')}</span>
                   <div className="flex flex-wrap justify-end gap-1">
                     {inspection.projectTypes.length > 0
                       ? inspection.projectTypes.map((type) => <Badge key={type} variant="secondary" className="h-5 px-1.5 text-[9px]">{type}</Badge>)
-                      : <span className="text-muted-foreground">Generic project</span>}
+                      : <span className="text-muted-foreground">{t('Generic project')}</span>}
                   </div>
                 </div>
 
                 {inspection.isGit && inspection.gitRoot && inspection.gitRoot !== inspection.path && (
                   <div className="rounded-md bg-muted/30 px-2.5 py-2 text-[10px] text-muted-foreground">
                     <CheckCircle2 className="mr-1 inline h-3 w-3 text-emerald-400" />
-                    This folder is inside the Git repository at <span className="font-mono">{inspection.gitRoot}</span>.
+                    {t('This folder is inside the Git repository at')}{' '}<span className="font-mono">{inspection.gitRoot}</span>.
                   </div>
                 )}
               </div>
@@ -261,10 +263,10 @@ export function CreateWorkspaceDialog({ open, onOpenChange }: CreateWorkspaceDia
         </div>
 
         <DialogFooter>
-          <Button variant="ghost" size="sm" onClick={() => handleOpenChange(false)} disabled={isOpening}>Cancel</Button>
+          <Button variant="ghost" size="sm" onClick={() => handleOpenChange(false)} disabled={isOpening}>{t('Cancel')}</Button>
           <Button size="sm" onClick={() => void handleOpen()} disabled={isOpening || isInspecting || (!inspection && !path.trim())}>
             {isOpening && <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />}
-            {inspection ? 'Open workspace' : 'Inspect folder'}
+            {inspection ? t('Open workspace') : t('Inspect folder')}
           </Button>
         </DialogFooter>
       </DialogContent>

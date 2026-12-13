@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
+import { useI18n } from '@/stores/language-store';
 import { useSettingsStore } from '@/stores/settings-store';
 import {
   getCachedMermaidSvg,
@@ -203,6 +204,7 @@ function MermaidCanvas({
 }
 
 export const MermaidBlock = memo(function MermaidBlock({ code, isComplete = true }: MermaidBlockProps) {
+  const { t } = useI18n();
   const { resolvedTheme } = useTheme();
   const colorPalette = useSettingsStore(s => s.colorPalette);
   const mode: MermaidThemeMode = resolvedTheme === 'light' ? 'light' : 'dark';
@@ -228,7 +230,7 @@ export const MermaidBlock = memo(function MermaidBlock({ code, isComplete = true
   useEffect(() => {
     if (!trimmedCode) {
       setResult(null);
-      setError('Empty Mermaid diagram');
+      setError(t('Empty Mermaid diagram'));
       setRendering(false);
       return;
     }
@@ -329,8 +331,8 @@ export const MermaidBlock = memo(function MermaidBlock({ code, isComplete = true
                   onClick={() => setInlineZoom(clampZoom(effectiveInlineZoom - ZOOM_STEP))}
                   disabled={effectiveInlineZoom <= MIN_ZOOM}
                   className={cn('flex h-6 w-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40', focusClass)}
-                  title="Zoom out"
-                  aria-label="Zoom out"
+                  title={t('Zoom out')}
+                  aria-label={t('Zoom out')}
                 >
                   <ZoomOut className="h-3.5 w-3.5" />
                 </button>
@@ -338,7 +340,7 @@ export const MermaidBlock = memo(function MermaidBlock({ code, isComplete = true
                   type="button"
                   onClick={() => setInlineZoom(inlineZoom === 'fit' ? 1 : 'fit')}
                   className={cn('min-w-[3rem] rounded px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums text-muted-foreground transition-colors hover:bg-muted hover:text-foreground', focusClass)}
-                  title={inlineZoom === 'fit' ? 'Switch to 100% scale' : 'Reset zoom'}
+                  title={inlineZoom === 'fit' ? t('Switch to 100% scale') : t('Reset zoom')}
                 >
                   {Math.round(effectiveInlineZoom * 100)}%
                 </button>
@@ -347,8 +349,8 @@ export const MermaidBlock = memo(function MermaidBlock({ code, isComplete = true
                   onClick={() => setInlineZoom(clampZoom(effectiveInlineZoom + ZOOM_STEP))}
                   disabled={effectiveInlineZoom >= MAX_ZOOM}
                   className={cn('flex h-6 w-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40', focusClass)}
-                  title="Zoom in"
-                  aria-label="Zoom in"
+                  title={t('Zoom in')}
+                  aria-label={t('Zoom in')}
                 >
                   <ZoomIn className="h-3.5 w-3.5" />
                 </button>
@@ -357,15 +359,15 @@ export const MermaidBlock = memo(function MermaidBlock({ code, isComplete = true
                     type="button"
                     onClick={() => setInlineZoom(inlineFitScale)}
                     className={cn('rounded px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground', focusClass)}
-                    title="Fit entire diagram to width"
+                    title={t('Fit entire diagram to width')}
                   >
-                    Fit
+                    {t('Fit')}
                   </button>
                 )}
               </div>
             )}
 
-            <div role="group" aria-label="Diagram display mode" className="flex items-center rounded-md border border-border/70 bg-background/70 p-0.5">
+            <div role="group" aria-label={t('Diagram display mode')} className="flex items-center rounded-md border border-border/70 bg-background/70 p-0.5">
               <button
                 type="button"
                 aria-pressed={view === 'diagram'}
@@ -378,7 +380,7 @@ export const MermaidBlock = memo(function MermaidBlock({ code, isComplete = true
                     : 'text-muted-foreground hover:text-foreground',
                 )}
               >
-                Diagram
+                {t('Diagram')}
               </button>
               <button
                 type="button"
@@ -393,7 +395,7 @@ export const MermaidBlock = memo(function MermaidBlock({ code, isComplete = true
                 )}
               >
                 <Code2 className="h-3 w-3" />
-                Code
+                {t('Code')}
               </button>
             </div>
 
@@ -405,8 +407,8 @@ export const MermaidBlock = memo(function MermaidBlock({ code, isComplete = true
                   setExpanded(true);
                 }}
                 className={cn('flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground', focusClass)}
-                title="Expand diagram"
-                aria-label="Expand diagram"
+                title={t('Expand diagram')}
+                aria-label={t('Expand diagram')}
               >
                 <Maximize2 className="h-3.5 w-3.5" />
               </button>
@@ -416,8 +418,8 @@ export const MermaidBlock = memo(function MermaidBlock({ code, isComplete = true
               type="button"
               onClick={() => void handleCopy()}
               className={cn('flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground', focusClass)}
-              title="Copy Mermaid source"
-              aria-label="Copy Mermaid source"
+              title={t('Copy Mermaid source')}
+              aria-label={t('Copy Mermaid source')}
             >
               {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
             </button>
@@ -432,7 +434,7 @@ export const MermaidBlock = memo(function MermaidBlock({ code, isComplete = true
           <div>
             <div className="flex items-center gap-2 border-b border-border/60 bg-muted/20 px-3 py-1.5 text-xs text-muted-foreground">
               <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
-              <span>Streaming diagram source…</span>
+              <span>{t('Streaming diagram source…')}</span>
             </div>
             <pre className="max-h-[24rem] overflow-auto bg-zinc-950/90 p-3 font-mono text-[12px] leading-relaxed text-zinc-300">
               <code>{code}</code>
@@ -443,7 +445,7 @@ export const MermaidBlock = memo(function MermaidBlock({ code, isComplete = true
             <div role="alert" className="flex items-start gap-2 border-b border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               <div className="min-w-0">
-                <p className="font-medium">Unable to render Mermaid diagram</p>
+                <p className="font-medium">{t('Unable to render Mermaid diagram')}</p>
                 <p className="mt-0.5 break-words font-mono text-[11px] opacity-85">{error}</p>
               </div>
             </div>
@@ -464,14 +466,14 @@ export const MermaidBlock = memo(function MermaidBlock({ code, isComplete = true
             {rendering && (
               <div className="pointer-events-none absolute right-2.5 top-2.5 flex items-center gap-1.5 rounded-md border border-border/70 bg-background/85 px-2 py-1 text-[11px] text-muted-foreground backdrop-blur-sm">
                 <Loader2 className="h-3 w-3 animate-spin text-primary" />
-                <span>Updating…</span>
+                <span>{t('Updating…')}</span>
               </div>
             )}
           </div>
         ) : (
           <div className="flex min-h-[140px] items-center justify-center gap-2 bg-background/40 px-4 py-8 text-xs text-muted-foreground">
             <Loader2 className="h-4 w-4 animate-spin text-primary" />
-            <span>Rendering {diagramLabel.toLowerCase()}…</span>
+            <span>{t('Rendering {type}…', { type: diagramLabel.toLowerCase() })}</span>
           </div>
         )}
       </figure>
@@ -483,7 +485,7 @@ export const MermaidBlock = memo(function MermaidBlock({ code, isComplete = true
               <GitBranch className="h-4 w-4 shrink-0 text-primary" />
               <DialogTitle className="truncate text-sm">Mermaid {diagramLabel}</DialogTitle>
               <DialogDescription className="sr-only">
-                Interactive zoomed view of the rendered Mermaid diagram. Drag to pan or scroll to zoom.
+                {t('Interactive zoomed view of the rendered Mermaid diagram. Drag to pan or scroll to zoom.')}
               </DialogDescription>
             </div>
 
@@ -494,8 +496,8 @@ export const MermaidBlock = memo(function MermaidBlock({ code, isComplete = true
                   onClick={() => setModalZoom(clampZoom(effectiveModalZoom - ZOOM_STEP))}
                   disabled={effectiveModalZoom <= MIN_ZOOM}
                   className={cn('flex h-7 w-7 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40', focusClass)}
-                  title="Zoom out"
-                  aria-label="Zoom out"
+                  title={t('Zoom out')}
+                  aria-label={t('Zoom out')}
                 >
                   <ZoomOut className="h-3.5 w-3.5" />
                 </button>
@@ -507,8 +509,8 @@ export const MermaidBlock = memo(function MermaidBlock({ code, isComplete = true
                   onClick={() => setModalZoom(clampZoom(effectiveModalZoom + ZOOM_STEP))}
                   disabled={effectiveModalZoom >= MAX_ZOOM}
                   className={cn('flex h-7 w-7 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40', focusClass)}
-                  title="Zoom in"
-                  aria-label="Zoom in"
+                  title={t('Zoom in')}
+                  aria-label={t('Zoom in')}
                 >
                   <ZoomIn className="h-3.5 w-3.5" />
                 </button>
@@ -516,16 +518,16 @@ export const MermaidBlock = memo(function MermaidBlock({ code, isComplete = true
                   type="button"
                   onClick={() => setModalZoom('fit')}
                   className={cn('flex h-7 items-center gap-1 rounded px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground', focusClass)}
-                  title="Fit to viewport"
+                  title={t('Fit to viewport')}
                 >
                   <RotateCcw className="h-3 w-3" />
-                  Fit
+                  {t('Fit')}
                 </button>
                 <button
                   type="button"
                   onClick={() => setModalZoom(1)}
                   className={cn('flex h-7 items-center rounded px-2 font-mono text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground', focusClass)}
-                  title="Actual size (100%)"
+                  title={t('Actual size (100%)')}
                 >
                   100%
                 </button>
@@ -535,7 +537,7 @@ export const MermaidBlock = memo(function MermaidBlock({ code, isComplete = true
                 type="button"
                 onClick={handleDownloadSvg}
                 className={cn('flex h-8 items-center gap-1.5 rounded-md border border-border bg-background/80 px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground', focusClass)}
-                title="Download SVG"
+                title={t('Download SVG')}
               >
                 <Download className="h-3.5 w-3.5" />
                 SVG
@@ -545,10 +547,10 @@ export const MermaidBlock = memo(function MermaidBlock({ code, isComplete = true
                 type="button"
                 onClick={() => void handleCopy()}
                 className={cn('flex h-8 items-center gap-1.5 rounded-md border border-border bg-background/80 px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground', focusClass)}
-                title="Copy Mermaid source"
+                title={t('Copy Mermaid source')}
               >
                 {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
-                {copied ? 'Copied' : 'Copy'}
+                {copied ? t('Copied') : t('Copy')}
               </button>
             </div>
           </div>

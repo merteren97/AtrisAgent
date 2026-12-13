@@ -68,15 +68,15 @@ import { PlanningHistoryPanel } from './planning-history-panel';
 import { PlanningMedia } from './planning-media';
 import { ShareTriggerButton, UserAvatar, type SharedPlanSummary } from './planning-sharing';
 import { LinkedPlanningEditor } from './linked-planning-editor';
-import { t } from '@/stores/language-store';
+import { useI18n } from '@/stores/language-store';
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 const fileSize = (bytes: number) =>
   bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
-const dateLabel = (date: string) => new Date(date).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-const timeLabel = (iso: string) => {
+const dateLabel = (date: string, locale: string) => new Date(date).toLocaleDateString(locale, { month: 'short', day: 'numeric' });
+const timeLabel = (iso: string, locale: string) => {
   try {
-    return new Date(iso).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+    return new Date(iso).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' });
   } catch {
     return '';
   }
@@ -104,13 +104,14 @@ const mimeFor = (file: File) =>
   })[file.name.split('.').pop()?.toLowerCase() || ''] || file.type;
 
 export function PlanningWorkspace() {
+  const { t } = useI18n();
   const workspaceId = useWorkspaceStore((state) => state.activeWorkspaceId);
   const planId = usePlanningStore((state) => (workspaceId ? state.activeByWorkspace[workspaceId] : null));
   const linkedPlanId = usePlanningStore((state) => (workspaceId ? state.linkedPlanByWorkspace[workspaceId] : null));
   if (!workspaceId) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-3 text-sm text-muted-foreground">
-        Open a project to start planning.
+        {t('Open a project to start planning.')}
       </div>
     );
   }
@@ -118,6 +119,7 @@ export function PlanningWorkspace() {
 }
 
 function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
+  const { t, locale } = useI18n();
   const { session } = useAuthSession();
   const userId = session.user?.id;
   const store = usePlanningStore();
@@ -240,7 +242,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
     if (!showChat || !overlayChat) return;
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const frame = requestAnimationFrame(() =>
-      host.current?.querySelector<HTMLElement>('[aria-label="Planning assistant panel"] button')?.focus(),
+      host.current?.querySelector<HTMLElement>('[data-planning-assistant-panel] button')?.focus(),
     );
     const onKeyDown = (event: KeyboardEvent) => {
       if (
@@ -410,18 +412,18 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
   const importPlan = (file?: File) =>
     file &&
     void action(async () => {
-      if (file.size > 4 * 1024 * 1024) throw new Error('Markdown files must be 4 MB or smaller.');
+      if (file.size > 4 * 1024 * 1024) throw new Error(t('Markdown files must be 4 MB or smaller.'));
       await store.create(workspaceId, file.name.replace(/\.md$/i, '').replace(/[-_]/g, ' '), await file.text());
-      setNotice('Markdown imported. Add any referenced media from the Files tab.');
+      setNotice(t('Markdown imported. Add any referenced media from the Files tab.'));
     });
 
   const importFiles = (incoming: File[]) =>
     planId &&
     void action(async () => {
       const uploadOne = async (file: File) => {
-        if (file.size > 512 * 1024 * 1024) throw new Error(`${file.name} exceeds 512 MB.`);
+        if (file.size > 512 * 1024 * 1024) throw new Error(t('{name} exceeds 512 MB.', { name: file.name }));
         if (/\.md$/i.test(file.name)) {
-          if (file.size > 4 * 1024 * 1024) throw new Error('Markdown files must be 4 MB or smaller.');
+          if (file.size > 4 * 1024 * 1024) throw new Error(t('Markdown files must be 4 MB or smaller.'));
           await apiRequest(`${planApi(workspaceId, planId)}/import`, {
             method: 'POST',
             body: JSON.stringify({ filename: file.name, content: await file.text() }),
@@ -437,7 +439,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
         );
         if (!response.ok) {
           const result = await response.json().catch(() => ({}));
-          throw new Error(result.error || `Import failed (${response.status}).`);
+          throw new Error(result.error || t('Import failed ({status}).', { status: response.status }));
         }
       };
       const concurrency = Math.min(3, incoming.length);
@@ -450,7 +452,11 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
       }));
       await refreshFiles();
       setFilesOpen(true);
-      setNotice(`${incoming.length} file${incoming.length === 1 ? '' : 's'} saved in this plan.`);
+      setNotice(
+        incoming.length === 1
+          ? t('{count} file saved in this plan.', { count: incoming.length })
+          : t('{count} files saved in this plan.', { count: incoming.length }),
+      );
     });
 
   const insertAsset = (file: PlanningFile) =>
@@ -489,7 +495,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
         body: JSON.stringify({ board: nextBoard, expectedRevision: latest?.revision ?? null }),
       });
       setRefreshKey((value) => value + 1);
-      setNotice(`Updated plan ${coverFit === 'logo' ? 'logo' : 'cover'}.`);
+      setNotice(coverFit === 'logo' ? t('Updated plan logo.') : t('Updated plan cover.'));
     });
 
   const saveAll = async () => {
@@ -500,7 +506,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
     });
     for (const [key, draft] of drafts) {
       const path = JSON.parse(key)[2];
-      if (path === 'board.json') throw new Error('Save or resolve the preserved board draft before starting work.');
+      if (path === 'board.json') throw new Error(t('Save or resolve the preserved board draft before starting work.'));
       const endpoint = `${planApi(workspaceId, planId)}/document?path=${encodeURIComponent(path)}`;
       const disk = await apiRequest<DocumentVersion>(endpoint);
       if (disk.content !== draft.content) {
@@ -517,7 +523,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
 
   const beginExecution = (preselectedTarget?: 'manual' | 'orchestrator') => {
     if (!canStartWork) {
-      setError('Wait for the board to save or resolve its save error before starting work.');
+      setError(t('Wait for the board to save or resolve its save error before starting work.'));
       return;
     }
     const selected = planId ? usePlanningChatStore.getState().plans[planningChatKey(workspaceId, planId)] : undefined;
@@ -531,7 +537,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
     void action(async () => {
       if (!planId || !chosenModel) return;
       if (!canStartWork) {
-        throw new Error('Wait for the board to save or resolve its save error before starting work.');
+        throw new Error(t('Wait for the board to save or resolve its save error before starting work.'));
       }
       await saveAll();
       const prefsStore = useOrchestratorPreferencesStore.getState();
@@ -601,7 +607,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
       if (kind === 'manual') {
         await useManualStore.getState().refresh(workspaceId);
         const conversation = (useManualStore.getState().conversations[workspaceId] || []).find((item) => item.id === id);
-        if (!conversation) throw new Error('The linked Manual conversation is unavailable.');
+        if (!conversation) throw new Error(t('The linked Manual conversation is unavailable.'));
         useManualStore.getState().select(conversation);
       } else {
         await useMissionStore.getState().fetchMissions(workspaceId);
@@ -618,7 +624,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
         const conversation = (useManualStore.getState().conversations[workspaceId] || []).find(
           (item) => item.id === latestRun.targetId,
         );
-        if (!conversation) throw new Error('The linked Manual conversation is unavailable.');
+        if (!conversation) throw new Error(t('The linked Manual conversation is unavailable.'));
         const agentId = conversation.agents?.[0]?.id;
         if (agentId) {
           useManualStore
@@ -702,10 +708,10 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
     const combined: SharedPlanSummary[] = [];
     for (const item of [...linkedPlans, ...remoteShares]) {
       if (item.pending || seen.has(item.id)) continue;
+      seen.add(item.id);
       // Skip owner's plans that are already represented in My plans via localPlanId
       if (item.role === 'owner' && item.localPlanId && plans.some((p) => p.id === item.localPlanId)) continue;
       if (!item.title.toLocaleLowerCase().includes(query.toLocaleLowerCase())) continue;
-      seen.add(item.id);
       combined.push(item);
     }
     return combined;
@@ -749,7 +755,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
   return (
     <section
       ref={host}
-      aria-label="Planning workspace"
+      aria-label={t('Planning workspace')}
       className={`relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${plan ? 'bg-transparent' : 'bg-background'}`}
     >
       <input
@@ -757,7 +763,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
         type="file"
         accept=".md,text/markdown"
         className="hidden"
-        aria-label="Import Markdown plan"
+        aria-label={t('Import Markdown plan')}
         onChange={(event) => {
           importPlan(event.target.files?.[0]);
           event.target.value = '';
@@ -768,7 +774,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
         type="file"
         multiple
         className="hidden"
-        aria-label="Import plan files"
+        aria-label={t('Import plan files')}
         accept=".md,.png,.jpg,.jpeg,.webp,.gif,.mp4,.webm,.mov,.mp3,.wav,.ogg,.pdf,.txt,.csv,.json"
         onChange={(event) => {
           importFiles(Array.from(event.target.files || []));
@@ -783,21 +789,21 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
               <div>
                 <p className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
                   <BookOpen className="h-4 w-4" />
-                  {workspace?.name} / Planning
+                  {workspace?.name} / {t('Planning')}
                 </p>
-                <h1 className="mt-3 text-2xl font-semibold tracking-tight">Make room for the next idea.</h1>
+                <h1 className="mt-3 text-2xl font-semibold tracking-tight">{t('Make room for the next idea.')}</h1>
                 <p className="mt-2 max-w-xl text-sm leading-6 text-muted-foreground">
-                  Think it through with AI. Keep the plan, research and references together, then put it to work.
+                  {t('Think it through with AI. Keep the plan, research and references together, then put it to work.')}
                 </p>
               </div>
               <div className="flex items-center gap-2">
                 <Button size="sm" variant="outline" disabled={pending} onClick={() => importInput.current?.click()}>
                   <Upload className="mr-2 h-3.5 w-3.5" />
-                  Import Markdown
+                  {t('Import Markdown')}
                 </Button>
                 <Button size="sm" onClick={create}>
                   <Plus className="mr-2 h-4 w-4" />
-                  New plan
+                  {t('New plan')}
                 </Button>
               </div>
             </div>
@@ -805,7 +811,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
             {/* Library filter bar with segmented tabs */}
             <div className="mb-5 mt-8 flex flex-wrap items-center justify-between gap-3 border-b border-border pb-4">
               <div className="flex flex-wrap items-center gap-3">
-                <div role="tablist" aria-label="Plan library" className="inline-flex rounded-lg bg-muted/60 p-0.5">
+                <div role="tablist" aria-label={t('Plan library')} className="inline-flex rounded-lg bg-muted/60 p-0.5">
                   <button
                     type="button"
                     role="tab"
@@ -817,7 +823,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                         : 'text-muted-foreground hover:text-foreground'
                     }`}
                   >
-                    My plans
+                    {t('My plans')}
                   </button>
                   {userId && (
                     <button
@@ -834,7 +840,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                           : 'text-muted-foreground hover:text-foreground'
                       }`}
                     >
-                      Shared with me
+                      {t('Shared with me')}
                       {totalPendingInvites > 0 && (
                         <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-[10px] font-semibold text-primary-foreground">
                           {totalPendingInvites}
@@ -853,7 +859,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                         : 'text-muted-foreground hover:text-foreground'
                     }`}
                   >
-                    Archive
+                    {t('Archive')}
                   </button>
                 </div>
 
@@ -862,8 +868,8 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                   <Input
                     value={query}
                     onChange={(event) => setQuery(event.target.value)}
-                    placeholder="Find a plan…"
-                    aria-label="Find a plan"
+                    placeholder={t('Find a plan…')}
+                    aria-label={t('Find a plan')}
                     className="h-8 rounded-lg pl-8 text-xs"
                   />
                 </div>
@@ -874,15 +880,18 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                   size="icon"
                   variant="ghost"
                   className="h-8 w-8"
-                  aria-label={listView ? 'Use card view' : 'Use list view'}
+                  aria-label={listView ? t('Use card view') : t('Use list view')}
                   onClick={() => setListView((value) => !value)}
                 >
                   {listView ? <LayoutGrid className="h-4 w-4" /> : <List className="h-4 w-4" />}
                 </Button>
                 <span className="text-xs tabular-nums text-muted-foreground">
-                  {libraryTab === 'shared'
-                    ? `${pendingInvites.length + acceptedSharedPlans.length} plans`
-                    : `${visiblePlans.length} plans`}
+                  {t('{count} plans', {
+                    count:
+                      libraryTab === 'shared'
+                        ? pendingInvites.length + acceptedSharedPlans.length
+                        : visiblePlans.length,
+                  })}
                 </span>
               </div>
             </div>
@@ -892,14 +901,14 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                 {loadingShares && !pendingInvites.length && !acceptedSharedPlans.length ? (
                   <p role="status" className="flex items-center gap-2 py-8 text-sm text-muted-foreground">
                     <Loader2 className="h-4 w-4 animate-spin" />
-                    Loading shared plans…
+                    {t('Loading shared plans…')}
                   </p>
                 ) : (
                   <>
                     {pendingInvites.length > 0 && (
-                      <section aria-label="Pending invitations" className="space-y-2.5">
+                      <section aria-label={t('Pending invitations')} className="space-y-2.5">
                         <h2 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                          Pending invitations
+                          {t('Pending invitations')}
                         </h2>
                         <div className="space-y-2">
                           {pendingInvites.map((invite) => (
@@ -910,7 +919,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                               <div className="min-w-0">
                                 <p className="truncate text-sm font-semibold">{invite.title}</p>
                                 <p className="text-xs text-muted-foreground">
-                                  Invited · {invite.role === 'editor' ? 'Can edit' : 'Can view'}
+                                  {t('Invited')} · {invite.role === 'editor' ? t('Can edit') : t('Can view')}
                                 </p>
                               </div>
                               <div className="flex items-center gap-2">
@@ -921,7 +930,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                                   className="h-8 text-xs"
                                 >
                                   {shareActionBusy === invite.id && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
-                                  Accept
+                                  {t('Accept')}
                                 </Button>
                                 <Button
                                   size="sm"
@@ -930,7 +939,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                                   onClick={() => void declineInvite(invite.id)}
                                   className="h-8 text-xs text-muted-foreground hover:text-destructive"
                                 >
-                                  Decline
+                                  {t('Decline')}
                                 </Button>
                               </div>
                             </div>
@@ -961,13 +970,13 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                                 <Users className="h-4 w-4 text-primary" />
                               </span>
                               <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
-                                {item.role === 'owner' ? 'Owner' : item.role === 'editor' ? 'Can edit' : 'Can view'}
+                                {item.role === 'owner' ? t('Owner') : item.role === 'editor' ? t('Can edit') : t('Can view')}
                               </span>
                             </span>
                             <span className="min-w-0 flex-1">
                               <span className="block truncate text-sm font-semibold">{item.title}</span>
                               <span className="mt-2 block text-xs text-muted-foreground">
-                                {item.status === 'ready' ? 'Ready to put into action' : 'Shared plan'}
+                                {item.status === 'ready' ? t('Ready to put into action') : t('Shared plan')}
                               </span>
                             </span>
                             <span
@@ -980,7 +989,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                                   item.status === 'ready' ? 'bg-primary/10 text-primary' : 'bg-muted'
                                 }`}
                               >
-                                {item.status === 'ready' ? 'Ready' : 'Draft'}
+                                {item.status === 'ready' ? t('Ready') : t('Draft')}
                               </span>
                               <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
                             </span>
@@ -994,12 +1003,12 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                             <Users className="h-6 w-6" />
                           </span>
                           <h2 className="text-base font-semibold">
-                            {query ? 'No matching shared plans' : 'No plans shared with you yet'}
+                            {query ? t('No matching shared plans') : t('No plans shared with you yet')}
                           </h2>
                           <p className="mt-2 max-w-sm text-sm leading-6 text-muted-foreground">
                             {query
-                              ? 'Try a different title or clear your search.'
-                              : 'When someone invites you to a private plan by email, it will appear here.'}
+                              ? t('Try a different title or clear your search.')
+                              : t('When someone invites you to a private plan by email, it will appear here.')}
                           </p>
                         </div>
                       )
@@ -1010,7 +1019,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
             ) : store.loading[workspaceId] && !plans.length ? (
               <p role="status" className="flex items-center gap-2 py-8 text-sm text-muted-foreground">
                 <Loader2 className="h-4 w-4 animate-spin" />
-                Loading plans…
+                {t('Loading plans…')}
               </p>
             ) : visiblePlans.length ? (
               <div
@@ -1050,7 +1059,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                               ) : (
                                 <Users className="h-3 w-3" />
                               )}
-                              Shared
+                              {t('Shared')}
                             </span>
                           )}
                           {item.pinned && <Pin className="h-3.5 w-3.5 text-muted-foreground" />}
@@ -1059,7 +1068,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                       <span className="min-w-0 flex-1">
                         <span className="block truncate text-sm font-semibold">{item.title}</span>
                         <span className="mt-2 block text-xs text-muted-foreground">
-                          {item.status === 'ready' ? 'Ready to put into action' : 'A work in progress'}
+                          {item.status === 'ready' ? t('Ready to put into action') : t('A work in progress')}
                         </span>
                       </span>
                       <span
@@ -1072,9 +1081,9 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                             item.status === 'ready' ? 'bg-primary/10 text-primary' : 'bg-muted'
                           }`}
                         >
-                          {item.status === 'ready' ? 'Ready' : 'Draft'}
+                          {item.status === 'ready' ? t('Ready') : t('Draft')}
                         </span>
-                        <span>{dateLabel(item.updatedAt)}</span>
+                        <span>{dateLabel(item.updatedAt, locale)}</span>
                         <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
                       </span>
                     </button>
@@ -1088,22 +1097,22 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                 </span>
                 <h2 className="text-base font-semibold">
                   {query
-                    ? 'No matching plans'
+                    ? t('No matching plans')
                     : libraryTab === 'archive'
-                      ? 'No archived plans'
-                      : 'Start with an idea, leave with a plan.'}
+                      ? t('No archived plans')
+                      : t('Start with an idea, leave with a plan.')}
                 </h2>
                 <p className="mt-2 max-w-sm text-sm leading-6 text-muted-foreground">
                   {query
-                    ? 'Try a different title or clear your search.'
+                    ? t('Try a different title or clear your search.')
                     : libraryTab === 'archive'
-                      ? 'Archived plans stay available here.'
-                      : 'A focused document, your own AI conversation, and all the context you need in one place.'}
+                      ? t('Archived plans stay available here.')
+                      : t('A focused document, your own AI conversation, and all the context you need in one place.')}
                 </p>
                 {!query && libraryTab === 'my' && (
                   <Button className="mt-5" size="sm" onClick={create}>
                     <Plus className="mr-2 h-4 w-4" />
-                    Create your first plan
+                    {t('Create your first plan')}
                   </Button>
                 )}
               </div>
@@ -1113,7 +1122,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
       ) : (
         <div className="planning-workspace-layout relative flex min-h-0 min-w-0 flex-1 gap-3">
           <section
-            aria-label="Plan document panel"
+            aria-label={t('Plan document panel')}
             className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border bg-background [&>header>div:first-child]:min-w-[min(9rem,100%)]"
           >
             {/* Unified 48px Plan Header Bar */}
@@ -1136,7 +1145,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                 <div className="min-w-0">
                   <button
                     className="block max-w-full truncate text-left text-sm font-semibold hover:text-primary"
-                    title="Rename plan"
+                    title={t('Rename plan')}
                     onClick={() => {
                       setTitle(plan.title);
                       setDialog('rename');
@@ -1146,13 +1155,13 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                   </button>
                   <span className="mt-0.5 flex items-center gap-1.5 text-[10px] tabular-nums text-muted-foreground">
                     <span className={`h-1.5 w-1.5 rounded-full ${planSyncDotClass(saveStatus)}`} />
-                    {planSyncLabel(saveStatus)}
+                    {t(planSyncLabel(saveStatus))}
                   </span>
                 </div>
               </div>
 
               <div className="flex shrink-0 flex-wrap items-center gap-1">
-                <nav aria-label="Plan views" className="mr-1 flex items-center gap-0.5 rounded-lg bg-muted/50 p-0.5">
+                <nav aria-label={t('Plan views')} className="mr-1 flex items-center gap-0.5 rounded-lg bg-muted/50 p-0.5">
                   <Button
                     size="sm"
                     variant={view === 'board' ? 'secondary' : 'ghost'}
@@ -1201,14 +1210,14 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                   <DropdownMenuTrigger asChild>
                     <button
                       type="button"
-                      aria-label="Plan status"
+                      aria-label={t('Plan status')}
                       className={`inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                         plan.status === 'ready'
                           ? 'bg-primary/10 text-primary hover:bg-primary/15'
                           : 'bg-muted text-muted-foreground hover:bg-muted/80 hover:text-foreground'
                       }`}
                     >
-                      {plan.status === 'ready' ? 'Ready' : 'Draft'}
+                      {plan.status === 'ready' ? t('Ready') : t('Draft')}
                       <ChevronDown className="h-3 w-3 opacity-70" />
                     </button>
                   </DropdownMenuTrigger>
@@ -1217,13 +1226,13 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                       onSelect={() => void action(() => store.update(workspaceId, plan.id, { status: 'draft' }))}
                     >
                       <Check className={`mr-2 h-3.5 w-3.5 ${plan.status === 'draft' ? 'opacity-100' : 'opacity-0'}`} />
-                      Draft
+                      {t('Draft')}
                     </DropdownMenuItem>
                     <DropdownMenuItem
                       onSelect={() => void action(() => store.update(workspaceId, plan.id, { status: 'ready' }))}
                     >
                       <Check className={`mr-2 h-3.5 w-3.5 ${plan.status === 'ready' ? 'opacity-100' : 'opacity-0'}`} />
-                      Ready
+                      {t('Ready')}
                     </DropdownMenuItem>
                   </DropdownMenuContent>
                 </DropdownMenu>
@@ -1231,11 +1240,21 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                 {/* Share icon / avatar stack */}
                 <ShareTriggerButton
                   workspaceId={workspaceId}
-                  source={{ workspaceId, id: plan.id, title: plan.title, status: plan.status }}
+                  source={{
+                    workspaceId,
+                    id: plan.id,
+                    title: plan.title,
+                    status: plan.status,
+                    updatedAt: plan.updatedAt,
+                  }}
                   sharedPlanId={linkedForCurrentPlan?.id ?? null}
+                  origin="local"
                   memberPreview={linkedForCurrentPlan?.memberPreview}
                   memberCount={linkedForCurrentPlan?.memberCount}
                   onShared={() => {
+                    void refreshShared();
+                  }}
+                  onSynced={() => {
                     void refreshShared();
                   }}
                   onClosedAfterShare={(sharedId) => {
@@ -1253,7 +1272,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                     <Button
                       size="icon"
                       variant="ghost"
-                      aria-label={showChat ? 'Hide plan assistant' : 'Show plan assistant'}
+                      aria-label={showChat ? t('Hide plan assistant') : t('Show plan assistant')}
                       className={`h-7 w-7 ${showChat ? 'bg-accent/70 text-foreground' : ''}`}
                       onClick={() => store.setChatHidden(workspaceId, showChat)}
                     >
@@ -1261,7 +1280,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                     </Button>
                   </TooltipTrigger>
                   <TooltipContent side="bottom">
-                    {showChat ? 'Hide plan assistant' : 'Show plan assistant'}
+                    {showChat ? t('Hide plan assistant') : t('Show plan assistant')}
                   </TooltipContent>
                 </Tooltip>
 
@@ -1270,12 +1289,12 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                   <Tooltip delayDuration={300}>
                     <TooltipTrigger asChild>
                       <DropdownMenuTrigger asChild>
-                        <Button size="icon" variant="ghost" aria-label="Plan actions" className="h-7 w-7">
+                        <Button size="icon" variant="ghost" aria-label={t('Plan actions')} className="h-7 w-7">
                           <MoreHorizontal className="h-4 w-4" />
                         </Button>
                       </DropdownMenuTrigger>
                     </TooltipTrigger>
-                    <TooltipContent side="bottom">More actions</TooltipContent>
+                    <TooltipContent side="bottom">{t('More actions')}</TooltipContent>
                   </Tooltip>
                   <DropdownMenuContent align="end">
                     <DropdownMenuItem
@@ -1284,13 +1303,13 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                         setDialog('rename');
                       }}
                     >
-                      Rename plan
+                      {t('Rename plan')}
                     </DropdownMenuItem>
                     <DropdownMenuItem
                       onSelect={() => void action(() => store.update(workspaceId, plan.id, { pinned: !plan.pinned }))}
                     >
                       <Pin className="mr-2 h-3.5 w-3.5" />
-                      {plan.pinned ? 'Unpin' : 'Pin'} plan
+                      {plan.pinned ? t('Unpin plan') : t('Pin plan')}
                     </DropdownMenuItem>
                     <DropdownMenuSeparator />
                     <DropdownMenuItem
@@ -1304,7 +1323,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                       }
                     >
                       <Archive className="mr-2 h-3.5 w-3.5" />
-                      {plan.archivedAt ? 'Restore plan' : 'Archive plan'}
+                      {plan.archivedAt ? t('Restore plan') : t('Archive plan')}
                     </DropdownMenuItem>
                   </DropdownMenuContent>
                 </DropdownMenu>
@@ -1321,10 +1340,10 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                       onClick={() => beginExecution()}
                     >
                       <Workflow className="h-3.5 w-3.5 shrink-0" />
-                      <span className="hidden sm:inline">Put plan to work</span>
+                      <span className="hidden sm:inline">{t('Put plan to work')}</span>
                     </Button>
                   </TooltipTrigger>
-                  <TooltipContent side="bottom">Put plan to work</TooltipContent>
+                  <TooltipContent side="bottom">{t('Put plan to work')}</TooltipContent>
                 </Tooltip>
               </div>
             </header>
@@ -1339,7 +1358,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                     <Button size="sm" variant="outline" className="h-6 px-2 text-[11px]" onClick={() => openDocument(assistantUpdatedPath)}>
                       {t('View')}
                     </Button>
-                    <button type="button" aria-label="Dismiss update notice" className="rounded p-0.5 text-muted-foreground hover:text-foreground" onClick={() => setAssistantUpdatedPath(null)}>
+                    <button type="button" aria-label={t('Dismiss update notice')} className="rounded p-0.5 text-muted-foreground hover:text-foreground" onClick={() => setAssistantUpdatedPath(null)}>
                       <X className="h-3.5 w-3.5" />
                     </button>
                   </div>
@@ -1350,7 +1369,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
               {executions.length > 0 && (
                 <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border/60 bg-muted/20 px-4 py-1.5 text-[11px] text-muted-foreground">
                   <Workflow className="h-3 w-3 shrink-0" />
-                  <span className="shrink-0 font-medium">Linked work</span>
+                  <span className="shrink-0 font-medium">{t('Linked work')}</span>
                   {executions.slice(0, 5).map((run) => (
                     <button
                       key={run.executionId}
@@ -1358,14 +1377,14 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                       onClick={() => run.targetId && openRun(run.target, run.targetId)}
                       className="shrink-0 rounded-md border border-border bg-background px-2 py-0.5 hover:text-primary disabled:opacity-60"
                     >
-                      {run.target === 'manual' ? 'Manual' : 'Orchestrator'}
-                      {run.createdAt ? ` · ${timeLabel(run.createdAt)}` : ''} ↗
+                      {run.target === 'manual' ? t('Manual') : t('Orchestrator')}
+                      {run.createdAt ? ` · ${timeLabel(run.createdAt, locale)}` : ''} ↗
                     </button>
                   ))}
                   {planUpdatedSinceLastRun && latestRun && (
                     <div className="ml-auto flex items-center gap-1.5">
                       <span className="rounded-full bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
-                        Plan updated since last run
+                        {t('Plan updated since last run')}
                       </span>
                       <Button
                         size="sm"
@@ -1374,7 +1393,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                         onClick={() => sendUpdateToRun(latestRun)}
                       >
                         <Send className="h-3 w-3" />
-                        Send update
+                        {t('Send update')}
                       </Button>
                       <Button
                         size="sm"
@@ -1382,7 +1401,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                         className="h-6 px-2 text-[11px]"
                         onClick={() => beginExecution(latestRun.target)}
                       >
-                        Run updated plan
+                        {t('Run updated plan')}
                       </Button>
                     </div>
                   )}
@@ -1461,7 +1480,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
               {overlayChat && (
                 <button
                   type="button"
-                  aria-label="Close assistant overlay"
+                  aria-label={t('Close assistant overlay')}
                   className="absolute inset-0 z-30 rounded-2xl bg-background/60 backdrop-blur-[2px]"
                   onClick={() => {
                     if (chatExpanded) setChatExpanded(false);
@@ -1470,7 +1489,8 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                 />
               )}
               <aside
-                aria-label="Planning assistant panel"
+                data-planning-assistant-panel
+                aria-label={t('Planning assistant panel')}
                 onKeyDown={(event) => {
                   if (
                     event.key === 'Escape' &&
@@ -1496,7 +1516,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                 {!overlayChat && (
                   <div
                     role="separator"
-                    aria-label="Resize planning assistant"
+                    aria-label={t('Resize planning assistant')}
                     aria-orientation="vertical"
                     aria-valuemin={320}
                     aria-valuemax={maximumChatWidth}
@@ -1551,15 +1571,15 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
       >
         <DialogContent className="flex max-h-[85vh] w-[calc(100vw-3rem)] max-w-2xl flex-col sm:max-w-2xl">
           <DialogHeader>
-            <DialogTitle>Files & research</DialogTitle>
+            <DialogTitle>{t('Files & research')}</DialogTitle>
             <DialogDescription>
-              Upload references, write research notes and preview media. Everything stays in this plan's folder.
+              {t("Upload references, write research notes and preview media. Everything stays in this plan's folder.")}
             </DialogDescription>
           </DialogHeader>
           <div className="flex flex-wrap items-center gap-2">
             <Button size="sm" variant="outline" onClick={() => uploadInput.current?.click()}>
               <Upload className="mr-1.5 h-3.5 w-3.5" />
-              Add files
+              {t('Add files')}
             </Button>
             <Button
               size="sm"
@@ -1571,11 +1591,11 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
               }}
             >
               <FilePlus2 className="mr-1.5 h-3.5 w-3.5" />
-              New research note
+              {t('New research note')}
             </Button>
             <span className="ml-auto text-xs tabular-nums text-muted-foreground">
-              {files.length} {files.length === 1 ? 'file' : 'files'} · {research.length}{' '}
-              {research.length === 1 ? 'note' : 'notes'}
+              {files.length === 1 ? t('{count} file', { count: files.length }) : t('{count} files', { count: files.length })} ·{' '}
+              {research.length === 1 ? t('{count} note', { count: research.length }) : t('{count} notes', { count: research.length })}
             </span>
           </div>
           <div
@@ -1638,10 +1658,10 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                         className="h-7 shrink-0 px-2 text-[10px]"
                         onClick={() => {
                           void navigator.clipboard?.writeText(file.path);
-                          setNotice(`Copied ${file.path}`);
+                          setNotice(t('Copied {path}', { path: file.path }));
                         }}
                       >
-                        Copy path
+                        {t('Copy path')}
                       </Button>
                       {isImageAsset && (
                         <>
@@ -1652,7 +1672,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                             disabled={pending}
                             onClick={() => setBoardBranding(file.path, 'cover')}
                           >
-                            Set as cover
+                            {t('Set as cover')}
                           </Button>
                           <Button
                             size="sm"
@@ -1661,7 +1681,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                             disabled={pending}
                             onClick={() => setBoardBranding(file.path, 'logo')}
                           >
-                            Set as logo
+                            {t('Set as logo')}
                           </Button>
                         </>
                       )}
@@ -1672,7 +1692,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                         disabled={pending}
                         onClick={() => void insertAsset(file)}
                       >
-                        Insert in document
+                        {t('Insert in document')}
                       </Button>
                     </div>
                   )}
@@ -1685,7 +1705,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                 className="mt-6 flex w-full flex-col items-center gap-2 rounded-xl border border-dashed border-border px-4 py-8 text-xs text-muted-foreground hover:border-primary/40 hover:text-foreground"
               >
                 <Upload className="h-6 w-6" />
-                <span>Images, videos, documents and Markdown notes</span>
+                <span>{t('Images, videos, documents and Markdown notes')}</span>
               </button>
             )}
             {selectedAsset && (
@@ -1704,7 +1724,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
         >
           <span>{error || store.errors[workspaceId] || notice}</span>
           <button
-            aria-label="Dismiss message"
+            aria-label={t('Dismiss message')}
             onClick={() => {
               setError('');
               setNotice('');
@@ -1728,14 +1748,14 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle>
-              {store.creating ? 'Start a new plan' : dialog === 'rename' ? 'Rename plan' : 'New research note'}
+              {store.creating ? t('Start a new plan') : dialog === 'rename' ? t('Rename plan') : t('New research note')}
             </DialogTitle>
             <DialogDescription>
               {store.creating
-                ? 'Give your idea a name. The plan, research and conversation will live in this workspace.'
+                ? t('Give your idea a name. The plan, research and conversation will live in this workspace.')
                 : dialog === 'rename'
-                  ? 'The plan identity and linked work stay the same.'
-                  : 'A Markdown document for sources, comparisons and discoveries.'}
+                  ? t('The plan identity and linked work stay the same.')
+                  : t('A Markdown document for sources, comparisons and discoveries.')}
             </DialogDescription>
           </DialogHeader>
           <form
@@ -1745,7 +1765,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
             }}
           >
             <label className="mb-2 block text-xs font-medium" htmlFor="planning-title">
-              Title
+              {t('Title')}
             </label>
             <Input
               id="planning-title"
@@ -1753,7 +1773,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
               value={title}
               maxLength={200}
               onChange={(event) => setTitle(event.target.value)}
-              placeholder={dialog === 'note' ? 'e.g. Authentication options' : 'e.g. A better onboarding experience'}
+              placeholder={dialog === 'note' ? t('e.g. Authentication options') : t('e.g. A better onboarding experience')}
             />
             <DialogFooter className="mt-6">
               <Button
@@ -1765,11 +1785,11 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                   setDialog(null);
                 }}
               >
-                Cancel
+                {t('Cancel')}
               </Button>
               <Button type="submit" disabled={!title.trim() || pending}>
                 {pending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-                {dialog === 'rename' ? 'Save name' : store.creating ? 'Create plan' : 'Create note'}
+                {dialog === 'rename' ? t('Save name') : store.creating ? t('Create plan') : t('Create note')}
               </Button>
             </DialogFooter>
           </form>
@@ -1784,9 +1804,9 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
       >
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
-            <DialogTitle>Put your plan to work</DialogTitle>
+            <DialogTitle>{t('Put your plan to work')}</DialogTitle>
             <DialogDescription>
-              Launch work from your current plan — you can keep editing and adding steps anytime.
+              {t('Launch work from your current plan — you can keep editing and adding steps anytime.')}
             </DialogDescription>
           </DialogHeader>
           <div className="grid grid-cols-2 gap-3">
@@ -1794,15 +1814,15 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
               [
                 {
                   id: 'manual',
-                  label: 'Manual',
+                  label: t('Manual'),
                   icon: TerminalSquare,
-                  detail: 'Open an independent agent with the plan ready to send.',
+                  detail: t('Open an independent agent with the plan ready to send.'),
                 },
                 {
                   id: 'orchestrator',
-                  label: 'Orchestrator',
+                  label: t('Orchestrator'),
                   icon: Workflow,
-                  detail: 'Start coordinated implementation using your project defaults.',
+                  detail: t('Start coordinated implementation using your project defaults.'),
                 },
               ] as const
             ).map((item) => (
@@ -1822,9 +1842,9 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
             ))}
           </div>
           <label className="grid gap-2 text-xs font-medium">
-            {target === 'manual' ? 'Agent model' : 'Coordinator model'}
+            {target === 'manual' ? t('Agent model') : t('Coordinator model')}
             <select
-              aria-label="Execution model"
+              aria-label={t('Execution model')}
               className={selectClass}
               value={chosenModel?.catalogId || ''}
               onChange={(event) => {
@@ -1833,7 +1853,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
               }}
             >
               <option value="" disabled>
-                Select a connected model
+                {t('Select a connected model')}
               </option>
               {availableModels.map((item) => (
                 <option key={item.catalogId} value={item.catalogId}>
@@ -1844,14 +1864,14 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
           </label>
           {chosenModel?.supportedReasoning.length ? (
             <label className="grid gap-2 text-xs font-medium">
-              Reasoning
+              {t('Reasoning')}
               <select
-                aria-label="Execution reasoning"
+                aria-label={t('Execution reasoning')}
                 className={selectClass}
                 value={reasoning}
                 onChange={(event) => setReasoning(event.target.value)}
               >
-                <option value="">Provider default</option>
+                <option value="">{t('Provider default')}</option>
                 {chosenModel.supportedReasoning.map((value) => (
                   <option key={value} value={value}>
                     {value}
@@ -1862,8 +1882,9 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
           ) : null}
           {executions.length > 0 && (
             <p className="rounded-lg bg-muted/40 p-3 text-xs leading-5 text-muted-foreground">
-              This plan has {executions.length} linked {executions.length === 1 ? 'run' : 'runs'}. Launching starts a
-              new iteration from your latest edits.
+              {executions.length === 1
+                ? t('This plan has {count} linked run. Launching starts a new iteration from your latest edits.', { count: executions.length })
+                : t('This plan has {count} linked runs. Launching starts a new iteration from your latest edits.', { count: executions.length })}
             </p>
           )}
           {error && (
@@ -1873,11 +1894,11 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
           )}
           <DialogFooter>
             <Button variant="outline" disabled={pending} onClick={() => setExecution(false)}>
-              Cancel
+              {t('Cancel')}
             </Button>
             <Button disabled={!chosenModel || pending} onClick={handoff}>
               {pending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <ArrowRight className="mr-2 h-4 w-4" />}
-              {target === 'manual' ? 'Continue in Manual' : 'Start Orchestrator'}
+              {target === 'manual' ? t('Continue in Manual') : t('Start Orchestrator')}
             </Button>
           </DialogFooter>
         </DialogContent>

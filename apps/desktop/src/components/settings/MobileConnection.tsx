@@ -5,6 +5,7 @@ import { useAuthSession } from '@/lib/auth-session';
 import { approveMobile, reconnectMobileHost, revokeMobile, startMobileHost, stopMobileHost, useMobileHost, type MobileHostStatus } from '@/lib/mobile-host';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
+import { useI18n } from '@/stores/language-store';
 
 const STATUS_META: Record<MobileHostStatus, { label: string; dotClass: string; badgeClass: string; summary: string }> = {
   online: {
@@ -40,6 +41,7 @@ const STATUS_META: Record<MobileHostStatus, { label: string; dotClass: string; b
 };
 
 export function MobileConnection() {
+  const { t } = useI18n();
   const { session } = useAuthSession();
   const state = useMobileHost();
   const [copyError, setCopyError] = useState('');
@@ -50,24 +52,24 @@ export function MobileConnection() {
       <CardHeader>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <CardTitle className="flex items-center gap-2 text-base">
-            <Smartphone className="h-4 w-4" /> Mobile access
+            <Smartphone className="h-4 w-4" /> {t('Mobile access')}
           </CardTitle>
           <span
             role="status"
-            aria-label={`Mobile access status: ${statusMeta.label}`}
+            aria-label={t('Mobile access status: {status}', { status: t(statusMeta.label) })}
             className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium ${statusMeta.badgeClass}`}
           >
             <span className={`h-1.5 w-1.5 rounded-full ${statusMeta.dotClass}`} aria-hidden="true" />
-            {statusMeta.label}
+            {t(statusMeta.label)}
           </span>
         </div>
         <CardDescription>
-          Connect your phone over the internet. Sign in to the same AtrisHub account on both devices. Keep this desktop app open.
+          {t('Connect your phone over the internet. Sign in to the same AtrisHub account on both devices. Keep this desktop app open.')}
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
         <p role="status" className="text-sm text-muted-foreground">
-          {statusMeta.summary}
+          {t(statusMeta.summary)}
         </p>
         {state.error && <p role="alert" className="text-sm text-destructive">{state.error}</p>}
         <div className="flex flex-wrap gap-2">
@@ -76,7 +78,7 @@ export function MobileConnection() {
               disabled={!session.token}
               onClick={() => { if (session.token) void startMobileHost(session.token, undefined, { openPairingWindow: true }); }}
             >
-              Enable mobile access
+              {t('Enable mobile access')}
             </Button>
           )}
           {state.status === 'online' && !state.code && (
@@ -84,7 +86,7 @@ export function MobileConnection() {
               disabled={!session.token}
               onClick={() => { if (session.token) void startMobileHost(session.token, undefined, { openPairingWindow: true }); }}
             >
-              Pair new phone
+              {t('Pair new phone')}
             </Button>
           )}
           {(state.status === 'online' || state.status === 'connecting') && (
@@ -93,7 +95,7 @@ export function MobileConnection() {
               disabled={state.status === 'connecting' || !session.token}
               onClick={() => { if (session.token) void startMobileHost(session.token, undefined, { resetPairing: state.status === 'online', openPairingWindow: true }); }}
             >
-              {state.status === 'online' ? 'New code (disconnect phones)' : 'Connecting…'}
+              {state.status === 'online' ? t('New code (disconnect phones)') : t('Connecting…')}
             </Button>
           )}
           {(state.status === 'reconnecting' || state.status === 'error') && (
@@ -102,25 +104,25 @@ export function MobileConnection() {
               onClick={() => { void reconnectMobileHost(); }}
             >
               <RefreshCw className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
-              Reconnect now
+              {t('Reconnect now')}
             </Button>
           )}
           {state.status !== 'disabled' && (
             <Button variant="outline" onClick={stopMobileHost}>
-              Turn off
+              {t('Turn off')}
             </Button>
           )}
         </div>
         {state.code && (
           <div className="space-y-3">
-            <p className="text-sm">On your phone, open Connect and scan this private QR code.</p>
+            <p className="text-sm">{t('On your phone, open Connect and scan this private QR code.')}</p>
             <div className="inline-block rounded-lg bg-white p-3">
-              <QRCodeSVG value={state.code} size={240} level="M" title="Private mobile pairing QR code" />
+              <QRCodeSVG value={state.code} size={240} level="M" title={t('Private mobile pairing QR code')} />
             </div>
             <details>
-              <summary className="cursor-pointer text-sm text-muted-foreground">Use a pairing code instead</summary>
+              <summary className="cursor-pointer text-sm text-muted-foreground">{t('Use a pairing code instead')}</summary>
               <div className="mt-2 space-y-2">
-                <label className="text-xs font-medium" htmlFor="pairing-code">Paste this private code into Mobile → Connect</label>
+                <label className="text-xs font-medium" htmlFor="pairing-code">{t('Paste this private code into Mobile → Connect')}</label>
                 <textarea
                   id="pairing-code"
                   readOnly
@@ -130,9 +132,9 @@ export function MobileConnection() {
                 <Button
                   variant="outline"
                   size="sm"
-                  onClick={() => { void navigator.clipboard.writeText(state.code).catch(() => setCopyError('Select and copy the code manually.')); }}
+                  onClick={() => { void navigator.clipboard.writeText(state.code).catch(() => setCopyError(t('Select and copy the code manually.'))); }}
                 >
-                  Copy pairing code
+                  {t('Copy pairing code')}
                 </Button>
                 {copyError && <p className="text-xs">{copyError}</p>}
               </div>
@@ -141,28 +143,28 @@ export function MobileConnection() {
         )}
         {state.devices.length > 0 && (
           <div className="space-y-2">
-            <p className="text-xs font-medium text-muted-foreground">Paired phones</p>
+            <p className="text-xs font-medium text-muted-foreground">{t('Paired phones')}</p>
             {state.devices.map(device => (
               <div key={device.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border p-3">
                 <div>
                   <p className="text-sm font-medium">
-                    {device.username} · Phone
+                    {device.username} · {t('Phone')}
                     {device.approved && (
                       <span className="ml-2 text-xs font-normal text-muted-foreground">
-                        {device.online === false ? 'Paired (offline)' : 'Connected'}
+                        {device.online === false ? t('Paired (offline)') : t('Connected')}
                       </span>
                     )}
                   </p>
                   <p className="text-xs text-muted-foreground">
-                    {device.approved ? 'Can read agent conversations and send messages' : 'Approve only the phone you just paired'}
+                    {device.approved ? t('Can read agent conversations and send messages') : t('Approve only the phone you just paired')}
                   </p>
                 </div>
                 <div className="flex gap-2">
                   {!device.approved && (
-                    <Button size="sm" onClick={() => approveMobile(device.id)}>Approve phone</Button>
+                    <Button size="sm" onClick={() => approveMobile(device.id)}>{t('Approve phone')}</Button>
                   )}
                   <Button size="sm" variant="outline" onClick={() => revokeMobile(device.id)}>
-                    {device.approved ? 'Revoke' : 'Disconnect'}
+                    {device.approved ? t('Revoke') : t('Disconnect')}
                   </Button>
                 </div>
               </div>

@@ -22,6 +22,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useAccountStore, type AuthFlowResult } from '@/stores/account-store';
+import { useI18n } from '@/stores/language-store';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -177,6 +178,7 @@ function AccountFeedback({ message, kind }: { message: string; kind: FeedbackKin
 }
 
 export function AccountsView() {
+  const { t, locale } = useI18n();
   const {
     accounts,
     runtimes,
@@ -380,11 +382,11 @@ export function AccountsView() {
     const trimmedUrl = endpointUrl.trim();
     const trimmedName = profileName.trim();
     if (!trimmedName) {
-      notify('Profile name is required.', 'error', 'modal');
+      notify(t('Profile name is required.'), 'error', 'modal');
       return;
     }
     if (!isValidHttpUrl(trimmedUrl)) {
-      notify('Enter a valid endpoint base URL starting with http:// or https://.', 'error', 'modal');
+      notify(t('Enter a valid endpoint base URL starting with http:// or https://.'), 'error', 'modal');
       return;
     }
 
@@ -429,7 +431,7 @@ export function AccountsView() {
       if (!mountedRef.current) return;
 
       if (flow.status === 'failed') {
-        notify(flow.instructions || 'Endpoint probe failed. Check the URL, server status, and API key.', 'error', 'modal');
+        notify(flow.instructions || t('Endpoint probe failed. Check the URL, server status, and API key.'), 'error', 'modal');
         return;
       }
 
@@ -438,12 +440,12 @@ export function AccountsView() {
       setDialogOpen(false);
       setModalFeedback(null);
       notify(
-        `${trimmedName} connected and model catalog refreshed.`,
+        t('{name} connected and model catalog refreshed.', { name: trimmedName }),
         'success',
         'toast',
       );
     } catch (cause: any) {
-      notify(cause?.message || 'Failed to connect endpoint. Check the URL and credentials.', 'error', 'modal');
+      notify(cause?.message || t('Failed to connect endpoint. Check the URL and credentials.'), 'error', 'modal');
     } finally {
       if (mountedRef.current) setBusyAction(null);
     }
@@ -460,7 +462,7 @@ export function AccountsView() {
     try {
       const runtime = runtimes.find((item) => item.runtimeType === runtimeType);
       if (!runtime?.installation.installed) {
-        throw new Error(`${runtime?.name || runtimeType} is not installed or could not be discovered.`);
+        throw new Error(t('{name} is not installed or could not be discovered.', { name: runtime?.name || runtimeType }));
       }
       const profileMode = runtimeType === 'antigravity'
         || (runtimeType === 'opencode' && ['existing_cli', 'existing_store'].includes(authMethod))
@@ -482,21 +484,21 @@ export function AccountsView() {
       setAuthFlow(flow);
       notify(
         flow.status === 'failed'
-          ? (flow.instructions || 'Connection could not be started.')
+          ? (flow.instructions || t('Connection could not be started.'))
           : flow.status === 'completed'
-            ? 'Account connected.'
-            : 'Official authentication flow started.',
+            ? t('Account connected.')
+            : t('Official authentication flow started.'),
         flow.status === 'failed' ? 'error' : flow.status === 'completed' ? 'success' : 'info',
         'modal',
       );
       if (flow.status === 'completed') await refreshModels(profile.id);
       if (!mountedRef.current) return;
       if (runtimeType === 'antigravity' && flow.status === 'pending') {
-        notify('Checking your existing Antigravity session in the background…', 'info', 'modal');
+        notify(t('Checking your existing Antigravity session in the background…'), 'info', 'modal');
         const result = await pollAuthentication(profile.id, flow.authId);
         if (!mountedRef.current) return;
         notify(
-          result.message || `Connection: ${result.status}`,
+          result.message || t('Connection: {status}', { status: result.status }),
           result.status === 'connected' ? 'success' : result.status === 'error' ? 'error' : 'info',
           result.status === 'connected' ? 'toast' : 'modal',
         );
@@ -506,7 +508,7 @@ export function AccountsView() {
         }
       }
     } catch (cause: any) {
-      notify(cause?.message || 'Profile creation failed.', 'error', 'modal');
+      notify(cause?.message || t('Profile creation failed.'), 'error', 'modal');
     } finally {
       if (mountedRef.current) setBusyAction(null);
     }
@@ -523,16 +525,16 @@ export function AccountsView() {
         if (!mountedRef.current) return;
         setDialogOpen(false);
         setModalFeedback(null);
-        notify(result.message || 'Authentication verified and live model catalog refreshed.', 'success', 'toast');
+        notify(result.message || t('Authentication verified and live model catalog refreshed.'), 'success', 'toast');
       } else {
         notify(
-          result.message || `Current authentication status: ${result.status}`,
+          result.message || t('Current authentication status: {status}', { status: result.status }),
           result.status === 'error' ? 'error' : 'info',
           'modal',
         );
       }
     } catch (cause: any) {
-      notify(cause?.message || 'Authentication check failed.', 'error', 'modal');
+      notify(cause?.message || t('Authentication check failed.'), 'error', 'modal');
     } finally {
       if (mountedRef.current) setBusyAction(null);
     }
@@ -545,12 +547,12 @@ export function AccountsView() {
       const flow = await beginAuthentication(createdProfileId, authMethod, {});
       if (!mountedRef.current) return;
       setAuthFlow(flow);
-      notify(flow.instructions || 'Connection check prepared.', flow.status === 'failed' ? 'error' : 'info', 'modal');
+      notify(flow.instructions || t('Connection check prepared.'), flow.status === 'failed' ? 'error' : 'info', 'modal');
       if (runtimeType === 'antigravity' && flow.status === 'pending') {
         const result = await pollAuthentication(createdProfileId, flow.authId);
         if (!mountedRef.current) return;
         notify(
-          result.message || `Connection: ${result.status}`,
+          result.message || t('Connection: {status}', { status: result.status }),
           result.status === 'connected' ? 'success' : result.status === 'error' ? 'error' : 'info',
           result.status === 'connected' ? 'toast' : 'modal',
         );
@@ -560,7 +562,7 @@ export function AccountsView() {
         }
       }
     } catch (cause: any) {
-      notify(cause?.message || 'Authentication could not be restarted.', 'error', 'modal');
+      notify(cause?.message || t('Authentication could not be restarted.'), 'error', 'modal');
     } finally {
       if (mountedRef.current) setBusyAction(null);
     }
@@ -572,7 +574,7 @@ export function AccountsView() {
       await action();
       notify(success, 'success', 'toast');
     } catch (cause: any) {
-      notify(cause?.message || 'Operation failed.', 'error', 'toast');
+      notify(cause?.message || t('Operation failed.'), 'error', 'toast');
     } finally {
       if (mountedRef.current) setBusyAction(null);
     }
@@ -587,7 +589,7 @@ export function AccountsView() {
     const runtime = runtimes.find((item) => item.runtimeType === profile.runtimeType);
     const method = profile.authMethod || runtime?.authMethods[0]?.id;
     if (!method) {
-      notify('The installed runtime did not expose an authentication method. Scan runtimes again.', 'error', 'toast');
+      notify(t('The installed runtime did not expose an authentication method. Scan runtimes again.'), 'error', 'toast');
       return;
     }
     setBusyAction(`connect-${profile.id}`);
@@ -603,16 +605,16 @@ export function AccountsView() {
       setModalFeedback(null);
       setDialogOpen(true);
       notify(
-        flow.instructions || 'Official authentication flow started.',
+        flow.instructions || t('Official authentication flow started.'),
         flow.status === 'failed' ? 'error' : 'info',
         'modal',
       );
       if (profile.runtimeType === 'antigravity' && flow.status === 'pending') {
-        notify('Checking your existing Antigravity session in the background…', 'info', 'modal');
+        notify(t('Checking your existing Antigravity session in the background…'), 'info', 'modal');
         const result = await pollAuthentication(profile.id, flow.authId);
         if (!mountedRef.current) return;
         notify(
-          result.message || `Connection: ${result.status}`,
+          result.message || t('Connection: {status}', { status: result.status }),
           result.status === 'connected' ? 'success' : result.status === 'error' ? 'error' : 'info',
           result.status === 'connected' ? 'toast' : 'modal',
         );
@@ -622,7 +624,7 @@ export function AccountsView() {
         }
       }
     } catch (cause: any) {
-      notify(cause?.message || 'Authentication could not be started.', 'error', 'toast');
+      notify(cause?.message || t('Authentication could not be started.'), 'error', 'toast');
     } finally {
       if (mountedRef.current) setBusyAction(null);
     }
@@ -646,12 +648,12 @@ export function AccountsView() {
       setModalFeedback(null);
       setDialogOpen(true);
       notify(
-        'The previous Antigravity keyring session was signed out. Complete Google Sign-In for the account you want to use.',
+        t('The previous Antigravity keyring session was signed out. Complete Google Sign-In for the account you want to use.'),
         'info',
         'modal',
       );
     } catch (cause: any) {
-      notify(cause?.message || 'Antigravity account switching could not be started.', 'error', 'toast');
+      notify(cause?.message || t('Antigravity account switching could not be started.'), 'error', 'toast');
     } finally {
       if (mountedRef.current) setBusyAction(null);
     }
@@ -669,11 +671,11 @@ export function AccountsView() {
         <header className="flex flex-col gap-4 border-b border-border pb-5 lg:flex-row lg:items-end lg:justify-between">
           <div className="min-w-0">
             <div className="mb-2 flex items-center gap-2 text-xs font-medium uppercase tracking-[0.18em] text-primary">
-              <ShieldCheck className="h-4 w-4 shrink-0" /> Local runtime control
+              <ShieldCheck className="h-4 w-4 shrink-0" /> {t('Local runtime control')}
             </div>
-            <h1 className="text-2xl font-semibold tracking-tight text-foreground">Runtimes & Accounts</h1>
+            <h1 className="text-2xl font-semibold tracking-tight text-foreground">{t('Runtimes & Accounts')}</h1>
             <p className="mt-1 max-w-2xl text-sm text-muted-foreground">
-              Manage official CLI accounts alongside direct OpenAI-compatible local inference servers and cloud API endpoints. Models appear only from verified live or cached catalogs.
+              {t('Manage official CLI accounts alongside direct OpenAI-compatible local inference servers and cloud API endpoints. Models appear only from verified live or cached catalogs.')}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -692,16 +694,16 @@ export function AccountsView() {
                   serviceOnline ? 'bg-emerald-500 dark:bg-emerald-400' : 'bg-destructive',
                 )}
               />
-              {serviceOnline ? 'Local service online' : 'Local service offline'}
+              {serviceOnline ? t('Local service online') : t('Local service offline')}
             </Badge>
             <Button
               variant="outline"
               size="sm"
               disabled={loading}
-              onClick={() => runAction('scan', discoverLocalClis, 'Runtime scan completed.')}
+              onClick={() => runAction('scan', discoverLocalClis, t('Runtime scan completed.'))}
             >
               <RefreshCw className={cn('mr-2 h-4 w-4', busyAction === 'scan' && 'animate-spin')} />
-              Scan runtimes
+              {t('Scan runtimes')}
             </Button>
           </div>
         </header>
@@ -718,12 +720,12 @@ export function AccountsView() {
           </div>
         )}
 
-        <section aria-label="Official CLI runtimes" className="space-y-3">
+        <section aria-label={t('Official CLI runtimes')} className="space-y-3">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <div>
-              <h2 className="text-sm font-semibold text-foreground">Official CLI runtimes</h2>
+              <h2 className="text-sm font-semibold text-foreground">{t('Official CLI runtimes')}</h2>
               <p className="text-xs text-muted-foreground">
-                Authentication is delegated to each installed CLI binary on this machine.
+                {t('Authentication is delegated to each installed CLI binary on this machine.')}
               </p>
             </div>
           </div>
@@ -743,15 +745,15 @@ export function AccountsView() {
               const hasUsableCatalog = liveModels.length + documentedModels.length > 0;
               const ready = serviceOnline && runtime.installation.installed && hasUsableCatalog;
               const readiness = !serviceOnline
-                ? 'Service offline'
+                ? t('Service offline')
                 : !runtime.installation.installed
-                  ? 'Install CLI'
+                  ? t('Install CLI')
                   : !connectedProfiles.length
-                    ? 'Connect account'
+                    ? t('Connect account')
                     : !hasUsableCatalog
-                      ? 'Refresh catalog'
-                      : 'Ready to run';
-              const binaryDisplay = runtime.installation.path || runtime.installation.error || 'No installation details.';
+                      ? t('Refresh catalog')
+                      : t('Ready to run');
+              const binaryDisplay = runtime.installation.path || runtime.installation.error || t('No installation details.');
 
               return (
                 <Card
@@ -772,7 +774,7 @@ export function AccountsView() {
                             : 'border-border bg-muted/40 text-muted-foreground',
                         )}
                       >
-                        {runtime.installation.installed ? 'Installed' : 'Not found'}
+                        {runtime.installation.installed ? t('Installed') : t('Not found')}
                       </Badge>
                     </div>
                     <CardTitle className="pt-3 text-base font-semibold">{runtime.name}</CardTitle>
@@ -798,27 +800,33 @@ export function AccountsView() {
                         {readiness}
                       </Badge>
 
-                      <div className="grid gap-2" aria-label={`${runtime.name} readiness`}>
+                      <div className="grid gap-2" aria-label={t('{name} readiness', { name: runtime.name })}>
                         <ReadinessItem
-                          label="Authentication"
+                          label={t('Authentication')}
                           ready={connectedProfiles.length > 0}
                           detail={
                             connectedProfiles.length
-                              ? `${connectedProfiles.length} connected · ${profileCount} profile${profileCount === 1 ? '' : 's'}`
-                              : 'No connected account'
+                              ? profileCount === 1
+                                ? t('{connected} connected · 1 profile', { connected: connectedProfiles.length })
+                                : t('{connected} connected · {count} profiles', { connected: connectedProfiles.length, count: profileCount })
+                              : t('No connected account')
                           }
                         />
                         <ReadinessItem
-                          label="Model catalog"
+                          label={t('Model catalog')}
                           ready={hasUsableCatalog}
                           detail={
                             liveModels.length
-                              ? `${liveModels.length} live model${liveModels.length === 1 ? '' : 's'}`
+                              ? liveModels.length === 1
+                                ? t('1 live model')
+                                : t('{count} live models', { count: liveModels.length })
                               : documentedModels.length
-                                ? `${documentedModels.length} documented alias${documentedModels.length === 1 ? '' : 'es'}`
+                                ? documentedModels.length === 1
+                                  ? t('1 documented alias')
+                                  : t('{count} documented aliases', { count: documentedModels.length })
                                 : cachedModels.length
-                                  ? `${cachedModels.length} cached · refresh required`
-                                  : 'No verified models'
+                                  ? t('{count} cached · refresh required', { count: cachedModels.length })
+                                  : t('No verified models')
                           }
                         />
                       </div>
@@ -826,10 +834,10 @@ export function AccountsView() {
 
                     <div className="space-y-2.5 pt-1">
                       <div className="flex items-center justify-between gap-2 text-xs tabular-nums text-muted-foreground">
-                        <span className="min-w-0 truncate" title={runtime.installation.version || 'Version unavailable'}>
-                          {runtime.installation.version || 'Version unavailable'}
+                        <span className="min-w-0 truncate" title={runtime.installation.version || t('Version unavailable')}>
+                          {runtime.installation.version || t('Version unavailable')}
                         </span>
-                        <span className="shrink-0">{profileCount} profile{profileCount === 1 ? '' : 's'}</span>
+                        <span className="shrink-0">{profileCount === 1 ? t('1 profile') : t('{count} profiles', { count: profileCount })}</span>
                       </div>
 
                       <Button
@@ -840,15 +848,15 @@ export function AccountsView() {
                       >
                         <Plus className="mr-2 h-4 w-4" />
                         {runtime.runtimeType === 'opencode'
-                          ? 'Attach CLI'
+                          ? t('Attach CLI')
                           : runtime.runtimeType === 'antigravity' && profileCount > 0
-                            ? 'OS session attached'
-                            : 'Add account'}
+                            ? t('OS session attached')
+                            : t('Add account')}
                       </Button>
 
                       {runtime.runtimeType === 'antigravity' && (
                         <p className="text-[11px] leading-relaxed text-muted-foreground">
-                          Antigravity uses one Windows Credential Manager session per user. Use Switch account on the existing profile to change Google accounts.
+                          {t('Antigravity uses one Windows Credential Manager session per user. Use Switch account on the existing profile to change Google accounts.')}
                         </p>
                       )}
                     </div>
@@ -860,25 +868,25 @@ export function AccountsView() {
             {!cliRuntimes.length && !loading && (
               <Card className="col-span-full border-dashed bg-card/50 shadow-none">
                 <CardContent className="flex min-h-32 items-center justify-center text-sm text-muted-foreground">
-                  Start the local API service, then scan installed runtimes.
+                  {t('Start the local API service, then scan installed runtimes.')}
                 </CardContent>
               </Card>
             )}
           </div>
         </section>
 
-        <section aria-label="Local LLM and Custom API Endpoints" className="space-y-3">
+        <section aria-label={t('Local LLM and Custom API Endpoints')} className="space-y-3">
           <div className="rounded-xl border border-border bg-card p-5 sm:p-6">
             <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_280px] lg:items-center">
               <div className="min-w-0 space-y-4">
                 <div className="flex items-start gap-3.5">
                   <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-primary/20 bg-primary/10 text-primary">
-                    <RuntimeBrandIcon runtimeId="openai_compatible" className="h-5 w-5" title="Local LLM & Custom API" />
+                    <RuntimeBrandIcon runtimeId="openai_compatible" className="h-5 w-5" title={t('Local LLM & Custom API')} />
                   </div>
                   <div className="min-w-0 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <h2 className="text-base font-semibold tracking-tight text-foreground">
-                        Local LLM & Custom API Endpoints
+                        {t('Local LLM & Custom API Endpoints')}
                       </h2>
                       <Badge
                         variant="outline"
@@ -892,21 +900,21 @@ export function AccountsView() {
                         )}
                       >
                         {!serviceOnline
-                          ? 'Service offline'
+                          ? t('Service offline')
                           : connectedOpenAiProfiles.length > 0
-                            ? `${connectedOpenAiProfiles.length} connected`
-                            : 'Ready to connect'}
+                            ? t('{count} connected', { count: connectedOpenAiProfiles.length })
+                            : t('Ready to connect')}
                       </Badge>
                     </div>
                     <p className="max-w-2xl text-sm leading-relaxed text-muted-foreground">
-                      Connect local inference servers (Ollama, LM Studio, vLLM, SGLang) or any OpenAI-compatible cloud API (OpenRouter, OpenAI, DeepSeek, Groq).
+                      {t('Connect local inference servers (Ollama, LM Studio, vLLM, SGLang) or any OpenAI-compatible cloud API (OpenRouter, OpenAI, DeepSeek, Groq).')}
                     </p>
                   </div>
                 </div>
 
                 <div className="space-y-2">
                   <div className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                    Quick-connect presets
+                    {t('Quick-connect presets')}
                   </div>
                   <div className="flex flex-wrap gap-2">
                     {QUICK_CONNECT_PRESET_IDS.map((presetId) => {
@@ -928,7 +936,7 @@ export function AccountsView() {
                           ) : (
                             <Globe className="h-3.5 w-3.5 text-primary" />
                           )}
-                          <span>{preset.chipLabel || preset.label}</span>
+                          <span>{t(preset.chipLabel || preset.label)}</span>
                         </button>
                       );
                     })}
@@ -939,19 +947,19 @@ export function AccountsView() {
               <div className="flex flex-col justify-between gap-4 border-t border-border pt-4 lg:border-l lg:border-t-0 lg:pl-6 lg:pt-0">
                 <div className="grid grid-cols-2 gap-3">
                   <div className="rounded-lg border border-border bg-muted/25 px-3 py-2.5">
-                    <div className="text-[11px] font-medium text-muted-foreground">Endpoints</div>
+                    <div className="text-[11px] font-medium text-muted-foreground">{t('Endpoints')}</div>
                     <div className="mt-1 flex items-baseline gap-1.5 tabular-nums">
                       <span className="text-lg font-semibold text-foreground">{connectedOpenAiProfiles.length}</span>
                       <span className="text-xs text-muted-foreground">
-                        / {openAiProfiles.length} active
+                        {t('/ {total} active', { total: openAiProfiles.length })}
                       </span>
                     </div>
                   </div>
                   <div className="rounded-lg border border-border bg-muted/25 px-3 py-2.5">
-                    <div className="text-[11px] font-medium text-muted-foreground">Models</div>
+                    <div className="text-[11px] font-medium text-muted-foreground">{t('Models')}</div>
                     <div className="mt-1 flex items-baseline gap-1.5 tabular-nums">
                       <span className="text-lg font-semibold text-foreground">{openAiModelsCount}</span>
-                      <span className="text-xs text-muted-foreground">discovered</span>
+                      <span className="text-xs text-muted-foreground">{t('discovered')}</span>
                     </div>
                   </div>
                 </div>
@@ -961,7 +969,7 @@ export function AccountsView() {
                   disabled={!openAiReady}
                   onClick={() => openWizard('openai_compatible', 'ollama')}
                 >
-                  <Plus className="mr-2 h-4 w-4" /> Add endpoint
+                  <Plus className="mr-2 h-4 w-4" /> {t('Add endpoint')}
                 </Button>
               </div>
             </div>
@@ -971,19 +979,19 @@ export function AccountsView() {
         <section className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="text-lg font-semibold text-foreground">Account profiles</h2>
+              <h2 className="text-lg font-semibold text-foreground">{t('Account profiles')}</h2>
               <p className="text-xs tabular-nums text-muted-foreground">
-                {connectedCount} connected · {discoveredModels.length} catalog routes
+                {t('{connected} connected · {routes} catalog routes', { connected: connectedCount, routes: discoveredModels.length })}
               </p>
             </div>
             <Button
               variant="ghost"
               size="sm"
               disabled={!connectedCount || modelCatalogLoading}
-              onClick={() => runAction('all-models', () => refreshModels(), 'All connected model catalogs refreshed.')}
+              onClick={() => runAction('all-models', () => refreshModels(), t('All connected model catalogs refreshed.'))}
             >
               <Activity className={cn('mr-2 h-4 w-4', modelCatalogLoading && 'animate-pulse')} />
-              {modelCatalogLoading ? 'Refreshing catalogs…' : 'Refresh catalogs'}
+              {modelCatalogLoading ? t('Refreshing catalogs…') : t('Refresh catalogs')}
             </Button>
           </div>
 
@@ -993,8 +1001,8 @@ export function AccountsView() {
               const connected = profile.authStatus === 'connected';
               const isOpenAiProfile = profile.runtimeType === 'openai_compatible';
               const subtitle = isOpenAiProfile
-                ? `${runtime?.name || 'Local LLM & Custom API'} · ${getPresetLabel(profile.apiPreset)}`
-                : `${runtime?.name || profile.runtimeType} · ${profile.integrationMode || 'Capability probe pending'}`;
+                ? `${runtime?.name || t('Local LLM & Custom API')} · ${t(getPresetLabel(profile.apiPreset))}`
+                : `${runtime?.name || profile.runtimeType} · ${profile.integrationMode || t('Capability probe pending')}`;
 
               return (
                 <Card key={profile.id} className="gap-0 overflow-hidden border-border bg-card py-5 shadow-none">
@@ -1028,39 +1036,39 @@ export function AccountsView() {
                           <Server className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
                           <span
                             className="min-w-0 truncate font-mono text-xs text-foreground"
-                            title={profile.endpointUrl || 'Default preset endpoint'}
+                            title={profile.endpointUrl || t('Default preset endpoint')}
                           >
-                            {profile.endpointUrl || 'Endpoint URL not recorded'}
+                            {profile.endpointUrl || t('Endpoint URL not recorded')}
                           </span>
                         </div>
                         <Badge variant="secondary" className="shrink-0 text-[10px]">
-                          {getPresetLabel(profile.apiPreset)}
+                          {t(getPresetLabel(profile.apiPreset))}
                         </Badge>
                       </div>
                     )}
 
                     <div className="grid grid-cols-2 gap-3 rounded-xl border border-border/80 bg-muted/20 p-3 text-xs">
                       <Metric
-                        label={isOpenAiProfile ? 'Preset' : 'Version'}
-                        value={isOpenAiProfile ? getPresetLabel(profile.apiPreset) : (profile.installedVersion || 'Unknown')}
+                        label={isOpenAiProfile ? t('Preset') : t('Version')}
+                        value={isOpenAiProfile ? t(getPresetLabel(profile.apiPreset)) : (profile.installedVersion || t('Unknown'))}
                       />
                       <Metric
-                        label="Models"
+                        label={t('Models')}
                         value={String(modelsByProfile.get(profile.id) ?? profile.supportedModels?.length ?? 0)}
                       />
                       <Metric
-                        label="Auth"
+                        label={t('Auth')}
                         value={
                           profile.authMethod === 'local_endpoint'
-                            ? 'Local endpoint'
+                            ? t('Local endpoint')
                             : profile.authMethod === 'api_key'
-                              ? 'API key'
-                              : profile.authMethod || 'Not selected'
+                              ? t('API key')
+                              : profile.authMethod || t('Not selected')
                         }
                       />
                       <Metric
-                        label="Last verified"
-                        value={profile.lastVerifiedAt ? new Date(profile.lastVerifiedAt).toLocaleString() : 'Never'}
+                        label={t('Last verified')}
+                        value={profile.lastVerifiedAt ? new Date(profile.lastVerifiedAt).toLocaleString(locale) : t('Never')}
                       />
                     </div>
 
@@ -1073,16 +1081,16 @@ export function AccountsView() {
                     <div className="flex flex-wrap gap-1.5">
                       {(profile.allowedRoles || []).map((role) => (
                         <Badge key={role} variant="secondary" className="text-[10px]">
-                          {role}
+                          {t(role)}
                         </Badge>
                       ))}
                     </div>
 
                     <div className="flex items-center justify-between rounded-lg border border-border/80 px-3 py-2">
                       <div className="min-w-0 pr-3">
-                        <div className="text-xs font-medium text-foreground">Scheduler route</div>
+                        <div className="text-xs font-medium text-foreground">{t('Scheduler route')}</div>
                         <div className="text-[11px] text-muted-foreground">
-                          Allow automatic selection for approved roles.
+                          {t('Allow automatic selection for approved roles.')}
                         </div>
                       </div>
                       <Switch
@@ -1091,7 +1099,7 @@ export function AccountsView() {
                           runAction(
                             `scheduler-${profile.id}`,
                             () => toggleSchedulerAuto(profile.id),
-                            'Scheduler preference updated.',
+                            t('Scheduler preference updated.'),
                           )
                         }
                       />
@@ -1109,7 +1117,7 @@ export function AccountsView() {
                           ) : (
                             <KeyRound className="mr-2 h-4 w-4" />
                           )}
-                          {isOpenAiProfile ? 'Reconnect' : 'Continue sign-in'}
+                          {isOpenAiProfile ? t('Reconnect') : t('Continue sign-in')}
                         </Button>
                       )}
                       {isOpenAiProfile && (
@@ -1118,7 +1126,7 @@ export function AccountsView() {
                           variant="outline"
                           onClick={() => openOpenAiConfigureModal(profile)}
                         >
-                          <Settings2 className="mr-2 h-4 w-4" /> Configure
+                          <Settings2 className="mr-2 h-4 w-4" /> {t('Configure')}
                         </Button>
                       )}
                       <Button
@@ -1129,7 +1137,7 @@ export function AccountsView() {
                           runAction(
                             `verify-${profile.id}`,
                             () => authenticateProfile(profile.id),
-                            'Account verification completed.',
+                            t('Account verification completed.'),
                           )
                         }
                       >
@@ -1138,7 +1146,7 @@ export function AccountsView() {
                         ) : (
                           <ShieldCheck className="mr-2 h-4 w-4" />
                         )}
-                        Verify
+                        {t('Verify')}
                       </Button>
                       <Button
                         size="sm"
@@ -1148,12 +1156,12 @@ export function AccountsView() {
                           runAction(
                             `models-${profile.id}`,
                             () => refreshModels(profile.id),
-                            'Model catalog refreshed.',
+                            t('Model catalog refreshed.'),
                           )
                         }
                       >
                         <RefreshCw className={cn('mr-2 h-4 w-4', busyAction === `models-${profile.id}` && 'animate-spin')} />
-                        Models
+                        {t('Models')}
                       </Button>
                       {connected && profile.runtimeType === 'antigravity' && (
                         <Button
@@ -1167,7 +1175,7 @@ export function AccountsView() {
                           ) : (
                             <RefreshCw className="mr-2 h-4 w-4" />
                           )}
-                          Switch account
+                          {t('Switch account')}
                         </Button>
                       )}
                       {connected && (
@@ -1178,16 +1186,16 @@ export function AccountsView() {
                             runAction(
                               `logout-${profile.id}`,
                               () => logoutProfile(profile.id),
-                              isOpenAiProfile ? 'API credentials cleared.' : 'Signed out through the runtime.',
+                              isOpenAiProfile ? t('API credentials cleared.') : t('Signed out through the runtime.'),
                             )
                           }
                         >
                           <LogOut className="mr-2 h-4 w-4" />
                           {profile.runtimeType === 'opencode' && profile.profileMode === 'shared_cli'
-                            ? 'Detach'
+                            ? t('Detach')
                             : isOpenAiProfile
-                              ? 'Clear key'
-                              : 'Logout'}
+                              ? t('Clear key')
+                              : t('Logout')}
                         </Button>
                       )}
                       <Button
@@ -1198,11 +1206,11 @@ export function AccountsView() {
                           runAction(
                             `delete-${profile.id}`,
                             () => deleteProfile(profile.id),
-                            'Profile removed.',
+                            t('Profile removed.'),
                           )
                         }
                       >
-                        <Trash2 className="mr-2 h-4 w-4" /> Remove
+                        <Trash2 className="mr-2 h-4 w-4" /> {t('Remove')}
                       </Button>
                     </div>
                   </CardContent>
@@ -1214,9 +1222,9 @@ export function AccountsView() {
               <Card className="xl:col-span-2 border-dashed bg-card/50 shadow-none">
                 <CardContent className="flex min-h-40 flex-col items-center justify-center gap-2 text-center">
                   <KeyRound className="h-7 w-7 text-muted-foreground" />
-                  <div className="text-sm font-medium text-foreground">No account profiles yet</div>
+                  <div className="text-sm font-medium text-foreground">{t('No account profiles yet')}</div>
                   <p className="max-w-md text-xs text-muted-foreground">
-                    Choose an installed CLI runtime above or connect a Local LLM / Custom API endpoint to discover models.
+                    {t('Choose an installed CLI runtime above or connect a Local LLM / Custom API endpoint to discover models.')}
                   </p>
                 </CardContent>
               </Card>
@@ -1239,7 +1247,7 @@ export function AccountsView() {
           {feedback.kind === 'error' && (
             <button
               type="button"
-              aria-label="Dismiss error"
+              aria-label={t('Dismiss error')}
               onClick={() => setFeedback(null)}
               className="ml-auto shrink-0 rounded-md p-0.5 text-destructive/80 hover:text-destructive"
             >
@@ -1255,22 +1263,22 @@ export function AccountsView() {
             <DialogTitle className="flex items-center gap-2">
               <RuntimeBrandIcon runtimeId={runtimeType} className="h-5 w-5 text-primary" />
               {isOpenAiModal
-                ? (editingProfileId ? 'Configure Local LLM or Custom API' : 'Connect Local LLM or Custom API')
-                : `Connect ${selectedRuntime?.name || runtimeType}`}
+                ? (editingProfileId ? t('Configure Local LLM or Custom API') : t('Connect Local LLM or Custom API'))
+                : t('Connect {name}', { name: selectedRuntime?.name || runtimeType })}
             </DialogTitle>
             <DialogDescription>
               {isOpenAiModal
-                ? 'Connect directly to a local OpenAI-compatible server or cloud API endpoint. AtrisAgent probes /models to verify connectivity.'
+                ? t('Connect directly to a local OpenAI-compatible server or cloud API endpoint. AtrisAgent probes /models to verify connectivity.')
                 : runtimeType === 'opencode' && authMethod === 'existing_cli'
-                  ? 'Attach the OpenCode CLI configuration already used in your terminal and import its live model list.'
-                  : 'Authentication is performed by the official CLI. AtrisAgent stores profile metadata only.'}
+                  ? t('Attach the OpenCode CLI configuration already used in your terminal and import its live model list.')
+                  : t('Authentication is performed by the official CLI. AtrisAgent stores profile metadata only.')}
             </DialogDescription>
           </DialogHeader>
 
           {isOpenAiModal ? (
             <div className="space-y-5 py-1">
               <div className="space-y-2">
-                <Label>Provider preset</Label>
+                <Label>{t('Provider preset')}</Label>
                 <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                   {ENDPOINT_PRESETS.map((preset) => {
                     const selected = apiPreset === preset.id;
@@ -1287,14 +1295,14 @@ export function AccountsView() {
                         )}
                       >
                         <span className="flex w-full items-center justify-between gap-1.5 text-xs font-medium text-foreground">
-                          <span className="truncate">{preset.label}</span>
+                          <span className="truncate">{t(preset.label)}</span>
                           {preset.group === 'local' ? (
                             <Server className={cn('h-3 w-3 shrink-0', selected ? 'text-primary' : 'text-muted-foreground')} />
                           ) : (
                             <Globe className={cn('h-3 w-3 shrink-0', selected ? 'text-primary' : 'text-muted-foreground')} />
                           )}
                         </span>
-                        <span className="mt-0.5 truncate text-[10px] text-muted-foreground">{preset.hint}</span>
+                        <span className="mt-0.5 truncate text-[10px] text-muted-foreground">{t(preset.hint)}</span>
                       </button>
                     );
                   })}
@@ -1302,7 +1310,7 @@ export function AccountsView() {
               </div>
 
               <div className="space-y-2">
-                <Label htmlFor="openai-profile-name">Profile name</Label>
+                <Label htmlFor="openai-profile-name">{t('Profile name')}</Label>
                 <Input
                   id="openai-profile-name"
                   value={profileName}
@@ -1315,7 +1323,7 @@ export function AccountsView() {
               </div>
 
               <div className="space-y-2">
-                <Label htmlFor="openai-endpoint-url">Endpoint base URL</Label>
+                <Label htmlFor="openai-endpoint-url">{t('Endpoint base URL')}</Label>
                 <Input
                   id="openai-endpoint-url"
                   value={endpointUrl}
@@ -1329,22 +1337,22 @@ export function AccountsView() {
                 />
                 {showEndpointHint ? (
                   <p className="text-[11px] text-destructive">
-                    Base URL must start with http:// or https:// (for example http://127.0.0.1:11434/v1).
+                    {t('Base URL must start with http:// or https:// (for example http://127.0.0.1:11434/v1).')}
                   </p>
                 ) : !endpointUrlTrimmed ? (
                   <p className="text-[11px] text-muted-foreground">
-                    Required. Include the /v1 path when required by your provider.
+                    {t('Required. Include the /v1 path when required by your provider.')}
                   </p>
                 ) : (
                   <p className="text-[11px] text-muted-foreground">
-                    AtrisAgent probes <span className="font-mono">/models</span> on this base URL during verification.
+                    {t('AtrisAgent probes /models on this base URL during verification.')}
                   </p>
                 )}
               </div>
 
               <div className="space-y-2">
                 <Label htmlFor="openai-api-key">
-                  {authMethod === 'local_endpoint' ? 'API key (optional for local servers)' : 'API key (required)'}
+                  {authMethod === 'local_endpoint' ? t('API key (optional for local servers)') : t('API key (required)')}
                 </Label>
                 <div className="relative">
                   <Input
@@ -1354,16 +1362,16 @@ export function AccountsView() {
                     onChange={(event) => setSecret(event.target.value)}
                     placeholder={
                       editingProfileId
-                        ? 'Leave blank to keep saved key, or enter a new key'
+                        ? t('Leave blank to keep saved key, or enter a new key')
                         : authMethod === 'local_endpoint'
-                          ? 'Optional bearer token or API key'
+                          ? t('Optional bearer token or API key')
                           : 'sk-...'
                     }
                     className="pr-10 font-mono text-xs"
                   />
                   <button
                     type="button"
-                    aria-label={showApiKey ? 'Hide API key' : 'Show API key'}
+                    aria-label={showApiKey ? t('Hide API key') : t('Show API key')}
                     onClick={() => setShowApiKey((current) => !current)}
                     className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-sm p-1 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
@@ -1371,12 +1379,12 @@ export function AccountsView() {
                   </button>
                 </div>
                 <p className="text-[11px] text-muted-foreground">
-                  Stored locally in your profile directory with restricted permissions (0600).
+                  {t('Stored locally in your profile directory with restricted permissions (0600).')}
                 </p>
               </div>
 
               <div className="space-y-2">
-                <Label>Allowed roles</Label>
+                <Label>{t('Allowed roles')}</Label>
                 <div className="flex flex-wrap gap-2">
                   {ROLES.map((role) => {
                     const selected = roles.includes(role);
@@ -1397,7 +1405,7 @@ export function AccountsView() {
                             : 'border-border bg-muted/30 text-muted-foreground hover:text-foreground',
                         )}
                       >
-                        {role}
+                        {t(role)}
                       </button>
                     );
                   })}
@@ -1406,9 +1414,9 @@ export function AccountsView() {
 
               <div className="flex items-center justify-between rounded-xl border border-border p-3">
                 <div className="pr-3">
-                  <div className="text-sm font-medium text-foreground">Automatic scheduler selection</div>
+                  <div className="text-sm font-medium text-foreground">{t('Automatic scheduler selection')}</div>
                   <div className="text-xs text-muted-foreground">
-                    The scheduler may use this profile only for selected roles.
+                    {t('The scheduler may use this profile only for selected roles.')}
                   </div>
                 </div>
                 <Switch checked={schedulerAuto} onCheckedChange={setSchedulerAuto} />
@@ -1417,15 +1425,15 @@ export function AccountsView() {
           ) : !createdProfileId ? (
             <div className="space-y-5 py-2">
               <div className="space-y-2">
-                <Label>Profile name</Label>
+                <Label>{t('Profile name')}</Label>
                 <Input
                   value={profileName}
                   onChange={(event) => setProfileName(event.target.value)}
-                  placeholder="Personal subscription"
+                  placeholder={t('Personal subscription')}
                 />
               </div>
               <div className="space-y-2">
-                <Label>Authentication method</Label>
+                <Label>{t('Authentication method')}</Label>
                 <select
                   className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
                   value={authMethod}
@@ -1445,33 +1453,33 @@ export function AccountsView() {
               </div>
               {runtimeType === 'opencode' && !['existing_cli', 'existing_store'].includes(authMethod) && (
                 <div className="space-y-2">
-                  <Label>OpenCode provider ID</Label>
+                  <Label>{t('OpenCode provider ID')}</Label>
                   <Input
                     value={providerId}
                     onChange={(event) => setProviderId(event.target.value)}
                     placeholder="openai, anthropic, google, openrouter..."
                   />
                   <p className="text-[11px] text-muted-foreground">
-                    Use the provider ID returned by OpenCode&apos;s provider catalog. Authentication methods differ by provider.
+                    {t("Use the provider ID returned by OpenCode's provider catalog. Authentication methods differ by provider.")}
                   </p>
                 </div>
               )}
               {(authMethod.includes('api_key') || authMethod.includes('token') || authMethod.includes('secret')) && (
                 <div className="space-y-2">
-                  <Label>Secret</Label>
+                  <Label>{t('Secret')}</Label>
                   <Input
                     type="password"
                     value={secret}
                     onChange={(event) => setSecret(event.target.value)}
-                    placeholder="Passed directly to the CLI; not persisted by AtrisAgent"
+                    placeholder={t('Passed directly to the CLI; not persisted by AtrisAgent')}
                   />
                   <p className="text-[11px] text-amber-700 dark:text-amber-300">
-                    This value is sent once to the official runtime process. Do not use this flow until the local service is trusted and running on your machine.
+                    {t('This value is sent once to the official runtime process. Do not use this flow until the local service is trusted and running on your machine.')}
                   </p>
                 </div>
               )}
               <div className="space-y-2">
-                <Label>Allowed roles</Label>
+                <Label>{t('Allowed roles')}</Label>
                 <div className="flex flex-wrap gap-2">
                   {ROLES.map((role) => {
                     const selected = roles.includes(role);
@@ -1492,7 +1500,7 @@ export function AccountsView() {
                             : 'border-border bg-muted/30 text-muted-foreground hover:text-foreground',
                         )}
                       >
-                        {role}
+                        {t(role)}
                       </button>
                     );
                   })}
@@ -1500,9 +1508,9 @@ export function AccountsView() {
               </div>
               <div className="flex items-center justify-between rounded-xl border border-border p-3">
                 <div className="pr-3">
-                  <div className="text-sm font-medium">Automatic scheduler selection</div>
+                  <div className="text-sm font-medium">{t('Automatic scheduler selection')}</div>
                   <div className="text-xs text-muted-foreground">
-                    The scheduler may use this profile only for selected roles.
+                    {t('The scheduler may use this profile only for selected roles.')}
                   </div>
                 </div>
                 <Switch checked={schedulerAuto} onCheckedChange={setSchedulerAuto} />
@@ -1512,15 +1520,15 @@ export function AccountsView() {
             <div className="space-y-4 py-2">
               <div className="rounded-xl border border-primary/25 bg-primary/10 p-4">
                 <div className="flex items-center gap-2 text-sm font-medium">
-                  <KeyRound className="h-4 w-4 text-primary" /> Official authentication started
+                  <KeyRound className="h-4 w-4 text-primary" /> {t('Official authentication started')}
                 </div>
                 <p className="mt-2 whitespace-pre-wrap text-xs text-muted-foreground">
-                  {authFlow?.instructions || 'Follow the instructions shown by the runtime.'}
+                  {authFlow?.instructions || t('Follow the instructions shown by the runtime.')}
                 </p>
               </div>
               {authFlow?.url && (
                 <div className="rounded-xl border border-border p-3">
-                  <div className="mb-2 text-xs font-medium">Authorization URL</div>
+                  <div className="mb-2 text-xs font-medium">{t('Authorization URL')}</div>
                   <div className="flex gap-2">
                     <Input readOnly value={authFlow.url} className="font-mono text-xs" />
                     <Button variant="outline" size="icon" onClick={() => navigator.clipboard.writeText(authFlow.url!)}>
@@ -1536,7 +1544,7 @@ export function AccountsView() {
               )}
               {authFlow?.userCode && (
                 <div className="rounded-xl border border-border p-3">
-                  <div className="mb-2 text-xs font-medium">Device code</div>
+                  <div className="mb-2 text-xs font-medium">{t('Device code')}</div>
                   <div className="flex items-center justify-between rounded-lg bg-muted px-4 py-3 font-mono text-lg tracking-widest">
                     <span>{authFlow.userCode}</span>
                     <Button variant="ghost" size="icon" onClick={() => navigator.clipboard.writeText(authFlow.userCode!)}>
@@ -1547,7 +1555,7 @@ export function AccountsView() {
               )}
               <div className="flex flex-col gap-2 rounded-xl border border-border/70 bg-muted/20 p-3 sm:flex-row sm:items-center sm:justify-between">
                 <p className="text-xs leading-5 text-muted-foreground">
-                  Verification uses the installed CLI. Antigravity checks your existing session in the background; no terminal window is opened. An expired session must be renewed through the official CLI.
+                  {t('Verification uses the installed CLI. Antigravity checks your existing session in the background; no terminal window is opened. An expired session must be renewed through the official CLI.')}
                 </p>
                 {runtimeType === 'antigravity' && (
                   <Button
@@ -1558,7 +1566,7 @@ export function AccountsView() {
                     onClick={() => void restartAuthentication()}
                   >
                     {busyAction === 'restart-auth' && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-                    Retry verification
+                    {t('Retry verification')}
                   </Button>
                 )}
               </div>
@@ -1579,7 +1587,7 @@ export function AccountsView() {
               {modalFeedback.kind === 'error' && (
                 <button
                   type="button"
-                  aria-label="Dismiss error"
+                  aria-label={t('Dismiss error')}
                   onClick={() => setModalFeedback(null)}
                   className="ml-auto shrink-0 rounded-md p-0.5 text-destructive/80 hover:text-destructive"
                 >
@@ -1591,7 +1599,7 @@ export function AccountsView() {
 
           <DialogFooter>
             <Button variant="ghost" onClick={() => handleDialogOpenChange(false)}>
-              Close
+              {t('Close')}
             </Button>
             {isOpenAiModal ? (
               <Button
@@ -1599,7 +1607,7 @@ export function AccountsView() {
                 onClick={() => void createAndConnect()}
               >
                 {busyAction === 'create' && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-                {editingProfileId ? 'Save & verify endpoint' : 'Connect & verify'}
+                {editingProfileId ? t('Save & verify endpoint') : t('Connect & verify')}
               </Button>
             ) : !createdProfileId ? (
               <Button
@@ -1612,12 +1620,12 @@ export function AccountsView() {
                 onClick={createAndConnect}
               >
                 {busyAction === 'create' && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-                {runtimeType === 'opencode' && authMethod === 'existing_cli' ? 'Attach CLI' : 'Create & connect'}
+                {runtimeType === 'opencode' && authMethod === 'existing_cli' ? t('Attach CLI') : t('Create & connect')}
               </Button>
             ) : (
               <Button disabled={!authFlow || Boolean(busyAction)} onClick={checkAuth}>
                 {busyAction === 'poll' && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-                Check connection
+                {t('Check connection')}
               </Button>
             )}
           </DialogFooter>
@@ -1646,6 +1654,7 @@ function ReadinessItem({ label, ready, detail }: { label: string; ready: boolean
 }
 
 function StatusBadge({ status }: { status: string }) {
+  const { t } = useI18n();
   if (status === 'connected') {
     return (
       <Badge
@@ -1653,7 +1662,7 @@ function StatusBadge({ status }: { status: string }) {
         className="shrink-0 whitespace-nowrap border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
       >
         <CheckCircle2 className="mr-1 h-3 w-3" />
-        Connected
+        {t('Connected')}
       </Badge>
     );
   }
@@ -1664,7 +1673,7 @@ function StatusBadge({ status }: { status: string }) {
         className="shrink-0 whitespace-nowrap border-destructive/35 bg-destructive/10 text-destructive"
       >
         <XCircle className="mr-1 h-3 w-3" />
-        {status.replace('_', ' ')}
+        {t(status.replace('_', ' '))}
       </Badge>
     );
   }
@@ -1675,13 +1684,13 @@ function StatusBadge({ status }: { status: string }) {
         className="shrink-0 whitespace-nowrap border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300"
       >
         <Loader2 className="mr-1 h-3 w-3 animate-spin" />
-        Waiting
+        {t('Waiting')}
       </Badge>
     );
   }
   return (
     <Badge variant="outline" className="shrink-0 whitespace-nowrap text-muted-foreground">
-      {status.replaceAll('_', ' ')}
+      {t(status.replaceAll('_', ' '))}
     </Badge>
   );
 }

@@ -38,6 +38,7 @@ import {
   type CanvasViewMode,
 } from '@/stores/orchestration-graph-store';
 import { cn } from '@/lib/utils';
+import { useI18n } from '@/stores/language-store';
 
 export interface SchematicCanvasProps {
   missionId: string;
@@ -50,6 +51,7 @@ type SchematicFlowNode =
   | VerificationGateFlowNode;
 
 export function SchematicCanvas({ missionId, onSelectScope }: SchematicCanvasProps) {
+  const { t } = useI18n();
   const snapshot = useOrchestrationGraphStore((s) => s.snapshotsByMission[missionId]);
   const loading = useOrchestrationGraphStore((s) => Boolean(s.loadingByMission[missionId]));
   const error = useOrchestrationGraphStore((s) => s.errorByMission[missionId]);
@@ -324,7 +326,7 @@ export function SchematicCanvas({ missionId, onSelectScope }: SchematicCanvasPro
                 )}
               >
                 <Icon className="h-3.5 w-3.5 shrink-0" />
-                <span>{tab.label}</span>
+                <span>{t(tab.label)}</span>
               </button>
             );
           })}
@@ -332,19 +334,19 @@ export function SchematicCanvas({ missionId, onSelectScope }: SchematicCanvasPro
 
         <div className="flex items-center gap-1.5 shrink-0">
           <span className="rounded-full border border-border bg-muted/60 px-2 py-0.5 text-[10px] font-medium whitespace-nowrap text-muted-foreground">
-            {tasksCount} {tasksCount === 1 ? 'node' : 'nodes'}
+            {tasksCount === 1 ? t('{count} node', { count: tasksCount }) : t('{count} nodes', { count: tasksCount })}
           </span>
           {pendingApprovalsCount > 0 && (
             <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium whitespace-nowrap text-amber-700 dark:text-amber-300">
               <span className="h-1.5 w-1.5 rounded-full bg-amber-500 animate-pulse shrink-0" />
-              {pendingApprovalsCount} approval
+              {t('{count} approval', { count: pendingApprovalsCount })}
             </span>
           )}
           {canvasMode === 'dag' && (
             <button
               type="button"
               onClick={() => flowInstanceRef.current?.fitView({ padding: 0.2, duration: 250 })}
-              title="Fit graph to view"
+              title={t('Fit graph to view')}
               className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground"
             >
               <Maximize2 className="h-3.5 w-3.5" />
@@ -354,7 +356,7 @@ export function SchematicCanvas({ missionId, onSelectScope }: SchematicCanvasPro
             type="button"
             onClick={() => void hydrateMissionGraph(missionId)}
             disabled={loading}
-            title="Refresh schematic graph"
+            title={t('Refresh schematic graph')}
             className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50"
           >
             <RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} />
@@ -372,12 +374,12 @@ export function SchematicCanvas({ missionId, onSelectScope }: SchematicCanvasPro
               onClick={() => void hydrateMissionGraph(missionId)}
               className="rounded-md border border-border bg-card px-3 py-1.5 text-xs font-medium hover:bg-accent"
             >
-              Retry
+              {t('Retry')}
             </button>
           </div>
         ) : !snapshot ? (
           <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
-            Loading orchestration graph…
+            {t('Loading orchestration graph…')}
           </div>
         ) : tasksCount === 0 && canvasMode === 'dag' ? (
           <div className="flex h-full flex-col items-center justify-center p-6">
@@ -388,17 +390,15 @@ export function SchematicCanvas({ missionId, onSelectScope }: SchematicCanvasPro
                 </div>
                 <div className="min-w-0">
                   <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                    Orchestrator Ready
+                    {t('Orchestrator Ready')}
                   </div>
                   <div className="truncate text-sm font-semibold text-foreground">
-                    {snapshot.mission.title || 'Active Mission'}
+                    {snapshot.mission.title || t('Active Mission')}
                   </div>
                 </div>
               </div>
               <p className="mt-3 text-xs leading-relaxed text-muted-foreground">
-                No delegated worker nodes yet. As the orchestrator generates a plan or spawns
-                specialists, each task, dependency edge, worktree, and model route will appear here
-                in real time.
+                {t('No delegated worker nodes yet. As the orchestrator generates a plan or spawns specialists, each task, dependency edge, worktree, and model route will appear here in real time.')}
               </p>
             </div>
           </div>

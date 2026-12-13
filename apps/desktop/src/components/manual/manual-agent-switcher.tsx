@@ -3,6 +3,7 @@ import type { ManualAgent } from '@/stores/manual-store';
 import type { TerminalSnapshot } from './manual-terminal';
 import { activityNotice, useManualActivity } from './manual-activity';
 import { useManualStore } from '@/stores/manual-store';
+import { useI18n } from '@/stores/language-store';
 import { Button } from '@/components/ui/button';
 import { Loader2, Plus, X } from 'lucide-react';
 
@@ -31,15 +32,16 @@ export function ManualAgentSwitcher({
   onAdd,
   canAdd = true,
 }: ManualAgentSwitcherProps) {
+  const { t } = useI18n();
   const visible = agents.filter(agent => !hidden[agent.id]);
   const observations = useManualActivity(state => state.agents);
   const acknowledged = useManualStore(state => state.acknowledgedActivity);
 
   return (
-    <nav aria-label="Chat agents" className="flex min-w-0 flex-1 items-end overflow-hidden">
+    <nav aria-label={t('Chat agents')} className="flex min-w-0 flex-1 items-end overflow-hidden">
       <div
         role="tablist"
-        aria-label="Agent tabs"
+        aria-label={t('Agent tabs')}
         className="flex min-w-0 flex-1 items-end gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
         {visible.map((agent, index) => {
@@ -63,12 +65,12 @@ export function ManualAgentSwitcher({
                 id={`manual-tab-${agent.id}`}
                 aria-selected={isSelected}
                 tabIndex={isSelected ? 0 : -1}
-                title={`${agent.name} · ${cliName(agent.runtimeType)} · ${
+                title={`${agent.name} · ${t(cliName(agent.runtimeType))} · ${
                   notice === 'attention'
-                    ? 'Needs your attention'
+                    ? t('Needs your attention')
                     : notice === 'completed'
-                    ? 'Turn finished'
-                    : statuses[agent.id] || 'Checking session'
+                    ? t('Turn finished')
+                    : statuses[agent.id] ? t(statuses[agent.id]) : t('Checking session')
                 }`}
                 className="flex h-9 min-w-0 flex-1 items-center gap-2 rounded-tl-xl pl-3 pr-1 text-xs outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                 onClick={() => onSelect(agent.id)}
@@ -97,18 +99,18 @@ export function ManualAgentSwitcher({
                       notice === 'attention' ? 'text-amber-500' : 'text-emerald-500'
                     }`}
                   >
-                    {notice === 'attention' ? 'Attention' : 'Done'}
+                    {notice === 'attention' ? t('Attention') : t('Done')}
                   </span>
                 ) : isOffline ? (
-                  <span className="shrink-0 text-[10px] text-muted-foreground">Offline</span>
+                  <span className="shrink-0 text-[10px] text-muted-foreground">{t('Offline')}</span>
                 ) : null}
               </button>
 
               <button
                 type="button"
                 disabled={pending}
-                aria-label={`Delete agent: ${agent.name}`}
-                title={`Delete ${agent.name}`}
+                aria-label={t('Delete agent: {name}', { name: agent.name })}
+                title={t('Delete {name}', { name: agent.name })}
                 className="mr-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-md opacity-60 transition-opacity hover:bg-accent hover:opacity-100 hover:text-destructive focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-30"
                 onClick={e => {
                   e.stopPropagation();
@@ -122,7 +124,7 @@ export function ManualAgentSwitcher({
         })}
 
         {!visible.length && (
-          <span className="pb-2 text-xs text-muted-foreground">No agents. Click + to add one.</span>
+          <span className="pb-2 text-xs text-muted-foreground">{t('No agents. Click + to add one.')}</span>
         )}
 
         {onAdd && (
@@ -131,8 +133,8 @@ export function ManualAgentSwitcher({
             size="icon"
             variant="ghost"
             className="mb-0.5 h-8 w-8 shrink-0 rounded-lg text-muted-foreground hover:text-foreground"
-            aria-label="Add agent"
-            title={canAdd ? 'Add independent agent' : '30-agent limit reached'}
+            aria-label={t('Add agent')}
+            title={canAdd ? t('Add independent agent') : t('30-agent limit reached')}
             disabled={!canAdd}
             onClick={onAdd}
           >

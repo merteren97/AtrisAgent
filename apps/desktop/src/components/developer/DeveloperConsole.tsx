@@ -2,6 +2,7 @@ import { useMemo, useState, useRef } from 'react';
 import { useSettingsStore } from '@/stores/settings-store';
 import { useMissionStore } from '@/stores/mission-store';
 import { useAccountStore } from '@/stores/account-store';
+import { useI18n } from '@/stores/language-store';
 import { getApiOrigin } from '@/lib/api-client';
 import { tailWindow } from '@/lib/timeline-window';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
@@ -23,6 +24,7 @@ const RUNTIME_EVENT_TYPES = new Set([
 const DEV_CONSOLE_MAX_ROWS = 250;
 
 export function DeveloperConsole() {
+  const { t } = useI18n();
   const { devMode, toggleDevMode } = useSettingsStore();
   const { timeline } = useMissionStore();
   const { runtimes, serviceOnline } = useAccountStore();
@@ -56,25 +58,25 @@ export function DeveloperConsole() {
       <div className="flex items-center justify-between px-3 py-1.5 border-b border-border bg-muted/30">
         <div className="flex items-center gap-2">
           <Terminal className="w-3.5 h-3.5 text-primary" />
-          <span className="text-xs font-semibold">Developer Mode Console & Diagnostics</span>
-          <Badge variant="outline" className="text-[10px] px-1.5 py-0 font-mono">{timeline.length} observed events</Badge>
+          <span className="text-xs font-semibold">{t('Developer Mode Console & Diagnostics')}</span>
+          <Badge variant="outline" className="text-[10px] px-1.5 py-0 font-mono">{t('{count} observed events', { count: timeline.length })}</Badge>
         </div>
-        <Button variant="ghost" size="icon" className="h-5 w-5 cursor-pointer" onClick={toggleDevMode} aria-label="Close developer console">
+        <Button variant="ghost" size="icon" className="h-5 w-5 cursor-pointer" onClick={toggleDevMode} aria-label={t('Close developer console')}>
           <X className="w-3 h-3" />
         </Button>
       </div>
 
       <Tabs value={activeTab} onValueChange={setActiveTab} className="flex-1 flex flex-col overflow-hidden">
         <TabsList className="h-7 px-2 justify-start bg-transparent border-b border-border rounded-none gap-1">
-          <TabsTrigger value="events" className="text-[11px] h-6 px-2.5 cursor-pointer"><Activity className="w-3 h-3 mr-1 text-primary" />Events ({timeline.length})</TabsTrigger>
-          <TabsTrigger value="process" className="text-[11px] h-6 px-2.5 cursor-pointer"><Terminal className="w-3 h-3 mr-1 text-blue-400" />Runtime Stream ({runtimeEvents.length})</TabsTrigger>
-          <TabsTrigger value="mcp" className="text-[11px] h-6 px-2.5 cursor-pointer"><Network className="w-3 h-3 mr-1 text-indigo-400" />MCP Calls ({mcpEvents.length})</TabsTrigger>
-          <TabsTrigger value="environment" className="text-[11px] h-6 px-2.5 cursor-pointer"><Settings2 className="w-3 h-3 mr-1 text-emerald-400" />Environment & Diagnostics</TabsTrigger>
+          <TabsTrigger value="events" className="text-[11px] h-6 px-2.5 cursor-pointer"><Activity className="w-3 h-3 mr-1 text-primary" />{t('Events ({count})', { count: timeline.length })}</TabsTrigger>
+          <TabsTrigger value="process" className="text-[11px] h-6 px-2.5 cursor-pointer"><Terminal className="w-3 h-3 mr-1 text-blue-400" />{t('Runtime Stream ({count})', { count: runtimeEvents.length })}</TabsTrigger>
+          <TabsTrigger value="mcp" className="text-[11px] h-6 px-2.5 cursor-pointer"><Network className="w-3 h-3 mr-1 text-indigo-400" />{t('MCP Calls ({count})', { count: mcpEvents.length })}</TabsTrigger>
+          <TabsTrigger value="environment" className="text-[11px] h-6 px-2.5 cursor-pointer"><Settings2 className="w-3 h-3 mr-1 text-emerald-400" />{t('Environment & Diagnostics')}</TabsTrigger>
         </TabsList>
 
         <TabsContent value="events" className="flex-1 overflow-hidden flex flex-col m-0 p-0">
           <div className="px-2 py-1 border-b border-border bg-muted/10">
-            <Input placeholder="Filter observed mission events..." value={filter} onChange={e => setFilter(e.target.value)}
+            <Input placeholder={t('Filter observed mission events...')} value={filter} onChange={e => setFilter(e.target.value)}
               className="h-6 text-xs bg-transparent border-none focus-visible:ring-0 px-1 font-mono" />
           </div>
           <ScrollArea className="flex-1" ref={scrollRef}>
@@ -92,7 +94,7 @@ export function DeveloperConsole() {
                   {event.agentRole && <Badge variant="secondary" className="text-[8px] py-0 h-3 px-1">{event.agentRole}</Badge>}
                 </div>
               ))}
-              {filteredEvents.length === 0 && <div className="text-muted-foreground text-center py-6 text-xs font-mono">No matching mission events observed yet</div>}
+              {filteredEvents.length === 0 && <div className="text-muted-foreground text-center py-6 text-xs font-mono">{t('No matching mission events observed yet')}</div>}
             </div>
           </ScrollArea>
         </TabsContent>
@@ -101,10 +103,10 @@ export function DeveloperConsole() {
           <ScrollArea className="h-full">
             <div className="p-3 font-mono text-[11px] space-y-2">
               <div className="text-muted-foreground text-xs font-sans mb-2">
-                Parsed runtime/agent events observed from the authenticated local event stream. This view does not claim to be raw child-process stdout/stderr.
+                {t('Parsed runtime/agent events observed from the authenticated local event stream. This view does not claim to be raw child-process stdout/stderr.')}
               </div>
               <div className="bg-zinc-950 p-3 rounded-lg border border-white/10 text-zinc-300 space-y-1.5 leading-relaxed">
-                <div className={serviceOnline ? 'text-emerald-400' : 'text-rose-400'}>[SYSTEM] Local API {serviceOnline ? `reachable at ${getApiOrigin()}` : `unreachable at ${getApiOrigin()} · recovery supervisor active`}</div>
+                <div className={serviceOnline ? 'text-emerald-400' : 'text-rose-400'}>{serviceOnline ? t('[SYSTEM] Local API reachable at {origin}', { origin: getApiOrigin() }) : t('[SYSTEM] Local API unreachable at {origin} · recovery supervisor active', { origin: getApiOrigin() })}</div>
                 {visibleRuntimeEvents.map((event) => {
                   const metadata = event.metadata as Record<string, unknown> | undefined;
                   const agentId = typeof metadata?.agentInstanceId === 'string' ? metadata.agentInstanceId.slice(0, 8) : '--------';
@@ -117,7 +119,7 @@ export function DeveloperConsole() {
                     </div>
                   );
                 })}
-                {runtimeEvents.length === 0 && <div className="text-zinc-500">No runtime events observed for the active mission yet.</div>}
+                {runtimeEvents.length === 0 && <div className="text-zinc-500">{t('No runtime events observed for the active mission yet.')}</div>}
               </div>
             </div>
           </ScrollArea>
@@ -126,7 +128,7 @@ export function DeveloperConsole() {
         <TabsContent value="mcp" className="flex-1 m-0 p-0">
           <ScrollArea className="h-full">
             <div className="p-3 font-mono text-[11px] space-y-2">
-              <div className="text-muted-foreground text-xs font-sans mb-1">MCP Tools & Resource Leases Stream:</div>
+              <div className="text-muted-foreground text-xs font-sans mb-1">{t('MCP Tools & Resource Leases Stream:')}</div>
               {mcpEvents.length > 0 ? (
                 mcpEvents.map((mcp, idx) => (
                   <div key={idx} className="p-2 rounded bg-muted/30 border border-border/50 flex items-center justify-between">
@@ -140,7 +142,7 @@ export function DeveloperConsole() {
                 ))
               ) : (
                 <div className="p-4 border border-dashed rounded text-center text-muted-foreground text-xs">
-                  No MCP or tool-call events have been emitted for the active mission. This panel only reports observed events; it does not assume that a coordination server is attached.
+                  {t('No MCP or tool-call events have been emitted for the active mission. This panel only reports observed events; it does not assume that a coordination server is attached.')}
                 </div>
               )}
             </div>
@@ -151,30 +153,30 @@ export function DeveloperConsole() {
           <ScrollArea className="h-full">
             <div className="p-4 grid grid-cols-1 md:grid-cols-2 gap-4 font-sans text-xs">
               <Card className="p-3 bg-muted/20 border-border space-y-2">
-                <div className="flex items-center gap-2 text-primary font-semibold"><Cpu className="w-4 h-4" />Runtime Diagnostic Card</div>
+                <div className="flex items-center gap-2 text-primary font-semibold"><Cpu className="w-4 h-4" />{t('Runtime Diagnostic Card')}</div>
                 <div className="space-y-1 font-mono text-[11px]">
-                  <div className="flex justify-between border-b border-border/40 pb-1"><span className="text-muted-foreground">Tauri Framework:</span><span className="text-foreground font-semibold">Tauri 2 desktop shell</span></div>
+                  <div className="flex justify-between border-b border-border/40 pb-1"><span className="text-muted-foreground">{t('Tauri Framework:')}</span><span className="text-foreground font-semibold">{t('Tauri 2 desktop shell')}</span></div>
                   <div className="flex justify-between border-b border-border/40 pb-1">
-                    <span className="text-muted-foreground">Local API Gateway:</span>
-                    <span className={cn('font-semibold flex items-center gap-1', serviceOnline ? 'text-emerald-500' : 'text-rose-400')}><CheckCircle2 className="w-3 h-3" /> {serviceOnline ? getApiOrigin() : `Offline · ${getApiOrigin()}`}</span>
+                    <span className="text-muted-foreground">{t('Local API Gateway:')}</span>
+                    <span className={cn('font-semibold flex items-center gap-1', serviceOnline ? 'text-emerald-500' : 'text-rose-400')}><CheckCircle2 className="w-3 h-3" /> {serviceOnline ? getApiOrigin() : t('Offline · {origin}', { origin: getApiOrigin() })}</span>
                   </div>
-                  <div className="flex justify-between border-b border-border/40 pb-1"><span className="text-muted-foreground">SQLite Storage:</span><span className="text-foreground font-semibold">Managed by local API</span></div>
-                  <div className="flex justify-between"><span className="text-muted-foreground">Security Policy:</span><span className="text-indigo-400 font-semibold flex items-center gap-1"><ShieldCheck className="w-3 h-3" /> Path Traversal Active</span></div>
+                  <div className="flex justify-between border-b border-border/40 pb-1"><span className="text-muted-foreground">{t('SQLite Storage:')}</span><span className="text-foreground font-semibold">{t('Managed by local API')}</span></div>
+                  <div className="flex justify-between"><span className="text-muted-foreground">{t('Security Policy:')}</span><span className="text-indigo-400 font-semibold flex items-center gap-1"><ShieldCheck className="w-3 h-3" /> {t('Path Traversal Active')}</span></div>
                 </div>
               </Card>
 
               <Card className="p-3 bg-muted/20 border-border space-y-2">
-                <div className="flex items-center gap-2 text-foreground font-semibold"><Terminal className="w-4 h-4 text-blue-500" />Detected CLI Runtimes</div>
+                <div className="flex items-center gap-2 text-foreground font-semibold"><Terminal className="w-4 h-4 text-blue-500" />{t('Detected CLI Runtimes')}</div>
                 <div className="space-y-1.5 font-mono text-[11px]">
                   {runtimes.map((runtime) => (
                     <div key={runtime.runtimeType} className="flex items-center justify-between p-1 rounded bg-background/50 border border-border/40">
                       <span className="font-semibold uppercase">{runtime.name}</span>
                       <Badge variant="outline" className={cn('text-[9px] py-0 h-4', runtime.installation.installed ? 'text-emerald-500 border-emerald-500/30' : 'text-muted-foreground')}>
-                        {runtime.installation.installed ? runtime.installation.version || 'INSTALLED' : 'NOT FOUND'}
+                        {runtime.installation.installed ? runtime.installation.version || t('INSTALLED') : t('NOT FOUND')}
                       </Badge>
                     </div>
                   ))}
-                  {!runtimes.length && <div className="text-muted-foreground">Runtime scan has not completed.</div>}
+                  {!runtimes.length && <div className="text-muted-foreground">{t('Runtime scan has not completed.')}</div>}
                 </div>
               </Card>
             </div>

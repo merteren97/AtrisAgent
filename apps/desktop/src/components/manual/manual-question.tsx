@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { HelpCircle, Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { useI18n } from '@/stores/language-store';
 import type { ManualQuestion } from '@/stores/manual-store';
 
 const QUESTION_DRAFTS_STORAGE_KEY = 'atris-manual-question-drafts-v2';
@@ -128,6 +129,7 @@ export function ManualQuestionCard({
   onReply?: (answers: string[][]) => Promise<void>;
   onOpenCode?: () => void;
 }) {
+  const { t } = useI18n();
   const draftKey = questionDraftKey(draftScope, request);
   const [answers, setAnswers] = useState<string[][]>(() => getSavedQuestionDraft(request, draftScope));
   const [busy, setBusy] = useState(false);
@@ -144,10 +146,10 @@ export function ManualQuestionCard({
     if (!submitted || request.deliveryError) return;
     const timer = setTimeout(() => {
       setSubmitted(false);
-      setError('Answer was sent, but the prompt is still open. Retry or switch to Code.');
+      setError(t('Answer was sent, but the prompt is still open. Retry or switch to Code.'));
     }, 8000);
     return () => clearTimeout(timer);
-  }, [submitted, request.deliveryError]);
+  }, [submitted, request.deliveryError, t]);
 
   const updateAnswers = (updater: (previous: string[][]) => string[][]) => {
     const next = updater(answers);
@@ -169,14 +171,14 @@ export function ManualQuestionCard({
     );
 
   return (
-    <section aria-label="Agent question" className="rounded-xl border border-primary/30 bg-primary/5 p-4">
+    <section aria-label={t('Agent question')} className="rounded-xl border border-primary/30 bg-primary/5 p-4">
       <div className="mb-3 flex items-center gap-2 text-xs font-semibold text-primary">
         <HelpCircle className="h-4 w-4" />
-        Agent needs your answer
+        {t('Agent needs your answer')}
       </div>
       {request.questions.map((entry, index) => {
         const selected = answers[index] || [];
-        const stepHeader = entry.header || (request.questions.length > 1 ? `Question ${index + 1}/${request.questions.length}` : '');
+        const stepHeader = entry.header || (request.questions.length > 1 ? t('Question {current}/{total}', { current: index + 1, total: request.questions.length }) : '');
         const customValue = selected.find(value => !entry.options.some(option => option.label === value)) || '';
 
         return (
@@ -186,7 +188,7 @@ export function ManualQuestionCard({
                 {stepHeader && <span>{stepHeader}</span>}
                 {entry.multiple && (
                   <span className="rounded-md border border-border/70 bg-muted/60 px-1.5 py-0.5 text-[11px] font-medium text-foreground/80">
-                    Multiple choice · Select all that apply
+                    {t('Multiple choice · Select all that apply')}
                   </span>
                 )}
               </div>
@@ -222,8 +224,8 @@ export function ManualQuestionCard({
             {entry.custom !== false && (
               <input
                 type="text"
-                aria-label={`Custom answer for ${entry.question}`}
-                placeholder="Write-in… (or type your own answer)"
+                aria-label={t('Custom answer for {question}', { question: entry.question })}
+                placeholder={t('Write-in… (or type your own answer)')}
                 maxLength={2000}
                 value={customValue}
                 onChange={event =>
@@ -273,12 +275,12 @@ export function ManualQuestionCard({
             }}
           >
             {busy && <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />}
-            {submitted && !request.deliveryError ? 'Delivering…' : (error || request.deliveryError) ? 'Retry answer' : 'Submit answers'}
+            {submitted && !request.deliveryError ? t('Delivering…') : (error || request.deliveryError) ? t('Retry answer') : t('Submit answers')}
           </Button>
         )}
         {onOpenCode && (
           <Button type="button" size="sm" variant="ghost" onClick={onOpenCode}>
-            Answer in Code
+            {t('Answer in Code')}
           </Button>
         )}
       </div>

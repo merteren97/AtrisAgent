@@ -1,4 +1,5 @@
 import { useMemo } from 'react';
+import { useI18n } from '@/stores/language-store';
 
 export interface DiffLine {
   kind: 'context' | 'add' | 'remove';
@@ -57,8 +58,8 @@ export function computeLineDiff(before: string, after: string, maxLines = 1200):
 export function PlanningDiffView({
   before,
   after,
-  beforeLabel = 'Current',
-  afterLabel = 'Proposed',
+  beforeLabel,
+  afterLabel,
   summaryItems,
   maxHeightClass = 'max-h-[45vh]',
 }: {
@@ -69,6 +70,9 @@ export function PlanningDiffView({
   summaryItems?: string[];
   maxHeightClass?: string;
 }) {
+  const { t } = useI18n();
+  const resolvedBeforeLabel = beforeLabel ?? t('Current');
+  const resolvedAfterLabel = afterLabel ?? t('Proposed');
   const lines = useMemo(() => computeLineDiff(before, after), [before, after]);
   const stats = useMemo(() => {
     let added = 0;
@@ -95,7 +99,7 @@ export function PlanningDiffView({
       <div className="overflow-hidden rounded-lg border border-border bg-card">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/30 px-3 py-1.5 text-[11px] text-muted-foreground">
           <span className="truncate">
-            {beforeLabel} → {afterLabel}
+            {resolvedBeforeLabel} → {resolvedAfterLabel}
           </span>
           <span className="flex items-center gap-2 font-mono tabular-nums">
             <span className="text-emerald-600 dark:text-emerald-400">+{stats.added}</span>
@@ -104,7 +108,7 @@ export function PlanningDiffView({
         </div>
         <div className={`${maxHeightClass} overflow-auto font-mono text-[11px] leading-5`}>
           {lines.length === 0 ? (
-            <p className="p-4 text-center text-xs text-muted-foreground">No text differences.</p>
+            <p className="p-4 text-center text-xs text-muted-foreground">{t('No text differences.')}</p>
           ) : (
             lines.map((line, index) => (
               <div

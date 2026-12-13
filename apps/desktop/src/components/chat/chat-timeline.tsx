@@ -15,6 +15,7 @@ import { ArrowDown, Sparkles, Loader2, Check, AlertCircle, Search, Wrench, Ban, 
 import { OrchestratorQuestions } from '@/components/orchestrator/orchestrator-questions';
 import { OrchestratorWorkCard } from '@/components/orchestrator/orchestrator-work-card';
 import { useAccountStore } from '@/stores/account-store';
+import { useI18n } from '@/stores/language-store';
 import { TurnProcessView } from '@/components/shared/TurnProcessView';
 import { ArtifactPreviewDialog, type SharedToolArtifact, type SharedToolItem } from '@/components/shared/ArtifactPreviewDialog';
 
@@ -206,6 +207,7 @@ export function prepareTimeline(items: TimelineItem[], showLiveThinking: boolean
 }
 
 export function ChatTimeline() {
+  const { t } = useI18n();
   const modelsReady = useAccountStore(state => state.serviceOnline && state.discoveredModels.some(model => model.available && (!model.suitableRoles.length || model.suitableRoles.some(role => role.toLowerCase() === 'orchestrator'))));
   const timeline = useMissionStore((state) => state.timeline);
   const missions = useMissionStore((state) => state.missions);
@@ -317,39 +319,43 @@ export function ChatTimeline() {
                   : <Loader2 className="h-4 w-4 animate-spin text-primary" />}
           </div>
           <div className="min-w-0 flex-1">
-            <div className="text-xs font-semibold uppercase tracking-[0.14em] text-muted-foreground">Mission</div>
+            <div className="text-xs font-semibold uppercase tracking-[0.14em] text-muted-foreground">{t('Mission')}</div>
             <h2 className="mt-1 line-clamp-2 text-lg font-semibold tracking-tight">{activeMission.title}</h2>
             <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
               {missionStateError
                 ? missionStateError
                 : loading || missionStateLoading
-                ? 'Restoring the mission timeline and agent sessions…'
+                ? t('Restoring the mission timeline and agent sessions…')
                 : missionCancelled
-                  ? 'This mission was cancelled. Completed work and recorded agent activity remain available, but unfinished work is no longer active.'
+                  ? t('This mission was cancelled. Completed work and recorded agent activity remain available, but unfinished work is no longer active.')
                   : runningAgents > 0
-                    ? `${runningAgents} agent${runningAgents === 1 ? '' : 's'} actively working. Their delegated sessions remain available in the workspace tree.`
+                    ? runningAgents === 1
+                      ? t('{count} agent actively working. Their delegated sessions remain available in the workspace tree.', { count: runningAgents })
+                      : t('{count} agents actively working. Their delegated sessions remain available in the workspace tree.', { count: runningAgents })
                     : missionAgents.length > 0
-                      ? `${missionAgents.length} agent session${missionAgents.length === 1 ? '' : 's'} restored for this mission.`
-                      : 'Preparing the orchestrator and mission context…'}
+                      ? missionAgents.length === 1
+                        ? t('{count} agent session restored for this mission.', { count: missionAgents.length })
+                        : t('{count} agent sessions restored for this mission.', { count: missionAgents.length })
+                      : t('Preparing the orchestrator and mission context…')}
             </p>
           </div>
         </div>
         {missionStateError && (
           <Button type="button" size="sm" variant="outline" className="mt-4" onClick={() => void fetchMissionState(activeMission.id)}>
-            Retry mission state
+            {t('Retry mission state')}
           </Button>
         )}
         <div className="mt-5 flex flex-wrap gap-2">
           <div className="min-w-[100px] flex-1 rounded-lg border border-border bg-background/60 px-3 py-2">
-            <div className="text-[9px] uppercase tracking-wider text-muted-foreground">Agents</div>
+            <div className="text-[9px] uppercase tracking-wider text-muted-foreground">{t('Agents')}</div>
             <div className="mt-1 text-sm font-semibold">{missionAgents.length}</div>
           </div>
           <div className="min-w-[100px] flex-1 rounded-lg border border-border bg-background/60 px-3 py-2">
-            <div className="text-[9px] uppercase tracking-wider text-muted-foreground">Active</div>
+            <div className="text-[9px] uppercase tracking-wider text-muted-foreground">{t('Active')}</div>
             <div className="mt-1 text-sm font-semibold">{runningAgents}</div>
           </div>
           <div className="min-w-[100px] flex-1 rounded-lg border border-border bg-background/60 px-3 py-2">
-            <div className="text-[9px] uppercase tracking-wider text-muted-foreground">Tasks</div>
+            <div className="text-[9px] uppercase tracking-wider text-muted-foreground">{t('Tasks')}</div>
             <div className="mt-1 text-sm font-semibold">{completedTasks}/{activeTasks.length}</div>
           </div>
         </div>
@@ -361,32 +367,32 @@ export function ChatTimeline() {
         <FolderGit2 className="h-3 w-3 text-primary" />
         <span className="max-w-[280px] truncate font-medium text-foreground/90">{activeWorkspace.name}</span>
         <span className="h-1 w-1 rounded-full bg-muted-foreground/50" />
-        <span>New chat</span>
+        <span>{t('New chat')}</span>
       </div>
 
       <div className="relative flex h-14 w-14 items-center justify-center rounded-2xl border border-primary/20 bg-primary/10 text-primary shadow-sm">
         <MessageSquarePlus className="h-5 w-5" />
         {modelsReady && <span className="absolute -right-1 -top-1 h-3 w-3 rounded-full border-2 border-background bg-primary" />}
       </div>
-      <h2 className="mt-5 text-xl font-semibold tracking-tight">What would you like to accomplish?</h2>
+      <h2 className="mt-5 text-xl font-semibold tracking-tight">{t('What would you like to accomplish?')}</h2>
       <p className="mt-2 max-w-lg text-xs leading-relaxed text-muted-foreground">
-        Describe your goal or add a reference image. AtrisAgent will choose the right expertise, coordinate the work, and bring the results back here.
+        {t('Describe your goal or add a reference image. AtrisAgent will choose the right expertise, coordinate the work, and bring the results back here.')}
       </p>
 
       <div className="mt-6 flex items-center gap-2 rounded-lg border border-border/70 bg-muted/20 px-3 py-2 text-[10px] text-muted-foreground">
         <Sparkles className="h-3 w-3 text-primary" />
-        Project ready · {modelsReady ? 'Model connected' : 'Model connection needed'} · Team chosen automatically
+        {t('Project ready · {modelStatus} · Team chosen automatically', { modelStatus: modelsReady ? t('Model connected') : t('Model connection needed') })}
       </div>
 
       <div className="mt-7 flex max-w-xl flex-wrap justify-center gap-2">
-        <button onClick={() => handleSuggestion('Investigate and fix the current bug, then verify the result')} className="flex items-center gap-2 rounded-full border border-border bg-card px-3 py-2 text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:bg-card/90 hover:text-foreground">
-          <Wrench className="h-3.5 w-3.5" />Fix a bug
+        <button onClick={() => handleSuggestion(t('Investigate and fix the current bug, then verify the result'))} className="flex items-center gap-2 rounded-full border border-border bg-card px-3 py-2 text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:bg-card/90 hover:text-foreground">
+          <Wrench className="h-3.5 w-3.5" />{t('Fix a bug')}
         </button>
-        <button onClick={() => handleSuggestion('Implement this feature cleanly and add the necessary tests')} className="flex items-center gap-2 rounded-full border border-border bg-card px-3 py-2 text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:bg-card/90 hover:text-foreground">
-          <Sparkles className="h-3.5 w-3.5" />Build a feature
+        <button onClick={() => handleSuggestion(t('Implement this feature cleanly and add the necessary tests'))} className="flex items-center gap-2 rounded-full border border-border bg-card px-3 py-2 text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:bg-card/90 hover:text-foreground">
+          <Sparkles className="h-3.5 w-3.5" />{t('Build a feature')}
         </button>
-        <button onClick={() => handleSuggestion('Review the recent changes, find risks, and propose fixes')} className="flex items-center gap-2 rounded-full border border-border bg-card px-3 py-2 text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:bg-card/90 hover:text-foreground">
-          <Search className="h-3.5 w-3.5" />Review changes
+        <button onClick={() => handleSuggestion(t('Review the recent changes, find risks, and propose fixes'))} className="flex items-center gap-2 rounded-full border border-border bg-card px-3 py-2 text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:bg-card/90 hover:text-foreground">
+          <Search className="h-3.5 w-3.5" />{t('Review changes')}
         </button>
       </div>
     </div>
@@ -395,9 +401,9 @@ export function ChatTimeline() {
       <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-primary/20 bg-primary/10 text-primary">
         <Sparkles className="h-5 w-5" />
       </div>
-      <h2 className="mt-5 text-xl font-semibold tracking-tight">Open a project to get started</h2>
+      <h2 className="mt-5 text-xl font-semibold tracking-tight">{t('Open a project to get started')}</h2>
       <p className="mt-2 max-w-md text-xs leading-relaxed text-muted-foreground">
-        Choose a workspace from the sidebar or open a project folder. Conversations are grouped by project so their plans, agents, and history stay organized.
+        {t('Choose a workspace from the sidebar or open a project folder. Conversations are grouped by project so their plans, agents, and history stay organized.')}
       </p>
     </div>
   );
@@ -409,27 +415,27 @@ export function ChatTimeline() {
         viewportRef={viewportRef}
         onViewportScroll={handleViewportScroll}
       >
-        <div role="log" aria-live="polite" aria-relevant="additions text" aria-label="Conversation timeline" className="mx-auto min-w-0 max-w-4xl space-y-3 px-4 py-6">
+        <div role="log" aria-live="polite" aria-relevant="additions text" aria-label={t('Conversation timeline')} className="mx-auto min-w-0 max-w-4xl space-y-3 px-4 py-6">
           <OrchestratorWorkCard />
           <OrchestratorQuestions />
           {timelineWindow.hiddenCount > 0 && (
             <div className="flex justify-center pb-1">
               <Button type="button" variant="outline" size="sm" className="h-7 text-[10px]" onClick={loadOlder}>
-                Load {Math.min(DEFAULT_TIMELINE_WINDOW, timelineWindow.hiddenCount)} older updates
+                {t('Load {count} older updates', { count: Math.min(DEFAULT_TIMELINE_WINDOW, timelineWindow.hiddenCount) })}
               </Button>
             </div>
           )}
           {activeMissionId && transportStatus !== 'connected' && transportStatus !== 'idle' && (
             <div role="status" className="flex items-center gap-2 rounded-lg border border-border/70 bg-muted/30 px-3 py-2 text-[10px] text-muted-foreground">
               {transportStatus !== 'error' && <Loader2 className="h-3 w-3 animate-spin" />}
-              <span>{transportStatus === 'error' ? `Live updates unavailable${transportError ? `: ${transportError}` : '.'}` : 'Reconnecting live updates...'}</span>
+              <span>{transportStatus === 'error' ? (transportError ? t('Live updates unavailable: {error}', { error: transportError }) : t('Live updates unavailable.')) : t('Reconnecting live updates...')}</span>
             </div>
           )}
           {missionStateError && timeline.length > 0 && (
             <div role="alert" className="flex items-center justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-[10px] text-destructive">
-              <span className="min-w-0 truncate">Mission state could not be restored: {missionStateError}</span>
+              <span className="min-w-0 truncate">{t('Mission state could not be restored: {error}', { error: missionStateError })}</span>
               <Button type="button" variant="outline" size="sm" className="h-6 shrink-0 text-[10px]" onClick={() => activeMissionId && void fetchMissionState(activeMissionId)}>
-                Retry
+                {t('Retry')}
               </Button>
             </div>
           )}
@@ -474,7 +480,7 @@ export function ChatTimeline() {
                 ? item.metadata.artifact
                 : item.metadata) as Record<string, unknown> | undefined;
               const artifact: SharedToolArtifact = {
-                title: String(rawArtifact?.title || rawArtifact?.name || item.content || 'Published artifact'),
+                title: String(rawArtifact?.title || rawArtifact?.name || item.content || t('Published artifact')),
                 summary: typeof rawArtifact?.summary === 'string' ? rawArtifact.summary : (item.content || undefined),
                 path: typeof rawArtifact?.path === 'string' ? rawArtifact.path : undefined,
                 content: typeof rawArtifact?.content === 'string' ? rawArtifact.content : undefined,
@@ -516,10 +522,10 @@ export function ChatTimeline() {
           size="sm"
           className="absolute bottom-4 right-4 z-10 h-7 rounded-full border border-border/80 bg-card/95 px-2.5 text-[10px] shadow-md backdrop-blur-sm"
           onClick={jumpToLatest}
-          aria-label="Jump to latest activity"
+          aria-label={t('Jump to latest activity')}
         >
           <ArrowDown className="h-3.5 w-3.5" />
-          <span>New activity</span>
+          <span>{t('New activity')}</span>
         </Button>
       )}
     </div>

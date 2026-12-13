@@ -2,6 +2,7 @@ import { Paperclip, RotateCcw, SendHorizontal, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
+import { useI18n } from '@/stores/language-store';
 
 export interface ChatQueueItem {
   id: string;
@@ -29,22 +30,23 @@ export function ChatQueuePanel({
   busy = false,
   className,
 }: ChatQueuePanelProps) {
+  const { t } = useI18n();
   if (!items.length) return null;
 
   return (
     <TooltipProvider delayDuration={450}>
-      <div aria-label="Queued messages" className={cn('shrink-0 px-4 pt-2', className)}>
+      <div aria-label={t('Queued messages')} className={cn('shrink-0 px-4 pt-2', className)}>
         <div className="mx-auto w-full max-w-3xl space-y-1.5">
           {items.map((item) => {
             const inProgress = item.status === 'sending' || item.status === 'steering';
             const badge =
               item.status === 'steering'
-                ? 'Steering…'
+                ? t('Steering…')
                 : item.status === 'sending'
-                  ? 'Sending…'
+                  ? t('Sending…')
                   : item.status === 'failed'
-                    ? 'Failed'
-                    : 'Queued';
+                    ? t('Failed')
+                    : t('Queued');
             const badgeClass =
               item.status === 'failed'
                 ? 'bg-destructive/15 text-destructive'
@@ -64,14 +66,14 @@ export function ChatQueuePanel({
                     {fileCount > 0 && (
                       <span className="inline-flex items-center gap-1 rounded-md border border-border/60 bg-background/80 px-1.5 py-0.5 text-[10px] text-muted-foreground">
                         <Paperclip className="h-2.5 w-2.5" />
-                        {fileCount} {fileCount === 1 ? 'file' : 'files'}
+                        {fileCount === 1 ? t('{count} file', { count: fileCount }) : t('{count} files', { count: fileCount })}
                       </span>
                     )}
                   </div>
                   {item.text.trim() ? (
                     <p className="line-clamp-2 break-words text-foreground/90">{item.text.trim()}</p>
                   ) : (
-                    <p className="italic text-muted-foreground">Attachment-only message</p>
+                    <p className="italic text-muted-foreground">{t('Attachment-only message')}</p>
                   )}
                   {item.error && (
                     <p role="alert" className="break-words text-[11px] text-destructive">
@@ -89,7 +91,7 @@ export function ChatQueuePanel({
                             size="icon"
                             variant="ghost"
                             className="h-7 w-7 text-muted-foreground hover:text-foreground"
-                            aria-label="Retry"
+                            aria-label={t('Retry')}
                             disabled={inProgress || busy}
                             onClick={() => onRetry(item.id)}
                           >
@@ -97,7 +99,7 @@ export function ChatQueuePanel({
                           </Button>
                         </span>
                       </TooltipTrigger>
-                      <TooltipContent side="top">Retry</TooltipContent>
+                      <TooltipContent side="top">{t('Retry')}</TooltipContent>
                     </Tooltip>
                   ) : item.canSteer && onSteer ? (
                     <Tooltip>
@@ -108,7 +110,7 @@ export function ChatQueuePanel({
                             size="icon"
                             variant="ghost"
                             className="h-7 w-7 text-muted-foreground hover:text-foreground"
-                            aria-label="Steer"
+                            aria-label={t('Steer')}
                             disabled={inProgress || busy}
                             onClick={() => onSteer(item.id)}
                           >
@@ -116,7 +118,7 @@ export function ChatQueuePanel({
                           </Button>
                         </span>
                       </TooltipTrigger>
-                      <TooltipContent side="top">Steer</TooltipContent>
+                      <TooltipContent side="top">{t('Steer')}</TooltipContent>
                     </Tooltip>
                   ) : null}
                   {onCancel && (
@@ -128,7 +130,7 @@ export function ChatQueuePanel({
                             size="icon"
                             variant="ghost"
                             className="h-7 w-7 text-muted-foreground hover:text-destructive"
-                            aria-label="Remove"
+                            aria-label={t('Remove')}
                             disabled={inProgress}
                             onClick={() => onCancel(item.id)}
                           >
@@ -136,7 +138,7 @@ export function ChatQueuePanel({
                           </Button>
                         </span>
                       </TooltipTrigger>
-                      <TooltipContent side="top">Remove</TooltipContent>
+                      <TooltipContent side="top">{t('Remove')}</TooltipContent>
                     </Tooltip>
                   )}
                 </div>

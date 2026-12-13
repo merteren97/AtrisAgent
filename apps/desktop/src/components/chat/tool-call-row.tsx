@@ -3,6 +3,7 @@ import { CheckCircle2, ChevronDown, ChevronRight, CircleHelp, Hammer, Loader2, X
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
+import { useI18n } from '@/stores/language-store';
 import type { TimelineItem } from '@/stores/mission-store';
 
 export type ToolCallStatus = 'running' | 'success' | 'failure' | 'unknown';
@@ -217,17 +218,19 @@ function StatusIcon({ status }: { status: ToolCallStatus }) {
 }
 
 export function ToolCallRow({ item }: ToolCallRowProps) {
+  const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const detailsId = useId();
   const status = toolCallStatus(item);
   const statusConfig = STATUS_CONFIG[status];
-  const name = toolName(item);
+  const rawName = toolName(item);
+  const name = rawName === 'Tool call' ? t('Tool call') : rawName;
   const metadata = item.metadata || {};
   const target = argumentPreview(metadata);
   const rawError = metadata.error;
   const rawResult = RESULT_KEYS.map((key) => metadata[key]).find(hasValue);
   const result = resultPreview(status === 'failure' && hasValue(rawError) ? rawError : rawResult);
-  const resultLabel = status === 'failure' && hasValue(rawError) ? 'Error' : 'Result';
+  const resultLabel = status === 'failure' && hasValue(rawError) ? t('Error') : t('Result');
   const hasDetails = Boolean(
     item.eventType
     || item.content
@@ -249,14 +252,14 @@ export function ToolCallRow({ item }: ToolCallRowProps) {
             <span className="min-w-0 flex-1 truncate font-mono text-xs font-medium text-foreground/90" title={name}>{name}</span>
             <Badge variant={statusConfig.variant} className="h-4 shrink-0 gap-1 px-1.5 text-[9px] font-medium">
               <StatusIcon status={status} />
-              {statusConfig.label}
+              {t(statusConfig.label)}
             </Badge>
             <span className="shrink-0 text-[10px] text-muted-foreground/70">{item.timestamp}</span>
           </div>
 
           {target && (
             <div className="mt-1 truncate text-[10px] text-muted-foreground" title={target}>
-              <span className="mr-1 uppercase tracking-wide text-muted-foreground/60">Target</span>
+              <span className="mr-1 uppercase tracking-wide text-muted-foreground/60">{t('Target')}</span>
               {target}
             </div>
           )}
@@ -282,7 +285,7 @@ export function ToolCallRow({ item }: ToolCallRowProps) {
                 {expanded
                   ? <ChevronDown aria-hidden="true" className="h-3 w-3" />
                   : <ChevronRight aria-hidden="true" className="h-3 w-3" />}
-                {expanded ? 'Hide details' : 'Details'}
+                {expanded ? t('Hide details') : t('Details')}
               </Button>
             </div>
           )}
@@ -292,25 +295,25 @@ export function ToolCallRow({ item }: ToolCallRowProps) {
       <div
         id={detailsId}
         role="region"
-        aria-label={`${name} details`}
+        aria-label={t('{name} details', { name })}
         hidden={!expanded}
         className="mt-2 border-t border-border/50 pt-2"
       >
         {expanded && (
           <dl className="space-y-1.5 text-[10px] text-muted-foreground">
             <div className="grid grid-cols-[72px_minmax(0,1fr)] gap-2">
-              <dt className="text-muted-foreground/70">Event</dt>
+              <dt className="text-muted-foreground/70">{t('Event')}</dt>
               <dd className="break-words text-foreground/75">{item.eventType || item.type}</dd>
             </div>
             {item.agentRole && (
               <div className="grid grid-cols-[72px_minmax(0,1fr)] gap-2">
-                <dt className="text-muted-foreground/70">Role</dt>
+                <dt className="text-muted-foreground/70">{t('Role')}</dt>
                 <dd className="break-words text-foreground/75">{item.agentRole}</dd>
               </div>
             )}
             {hasValue(metadata.args) && (
               <div>
-                <dt className="text-muted-foreground/70">Arguments</dt>
+                <dt className="text-muted-foreground/70">{t('Arguments')}</dt>
                 <dd className="mt-1">
                   <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded border border-border/50 bg-muted/15 p-2 font-mono text-foreground/75">{fullValue(metadata.args)}</pre>
                 </dd>
@@ -318,7 +321,7 @@ export function ToolCallRow({ item }: ToolCallRowProps) {
             )}
             {hasValue(metadata.target) && (
               <div>
-                <dt className="text-muted-foreground/70">Target</dt>
+                <dt className="text-muted-foreground/70">{t('Target')}</dt>
                 <dd className="mt-1">
                   <pre className="max-h-32 overflow-auto whitespace-pre-wrap break-words rounded border border-border/50 bg-muted/15 p-2 font-mono text-foreground/75">{fullValue(metadata.target)}</pre>
                 </dd>
@@ -326,7 +329,7 @@ export function ToolCallRow({ item }: ToolCallRowProps) {
             )}
             {hasValue(rawResult) && (
               <div>
-                <dt className="text-muted-foreground/70">Result</dt>
+                <dt className="text-muted-foreground/70">{t('Result')}</dt>
                 <dd className="mt-1">
                   <pre className="max-h-52 overflow-auto whitespace-pre-wrap break-words rounded border border-border/50 bg-muted/15 p-2 font-mono text-foreground/75">{fullValue(rawResult)}</pre>
                 </dd>
@@ -334,7 +337,7 @@ export function ToolCallRow({ item }: ToolCallRowProps) {
             )}
             {hasValue(rawError) && (
               <div>
-                <dt className="text-muted-foreground/70">Error</dt>
+                <dt className="text-muted-foreground/70">{t('Error')}</dt>
                 <dd className="mt-1">
                   <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded border border-destructive/20 bg-destructive/5 p-2 font-mono text-destructive">{fullValue(rawError)}</pre>
                 </dd>
@@ -342,7 +345,7 @@ export function ToolCallRow({ item }: ToolCallRowProps) {
             )}
             {item.content && (
               <div className="grid grid-cols-[72px_minmax(0,1fr)] gap-2">
-                <dt className="text-muted-foreground/70">Summary</dt>
+                <dt className="text-muted-foreground/70">{t('Summary')}</dt>
                 <dd className="break-words text-foreground/75">{item.content}</dd>
               </div>
             )}

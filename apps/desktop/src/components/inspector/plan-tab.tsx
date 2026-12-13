@@ -7,6 +7,7 @@ import { cn } from '@/lib/utils';
 import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { effectiveTaskStatus, missionStatusLabel, type EffectiveTaskStatus } from '@/lib/mission-display';
+import { useI18n, type TranslationVars } from '@/stores/language-store';
 
 function statusIcon(status: EffectiveTaskStatus) {
   switch (status) {
@@ -53,15 +54,19 @@ function statusLabel(status: EffectiveTaskStatus) {
   }
 }
 
-function targetLabel(task: { targetDescriptor?: { kind: string; projectName?: string } | null }): string | null {
+function targetLabel(
+  task: { targetDescriptor?: { kind: string; projectName?: string } | null },
+  t: (key: string, vars?: TranslationVars) => string,
+): string | null {
   const target = task.targetDescriptor;
   if (!target) return null;
-  if (target.kind === 'new_sibling_project') return `New project: ${target.projectName}`;
-  if (target.kind === 'existing_project') return `Project: ${target.projectName}`;
-  return 'Workspace root';
+  if (target.kind === 'new_sibling_project') return t('New project: {name}', { name: target.projectName ?? '' });
+  if (target.kind === 'existing_project') return t('Project: {name}', { name: target.projectName ?? '' });
+  return t('Workspace root');
 }
 
 export function PlanTab() {
+  const { t } = useI18n();
   const { activeMissionId, missions, activeTasks } = useMissionStore();
   const [expandedTasks, setExpandedTasks] = useState<Record<string, boolean>>({});
   const [viewMode, setViewMode] = useState<'list' | 'map'>('list');
@@ -75,9 +80,9 @@ export function PlanTab() {
             <ListTodo className="h-6 w-6 text-muted-foreground" />
           </div>
           <div className="space-y-1">
-            <h3 className="text-sm font-medium">Waiting for plan</h3>
+            <h3 className="text-sm font-medium">{t('Waiting for plan')}</h3>
             <p className="max-w-[220px] text-xs text-muted-foreground">
-              Steps will appear here once the task is analyzed and the plan is ready.
+              {t('Steps will appear here once the task is analyzed and the plan is ready.')}
             </p>
           </div>
         </div>
@@ -93,7 +98,7 @@ export function PlanTab() {
         <div className="flex min-w-0 flex-wrap items-start gap-3">
           <div className="min-w-[150px] flex-1">
             <div className="flex flex-wrap items-center gap-2">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Mission plan</div>
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">{t('Mission plan')}</div>
               <Badge
                 variant="outline"
                 className={cn(
@@ -107,7 +112,7 @@ export function PlanTab() {
                         : 'border-primary/20 bg-primary/10 text-primary',
                 )}
               >
-                {missionStatusLabel(activeMission.status)}
+                {t(missionStatusLabel(activeMission.status))}
               </Badge>
             </div>
             <h2 className="mt-1 min-w-0 break-words text-sm font-medium leading-snug text-foreground">
@@ -123,7 +128,7 @@ export function PlanTab() {
               onClick={() => setViewMode('list')}
             >
               <LayoutList className="mr-1 h-3.5 w-3.5" />
-              List
+              {t('List')}
             </Button>
             <Button
               variant="ghost"
@@ -132,7 +137,7 @@ export function PlanTab() {
               onClick={() => setViewMode('map')}
             >
               <Map className="mr-1 h-3.5 w-3.5" />
-              Map
+              {t('Map')}
             </Button>
           </div>
         </div>
@@ -141,7 +146,7 @@ export function PlanTab() {
           <div className="mt-3 flex items-start gap-2 rounded-lg border border-border bg-muted/45 px-3 py-2 text-[10px] leading-relaxed text-muted-foreground">
             <Ban className="mt-0.5 h-3.5 w-3.5 shrink-0" />
             <span>
-              This mission was cancelled. Completed and failed steps are preserved; unfinished steps are shown as cancelled and no longer animate as active work.
+              {t('This mission was cancelled. Completed and failed steps are preserved; unfinished steps are shown as cancelled and no longer animate as active work.')}
             </span>
           </div>
         )}
@@ -152,7 +157,7 @@ export function PlanTab() {
           {activeTasks.length === 0 ? (
             <div className="py-10 text-center">
               <p className="text-sm text-muted-foreground">
-                {missionCancelled ? 'Mission cancelled before executable steps were available.' : ['failed', 'blocked'].includes(activeMission.status) ? 'Planning stopped before executable steps were created. Review the error in Chat or Diagnostics before retrying.' : activeMission.status === 'completed' ? 'This conversation completed without executable steps.' : 'Preparing task steps…'}
+                {missionCancelled ? t('Mission cancelled before executable steps were available.') : ['failed', 'blocked'].includes(activeMission.status) ? t('Planning stopped before executable steps were created. Review the error in Chat or Diagnostics before retrying.') : activeMission.status === 'completed' ? t('This conversation completed without executable steps.') : t('Preparing task steps…')}
               </p>
             </div>
           ) : viewMode === 'list' ? (
@@ -190,7 +195,7 @@ export function PlanTab() {
                           <h4 className="min-w-0 break-words text-sm font-medium leading-snug">{task.title}</h4>
                         </div>
                         <Badge variant="outline" className={cn('h-5 shrink-0 px-1.5 text-[9px] font-semibold uppercase', statusColor(displayStatus))}>
-                          {statusLabel(displayStatus)}
+                          {t(statusLabel(displayStatus))}
                         </Badge>
                       </div>
 
@@ -206,7 +211,7 @@ export function PlanTab() {
                       )}
                       {expandedTasks[task.id] && task.routePreference?.reason && (
                         <p className="break-words pl-5 text-[11px] leading-relaxed text-muted-foreground">
-                          Why this route: {task.routePreference.reason}
+                          {t('Why this route: {reason}', { reason: task.routePreference.reason })}
                         </p>
                       )}
                       {task.assignedRole && (
@@ -214,14 +219,14 @@ export function PlanTab() {
                           <span className="max-w-full truncate rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
                             {task.assignedRole}
                           </span>
-                          {targetLabel(task) && (
+                          {targetLabel(task, t) && (
                             <span className="max-w-full truncate rounded border border-border bg-background px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-                              {targetLabel(task)}
+                              {targetLabel(task, t)}
                             </span>
                           )}
                           {task.specialty && (
                             <span className="max-w-full truncate rounded border border-primary/20 bg-primary/5 px-1.5 py-0.5 text-[10px] font-medium text-primary">
-                              Specialist: {task.specialty}
+                              {t('Specialist: {name}', { name: task.specialty })}
                             </span>
                           )}
                           {(task.assignedRole || task.routePreference || task.effectiveRoute?.runtimeModelId) && (
@@ -230,24 +235,27 @@ export function PlanTab() {
                               title={task.effectiveRoute?.runtimeModelId || task.routePreference?.routeLabel || undefined}
                             >
                               {task.effectiveRoute?.runtimeModelId
-                                ? `Ran with: ${task.effectiveRoute.runtimeModelId}`
-                                : `Planned: ${task.routePreference?.modelDisplayName || 'Automatic compatible route'}`}
+                                ? t('Ran with: {model}', { model: task.effectiveRoute.runtimeModelId })
+                                : t('Planned: {model}', { model: task.routePreference?.modelDisplayName || t('Automatic compatible route') })}
                               {!task.effectiveRoute?.runtimeModelId && task.routePreference?.routeLabel ? ` · ${task.routePreference.routeLabel}` : ''}
                             </span>
                           )}
                           <span className="max-w-full truncate rounded border border-border/70 px-1.5 py-0.5 text-[10px] text-muted-foreground">
                             {task.routePreference
                               && !['mission', 'workspace', 'team_template'].includes(String(task.effectiveRoute?.source))
-                              ? 'Orchestrator task match'
+                              ? t('Orchestrator task match')
                               : task.effectiveRoute
-                                ? `${task.effectiveRoute.source?.replaceAll('_', ' ') || 'runtime'} policy · ${task.effectiveRoute.selectionMode || 'auto'}`
-                                : 'Scheduler will choose from live compatible models'}
+                                ? t('{source} policy · {mode}', {
+                                    source: task.effectiveRoute.source?.replaceAll('_', ' ') || t('runtime'),
+                                    mode: task.effectiveRoute.selectionMode || t('auto'),
+                                  })
+                                : t('Scheduler will choose from live compatible models')}
                           </span>
                           {displayStatus === 'preparing' && (
                             <span className="text-[10px] text-muted-foreground">
                               {task.targetDescriptor?.kind === 'new_sibling_project'
-                                ? `Creating ${task.targetDescriptor.projectName} in isolated staging...`
-                                : 'Preparing route and isolated execution context...'}
+                                ? t('Creating {name} in isolated staging...', { name: task.targetDescriptor.projectName ?? '' })
+                                : t('Preparing route and isolated execution context...')}
                             </span>
                           )}
                         </div>
@@ -292,16 +300,16 @@ export function PlanTab() {
                           <h4 className="break-words text-sm font-medium leading-snug">{task.title}</h4>
                           <div className="mt-1 flex min-w-0 flex-wrap items-center gap-1.5">
                             <Badge variant="outline" className={cn('h-5 px-1.5 text-[9px] font-semibold uppercase', statusColor(displayStatus))}>
-                              {statusLabel(displayStatus)}
+                              {t(statusLabel(displayStatus))}
                             </Badge>
                             {task.assignedRole && (
                               <span className="max-w-full truncate rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
                                 {task.assignedRole}
                               </span>
                             )}
-                            {targetLabel(task) && (
+                            {targetLabel(task, t) && (
                               <span className="max-w-full truncate rounded border border-border bg-background px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-                                {targetLabel(task)}
+                                {targetLabel(task, t)}
                               </span>
                             )}
                           </div>

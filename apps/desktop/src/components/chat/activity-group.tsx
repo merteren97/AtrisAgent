@@ -3,6 +3,7 @@ import { CheckCircle2, ChevronDown, ChevronRight, CircleDotDashed, CircleHelp, T
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
+import { useI18n } from '@/stores/language-store';
 import type { TimelineItem } from '@/stores/mission-store';
 
 interface ActivityGroupProps {
@@ -133,6 +134,7 @@ function detailEntries(metadata?: Record<string, unknown>): Array<[string, strin
 }
 
 export const ActivityGroup = memo(function ActivityGroup({ items }: ActivityGroupProps) {
+  const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const detailsId = useId();
   const roles = [...new Set(items.flatMap((item) => {
@@ -141,19 +143,24 @@ export const ActivityGroup = memo(function ActivityGroup({ items }: ActivityGrou
   }))];
   const role = roles[0] || 'agent';
   const label = roles.length > 1
-    ? 'Team'
-    : roleLabel(role);
-  const roleDescription = roles.map(roleLabel).join(', ');
+    ? t('Team')
+    : t(roleLabel(role));
+  const roleDescription = roles.map((r) => t(roleLabel(r))).join(', ');
   const latest = items[items.length - 1];
   const status = groupStatus(items);
   const statusConfig = STATUS_CONFIG[status];
+  const translatedStatusLabel = t(statusConfig.label);
   const summary = useMemo(() => {
     const types = new Set(items.map((item) => readableEventType(item.eventType)));
     const latestContent = latest?.content?.trim().replace(/\s+/g, ' ');
     if (latestContent) return latestContent.length > 180 ? `${latestContent.slice(0, 177)}...` : latestContent;
-    return `${types.size} activity type${types.size === 1 ? '' : 's'}`;
-  }, [items, latest]);
-  const activityLabel = `${label} activity, ${items.length} event${items.length === 1 ? '' : 's'}, ${statusConfig.label.toLowerCase()}`;
+    return types.size === 1
+      ? t('{count} activity type', { count: types.size })
+      : t('{count} activity types', { count: types.size });
+  }, [items, latest, t]);
+  const activityLabel = items.length === 1
+    ? t('{label} activity, {count} event, {status}', { label, count: items.length, status: translatedStatusLabel.toLowerCase() })
+    : t('{label} activity, {count} events, {status}', { label, count: items.length, status: translatedStatusLabel.toLowerCase() });
 
   return (
     <div className="py-1">
@@ -168,7 +175,7 @@ export const ActivityGroup = memo(function ActivityGroup({ items }: ActivityGrou
           onClick={() => setExpanded((value) => !value)}
           aria-expanded={expanded}
           aria-controls={detailsId}
-          aria-label={`${expanded ? 'Collapse' : 'Expand'} ${activityLabel}`}
+          aria-label={expanded ? t('Collapse {label}', { label: activityLabel }) : t('Expand {label}', { label: activityLabel })}
           title={roles.length > 1 ? roleDescription : undefined}
           className="flex h-auto min-w-0 flex-1 items-center justify-start gap-2 bg-transparent p-0 text-left hover:bg-transparent"
         >
@@ -176,7 +183,7 @@ export const ActivityGroup = memo(function ActivityGroup({ items }: ActivityGrou
             <ActivityStatusIcon status={status} />
           </div>
           <div className="min-w-0 flex-1">
-            <div className="truncate text-xs font-medium text-foreground/90">{label} activity</div>
+            <div className="truncate text-xs font-medium text-foreground/90">{t('{label} activity', { label })}</div>
             <div className="mt-0.5 truncate text-[11px] text-muted-foreground" title={summary}>{summary}</div>
           </div>
           {expanded
@@ -186,9 +193,9 @@ export const ActivityGroup = memo(function ActivityGroup({ items }: ActivityGrou
         <div className="flex shrink-0 items-center gap-1.5">
           <Badge variant={statusConfig.variant} className="h-4 shrink-0 gap-1 px-1.5 text-[9px] font-medium">
             <span aria-hidden="true"><ActivityStatusIcon status={status} /></span>
-            {statusConfig.label}
+            {translatedStatusLabel}
           </Badge>
-          <Badge variant="secondary" aria-label={`${items.length} event${items.length === 1 ? '' : 's'}`} className="h-4 shrink-0 px-1.5 text-[9px] font-medium">
+          <Badge variant="secondary" aria-label={items.length === 1 ? t('{count} event', { count: items.length }) : t('{count} events', { count: items.length })} className="h-4 shrink-0 px-1.5 text-[9px] font-medium">
             {items.length}
           </Badge>
           <span className="shrink-0 text-[10px] text-muted-foreground/70">{latest?.timestamp}</span>
@@ -198,7 +205,7 @@ export const ActivityGroup = memo(function ActivityGroup({ items }: ActivityGrou
       <div
         id={detailsId}
         role="region"
-        aria-label={`${label} activity details`}
+        aria-label={t('{label} activity details', { label })}
         hidden={!expanded}
         className="ml-3 mt-1.5 space-y-1.5 border-l border-border/70 pl-4"
       >
@@ -219,13 +226,13 @@ export const ActivityGroup = memo(function ActivityGroup({ items }: ActivityGrou
                     </Badge>
                     {item.agentRole && (
                       <Badge variant="secondary" className="h-4 px-1.5 text-[9px]">
-                        {roleLabel(item.agentRole)}
+                        {t(roleLabel(item.agentRole))}
                       </Badge>
                     )}
                   </div>
                   {details.length > 0 && (
                     <details className="mt-1.5 text-[10px] text-muted-foreground">
-                      <summary className="cursor-pointer select-none hover:text-foreground">Details</summary>
+                      <summary className="cursor-pointer select-none hover:text-foreground">{t('Details')}</summary>
                       <dl className="mt-1.5 space-y-1 rounded border border-border/50 bg-muted/15 p-2 font-mono">
                         {details.map(([key, value]) => (
                           <div key={`${item.id}-${key}`} className="grid grid-cols-[92px_minmax(0,1fr)] gap-2">

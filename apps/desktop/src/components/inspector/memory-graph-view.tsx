@@ -5,6 +5,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { cn } from '@/lib/utils';
 import { buildMemoryGraphLayout, connectedMemoryNodeIds } from '@/lib/memory-graph';
 import type { MemoryEdge, MemoryNode, MemoryNodeType } from '@/stores/memory-store';
+import { useI18n } from '@/stores/language-store';
 
 function nodeClasses(type: MemoryNodeType): string {
   if (type === 'project') return 'fill-primary stroke-primary';
@@ -29,6 +30,7 @@ export function MemoryGraphView({
   selectedNodeId: string | null;
   onSelect: (nodeId: string) => void;
 }) {
+  const { t } = useI18n();
   const [zoom, setZoom] = useState(0.92);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const drag = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
@@ -118,18 +120,18 @@ export function MemoryGraphView({
       <div className="absolute left-2 top-2 flex items-center gap-1 rounded-md border border-border bg-background/90 p-1 shadow-sm">
         <Tooltip delayDuration={0}>
           <TooltipTrigger asChild>
-            <Button variant="ghost" size="icon" className="h-6 w-6" onClick={reset} aria-label="Reset graph view">
+            <Button variant="ghost" size="icon" className="h-6 w-6" onClick={reset} aria-label={t('Reset graph view')}>
               <RotateCcw className="h-3 w-3" />
             </Button>
           </TooltipTrigger>
-          <TooltipContent>Reset graph view</TooltipContent>
+          <TooltipContent>{t('Reset graph view')}</TooltipContent>
         </Tooltip>
         <span className="px-1 text-[9px] tabular-nums text-muted-foreground">{Math.round(zoom * 100)}%</span>
       </div>
 
       {layout.truncated ? (
         <div className="absolute bottom-2 left-2 right-2 rounded-md border border-amber-500/20 bg-amber-500/10 px-2 py-1.5 text-[9px] text-amber-300">
-          Showing 500 high-value/connected nodes. Search or filter to narrow the graph.
+          {t('Showing 500 high-value/connected nodes. Search or filter to narrow the graph.')}
         </div>
       ) : null}
     </div>

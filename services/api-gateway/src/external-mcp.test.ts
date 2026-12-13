@@ -75,6 +75,8 @@ test('manual MCP: approval, exactly-once retries, scoped mission, rotation, dura
   const tools=(await client.listTools()).tools;
   assert.equal(tools.find(t=>t.name==='workspace_read_file')?.annotations?.readOnlyHint,true);
   assert(!tools.find(t=>t.name==='session_call')?.annotations?.readOnlyHint);
+  assert(!tools.find(t=>t.name==='workspace_git')?.annotations?.readOnlyHint);
+  assert.match(tools.find(t=>t.name==='chat_send')?.description ?? '', /AtrisAgent chat/i);
   const read=(operationId:string)=>call('workspace_read_file',{operationId,path:'file.txt'});
   assert.equal((await read('r1')).state,'pending');
   assert.equal((await read('r2')).state,'pending');
@@ -87,6 +89,7 @@ test('manual MCP: approval, exactly-once retries, scoped mission, rotation, dura
   const approved=await send(batch);
   assert.equal(approved.readSession,false);
   assert.equal(approved.jobs.find((j: {id:string})=>j.id==='r1').afterSeq,2);
+  assert.match(approved.jobs.find((j: {id:string})=>j.id==='r1').args ?? '', /file\.txt/);
   assert.equal((await read('r1')).state,'completed');
   assert.equal((await read('r2')).state,'completed');
   assert.equal((await read('r3')).state,'pending');
@@ -144,6 +147,9 @@ test('manual MCP: approval, exactly-once retries, scoped mission, rotation, dura
   const current=await scoped(worker.id,'worker_next');
   assert.equal(current.queued,1);
   await denied(worker.id,'workspace_write_file',{...args,path:'new.txt',assignmentId:current.assignmentId});
+  await denied(worker.id,'workspace_git',{operationId:'wgitm',subcommand:'commit',args:['-m','no'],assignmentId:current.assignmentId});
+  assert.equal((await scoped(worker.id,'workspace_git',{operationId:'wgitr',subcommand:'status',assignmentId:current.assignmentId})).state,'pending');
+  await send({action:'decide',id:'wgitr',allow:false},base+'/'+worker.id+'/mcp');
   const workerEndpoint=base+'/'+worker.id+'/mcp';
   const workerContext=(await send({action:'revokeReads'},workerEndpoint)).readContext;
   assert(workerContext);
@@ -180,11 +186,18 @@ test('manual MCP: approval, exactly-once retries, scoped mission, rotation, dura
   await limited.connect(new StreamableHTTPClientTransport(new URL(reader.url),{requestInit:{headers:{authorization:'Bearer '+reader.bearer}}}));
   const names=(await limited.listTools()).tools.map(tool=>tool.name);
   assert(names.includes('workspace_read_file'));
+  assert(names.includes('workspace_git'));
   assert(!names.some(n=>['mission_start','workspace_write_file','workspace_run_command','plan_patch'].includes(n)));
   assert((await limited.callTool({name:'workspace_write_file',arguments:args})).isError);
+  assert((await limited.callTool({name:'workspace_git',arguments:{operationId:'rgitm',subcommand:'commit',args:['-m','no']}})).isError);
+  assert((await limited.callTool({name:'workspace_git',arguments:{operationId:'rgitb',subcommand:'branch',args:['new-branch']}})).isError);
+  const readGit = await limited.callTool({name:'workspace_git',arguments:{operationId:'rgitr',subcommand:'status'}});
+  assert(!readGit.isError);
+  assert.equal(JSON.parse((readGit.content as {text:string}[])[0].text).state,'pending');
   await limited.close();
   external.disconnectAll();
   await assert.rejects(fetch(reader.url));
+  manual.remove(readId);
   manual.remove(id);
   assert.equal(db.prepare('SELECT * FROM external_jobs').get(),undefined);
 });

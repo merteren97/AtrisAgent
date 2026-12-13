@@ -28,6 +28,7 @@ import { Loader2 } from 'lucide-react';
 import type { RuntimeBootstrap } from '@/lib/runtime-config';
 import { disconnectMobileHost, restoreMobileHost } from '@/lib/mobile-host';
 import { PlanningSourceBanner } from '@/components/planning/planning-source';
+import { useI18n } from '@/stores/language-store';
 
 const RUNTIME_HEALTH_INTERVAL_MS = 8_000;
 const AnalyticsDashboard = lazy(() => import('@/components/analytics/Dashboard').then((module) => ({ default: module.AnalyticsDashboard })));
@@ -43,21 +44,24 @@ const OrchestratorWorkspace = lazy(() => import('@/components/orchestrator/orche
 const LiveProcesses = lazy(() => import('@/components/processes/live-processes').then((module) => ({ default: module.LiveProcesses })));
 
 function ViewLoading() {
-  return <div className="flex min-h-0 flex-1 items-center justify-center text-sm text-muted-foreground" role="status" aria-live="polite"><Loader2 className="mr-2 h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />Loading view…</div>;
+  const { t } = useI18n();
+  return <div className="flex min-h-0 flex-1 items-center justify-center text-sm text-muted-foreground" role="status" aria-live="polite"><Loader2 className="mr-2 h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />{t('Loading view…')}</div>;
 }
 
 function AuthLoadingView() {
+  const { t } = useI18n();
   return (
     <main className="flex min-h-screen items-center justify-center bg-background text-muted-foreground">
       <div className="flex items-center gap-2 text-sm" role="status" aria-live="polite">
         <Loader2 className="h-4 w-4 animate-spin text-primary" aria-hidden="true" />
-        Restoring your AtrisHub session…
+        {t('Restoring your AtrisHub session…')}
       </div>
     </main>
   );
 }
 
 function WorkspaceApp() {
+  const { t } = useI18n();
   const { shellState, session, error, isLoggingIn, isLoggingOut, login, logout, retry } = useAuthSession();
   const userId = session.user?.id ?? null;
   const fetchWorkspaces = useWorkspaceStore((state) => state.fetchWorkspaces);
@@ -135,7 +139,7 @@ function WorkspaceApp() {
         if (wasOffline && !disposed) await restoreClientState();
       } catch (healthError) {
         const liveTransportConnected = useMissionStore.getState().transportStatus === 'connected';
-        if (!disposed && !liveTransportConnected) useAccountStore.getState().setServiceOnline(false, healthError instanceof Error ? healthError.message : 'Local service health check failed.');
+        if (!disposed && !liveTransportConnected) useAccountStore.getState().setServiceOnline(false, healthError instanceof Error ? healthError.message : t('Local service health check failed.'));
         try {
           const recovered = await recoverRuntimeConnection();
           if (disposed || recovered.status !== 'ready') return;
@@ -146,7 +150,7 @@ function WorkspaceApp() {
           await restoreClientState();
         } catch (recoveryError) {
           const liveTransportConnected = useMissionStore.getState().transportStatus === 'connected';
-          if (!disposed && !liveTransportConnected) useAccountStore.getState().setServiceOnline(false, recoveryError instanceof Error ? recoveryError.message : 'Local runtime recovery failed.');
+          if (!disposed && !liveTransportConnected) useAccountStore.getState().setServiceOnline(false, recoveryError instanceof Error ? recoveryError.message : t('Local runtime recovery failed.'));
         }
       } finally {
         probing = false;
@@ -184,8 +188,8 @@ function WorkspaceApp() {
              {activeView === 'chat' && orchestrated && activeMissionId ? (
                <Tabs value={missionSurface} onValueChange={(value) => setMissionSurface(value as 'chat' | 'processes')} className="shrink-0 gap-0 border-b border-border bg-background px-3">
                  <TabsList variant="line" className="h-9">
-                   <TabsTrigger value="chat" className="h-8 px-3 text-xs">Chat</TabsTrigger>
-                   <TabsTrigger value="processes" className="h-8 px-3 text-xs">Diagnostics</TabsTrigger>
+                   <TabsTrigger value="chat" className="h-8 px-3 text-xs">{t('Chat')}</TabsTrigger>
+                   <TabsTrigger value="processes" className="h-8 px-3 text-xs">{t('Diagnostics')}</TabsTrigger>
                  </TabsList>
                </Tabs>
              ) : null}
@@ -222,13 +226,14 @@ function WorkspaceApp() {
 }
 
 function RuntimeStartupFailure({ error }: { error: string }) {
+  const { t } = useI18n();
   return (
     <main className="flex min-h-screen items-center justify-center bg-background px-6 text-foreground">
       <section className="w-full max-w-md rounded-2xl border border-destructive/30 bg-card p-7 shadow-xl" role="alert">
-        <p className="text-xs font-semibold uppercase tracking-[0.2em] text-destructive">Local runtime unavailable</p>
-        <h1 className="mt-3 text-2xl font-semibold tracking-tight">AtrisAgent could not start</h1>
+        <p className="text-xs font-semibold uppercase tracking-[0.2em] text-destructive">{t('Local runtime unavailable')}</p>
+        <h1 className="mt-3 text-2xl font-semibold tracking-tight">{t('AtrisAgent could not start')}</h1>
         <p className="mt-3 text-sm leading-6 text-muted-foreground">
-          The packaged gateway did not become ready. Your AtrisHub credentials were not sent.
+          {t('The packaged gateway did not become ready. Your AtrisHub credentials were not sent.')}
         </p>
         <p className="mt-4 rounded-lg border border-border bg-muted/30 px-3 py-2 font-mono text-xs text-muted-foreground">{error}</p>
         <button
@@ -236,7 +241,7 @@ function RuntimeStartupFailure({ error }: { error: string }) {
           className="mt-6 inline-flex h-10 w-full items-center justify-center rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground transition hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           onClick={() => window.location.reload()}
         >
-          Retry runtime startup
+          {t('Retry runtime startup')}
         </button>
       </section>
     </main>

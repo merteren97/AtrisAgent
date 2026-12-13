@@ -1,15 +1,44 @@
 import { groupActivity, McpActivity, McpReview, type McpJob } from './mcp-activity';
 import { Fragment, useEffect, useRef, useState } from 'react';
-import { ArrowUp, Check, Copy, Globe2, Laptop, Loader2, PlugZap, RefreshCw, ShieldCheck, Square, Unplug } from 'lucide-react';
+import {
+  Activity,
+  ArrowUp,
+  Bot,
+  Check,
+  CircleAlert,
+  Clock,
+  Copy,
+  Globe2,
+  Info,
+  Laptop,
+  Loader2,
+  MessageSquare,
+  PlugZap,
+  RefreshCw,
+  ShieldCheck,
+  Square,
+  Unplug,
+  User,
+} from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { MarkdownContent } from '@/components/chat/markdown-content';
 import { apiRequest } from '@/lib/api-client';
+import { useI18n } from '@/stores/language-store';
 
 type Mode = 'local' | 'remote';
 interface Snapshot {
-  kind?:string; rootId?:string;
-  assignment?:{assignmentId:string;role:string;title:string;prompt:string;queued:number};
-  status: string; access: string; url?: string; error?: string; bearer?: string; changed?: boolean;
-  client?: string; connected: boolean; lastSeen?: number;
+  kind?: string;
+  rootId?: string;
+  assignment?: { assignmentId: string; role: string; title: string; prompt: string; queued: number };
+  status: string;
+  access: string;
+  url?: string;
+  error?: string;
+  bearer?: string;
+  changed?: boolean;
+  client?: string;
+  connected: boolean;
+  lastSeen?: number;
   pending?: { id: string; code: string; client: string };
   messages: { seq: number; author: string; body: string; sent: number; delivered: number }[];
   jobs: McpJob[];
@@ -17,50 +46,130 @@ interface Snapshot {
   readContext?: string;
 }
 
-const accessLabels: Record<string,string> = {
+const accessLabels: Record<string, string> = {
   read: 'Read only',
   edit: 'Read and edit files and plans',
-  build: 'Edit and run project scripts',
-  delegate: 'Edit, run scripts and start missions',
+  build: 'Edit, run commands and git operations',
+  delegate: 'Edit, run commands, git and start missions',
 };
-export function ConnectionChoice({ mode, change, access, setAccess, kind='manual', reuse=false, numbered=false }: { kind?:string;reuse?:boolean;numbered?:boolean;mode: Mode; change: (mode: Mode) => void; access:string; setAccess:(value:string)=>void }) {
-  const choices = kind==='planning' ? {read:'Read this plan',edit:'Read and edit this plan'} :
-    kind==='worker' ? {read:'Read assigned files',edit:'Edit assigned files',build:'Edit and run project scripts'} : accessLabels;
-  return <fieldset className="min-w-0 rounded-2xl border border-border bg-card p-4">
-    {!reuse && <>
-    <h2 className="text-sm font-medium">{numbered?'2. Choose a connection':'Choose a connection'}</h2>
-    <div className="mt-4 grid gap-3 [grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr))]">
-      {(['local','remote'] as const).map(value => {
-        const Icon = value === 'local' ? Laptop : Globe2;
-        return <label key={value} className={`flex cursor-pointer items-start gap-3 rounded-xl border p-4 focus-within:ring-2 focus-within:ring-ring ${value === mode ? 'border-primary bg-primary/5' : 'border-border hover:border-primary/50'}`}>
-          <Icon className="size-5 shrink-0 text-primary" />
-          <span className="min-w-0 flex-1 text-sm font-medium">{value === 'local' ? 'This computer' : 'Quick Tunnel'}
-            <span className="mt-1 block text-xs font-normal leading-5 text-muted-foreground">{value === 'local' ? 'Connect a local MCP client with a private token.' : 'Connect a web agent via a temporary Cloudflare address.'}</span>
-          </span>
-          <input type="radio" name="connection" aria-label={value === 'local' ? 'Local MCP' : 'Quick Tunnel'} checked={mode === value} onChange={() => change(value)} className="size-4 accent-primary" />
-        </label>;
-      })}
-    </div>
-    {mode === 'remote' && <p className="mt-3 text-xs leading-5 text-muted-foreground"><strong>Experimental.</strong> First use may download cloudflared. If the address changes, reconnect your agent. Requires OAuth and JSON responses without SSE.</p>}
-    </>}
-    <label className="mt-4 flex flex-wrap items-center gap-3 text-sm font-medium">{kind==='planning'?'Plan access':'Workspace access'}
-      <select value={access} onChange={e=>setAccess(e.target.value)} className="min-w-0 max-w-full flex-1 rounded-lg border border-border bg-background px-3 py-2 text-xs focus-visible:ring-2 focus-visible:ring-ring">
-        {Object.entries(choices).map(([key,label])=><option key={key} value={key}>{label}</option>)}
-      </select>
-    </label>
-    <p className="mt-4 flex gap-2 text-xs leading-5 text-muted-foreground"><ShieldCheck className="size-4 shrink-0 text-primary" />{kind==='worker'?'The client receives assigned tasks. Non-builders can only read files. ':kind==='planning'?'Access is limited to this plan. ':''}Review actions individually or allow reads for the session. Approved data goes to the connected client.</p>
-  </fieldset>;
+
+export function ConnectionChoice({
+  mode,
+  change,
+  access,
+  setAccess,
+  kind = 'manual',
+  reuse = false,
+  numbered = false,
+}: {
+  kind?: string;
+  reuse?: boolean;
+  numbered?: boolean;
+  mode: Mode;
+  change: (mode: Mode) => void;
+  access: string;
+  setAccess: (value: string) => void;
+}) {
+  const { t } = useI18n();
+  const choices = kind === 'planning'
+    ? { read: 'Read this plan', edit: 'Read and edit this plan' }
+    : kind === 'worker'
+      ? { read: 'Read assigned files', edit: 'Edit assigned files', build: 'Edit, run commands and git operations' }
+      : accessLabels;
+  return (
+    <fieldset className="min-w-0 rounded-2xl border border-border bg-card p-4">
+      {!reuse && (
+        <>
+          <h2 className="text-sm font-medium">{numbered ? t('2. Choose a connection') : t('Choose a connection')}</h2>
+          <div className="mt-4 grid gap-3 [grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr))]">
+            {(['local', 'remote'] as const).map(value => {
+              const Icon = value === 'local' ? Laptop : Globe2;
+              return (
+                <label
+                  key={value}
+                  className={`flex cursor-pointer items-start gap-3 rounded-xl border p-4 focus-within:ring-2 focus-within:ring-ring ${
+                    value === mode ? 'border-primary bg-primary/5' : 'border-border hover:border-primary/50'
+                  }`}
+                >
+                  <Icon className="size-5 shrink-0 text-primary" />
+                  <span className="min-w-0 flex-1 text-sm font-medium">
+                    {value === 'local' ? t('This computer') : t('Quick Tunnel')}
+                    <span className="mt-1 block text-xs font-normal leading-5 text-muted-foreground">
+                      {value === 'local'
+                        ? t('Connect a local MCP client with a private token.')
+                        : t('Connect a web agent via a temporary Cloudflare address.')}
+                    </span>
+                  </span>
+                  <input
+                    type="radio"
+                    name="connection"
+                    aria-label={value === 'local' ? t('Local MCP') : t('Quick Tunnel')}
+                    checked={mode === value}
+                    onChange={() => change(value)}
+                    className="size-4 accent-primary"
+                  />
+                </label>
+              );
+            })}
+          </div>
+          {mode === 'remote' && (
+            <p className="mt-3 text-xs leading-5 text-muted-foreground">
+              <strong>{t('Experimental.')}</strong>{' '}
+              {t('First use may download cloudflared. If the address changes, reconnect your agent. Requires OAuth and JSON responses without SSE.')}
+            </p>
+          )}
+        </>
+      )}
+      <label className="mt-4 flex flex-wrap items-center gap-3 text-sm font-medium">
+        {kind === 'planning' ? t('Plan access') : t('Workspace access')}
+        <select
+          value={access}
+          onChange={e => setAccess(e.target.value)}
+          className="min-w-0 max-w-full flex-1 rounded-lg border border-border bg-background px-3 py-2 text-xs focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          {Object.entries(choices).map(([key, label]) => (
+            <option key={key} value={key}>{t(label)}</option>
+          ))}
+        </select>
+      </label>
+      <p className="mt-4 flex gap-2 text-xs leading-5 text-muted-foreground">
+        <ShieldCheck className="size-4 shrink-0 text-primary" />
+        {kind === 'worker'
+          ? t('The client receives assigned tasks. Non-builders can only read files. Review actions individually or allow reads for the session. Approved data goes to the connected client.')
+          : kind === 'planning'
+            ? t('Access is limited to this plan. Review actions individually or allow reads for the session. Approved data goes to the connected client.')
+            : t('Review actions individually or allow reads for the session. Approved data goes to the connected client.')}
+      </p>
+    </fieldset>
+  );
 }
 
 function request(id: string, body?: Record<string, unknown>) {
-  return apiRequest<Snapshot>('/manual/conversations/' + encodeURIComponent(id) + '/mcp',
-    body ? { method: 'POST', body: JSON.stringify(body) } : {});
+  return apiRequest<Snapshot>(
+    '/manual/conversations/' + encodeURIComponent(id) + '/mcp',
+    body ? { method: 'POST', body: JSON.stringify(body) } : {},
+  );
 }
 export const startMcp = (id: string) => request(id, { action: 'start' });
 
-export function ExternalMcpChat({ id, mode, title, compact=false, externalDraft, onDraftAccepted, onCompleted }: {
-  compact?:boolean;externalDraft?:string;onDraftAccepted?:()=>void;onCompleted?:(name:string,path?:string)=>void;
-  id: string; mode: Mode; title: string }) {
+export function ExternalMcpChat({
+  id,
+  mode,
+  title,
+  compact = false,
+  externalDraft,
+  onDraftAccepted,
+  onCompleted,
+}: {
+  compact?: boolean;
+  externalDraft?: string;
+  onDraftAccepted?: () => void;
+  onCompleted?: (name: string, path?: string) => void;
+  id: string;
+  mode: Mode;
+  title: string;
+}) {
+  const { t, locale } = useI18n();
   const [data, setData] = useState<Snapshot>();
   const [error, setError] = useState('');
   const [pollError, setPollError] = useState('');
@@ -71,27 +180,36 @@ export function ExternalMcpChat({ id, mode, title, compact=false, externalDraft,
   const [expanded, setExpanded] = useState(false);
   const revision = useRef(0);
   const draftId = useRef(crypto.randomUUID());
-  const accepted=useRef<string|undefined>(undefined);
-  const completed=useRef<Set<string>>(new Set());
-  useEffect(()=>{
-    if(!externalDraft) {accepted.current=undefined;return;}
-    if(externalDraft===accepted.current) return;
-    accepted.current=externalDraft;
-    setDraft(previous=>previous ? previous+'\n'+externalDraft : externalDraft);
-    draftId.current=crypto.randomUUID();
+  const accepted = useRef<string | undefined>(undefined);
+  const completed = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (!externalDraft) {
+      accepted.current = undefined;
+      return;
+    }
+    if (externalDraft === accepted.current) return;
+    accepted.current = externalDraft;
+    setDraft(previous => (previous ? previous + '\n' + externalDraft : externalDraft));
+    draftId.current = crypto.randomUUID();
     onDraftAccepted?.();
-  },[externalDraft,onDraftAccepted]);
-  useEffect(()=>{
-    for(const job of data?.jobs??[]) {
-      if(job.state==='completed'&&!completed.current.has(job.id)) {
+  }, [externalDraft, onDraftAccepted]);
+
+  useEffect(() => {
+    for (const job of data?.jobs ?? []) {
+      if (job.state === 'completed' && !completed.current.has(job.id)) {
         completed.current.add(job.id);
-        onCompleted?.(job.name,job.path);
+        onCompleted?.(job.name, job.path);
       }
     }
-  },[data,onCompleted]);
+  }, [data, onCompleted]);
+
   const end = useRef<HTMLDivElement>(null);
-  const last = data?.messages[data.messages.length-1]?.seq;
-  useEffect(() => { if(last) end.current?.scrollIntoView({block:'nearest'}); }, [last]);
+  const last = data?.messages[data.messages.length - 1]?.seq;
+  useEffect(() => {
+    if (last) end.current?.scrollIntoView({ block: 'nearest' });
+  }, [last]);
+
   useEffect(() => {
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
@@ -99,7 +217,10 @@ export function ExternalMcpChat({ id, mode, title, compact=false, externalDraft,
       const before = revision.current;
       try {
         const next = await request(id);
-        if (active && before === revision.current) { setData(next); setPollError(''); }
+        if (active && before === revision.current) {
+          setData(next);
+          setPollError('');
+        }
       } catch (err) {
         if (active) setPollError(String(err));
       } finally {
@@ -107,8 +228,12 @@ export function ExternalMcpChat({ id, mode, title, compact=false, externalDraft,
       }
     }
     void read();
-    return () => { active = false; clearTimeout(timer); };
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
   }, [id]);
+
   async function act(action: string, args: Record<string, unknown> = {}) {
     if (busy) return;
     setBusy(true);
@@ -120,120 +245,407 @@ export function ExternalMcpChat({ id, mode, title, compact=false, externalDraft,
       setPollError('');
       setConfirm(false);
       if (action === 'allowReads' || action === 'stop') setExpanded(false);
-      if (action === 'send') { setDraft(''); draftId.current = crypto.randomUUID(); }
-    } catch (err) { setError(String(err)); }
-    finally { setBusy(false); }
+      if (action === 'send') {
+        setDraft('');
+        draftId.current = crypto.randomUUID();
+      }
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
   }
+
   async function copy(label: string, text: string) {
     try {
       await navigator.clipboard.writeText(text);
       setCopied(label);
       setTimeout(() => setCopied(''), 1700);
-    } catch { setError('Clipboard unavailable. Check clipboard permissions.'); }
+    } catch {
+      setError(t('Clipboard unavailable. Check clipboard permissions.'));
+    }
   }
+
   const remote = mode === 'remote';
   const connected = data?.connected && data.status === 'ready';
-  const linked=!!data?.rootId && data.rootId!==id;
+  const linked = !!data?.rootId && data.rootId !== id;
   const stopped = data?.status === 'stopped';
   const waiting = data?.status === 'starting' || data?.status === 'reconnecting';
-  const status = pollError ? 'Offline' : connected ? 'Authorized' : data?.status === 'ready' ? 'Awaiting client' : data?.status ?? 'Loading';
-  useEffect(() => { setCopied(''); setConfirm(false); }, [data?.url]);
+  const status = pollError
+    ? t('Offline')
+    : connected
+      ? t('Authorized')
+      : data?.status === 'ready'
+        ? t('Awaiting client')
+        : data?.status
+          ? t(data.status)
+          : t('Loading');
+
+  useEffect(() => {
+    setCopied('');
+    setConfirm(false);
+  }, [data?.url]);
+
   const pair = data?.pending;
-  const pending = data?.jobs.filter(job => job.state === 'pending') ?? [];
-  const groups = groupActivity(data?.jobs ?? [], data?.messages[0]?.seq);
-  const activity = (seq: number | null) => <McpActivity jobs={groups.get(seq)} busy={busy} cancel={id=>void act('cancel',{id})} />;
-  const scope = data?.kind === 'planning' ? 'this plan' : data?.kind === 'worker' ? 'the current assignment' : 'this workspace, including files, plans and mission status';
-  const sessionNotice = data?.readSession || (data?.kind === 'worker' && !data.assignment) ? undefined :
-    'Allow the connected client to read ' + scope + ' without asking again. Changes still need approval. Access ends on stop or re-pairing.';
+  const allJobs = data?.jobs ?? [];
+  const pending = allJobs.filter(job => job.state === 'pending');
+  const executedJobs = allJobs.filter(job => job.state !== 'pending');
+  const completedCount = executedJobs.filter(job => job.state === 'completed').length;
+  const runningCount = executedJobs.filter(job => job.state === 'running').length;
+  const failedCount = executedJobs.filter(job => job.state === 'failed').length;
+  const messageCount = data?.messages.length ?? 0;
+
+  const groups = groupActivity(allJobs, data?.messages[0]?.seq);
+  const activity = (seq: number | null) => (
+    <McpActivity jobs={groups.get(seq)} busy={busy} cancel={jobId => void act('cancel', { id: jobId })} />
+  );
+
+  const sessionNotice = data?.readSession || (data?.kind === 'worker' && !data.assignment)
+    ? undefined
+    : data?.kind === 'planning'
+      ? t('Allow the connected client to read this plan without asking again. Changes still need approval. Access ends on stop or re-pairing.')
+      : data?.kind === 'worker'
+        ? t('Allow the connected client to read the current assignment without asking again. Changes still need approval. Access ends on stop or re-pairing.')
+        : t('Allow the connected client to read this workspace, including files, plans and mission status without asking again. Changes still need approval. Access ends on stop or re-pairing.');
+
   const allowReads = connected && !pollError && !pair && data?.readContext
-    ? (ids:string[], session:boolean)=>void act('allowReads',{ids,session,context:data.readContext})
+    ? (ids: string[], session: boolean) => void act('allowReads', { ids, session, context: data.readContext })
     : undefined;
-  const disconnect = linked && !stopped ? <Button size="sm" variant="outline" disabled={busy} onClick={()=>void act('detach')}>Detach</Button> : data && (stopped ?
-    <Button size="sm" disabled={busy} onClick={()=>void act('start')}><PlugZap className="size-4" />Start</Button> :
-    <Button size="sm" variant="outline" disabled={busy} onClick={()=>void act('stop')}><Square className="size-3" />Stop</Button>);
-  return <section aria-label="External MCP chat" className="flex min-h-0 min-w-0 flex-1 flex-col bg-background text-foreground">
-    <header className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2">
-      <Unplug className="size-4 shrink-0 text-primary" />
-      <h1 className="min-w-0 flex-1 truncate text-sm font-semibold">{title}</h1>
-      <span role="status" className="flex items-center gap-2 text-xs capitalize">
-        {waiting ? <Loader2 className="size-3 animate-spin motion-reduce:animate-none" /> : <span className={`size-2 rounded-full ${connected ? 'bg-emerald-500' : stopped ? 'bg-muted-foreground' : 'bg-amber-500'}`} />}{status}
-      </span>
-      {data?.readSession && <Button type="button" size="sm" variant="secondary" disabled={busy} onClick={()=>void act('revokeReads')}><ShieldCheck />Revoke reads</Button>}
-      {connected && <>
-        <Button type="button" size="sm" variant="ghost" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded?'Hide':'Details'}</Button>
-        {disconnect}
-      </>}
-    </header>
-    <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className={'mx-auto flex w-full max-w-3xl flex-col '+(compact?'gap-3 p-3':'gap-4 p-5')}>
-        {(!connected || expanded) && <div className={'rounded-2xl border border-border bg-card p-3 '+(connected?'sticky top-0 z-10 max-h-56 overflow-y-auto':'')}>
-          <div className="flex flex-wrap items-center gap-3">
-            {remote ? <Globe2 className="size-5 text-primary" /> : <Laptop className="size-5 text-primary" />}
-            <div className="min-w-0 flex-1"><h2 className="truncate text-sm font-semibold">{remote ? 'Quick Tunnel' : 'Local MCP'}</h2>
-              <p className="mt-1 break-words text-xs text-muted-foreground">{connected ? data?.client || 'Authorized client' : remote ? 'Cloudflare · Experimental' : 'This computer only'}{data?.access && ' \u00b7 ' + accessLabels[data.access]}</p>
-            </div>
-            {!connected && disconnect}
+
+  const disconnect = linked && !stopped
+    ? (
+      <Button size="sm" variant="outline" disabled={busy} onClick={() => void act('detach')}>
+        {t('Detach')}
+      </Button>
+    )
+    : data && (stopped
+      ? (
+        <Button size="sm" disabled={busy} onClick={() => void act('start')}>
+          <PlugZap className="size-4" />{t('Start')}
+        </Button>
+      )
+      : (
+        <Button size="sm" variant="outline" disabled={busy} onClick={() => void act('stop')}>
+          <Square className="size-3" />{t('Stop')}
+        </Button>
+      ));
+
+  const accessBadgeText = data?.access && accessLabels[data.access] ? t(accessLabels[data.access]) : data?.access;
+
+  return (
+    <section aria-label={t('External MCP chat')} className="flex min-h-0 min-w-0 flex-1 flex-col bg-background text-foreground">
+      <header className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2">
+        <Unplug className="size-4 shrink-0 text-primary" />
+        <h1 className="min-w-0 flex-1 truncate text-sm font-semibold">{title}</h1>
+        <span role="status" className="flex items-center gap-2 text-xs capitalize">
+          {waiting
+            ? <Loader2 className="size-3 animate-spin motion-reduce:animate-none" />
+            : <span className={`size-2 rounded-full ${connected ? 'bg-emerald-500' : stopped ? 'bg-muted-foreground' : 'bg-amber-500'}`} />}
+          {status}
+        </span>
+        {data?.readSession && (
+          <Button type="button" size="sm" variant="secondary" disabled={busy} onClick={() => void act('revokeReads')}>
+            <ShieldCheck />{t('Revoke reads')}
+          </Button>
+        )}
+        {connected && (
+          <>
+            <Button type="button" size="sm" variant="ghost" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+              {expanded ? t('Hide') : t('Details')}
+            </Button>
+            {disconnect}
+          </>
+        )}
+      </header>
+
+      {connected && (
+        <div
+          aria-label={t('Live session overview')}
+          className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-border/70 bg-muted/30 px-3 py-1.5 text-xs text-muted-foreground tabular-nums"
+        >
+          <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-foreground">
+            {remote ? <Globe2 className="size-3.5 shrink-0 text-primary" /> : <Laptop className="size-3.5 shrink-0 text-primary" />}
+            <span className="max-w-44 truncate">{data?.client || t('Authorized client')}</span>
+          </span>
+          {accessBadgeText && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-border/80 bg-background/80 px-2 py-0.5 text-[11px] font-medium text-foreground">
+              <ShieldCheck className="size-3 shrink-0 text-primary" />
+              <span className="max-w-64 truncate">{accessBadgeText}</span>
+            </span>
+          )}
+          <div className="ml-auto flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1">
+              <Activity className="size-3 shrink-0" />
+              {executedJobs.length === 1
+                ? t('{count} action', { count: executedJobs.length })
+                : t('{count} actions', { count: executedJobs.length })}
+            </span>
+            {completedCount > 0 && (
+              <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
+                <Check className="size-3 shrink-0" />
+                {t('{count} completed', { count: completedCount })}
+              </span>
+            )}
+            {runningCount > 0 && (
+              <span className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400">
+                <Loader2 className="size-3 shrink-0 animate-spin motion-reduce:animate-none" />
+                {t('{count} running', { count: runningCount })}
+              </span>
+            )}
+            {failedCount > 0 && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-destructive/10 px-2 py-0.5 font-medium text-destructive">
+                <CircleAlert className="size-3 shrink-0" />
+                {t('{count} failed', { count: failedCount })}
+              </span>
+            )}
+            <span className="inline-flex items-center gap-1 border-l border-border/80 pl-2">
+              <MessageSquare className="size-3 shrink-0" />
+              {messageCount === 1
+                ? t('{count} message', { count: messageCount })
+                : t('{count} messages', { count: messageCount })}
+            </span>
           </div>
-          {allowReads && sessionNotice && !pending.some(job=>job.readEligible) && <div className="mt-3 space-y-2 border-t border-border pt-3 text-xs">
-            <p className="leading-5 text-muted-foreground">{sessionNotice}</p>
-            <Button size="sm" variant="outline" disabled={busy} onClick={()=>allowReads([],true)}>Allow reads for session</Button>
-          </div>}
-          {remote && !stopped && <details className="mt-3 text-xs leading-5">
-            <summary className="cursor-pointer font-medium">Gemini permissions</summary>
-            <p className="mt-1 text-muted-foreground">In Gemini, open Customize → Connectors → AtrisAgent → App actions. For trusted read actions, select <strong>Always allow</strong> where available. Gemini still asks before writes. These settings are separate from AtrisAgent approvals.</p>
-          </details>}
-          {linked && (!connected || expanded) && <p className="mt-2 break-words text-xs leading-5 text-muted-foreground">Shared connection. Ask the agent to use session_list and session_call for this session. Detach to revoke access to this chat only.</p>}
-          {waiting && <p className="mt-4 text-xs text-muted-foreground">{data?.status === 'starting' ? 'Preparing your connection…' : 'Trying to restore the same address…'}</p>}
-          {data?.error && <p role="alert" className="mt-3 break-words text-sm text-destructive">{data.error}</p>}
-          {data && !stopped && (!connected || expanded) && <>
-            {data.changed && !connected && data.url && <p className="mt-3 text-sm">Reconnect the client with the new address. Your chat is preserved.</p>}
-            {data.url && data.status === 'ready' && <>
-              <p className="mb-2 mt-5 text-xs font-medium">MCP server URL</p>
-              <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-background p-2">
-                <code className="min-w-0 flex-1 break-all px-1 text-xs">{data.url}</code>
-                <Button size="sm" disabled={busy} onClick={() => void copy('URL', data.url!)}>{copied==='URL'?<Check className="size-4" />:<Copy className="size-4" />}{copied==='URL'?'Copied':'Copy URL'}</Button>
-              </div>
-              <p className="mt-3 text-xs leading-5 text-muted-foreground">{remote ? 'Add this server in your web agent’s MCP settings. Compare the pairing code here before allowing access.' : 'Choose Streamable HTTP in your MCP client. Set the bearer token separately and keep it private.'}</p>
-            </>}
-            <div className="mt-3 flex flex-wrap gap-2">
-              {data.bearer && <Button variant="outline" size="sm" onClick={() => void copy('token', data.bearer!)}>{copied==='token'?'Copied':'Copy token'}</Button>}
-              {!waiting && !linked && <Button variant="ghost" size="sm" disabled={busy} onClick={() => confirm ? void act('regenerate') : setConfirm(true)}><RefreshCw className="size-3.5" />{confirm ? 'Disconnect & replace' : 'Regenerate URL'}</Button>}
-              {confirm && <Button variant="ghost" size="sm" onClick={() => setConfirm(false)}>Cancel</Button>}
-            </div>
-          </>}
-        </div>}
-        {data?.assignment && <div className="space-y-2 rounded-xl border border-border bg-card p-3 text-sm">
-          <h2 className="font-semibold"><span className="capitalize">{data.assignment.role}</span> · Waiting for agent</h2>
-          <p className="break-words">{data.assignment.title}</p>
-          <p className="text-xs text-muted-foreground">The client checks for this task with worker_next and responds with worker_complete.{data.assignment.queued>0 && ' In queue: '+data.assignment.queued}</p>
-          <Button size="sm" variant="outline" disabled={busy} onClick={()=>void act('cancelWorker',{id:data.assignment?.assignmentId})}>Cancel task</Button>
-        </div>}
-        {activity(null)}
-        {data && !data.messages.length && !data.jobs.length && <div className="py-6 text-center text-sm text-muted-foreground"><PlugZap className="mx-auto mb-3 size-6" />Messages are saved here until the agent checks this chat.</div>}
-        {data?.messages.map(m=><Fragment key={m.seq}><article className={`max-w-[90%] rounded-2xl px-4 py-3 text-sm ${m.author==='user'?'self-end bg-primary/10':'self-start bg-muted'}`}>
-          <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{m.body}</p>
-          <footer className="mt-1 text-xs text-muted-foreground">{m.author==='user' ? m.delivered?'Fetched by agent':'Waiting for agent' : 'External agent'} · {new Date(m.sent).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})}</footer>
-        </article>{activity(m.seq)}</Fragment>)}
-        <div ref={end} />
-      </div>
-    </div>
-    {(pair || pending.length > 0) && <div className="mx-auto max-h-[45%] w-full max-w-3xl overflow-y-auto px-3 py-1">
-      {pair ? <div className="rounded-xl border border-primary/40 bg-primary/5 p-4 text-sm">
-        <strong className="break-all">Verify {pair.client}</strong>
-        <p>Only allow access if the code matches your browser.</p>
-        <code className="mt-2 block text-lg tracking-widest">{pair.code}</code>
-        <div className="mt-3 flex gap-2">
-          <Button size="sm" disabled={busy} onClick={()=>void act('pair',{id:pair.id,allow:true})}>Allow once</Button>
-          <Button size="sm" variant="outline" disabled={busy} onClick={()=>void act('pair',{id:pair.id,allow:false})}>Deny</Button>
         </div>
-      </div> : <McpReview key={pending[pending.length-1]?.id} pending={pending} busy={busy} allowReads={allowReads} sessionNotice={sessionNotice} decide={(id,allow)=>void act('decide',{id,allow})} />}
-    </div>}
-    <div className={'mx-auto w-full max-w-3xl '+(compact?'p-3 pt-1':'p-5 pt-2')}>
-      {(error || pollError) && <p role="alert" className="mb-2 break-words text-sm text-destructive">{error || pollError}</p>}
-      <form className="flex items-end gap-3 rounded-2xl border border-border bg-card p-3 focus-within:border-primary" onSubmit={e=>{e.preventDefault(); if(draft.trim()) void act('send',{id:draftId.current,text:draft});}}>
-        <textarea aria-label="Message external agent" placeholder="Leave a message for the agent…" rows={compact?1:2} maxLength={12000} value={draft} disabled={busy} onChange={e=>{setDraft(e.target.value);draftId.current=crypto.randomUUID();}} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing){e.preventDefault();e.currentTarget.form?.requestSubmit();}}} className="min-w-0 flex-1 resize-none bg-transparent p-1 text-sm outline-none" />
-        <Button aria-label="Send message" size="icon" disabled={busy||!draft.trim()}><ArrowUp className="size-4" /></Button>
-      </form>
-    </div>
-  </section>;
+      )}
+
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <div className={'mx-auto flex w-full max-w-3xl flex-col ' + (compact ? 'gap-3 p-3' : 'gap-4 p-5')}>
+          {(!connected || expanded) && (
+            <div className={'rounded-2xl border border-border bg-card p-3 ' + (connected ? 'sticky top-0 z-10 max-h-56 overflow-y-auto shadow-sm' : '')}>
+              <div className="flex flex-wrap items-center gap-3">
+                {remote ? <Globe2 className="size-5 text-primary" /> : <Laptop className="size-5 text-primary" />}
+                <div className="min-w-0 flex-1">
+                  <h2 className="truncate text-sm font-semibold">{remote ? t('Quick Tunnel') : t('Local MCP')}</h2>
+                  <p className="mt-1 break-words text-xs text-muted-foreground">
+                    {connected ? data?.client || t('Authorized client') : remote ? t('Cloudflare · Experimental') : t('This computer only')}
+                    {data?.access && accessLabels[data.access] && ' \u00b7 ' + t(accessLabels[data.access])}
+                  </p>
+                </div>
+                {!connected && disconnect}
+              </div>
+              {allowReads && sessionNotice && !pending.some(job => job.readEligible) && (
+                <div className="mt-3 space-y-2 border-t border-border pt-3 text-xs">
+                  <p className="leading-5 text-muted-foreground">{sessionNotice}</p>
+                  <Button size="sm" variant="outline" disabled={busy} onClick={() => allowReads([], true)}>
+                    {t('Allow reads for session')}
+                  </Button>
+                </div>
+              )}
+              {remote && !stopped && (
+                <details className="mt-3 text-xs leading-5">
+                  <summary className="cursor-pointer font-medium">{t('Gemini permissions')}</summary>
+                  <p className="mt-1 text-muted-foreground">
+                    {t('In Gemini, open Customize → Connectors → AtrisAgent → App actions. For trusted read actions, select')}{' '}
+                    <strong>{t('Always allow')}</strong>{' '}
+                    {t('where available. Gemini still asks before writes. These settings are separate from AtrisAgent approvals.')}
+                  </p>
+                </details>
+              )}
+              {linked && (!connected || expanded) && (
+                <p className="mt-2 break-words text-xs leading-5 text-muted-foreground">
+                  {t('Shared connection. Ask the agent to use session_list and session_call for this session. Detach to revoke access to this chat only.')}
+                </p>
+              )}
+              {waiting && (
+                <p className="mt-4 text-xs text-muted-foreground">
+                  {data?.status === 'starting' ? t('Preparing your connection…') : t('Trying to restore the same address…')}
+                </p>
+              )}
+              {data?.error && <p role="alert" className="mt-3 break-words text-sm text-destructive">{data.error}</p>}
+              {data && !stopped && (!connected || expanded) && (
+                <>
+                  {data.changed && !connected && data.url && (
+                    <p className="mt-3 text-sm">{t('Reconnect the client with the new address. Your chat is preserved.')}</p>
+                  )}
+                  {data.url && data.status === 'ready' && (
+                    <>
+                      <p className="mb-2 mt-5 text-xs font-medium">{t('MCP server URL')}</p>
+                      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-background p-2">
+                        <code className="min-w-0 flex-1 break-all px-1 text-xs">{data.url}</code>
+                        <Button size="sm" disabled={busy} onClick={() => void copy('URL', data.url!)}>
+                          {copied === 'URL' ? <Check className="size-4" /> : <Copy className="size-4" />}
+                          {copied === 'URL' ? t('Copied') : t('Copy URL')}
+                        </Button>
+                      </div>
+                      <p className="mt-3 text-xs leading-5 text-muted-foreground">
+                        {remote
+                          ? t('Add this server in your web agent’s MCP settings. Compare the pairing code here before allowing access.')
+                          : t('Choose Streamable HTTP in your MCP client. Set the bearer token separately and keep it private.')}
+                      </p>
+                    </>
+                  )}
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    {data.bearer && (
+                      <Button variant="outline" size="sm" onClick={() => void copy('token', data.bearer!)}>
+                        {copied === 'token' ? t('Copied') : t('Copy token')}
+                      </Button>
+                    )}
+                    {!waiting && !linked && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => (confirm ? void act('regenerate') : setConfirm(true))}
+                      >
+                        <RefreshCw className="size-3.5" />
+                        {confirm ? t('Disconnect & replace') : t('Regenerate URL')}
+                      </Button>
+                    )}
+                    {confirm && (
+                      <Button variant="ghost" size="sm" onClick={() => setConfirm(false)}>
+                        {t('Cancel')}
+                      </Button>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
+          {data?.assignment && (
+            <div className="space-y-2 rounded-xl border border-border bg-card p-3 text-sm">
+              <h2 className="font-semibold">
+                <span className="capitalize">{data.assignment.role}</span> · {t('Waiting for agent')}
+              </h2>
+              <p className="break-words">{data.assignment.title}</p>
+              <p className="text-xs text-muted-foreground">
+                {t('The client checks for this task with worker_next and responds with worker_complete.')}
+                {data.assignment.queued > 0 && ' ' + t('In queue: {count}', { count: data.assignment.queued })}
+              </p>
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => void act('cancelWorker', { id: data.assignment?.assignmentId })}>
+                {t('Cancel task')}
+              </Button>
+            </div>
+          )}
+
+          {activity(null)}
+
+          {data && !data.messages.length && !data.jobs.length && (
+            <div className="py-6 text-center text-sm text-muted-foreground">
+              <PlugZap className="mx-auto mb-3 size-6" />
+              {t('Messages are saved here until the agent checks this chat.')}
+            </div>
+          )}
+
+          {data && !data.messages.length && data.jobs.length > 0 && (
+            <div className="flex items-start gap-2.5 rounded-xl border border-border/80 bg-muted/35 px-3.5 py-2.5 text-xs leading-5 text-muted-foreground">
+              <Info className="mt-0.5 size-4 shrink-0 text-primary" />
+              <p>
+                {t('Tool activity is shown above. The connected agent can also reply directly in this chat using chat_send, or you can leave instructions below.')}
+              </p>
+            </div>
+          )}
+
+          {data?.messages.map(m => {
+            const isUser = m.author === 'user';
+            const timeText = new Date(m.sent).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' });
+            return (
+              <Fragment key={m.seq}>
+                <article
+                  className={`max-w-[92%] rounded-2xl border px-4 py-3 text-sm shadow-xs ${
+                    isUser
+                      ? 'self-end border-primary/25 bg-primary/8'
+                      : 'self-start border-border bg-card'
+                  }`}
+                >
+                  <header className="mb-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                    <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                      {isUser
+                        ? <User className="size-3.5 text-primary" />
+                        : <Bot className="size-3.5 text-primary" />}
+                      <span>{isUser ? t('You') : data?.client || t('External agent')}</span>
+                    </span>
+                    {!isUser && data?.client && (
+                      <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
+                        {t('External agent')}
+                      </span>
+                    )}
+                    {isUser && (
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                          m.delivered
+                            ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                            : 'bg-amber-500/10 text-amber-700 dark:text-amber-400'
+                        }`}
+                      >
+                        {m.delivered ? <Check className="size-2.5" /> : <Clock className="size-2.5" />}
+                        {m.delivered ? t('Fetched by agent') : t('Waiting for agent')}
+                      </span>
+                    )}
+                    <time className="ml-auto tabular-nums text-[11px]">{timeText}</time>
+                  </header>
+                  <MarkdownContent content={m.body} className="text-sm [overflow-wrap:anywhere]" />
+                </article>
+                {activity(m.seq)}
+              </Fragment>
+            );
+          })}
+          <div ref={end} />
+        </div>
+      </div>
+
+      {(pair || pending.length > 0) && (
+        <div className="mx-auto max-h-[45%] w-full max-w-3xl overflow-y-auto px-3 py-1">
+          {pair ? (
+            <div className="rounded-xl border border-primary/40 bg-primary/5 p-4 text-sm">
+              <strong className="break-all">{t('Verify {client}', { client: pair.client })}</strong>
+              <p>{t('Only allow access if the code matches your browser.')}</p>
+              <code className="mt-2 block text-lg tracking-widest">{pair.code}</code>
+              <div className="mt-3 flex gap-2">
+                <Button size="sm" disabled={busy} onClick={() => void act('pair', { id: pair.id, allow: true })}>
+                  {t('Allow once')}
+                </Button>
+                <Button size="sm" variant="outline" disabled={busy} onClick={() => void act('pair', { id: pair.id, allow: false })}>
+                  {t('Deny')}
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <McpReview
+              key={pending[pending.length - 1]?.id}
+              pending={pending}
+              busy={busy}
+              allowReads={allowReads}
+              sessionNotice={sessionNotice}
+              decide={(jobId, allow) => void act('decide', { id: jobId, allow })}
+            />
+          )}
+        </div>
+      )}
+
+      <div className={'mx-auto w-full max-w-3xl ' + (compact ? 'p-3 pt-1' : 'p-5 pt-2')}>
+        {(error || pollError) && <p role="alert" className="mb-2 break-words text-sm text-destructive">{error || pollError}</p>}
+        <form
+          className="flex items-end gap-3 rounded-2xl border border-border bg-card p-3 focus-within:border-primary"
+          onSubmit={e => {
+            e.preventDefault();
+            if (draft.trim()) void act('send', { id: draftId.current, text: draft });
+          }}
+        >
+          <textarea
+            aria-label={t('Message external agent')}
+            placeholder={t('Leave a message for the agent…')}
+            rows={compact ? 1 : 2}
+            maxLength={12000}
+            value={draft}
+            disabled={busy}
+            onChange={e => {
+              setDraft(e.target.value);
+              draftId.current = crypto.randomUUID();
+            }}
+            onKeyDown={e => {
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                e.currentTarget.form?.requestSubmit();
+              }
+            }}
+            className="min-w-0 flex-1 resize-none bg-transparent p-1 text-sm outline-none"
+          />
+          <Button aria-label={t('Send message')} size="icon" disabled={busy || !draft.trim()}>
+            <ArrowUp className="size-4" />
+          </Button>
+        </form>
+      </div>
+    </section>
+  );
 }

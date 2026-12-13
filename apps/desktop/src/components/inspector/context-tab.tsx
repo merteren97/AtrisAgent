@@ -6,6 +6,7 @@ import { Card } from '@/components/ui/card';
 import { cn } from '@/lib/utils';
 import { useAgentStore } from '@/stores/agent-store';
 import { useMissionStore } from '@/stores/mission-store';
+import { useI18n } from '@/stores/language-store';
 
 function compactNumber(value?: number): string {
   if (!value) return '—';
@@ -13,6 +14,7 @@ function compactNumber(value?: number): string {
 }
 
 export function ContextTab() {
+  const { t } = useI18n();
   const { activeMissionId, activeTasks, timeline, missions } = useMissionStore();
   const agents = useAgentStore((state) => state.agents);
   const missionAgents = useMemo(
@@ -49,8 +51,8 @@ export function ContextTab() {
     return (
       <div className="flex h-full flex-col items-center justify-center p-8 text-center text-muted-foreground">
         <Layers3 className="mb-3 h-9 w-9 opacity-25" />
-        <div className="text-sm font-medium text-foreground">No mission context</div>
-        <p className="mt-1 max-w-[230px] text-xs">Open or start a mission to inspect what each agent inherits and uses.</p>
+        <div className="text-sm font-medium text-foreground">{t('No mission context')}</div>
+        <p className="mt-1 max-w-[230px] text-xs">{t('Open or start a mission to inspect what each agent inherits and uses.')}</p>
       </div>
     );
   }
@@ -61,8 +63,8 @@ export function ContextTab() {
         <div className="flex items-center gap-2">
           <Layers3 className="h-3.5 w-3.5 text-primary" />
           <div className="min-w-0">
-            <div className="text-xs font-semibold">Context ledger</div>
-            <div className="truncate text-[9px] text-muted-foreground">{activeMission?.title || 'Active mission'}</div>
+            <div className="text-xs font-semibold">{t('Context ledger')}</div>
+            <div className="truncate text-[9px] text-muted-foreground">{activeMission?.title || t('Active mission')}</div>
           </div>
         </div>
         {missionAgents.length > 0 && (
@@ -91,14 +93,14 @@ export function ContextTab() {
           <Card className="space-y-2.5 border-border/80 bg-card/60 p-3 shadow-none">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">
-                <Network className="h-3 w-3" /> Mission context
+                <Network className="h-3 w-3" /> {t('Mission context')}
               </div>
-              <Badge variant="outline" className="h-5 text-[9px]">{activeTasks.length} tasks</Badge>
+              <Badge variant="outline" className="h-5 text-[9px]">{t('{count} tasks', { count: activeTasks.length })}</Badge>
             </div>
             {userRequest ? (
               <p className="line-clamp-5 text-[11px] leading-relaxed text-foreground/90">{userRequest}</p>
             ) : (
-              <p className="text-[10px] text-muted-foreground">The mission request will appear here when it is available in event history.</p>
+              <p className="text-[10px] text-muted-foreground">{t('The mission request will appear here when it is available in event history.')}</p>
             )}
           </Card>
 
@@ -117,13 +119,13 @@ export function ContextTab() {
                 </div>
 
                 <div className="space-y-2">
-                  <ContextRow label="Mission requirements" detail="Inherited from the active mission request" />
-                  {selectedTask && <ContextRow label="Assigned task" detail={selectedTask.title} />}
-                  {selectedAgent.spawnReason && <ContextRow label="Delegation rationale" detail={selectedAgent.spawnReason} icon="sparkles" />}
+                  <ContextRow label={t('Mission requirements')} detail={t('Inherited from the active mission request')} />
+                  {selectedTask && <ContextRow label={t('Assigned task')} detail={selectedTask.title} />}
+                  {selectedAgent.spawnReason && <ContextRow label={t('Delegation rationale')} detail={selectedAgent.spawnReason} icon="sparkles" />}
                   {selectedAgent.workspaceMode && (
                     <ContextRow
-                      label="Workspace boundary"
-                      detail={selectedAgent.workspaceMode === 'isolated_worktree' ? 'Isolated write worktree' : selectedAgent.workspaceMode === 'read_only' ? 'Read-only workspace context' : 'Shared mission workspace'}
+                      label={t('Workspace boundary')}
+                      detail={selectedAgent.workspaceMode === 'isolated_worktree' ? t('Isolated write worktree') : selectedAgent.workspaceMode === 'read_only' ? t('Read-only workspace context') : t('Shared mission workspace')}
                       icon="branch"
                     />
                   )}
@@ -133,10 +135,10 @@ export function ContextTab() {
               <Card className="border-border/80 bg-card/60 p-3 shadow-none">
                 <div className="flex items-center justify-between gap-2">
                   <div>
-                    <div className="text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">Observed context events</div>
-                    <p className="mt-0.5 text-[9px] text-muted-foreground">Explicit attachments and compaction events emitted by the runtime.</p>
+                    <div className="text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">{t('Observed context events')}</div>
+                    <p className="mt-0.5 text-[9px] text-muted-foreground">{t('Explicit attachments and compaction events emitted by the runtime.')}</p>
                   </div>
-                  <Badge variant="outline" className="h-5 shrink-0 text-[9px]">{compactNumber(attachedTokenEstimate)} tokens</Badge>
+                  <Badge variant="outline" className="h-5 shrink-0 text-[9px]">{t('{count} tokens', { count: compactNumber(attachedTokenEstimate) })}</Badge>
                 </div>
 
                 {contextEvents.length ? (
@@ -144,7 +146,7 @@ export function ContextTab() {
                     {contextEvents.map((item) => (
                       <div key={item.id} className="rounded-lg border border-border/60 bg-muted/20 p-2">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-[10px] font-medium text-foreground">{item.eventType === 'agent_context_compacted' ? 'Context compacted' : 'Context attached'}</span>
+                          <span className="text-[10px] font-medium text-foreground">{item.eventType === 'agent_context_compacted' ? t('Context compacted') : t('Context attached')}</span>
                           <span className="text-[9px] text-muted-foreground">{item.timestamp}</span>
                         </div>
                         <p className="mt-0.5 text-[9px] leading-relaxed text-muted-foreground">{item.content}</p>
@@ -153,7 +155,7 @@ export function ContextTab() {
                   </div>
                 ) : (
                   <div className="mt-3 rounded-lg border border-dashed border-border p-3 text-center text-[9px] leading-relaxed text-muted-foreground">
-                    No explicit context attachment events yet. Mission, task, delegation reason, and workspace boundary above are already inherited by this agent.
+                    {t('No explicit context attachment events yet. Mission, task, delegation reason, and workspace boundary above are already inherited by this agent.')}
                   </div>
                 )}
               </Card>
@@ -161,7 +163,7 @@ export function ContextTab() {
           ) : (
             <Card className="border-dashed p-4 text-center shadow-none">
               <FileText className="mx-auto mb-2 h-5 w-5 text-muted-foreground/50" />
-              <p className="text-[10px] text-muted-foreground">No agent has been created for this mission yet.</p>
+              <p className="text-[10px] text-muted-foreground">{t('No agent has been created for this mission yet.')}</p>
             </Card>
           )}
         </div>

@@ -16,6 +16,7 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { useI18n, type TranslationVars } from '@/stores/language-store';
 import { browserUrl, useBrowserStore } from '@/stores/browser-store';
 import { useWorkspaceStore } from '@/stores/workspace-store';
 import { isSharedPlanningWorkspace } from '@/stores/planning-store';
@@ -314,6 +315,7 @@ interface InlineOptions {
   planId?: string;
   onLocalImageLink?: (path: string) => void;
   onLocalFileLink?: (path: string) => void;
+  t: (key: string, vars?: TranslationVars) => string;
 }
 
 function LocalMarkdownImage({
@@ -333,6 +335,7 @@ function LocalMarkdownImage({
   inline?: boolean;
   onLocalImageLink?: (path: string) => void;
 }) {
+  const { t } = useI18n();
   const [url, setUrl] = useState<string>();
   const [error, setError] = useState(false);
   const [open, setOpen] = useState(false);
@@ -340,7 +343,7 @@ function LocalMarkdownImage({
   const activeWorkspace = useWorkspaceStore(s => s.workspaces.find(w => w.id === s.activeWorkspaceId));
   const effectiveCwd = cwd || activeWorkspace?.path || '';
   const normalizedPath = useMemo(() => normalizeImagePath(rawPath), [rawPath]);
-  const displayName = alt || normalizedPath.split(/[\\/]/).pop() || 'Image';
+  const displayName = alt || normalizedPath.split(/[\\/]/).pop() || t('Image');
 
   useEffect(() => {
     if (!error) return;
@@ -452,7 +455,7 @@ function LocalMarkdownImage({
           type="button"
           onClick={handleClick}
           title={normalizedPath}
-          aria-label={`Preview ${displayName}`}
+          aria-label={t('Preview {name}', { name: displayName })}
           className="group my-1 inline-flex max-w-full flex-col overflow-hidden rounded-lg border border-border bg-card text-left align-middle transition-colors hover:border-primary/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <span className="relative flex max-h-64 min-h-20 w-full items-center justify-center overflow-hidden bg-muted/30">
@@ -478,7 +481,7 @@ function LocalMarkdownImage({
               <img src={url} alt={displayName} decoding="async" className="mx-auto max-h-[calc(100vh-9rem)] max-w-full object-contain" />
             ) : (
               <p role="status" className="py-12 text-center text-sm text-muted-foreground">
-                {error ? 'Image unavailable' : 'Loading image…'}
+                {error ? t('Image unavailable') : t('Loading image…')}
               </p>
             )}
             <p className="truncate text-xs text-muted-foreground select-all" title={normalizedPath}>{normalizedPath}</p>
@@ -495,7 +498,7 @@ function LocalMarkdownImage({
           type="button"
           onClick={handleClick}
           title={normalizedPath}
-          aria-label={`Preview ${displayName}`}
+          aria-label={t('Preview {name}', { name: displayName })}
           className="group relative flex w-full flex-col text-left transition-colors hover:bg-muted/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <div className="relative flex max-h-[420px] min-h-36 w-full items-center justify-center overflow-hidden bg-muted/30 p-2">
@@ -540,7 +543,7 @@ function LocalMarkdownImage({
             <img src={url} alt={displayName} decoding="async" className="mx-auto max-h-[calc(100vh-9rem)] max-w-full object-contain" />
           ) : (
             <p role="status" className="py-12 text-center text-sm text-muted-foreground">
-              {error ? 'Image unavailable' : 'Loading image…'}
+              {error ? t('Image unavailable') : t('Loading image…')}
             </p>
           )}
           <p className="truncate text-xs text-muted-foreground select-all" title={normalizedPath}>{normalizedPath}</p>
@@ -571,12 +574,12 @@ function inlineNodes(text: string, keyPrefix: string, options: InlineOptions): R
         const alt = imgMatch[1].trim();
         const target = imgMatch[2].trim();
         if (isSafeLink(target)) {
-          if (isSharedPlanningWorkspace(options.workspaceId)) return <span key={key}>{alt || 'External image'}</span>;
+          if (isSharedPlanningWorkspace(options.workspaceId)) return <span key={key}>{alt || options.t('External image')}</span>;
           return (
             <img
               key={key}
               src={target}
-              alt={alt || 'Image'}
+              alt={alt || options.t('Image')}
               loading="lazy"
               className="my-1 inline-block max-h-64 max-w-full rounded-lg border border-border object-contain"
             />
@@ -669,6 +672,7 @@ function InlineText({ text, prefix, options }: { text: string; prefix: string; o
 }
 
 function CodeBlock({ language, code }: { language: string; code: string }) {
+  const { t } = useI18n();
   const [copied, setCopied] = useState(false);
 
   const copy = async () => {
@@ -681,7 +685,7 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
     <div className="my-3 w-full max-w-full overflow-hidden rounded-lg border border-white/10 bg-zinc-950 shadow-sm">
       <div className="flex items-center justify-between border-b border-white/10 bg-zinc-900 px-3 py-1.5">
         <span className="font-mono text-[10px] font-medium uppercase tracking-wider text-zinc-400">{language || 'text'}</span>
-        <button type="button" onClick={() => void copy()} className="flex items-center justify-center rounded-md p-1.5 text-zinc-400 transition-colors hover:bg-white/10 hover:text-zinc-100" title="Copy code">
+        <button type="button" onClick={() => void copy()} className="flex items-center justify-center rounded-md p-1.5 text-zinc-400 transition-colors hover:bg-white/10 hover:text-zinc-100" title={t('Copy code')}>
           {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
         </button>
       </div>
@@ -697,6 +701,7 @@ function CarouselBlock({
   content: string;
   options: InlineOptions;
 }) {
+  const { t } = useI18n();
   const slides = useMemo(() => {
     const parts = content
       .split(/<!--\s*slide\s*-->/i)
@@ -713,7 +718,7 @@ function CarouselBlock({
     <div
       role="region"
       aria-roledescription="carousel"
-      aria-label="Slide carousel"
+      aria-label={t('Slide carousel')}
       className="my-3 overflow-hidden rounded-xl border border-border bg-muted/20"
     >
       <div className="p-3.5">
@@ -733,7 +738,7 @@ function CarouselBlock({
             variant="ghost"
             size="icon"
             className="h-7 w-7"
-            aria-label="Previous slide"
+            aria-label={t('Previous slide')}
             onClick={() => setActiveIndex(current => (current - 1 + slides.length) % slides.length)}
           >
             <ChevronLeft className="h-4 w-4" />
@@ -747,7 +752,7 @@ function CarouselBlock({
                 <button
                   key={idx}
                   type="button"
-                  aria-label={`Go to slide ${idx + 1}`}
+                  aria-label={t('Go to slide {index}', { index: idx + 1 })}
                   aria-current={idx === safeIndex ? 'true' : undefined}
                   onClick={() => setActiveIndex(idx)}
                   className={cn(
@@ -763,7 +768,7 @@ function CarouselBlock({
             variant="ghost"
             size="icon"
             className="h-7 w-7"
-            aria-label="Next slide"
+            aria-label={t('Next slide')}
             onClick={() => setActiveIndex(current => (current + 1) % slides.length)}
           >
             <ChevronRight className="h-4 w-4" />
@@ -837,10 +842,10 @@ function renderBlocks(blocks: Block[], prefix: string, options: InlineOptions): 
       const src = block.src || '';
       const alt = block.alt || '';
       if (isSafeLink(src)) {
-        if (isSharedPlanningWorkspace(options.workspaceId)) return <p key={key}>{alt || 'External image'}</p>;
+        if (isSharedPlanningWorkspace(options.workspaceId)) return <p key={key}>{alt || options.t('External image')}</p>;
         return (
           <div key={key} className="my-2 overflow-hidden rounded-xl border border-border bg-card/80 p-2">
-            <img src={src} alt={alt || 'Image'} loading="lazy" className="mx-auto max-h-[400px] max-w-full rounded-lg object-contain" />
+            <img src={src} alt={alt || options.t('Image')} loading="lazy" className="mx-auto max-h-[400px] max-w-full rounded-lg object-contain" />
           </div>
         );
       }
@@ -861,11 +866,12 @@ function renderBlocks(blocks: Block[], prefix: string, options: InlineOptions): 
       const kind = block.alertType || 'NOTE';
       const meta = ALERT_STYLES[kind] || ALERT_STYLES.NOTE;
       const Icon = meta.icon;
+      const alertLabel = options.t(meta.label);
       return (
-        <div key={key} role="note" aria-label={meta.label} className={cn('my-2.5 rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed', meta.containerClass)}>
+        <div key={key} role="note" aria-label={alertLabel} className={cn('my-2.5 rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed', meta.containerClass)}>
           <div className={cn('mb-1 flex items-center gap-1.5 font-semibold', meta.headerClass)}>
             <Icon className="h-3.5 w-3.5 shrink-0" />
-            <span>{meta.label}</span>
+            <span>{alertLabel}</span>
           </div>
           {block.text && (
             <div className="text-foreground/90">
@@ -940,6 +946,7 @@ export const MarkdownContent = memo(function MarkdownContent({
   onLocalImageLink,
   onLocalFileLink,
 }: MarkdownContentProps) {
+  const { t } = useI18n();
   const blocks = useMemo(() => parseBlocks(content), [content]);
   const options = useMemo<InlineOptions>(() => ({
     cwd,
@@ -947,7 +954,8 @@ export const MarkdownContent = memo(function MarkdownContent({
     planId,
     onLocalImageLink,
     onLocalFileLink,
-  }), [cwd, workspaceId, planId, onLocalImageLink, onLocalFileLink]);
+    t,
+  }), [cwd, workspaceId, planId, onLocalImageLink, onLocalFileLink, t]);
 
   return (
     <div className={cn('min-w-0 space-y-2.5 break-words', className)}>

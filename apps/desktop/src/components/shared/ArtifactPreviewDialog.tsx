@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { FileText } from 'lucide-react';
 import { MarkdownContent, normalizeFileUri } from '@/components/chat/markdown-content';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { useI18n } from '@/stores/language-store';
 
 export interface SharedToolArtifact {
   title: string;
@@ -71,6 +72,7 @@ export function ArtifactPreviewDialog({
   onClose: () => void;
   onLocalFileLink?: (path: string) => void;
 }) {
+  const { t } = useI18n();
   return (
     <Dialog open={Boolean(artifact)} onOpenChange={(open) => { if (!open) onClose(); }}>
       <DialogContent className="flex max-h-[85vh] w-[min(900px,calc(100vw-2rem))] max-w-none flex-col overflow-hidden sm:max-w-none">
@@ -90,7 +92,7 @@ export function ArtifactPreviewDialog({
           ) : (
             <div className="flex flex-col items-center justify-center gap-2 py-10 text-muted-foreground">
               <FileText className="h-8 w-8 opacity-40" />
-              <p className="text-xs">No inline document content available.</p>
+              <p className="text-xs">{t('No inline document content available.')}</p>
             </div>
           )}
         </div>

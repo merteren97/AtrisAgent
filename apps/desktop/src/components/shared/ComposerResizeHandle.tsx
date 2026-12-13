@@ -1,6 +1,7 @@
 import { useRef, type PointerEvent } from 'react';
 import { GripHorizontal } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { useI18n } from '@/stores/language-store';
 
 export function ComposerResizeHandle({
   height,
@@ -19,6 +20,7 @@ export function ComposerResizeHandle({
   collapseThreshold?: number;
   className?: string;
 }) {
+  const { t } = useI18n();
   const drag = useRef<{ start: number; height: number } | null>(null);
   const ignoreClick = useRef(false);
 
@@ -31,8 +33,8 @@ export function ComposerResizeHandle({
   return (
     <button
       type="button"
-      aria-label="Resize message area"
-      title="Drag to resize · click to expand or collapse"
+      aria-label={t('Resize message area')}
+      title={t('Drag to resize · click to expand or collapse')}
       onClick={() => {
         if (ignoreClick.current) {
           ignoreClick.current = false;

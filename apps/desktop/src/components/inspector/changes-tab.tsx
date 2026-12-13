@@ -4,13 +4,14 @@ import { Button } from '@/components/ui/button';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { ChangesList, ReviewEmpty } from '@/components/dock/ChangesPanel';
 import { useMissionStore } from '@/stores/mission-store';
-import { t, useLanguageStore } from '@/stores/language-store';
+import { useI18n } from '@/stores/language-store';
 import { apiRequest } from '@/lib/api-client';
 
 type WorktreeResult = { kind: 'directory'; path: string; entries: Array<{ path: string; name: string; kind: 'directory' | 'file' }>; truncated: boolean }
   | { kind: 'file'; path: string; content?: string; truncated: boolean; previewUnavailable?: string };
 
 function BuilderFiles({ root }: { root: string }) {
+  const { t } = useI18n();
   const [path, navigate] = useState('');
   const [result, setResult] = useState<{ path: string; data?: WorktreeResult; error?: string }>();
   const [attempt, retry] = useState(0);
@@ -27,24 +28,24 @@ function BuilderFiles({ root }: { root: string }) {
   const error = result?.path === path ? result.error : undefined;
   return <div className="flex min-h-0 flex-1 flex-col">
     {path && <div className="flex shrink-0 items-center gap-1 border-b px-2 py-1 text-xs">
-      <Button variant="ghost" size="icon" aria-label="Parent directory" onClick={() => navigate(path.split('/').slice(0, -1).join('/'))}><ChevronLeft /></Button>
+      <Button variant="ghost" size="icon" aria-label={t('Parent directory')} onClick={() => navigate(path.split('/').slice(0, -1).join('/'))}><ChevronLeft /></Button>
       <span className="truncate font-mono">{path}</span>
     </div>}
     {error ? <ReviewEmpty>{error}<Button size="sm" variant="outline" onClick={() => retry(value => value + 1)}>{t('Retry')}</Button></ReviewEmpty>
-      : !data ? <ReviewEmpty><Loader2 className="size-4 animate-spin" />Loading worker files…</ReviewEmpty>
+      : !data ? <ReviewEmpty><Loader2 className="size-4 animate-spin" />{t('Loading worker files…')}</ReviewEmpty>
       : <ScrollArea className="min-h-0 flex-1">
         {data.kind === 'directory' ? <ul className="p-2">{data.entries.map(entry => <li key={entry.path}><button type="button" onClick={() => navigate(entry.path)} className="flex w-full min-w-0 items-center gap-2 rounded-md p-2 text-left text-xs hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring">
           {entry.kind === 'directory' ? <Folder className="size-3.5 shrink-0" /> : <FileCode2 className="size-3.5 shrink-0" />}
           <span className="truncate">{entry.name}</span>
-        </button></li>)}{!data.entries.length && <li className="p-2 text-xs text-muted-foreground">This directory is empty.</li>}</ul>
-          : <pre className="whitespace-pre-wrap break-all p-3 text-xs">{data.previewUnavailable ? 'Preview unavailable.' : data.content || 'Empty file.'}</pre>}
-        {data.truncated && <p className="px-3 py-2 text-xs text-muted-foreground">Preview truncated.</p>}
+        </button></li>)}{!data.entries.length && <li className="p-2 text-xs text-muted-foreground">{t('This directory is empty.')}</li>}</ul>
+          : <pre className="whitespace-pre-wrap break-all p-3 text-xs">{data.previewUnavailable ? t('Preview unavailable.') : data.content || t('Empty file.')}</pre>}
+        {data.truncated && <p className="px-3 py-2 text-xs text-muted-foreground">{t('Preview truncated.')}</p>}
       </ScrollArea>}
   </div>;
 }
 
 export function ChangesTab() {
-  useLanguageStore(state => state.language);
+  const { t } = useI18n();
   const missionId = useMissionStore(state => state.activeMissionId);
   const tasks = useMissionStore(state => state.activeTasks);
   const [selected, select] = useState('');

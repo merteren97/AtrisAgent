@@ -4,6 +4,7 @@ import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { useMissionStore, type Mission, type MissionStatus } from '@/stores/mission-store';
+import { useI18n } from '@/stores/language-store';
 import { useWorkspaceStore } from '@/stores/workspace-store';
 import { ConversationDeleteDialog } from './ConversationDeleteDialog';
 import {
@@ -75,10 +76,10 @@ function getStatusDescription(status: MissionStatus): string {
   }
 }
 
-function formatDate(value: string): string {
+function formatDate(value: string, locale: string, unknownLabel: string): string {
   const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return 'Unknown date';
-  return new Intl.DateTimeFormat(undefined, {
+  if (Number.isNaN(date.getTime())) return unknownLabel;
+  return new Intl.DateTimeFormat(locale, {
     month: 'short',
     day: 'numeric',
     year: 'numeric',
@@ -88,6 +89,7 @@ function formatDate(value: string): string {
 }
 
 export function MissionHistoryDialog({ open, onOpenChange }: MissionHistoryDialogProps) {
+  const { t, locale } = useI18n();
   const { missions, setActiveMission, activeMissionId } = useMissionStore();
   const { workspaces, activeWorkspaceId, setActiveWorkspace, rememberMission } = useWorkspaceStore();
   const [search, setSearch] = useState('');
@@ -119,10 +121,10 @@ export function MissionHistoryDialog({ open, onOpenChange }: MissionHistoryDialo
   const activeCount = missions.filter((mission) => ACTIVE_MISSION_STATUSES.has(mission.status)).length;
 
   const filters: Array<{ id: HistoryFilter; label: string; count: number }> = [
-    { id: 'all', label: 'All missions', count: missions.length },
-    { id: 'completed', label: 'Completed', count: completedCount },
-    { id: 'attention', label: 'Needs attention', count: attentionCount },
-    { id: 'active', label: 'Active', count: activeCount },
+    { id: 'all', label: t('All missions'), count: missions.length },
+    { id: 'completed', label: t('Completed'), count: completedCount },
+    { id: 'attention', label: t('Needs attention'), count: attentionCount },
+    { id: 'active', label: t('Active'), count: activeCount },
   ];
 
   const handleOpenMission = (missionId: string) => {
@@ -144,48 +146,48 @@ export function MissionHistoryDialog({ open, onOpenChange }: MissionHistoryDialo
                 <History className="h-5 w-5" />
               </div>
               <div className="min-w-0">
-                <p className="text-[10px] font-semibold uppercase tracking-[0.18em] text-primary">Activity archive</p>
-                <DialogTitle className="mt-1 text-xl tracking-tight">Mission history</DialogTitle>
+                <p className="text-[10px] font-semibold uppercase tracking-[0.18em] text-primary">{t('Activity archive')}</p>
+                <DialogTitle className="mt-1 text-xl tracking-tight">{t('Mission history')}</DialogTitle>
                 <DialogDescription className="mt-2 max-w-xl text-xs leading-relaxed">
-                  Reopen a previous conversation and inspect the execution context that shaped its result.
+                  {t('Reopen a previous conversation and inspect the execution context that shaped its result.')}
                 </DialogDescription>
               </div>
             </div>
-            <DialogClose asChild><Button type="button" variant="ghost" size="icon" className="h-8 w-8 shrink-0 rounded-lg text-muted-foreground" aria-label="Close mission history"><X className="h-4 w-4" /></Button></DialogClose>
+            <DialogClose asChild><Button type="button" variant="ghost" size="icon" className="h-8 w-8 shrink-0 rounded-lg text-muted-foreground" aria-label={t('Close mission history')}><X className="h-4 w-4" /></Button></DialogClose>
           </div>
 
           <div className="mt-4 flex flex-wrap items-center gap-2 text-xs">
-            <span className="rounded-full border border-border/70 bg-background/50 px-3 py-1.5 text-muted-foreground"><strong className="mr-1 font-semibold tabular-nums text-foreground">{missions.length}</strong>missions</span>
-            <span className="rounded-full border border-success/20 bg-success/5 px-3 py-1.5 text-success"><strong className="mr-1 font-semibold tabular-nums">{completedCount}</strong>completed</span>
-            <span className="rounded-full border border-warning/20 bg-warning/5 px-3 py-1.5 text-warning"><strong className="mr-1 font-semibold tabular-nums">{attentionCount}</strong>need attention</span>
+            <span className="rounded-full border border-border/70 bg-background/50 px-3 py-1.5 text-muted-foreground"><strong className="mr-1 font-semibold tabular-nums text-foreground">{missions.length}</strong>{t('missions')}</span>
+            <span className="rounded-full border border-success/20 bg-success/5 px-3 py-1.5 text-success"><strong className="mr-1 font-semibold tabular-nums">{completedCount}</strong>{t('completed')}</span>
+            <span className="rounded-full border border-warning/20 bg-warning/5 px-3 py-1.5 text-warning"><strong className="mr-1 font-semibold tabular-nums">{attentionCount}</strong>{t('need attention')}</span>
           </div>
         </DialogHeader>
 
         <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
-          <section aria-label="Mission archive list" className="flex min-h-0 min-w-0 max-h-[46%] flex-col border-b border-border/80 bg-background/30 lg:max-h-none lg:w-[42%] lg:shrink-0 lg:border-b-0 lg:border-r">
+          <section aria-label={t('Mission archive list')} className="flex min-h-0 min-w-0 max-h-[46%] flex-col border-b border-border/80 bg-background/30 lg:max-h-none lg:w-[42%] lg:shrink-0 lg:border-b-0 lg:border-r">
             <div className="min-w-0 shrink-0 space-y-3 p-4">
               <div className="relative">
                 <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-muted-foreground" />
                 <Input
-                  placeholder="Search missions, projects, or checkpoints"
+                  placeholder={t('Search missions, projects, or checkpoints')}
                   className="h-9 border-border/70 bg-card/60 pl-9 pr-9 text-xs"
                   value={search}
                   onChange={(event) => setSearch(event.target.value)}
-                  aria-label="Search mission history"
+                  aria-label={t('Search mission history')}
                 />
                 {search ? (
                   <button
                     type="button"
                     onClick={() => setSearch('')}
                     className="absolute right-2 top-1.5 flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
-                    aria-label="Clear mission search"
+                    aria-label={t('Clear mission search')}
                   >
                     <X className="h-3.5 w-3.5" />
                   </button>
                 ) : null}
               </div>
 
-              <div className="grid grid-cols-2 gap-1.5" role="group" aria-label="Mission history filters">
+              <div className="grid grid-cols-2 gap-1.5" role="group" aria-label={t('Mission history filters')}>
                 {filters.map((item) => (
                   <button
                     key={item.id}
@@ -206,13 +208,13 @@ export function MissionHistoryDialog({ open, onOpenChange }: MissionHistoryDialo
                 {filteredMissions.length === 0 ? (
                   <div className="rounded-xl border border-dashed border-border/80 bg-card/30 px-4 py-10 text-center">
                     <Search className="mx-auto h-5 w-5 text-muted-foreground/60" />
-                    <p className="mt-3 text-xs font-medium text-foreground">No missions found</p>
-                    <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground">Try another search term or clear the active filter.</p>
+                    <p className="mt-3 text-xs font-medium text-foreground">{t('No missions found')}</p>
+                    <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground">{t('Try another search term or clear the active filter.')}</p>
                   </div>
                 ) : filteredMissions.map((mission) => {
                   const isSelected = selectedMission?.id === mission.id;
                   const isActive = activeMissionId === mission.id;
-                  const workspaceName = workspaces.find((workspace) => workspace.id === mission.workspaceId)?.name || 'Unknown workspace';
+                  const workspaceName = workspaces.find((workspace) => workspace.id === mission.workspaceId)?.name || t('Unknown workspace');
                   return (
                     <button
                       key={mission.id}
@@ -227,13 +229,13 @@ export function MissionHistoryDialog({ open, onOpenChange }: MissionHistoryDialo
                       <span className="min-w-0 flex-1">
                         <span className="flex items-center gap-2">
                           <span className="min-w-0 flex-1 truncate text-xs font-semibold text-foreground" title={mission.title}>{mission.title}</span>
-                          {isActive ? <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary" title="Currently open" /> : null}
+                          {isActive ? <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary" title={t('Currently open')} /> : null}
                         </span>
                         <span className="mt-1 flex min-w-0 items-center gap-1.5 text-[10px] text-muted-foreground">
                           <FolderGit2 className="h-3 w-3 shrink-0" />
                           <span className="min-w-0 flex-1 truncate" title={workspaceName}>{workspaceName}</span>
                           <span className="shrink-0 text-muted-foreground/50">·</span>
-                          <span className="shrink-0">{formatDate(mission.createdAt)}</span>
+                          <span className="shrink-0">{formatDate(mission.createdAt, locale, t('Unknown date'))}</span>
                         </span>
                       </span>
                       <ChevronRight className={`h-3.5 w-3.5 shrink-0 transition-transform ${isSelected ? 'translate-x-0.5 text-primary' : 'text-muted-foreground/50 group-hover:text-muted-foreground'}`} />
@@ -244,7 +246,7 @@ export function MissionHistoryDialog({ open, onOpenChange }: MissionHistoryDialo
             </div>
           </section>
 
-          <section aria-label="Selected mission details" className="min-h-0 min-w-0 flex-1 bg-muted/[0.12]">
+          <section aria-label={t('Selected mission details')} className="min-h-0 min-w-0 flex-1 bg-muted/[0.12]">
             {selectedMission ? (
               <div className="h-full min-w-0 overflow-x-hidden overflow-y-auto">
                 <div className="p-4 sm:p-6">
@@ -253,60 +255,60 @@ export function MissionHistoryDialog({ open, onOpenChange }: MissionHistoryDialo
                       {getStatusIcon(selectedMission.status, 'h-5 w-5')}
                     </div>
                     <div className="min-w-0">
-                      <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-muted-foreground">Selected mission</p>
+                      <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-muted-foreground">{t('Selected mission')}</p>
                       <h2 className="mt-1 line-clamp-3 break-words text-base font-semibold leading-6 tracking-tight text-foreground" title={selectedMission.title}>{selectedMission.title}</h2>
                       <div className="mt-2 flex flex-wrap items-center gap-2 text-[10px] text-muted-foreground">
                         <Badge variant={getStatusVariant(selectedMission.status)} className="h-5 gap-1.5 rounded-full px-2 text-[9px] capitalize">
                           {getStatusIcon(selectedMission.status, 'h-3 w-3')}
-                          {getStatusLabel(selectedMission.status)}
+                          {t(getStatusLabel(selectedMission.status))}
                         </Badge>
-                        <span>{formatDate(selectedMission.createdAt)}</span>
+                        <span>{formatDate(selectedMission.createdAt, locale, t('Unknown date'))}</span>
                       </div>
                     </div>
                   </div>
 
                   <div className="mt-4 flex flex-wrap items-center gap-2">
-                    <Button size="sm" variant={activeMissionId === selectedMission.id ? 'outline' : 'default'} className="gap-1.5" onClick={() => handleOpenMission(selectedMission.id)}><ArrowUpRight className="h-3.5 w-3.5" />{activeMissionId === selectedMission.id ? 'Open conversation' : 'Open mission'}</Button>
-                    <Button size="sm" variant="ghost" className="gap-1.5 text-destructive hover:bg-destructive/10 hover:text-destructive" onClick={() => setPendingDelete(selectedMission)}><Trash2 className="h-3.5 w-3.5" />Delete…</Button>
+                    <Button size="sm" variant={activeMissionId === selectedMission.id ? 'outline' : 'default'} className="gap-1.5" onClick={() => handleOpenMission(selectedMission.id)}><ArrowUpRight className="h-3.5 w-3.5" />{activeMissionId === selectedMission.id ? t('Open conversation') : t('Open mission')}</Button>
+                    <Button size="sm" variant="ghost" className="gap-1.5 text-destructive hover:bg-destructive/10 hover:text-destructive" onClick={() => setPendingDelete(selectedMission)}><Trash2 className="h-3.5 w-3.5" />{t('Delete…')}</Button>
                   </div>
 
                   <div className="mt-5 grid grid-cols-2 gap-2 sm:grid-cols-3">
                     <div className="rounded-lg border border-border/70 bg-card/60 p-3">
-                      <div className="flex items-center gap-1.5 text-[9px] font-semibold uppercase tracking-[0.13em] text-muted-foreground"><FolderGit2 className="h-3 w-3 text-primary" />Workspace</div>
-                      <div className="mt-2 truncate text-xs font-medium text-foreground" title={workspaces.find((workspace) => workspace.id === selectedMission.workspaceId)?.name}>{workspaces.find((workspace) => workspace.id === selectedMission.workspaceId)?.name || 'Unknown workspace'}</div>
+                      <div className="flex items-center gap-1.5 text-[9px] font-semibold uppercase tracking-[0.13em] text-muted-foreground"><FolderGit2 className="h-3 w-3 text-primary" />{t('Workspace')}</div>
+                      <div className="mt-2 truncate text-xs font-medium text-foreground" title={workspaces.find((workspace) => workspace.id === selectedMission.workspaceId)?.name}>{workspaces.find((workspace) => workspace.id === selectedMission.workspaceId)?.name || t('Unknown workspace')}</div>
                     </div>
                     <div className="rounded-lg border border-border/70 bg-card/60 p-3">
-                      <div className="flex items-center gap-1.5 text-[9px] font-semibold uppercase tracking-[0.13em] text-muted-foreground"><ListTodo className="h-3 w-3 text-primary" />Tasks</div>
-                      <div className="mt-2 text-xs font-medium text-foreground">{selectedMission.taskCount ?? 'Not recorded'}</div>
+                      <div className="flex items-center gap-1.5 text-[9px] font-semibold uppercase tracking-[0.13em] text-muted-foreground"><ListTodo className="h-3 w-3 text-primary" />{t('Tasks')}</div>
+                      <div className="mt-2 text-xs font-medium text-foreground">{selectedMission.taskCount ?? t('Not recorded')}</div>
                     </div>
                     <div className="col-span-2 rounded-lg border border-border/70 bg-card/60 p-3 sm:col-span-1">
-                      <div className="flex items-center gap-1.5 text-[9px] font-semibold uppercase tracking-[0.13em] text-muted-foreground"><Clock3 className="h-3 w-3 text-primary" />Created</div>
-                      <div className="mt-2 truncate text-xs font-medium text-foreground">{formatDate(selectedMission.createdAt)}</div>
+                      <div className="flex items-center gap-1.5 text-[9px] font-semibold uppercase tracking-[0.13em] text-muted-foreground"><Clock3 className="h-3 w-3 text-primary" />{t('Created')}</div>
+                      <div className="mt-2 truncate text-xs font-medium text-foreground">{formatDate(selectedMission.createdAt, locale, t('Unknown date'))}</div>
                     </div>
                   </div>
 
                   <div className="mt-4 rounded-xl border border-border/70 bg-card/55 p-4">
-                    <div className="flex items-center gap-2 text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground"><Sparkles className="h-3.5 w-3.5 text-primary" />Conversation brief</div>
+                    <div className="flex items-center gap-2 text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground"><Sparkles className="h-3.5 w-3.5 text-primary" />{t('Conversation brief')}</div>
                     <p className="mt-3 whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground/85">{selectedMission.description || selectedMission.title}</p>
                   </div>
 
                   <div className="mt-4 flex gap-3 rounded-xl border border-border/70 bg-background/40 p-4">
                     <div className="mt-0.5 shrink-0">{getStatusIcon(selectedMission.status, 'h-4 w-4')}</div>
                     <div>
-                      <p className="text-xs font-semibold text-foreground">{getStatusLabel(selectedMission.status)}</p>
-                      <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{getStatusDescription(selectedMission.status)}</p>
+                      <p className="text-xs font-semibold text-foreground">{t(getStatusLabel(selectedMission.status))}</p>
+                      <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{t(getStatusDescription(selectedMission.status))}</p>
                     </div>
                   </div>
 
                   {selectedMission.checkpointId ? (
                     <div className="mt-4 rounded-lg border border-border/70 bg-card/40 px-3 py-2.5">
-                      <p className="text-[9px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">Checkpoint reference</p>
+                      <p className="text-[9px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">{t('Checkpoint reference')}</p>
                       <p className="mt-1 break-all font-mono text-[10px] text-foreground/80">{selectedMission.checkpointId}</p>
                     </div>
                   ) : null}
 
                   <p className="mt-6 text-[10px] leading-relaxed text-muted-foreground">
-                    Opening a mission restores its timeline and loads the recorded agent context in the main workspace.
+                    {t('Opening a mission restores its timeline and loads the recorded agent context in the main workspace.')}
                   </p>
                 </div>
               </div>
@@ -315,8 +317,8 @@ export function MissionHistoryDialog({ open, onOpenChange }: MissionHistoryDialo
                 <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-border bg-card text-muted-foreground">
                   <History className="h-5 w-5" />
                 </div>
-                <h2 className="mt-4 text-sm font-semibold text-foreground">Your mission archive is empty</h2>
-                <p className="mt-2 max-w-xs text-xs leading-relaxed text-muted-foreground">Completed and active conversations will appear here when they are available.</p>
+                <h2 className="mt-4 text-sm font-semibold text-foreground">{t('Your mission archive is empty')}</h2>
+                <p className="mt-2 max-w-xs text-xs leading-relaxed text-muted-foreground">{t('Completed and active conversations will appear here when they are available.')}</p>
               </div>
             )}
           </section>
