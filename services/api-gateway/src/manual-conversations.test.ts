@@ -727,9 +727,12 @@ try {
       JSON.stringify({ seq: 1, agent: 'coordinator', text: 'native-1', time: '2026-12-01T10:00:00.000Z' }),
       JSON.stringify({ seq: 2, agent: 'worker-a', text: 'native-3', time: '2026-12-01T10:00:30.000Z' }),
     ].join('\n') + '\n');
-    const managedDir = path.join(temporary, 'manual-subagents');
+    const managedDir = path.resolve(temporary, 'manual-subagents');
     fs.mkdirSync(managedDir, { recursive: true });
-    fs.writeFileSync(path.join(managedDir, `${agyAgent.id}.json`), JSON.stringify({
+    const safeAgyAgentId = String(agyAgent.id).replace(/[^a-zA-Z0-9._-]/g, '');
+    const managedStateFile = path.resolve(managedDir, `${safeAgyAgentId}.json`);
+    assert(managedStateFile.startsWith(managedDir + path.sep), 'Test state path stays inside temp dir');
+    fs.writeFileSync(managedStateFile, JSON.stringify({
       version: 1,
       parentAgentId: agyAgent.id,
       parentName: agyAgent.name,

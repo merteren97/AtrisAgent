@@ -829,7 +829,11 @@ export async function dispatchControlPlaneTool(
         if (view.taskId) watchedTaskToAgent.set(view.taskId, view.id);
       }
 
-      const timeoutMs = Math.min(MAX_AWAIT_TIMEOUT_MS, Math.max(50, Number(args.timeoutMs) || 5_000));
+      const rawTimeout = Number(args.timeoutMs);
+      const boundedTimeoutMs = Number.isFinite(rawTimeout)
+        ? Math.min(MAX_AWAIT_TIMEOUT_MS, Math.max(50, Math.floor(rawTimeout)))
+        : 5_000;
+      const deadlineAt = Date.now() + boundedTimeoutMs;
       const waitFor = args.waitFor === 'any' ? 'any' : 'all';
       const eventHints = new Map<string, { status?: string; resultSummary?: string; error?: string }>();
 
@@ -853,17 +857,17 @@ export async function dispatchControlPlaneTool(
         let settled = false;
         let checking = false;
         let pendingRecheck = false;
+        let lastFallbackAt = Date.now();
         const unsubscribers: Array<() => void> = [];
-        let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
-        let fallbackInterval: ReturnType<typeof setInterval> | undefined;
+        let tickInterval: ReturnType<typeof setInterval> | undefined;
 
         const cleanup = () => {
           for (const unsub of unsubscribers) {
             try { unsub(); } catch { /* ignore */ }
           }
           unsubscribers.length = 0;
-          if (deadlineTimer) clearTimeout(deadlineTimer);
-          if (fallbackInterval) clearInterval(fallbackInterval);
+          if (tickInterval) clearInterval(tickInterval);
+          tickInterval = undefined;
         };
 
         const finish = (completed: boolean, timedOut: boolean, states: AgentView[]) => {
@@ -954,27 +958,30 @@ export async function dispatchControlPlaneTool(
           );
         }
 
-        deadlineTimer = setTimeout(async () => {
-          try {
-            const states = await fetchCurrentStates();
-            finish(isSatisfied(states), !isSatisfied(states), states);
-          } catch (err) {
-            if (!settled) {
-              settled = true;
-              cleanup();
-              reject(err);
-            }
+        // Fixed-interval watchdog checks the bounded deadline without passing user input to timers,
+        // while eventBus listeners wake evaluate() immediately on terminal transitions.
+        const WATCHDOG_TICK_MS = 50;
+        const FALLBACK_POLL_MS = 2_000;
+        tickInterval = setInterval(() => {
+          if (settled) return;
+          const nowMs = Date.now();
+          if (nowMs >= deadlineAt) {
+            void fetchCurrentStates()
+              .then((states) => finish(isSatisfied(states), !isSatisfied(states), states))
+              .catch((err) => {
+                if (!settled) {
+                  settled = true;
+                  cleanup();
+                  reject(err);
+                }
+              });
+            return;
           }
-        }, timeoutMs);
-
-        // Coarse fallback safety check (replaces tight 250ms polling) in case a state transition
-        // occurred out-of-band without an eventBus emission.
-        const fallbackMs = Math.min(2_000, Math.max(500, Math.floor(timeoutMs / 2)));
-        if (timeoutMs > fallbackMs) {
-          fallbackInterval = setInterval(() => {
+          if (nowMs - lastFallbackAt >= FALLBACK_POLL_MS) {
+            lastFallbackAt = nowMs;
             void evaluate();
-          }, fallbackMs);
-        }
+          }
+        }, WATCHDOG_TICK_MS);
 
         // Initial check after subscriptions are armed.
         void evaluate();

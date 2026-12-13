@@ -57,14 +57,23 @@ export function jaccardTokenSimilarity(left: string, right: string): number {
 }
 
 function normalizeScopePath(rawPath: string): string {
-  let normalized = String(rawPath || '')
-    .trim()
-    .replace(/\\/g, '/')
-    .replace(/^\.\//, '')
-    .replace(/\/+/g, '/');
+  let normalized = String(rawPath || '').trim().replace(/\\/g, '/');
+  while (normalized.startsWith('./')) {
+    normalized = normalized.slice(2);
+  }
+  let collapsed = '';
+  for (let i = 0; i < normalized.length; i += 1) {
+    const ch = normalized[i];
+    if (ch === '/' && collapsed.endsWith('/')) continue;
+    collapsed += ch;
+  }
   // Strip trailing glob wildcards so `src/**` and `src/auth.ts` overlap cleanly.
-  normalized = normalized.replace(/\/\*\*$/, '').replace(/\/\*$/, '').replace(/\/+$/, '');
-  return normalized.toLowerCase();
+  while (collapsed.endsWith('/**') || collapsed.endsWith('/*') || collapsed.endsWith('/')) {
+    if (collapsed.endsWith('/**')) collapsed = collapsed.slice(0, -3);
+    else if (collapsed.endsWith('/*')) collapsed = collapsed.slice(0, -2);
+    else collapsed = collapsed.slice(0, -1);
+  }
+  return collapsed.toLowerCase();
 }
 
 export function scopePathsOverlap(pathA: string, pathB: string): boolean {

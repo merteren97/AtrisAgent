@@ -358,7 +358,7 @@ export class PolicyEngine {
         return { allowed: false, reason: `Command execution blocked by denylist (${denied}): ${command}` };
       }
     }
-    if (/\brm\s+(?:.*?\s)?(?:-[a-z]*r[a-z]*\s+-[a-z]*f[a-z]*|-[a-z]*f[a-z]*\s+-[a-z]*r[a-z]*|-[a-z]*(?:rf|fr)[a-z]*|--recursive\b.*--force\b|--force\b.*--recursive\b)/i.test(normalizedCmd)) {
+    if (hasRmRecursiveForce(normalizedCmd)) {
       return { allowed: false, reason: `Command execution blocked by denylist (rm -rf): ${command}` };
     }
 
@@ -514,8 +514,60 @@ export class PolicyEngine {
 import fs from 'node:fs';
 import path from 'node:path';
 
-const WINDOWS_POWERSHELL_PREFIX_RE = /^(?:"[^"]*?(?:powershell|pwsh)(?:\.exe)?"|(?:[a-z]:[\\/][^"\s]*?[\\/])?(?:powershell|pwsh)(?:\.exe)?)(?:\s+(?:-noprofile|-nop|-nologo|-noninteractive|-noni|-sta|-mta|-executionpolicy\s+\S+|-ep\s+\S+|-outputformat\s+\S+|-inputformat\s+\S+|-windowstyle\s+\S+))*\s+-(?:command|c)\s+([\s\S]+)$/i;
-const WINDOWS_CMD_PREFIX_RE = /^(?:"[^"]*?cmd(?:\.exe)?"|(?:[a-z]:[\\/][^"\s]*?[\\/])?cmd(?:\.exe)?)(?:\s+\/(?:d|s|q|a|u|e:(?:on|off)|v:(?:on|off)))*\s+\/c\s+([\s\S]+)$/i;
+function hasRmRecursiveForce(normalizedCmd: string): boolean {
+  const tokens = normalizedCmd.split(' ').filter(Boolean);
+  for (let i = 0; i < tokens.length; i += 1) {
+    if (tokens[i] !== 'rm') continue;
+    let hasRecursive = false;
+    let hasForce = false;
+    for (let j = i + 1; j < tokens.length; j += 1) {
+      const token = tokens[j];
+      if (token === '--') break;
+      if (token === '--recursive') {
+        hasRecursive = true;
+      } else if (token === '--force') {
+        hasForce = true;
+      } else if (token.startsWith('-') && !token.startsWith('--') && token.length > 1) {
+        const flags = token.slice(1);
+        if (/^[a-z]+$/.test(flags)) {
+          if (flags.includes('r')) hasRecursive = true;
+          if (flags.includes('f')) hasForce = true;
+        }
+      }
+      if (hasRecursive && hasForce) return true;
+    }
+  }
+  return false;
+}
+
+const POWERSHELL_STANDALONE_FLAGS = new Set([
+  '-noprofile', '-nop', '-nologo', '-noninteractive', '-noni', '-sta', '-mta',
+]);
+const POWERSHELL_VALUE_FLAGS = new Set([
+  '-executionpolicy', '-ep', '-outputformat', '-inputformat', '-windowstyle',
+]);
+const CMD_SAFE_FLAGS = new Set([
+  '/d', '/s', '/q', '/a', '/u', '/e:on', '/e:off', '/v:on', '/v:off',
+]);
+
+function readLeadingToken(input: string, startIndex: number): { token: string; nextIndex: number } | null {
+  let i = startIndex;
+  while (i < input.length && /\s/.test(input[i])) i += 1;
+  if (i >= input.length) return null;
+  if (input[i] === '"') {
+    const close = input.indexOf('"', i + 1);
+    if (close === -1) return null;
+    return { token: input.slice(i + 1, close), nextIndex: close + 1 };
+  }
+  let end = i;
+  while (end < input.length && !/\s/.test(input[end])) end += 1;
+  return { token: input.slice(i, end), nextIndex: end };
+}
+
+function isExecutableNamed(token: string, names: string[]): boolean {
+  const base = token.replace(/\\/g, '/').split('/').pop()?.toLowerCase() || '';
+  return names.includes(base);
+}
 
 function unwrapMatchingQuotes(value: string): string {
   const trimmed = value.trim();
@@ -544,15 +596,52 @@ function unwrapMatchingQuotes(value: string): string {
 
 function unwrapWindowsShellCommand(command: string): { unwrapped: boolean; command: string } {
   const trimmed = command.trim();
-  const psMatch = trimmed.match(WINDOWS_POWERSHELL_PREFIX_RE);
-  if (psMatch) {
-    const inner = unwrapMatchingQuotes(psMatch[1]);
-    if (inner) return { unwrapped: true, command: inner };
+  const exe = readLeadingToken(trimmed, 0);
+  if (!exe) return { unwrapped: false, command: trimmed };
+
+  if (isExecutableNamed(exe.token, ['powershell', 'powershell.exe', 'pwsh', 'pwsh.exe'])) {
+    let cursor = exe.nextIndex;
+    while (cursor < trimmed.length) {
+      const next = readLeadingToken(trimmed, cursor);
+      if (!next) break;
+      const lower = next.token.toLowerCase();
+      if (lower === '-command' || lower === '-c') {
+        const rest = trimmed.slice(next.nextIndex).trim();
+        const inner = unwrapMatchingQuotes(rest);
+        if (inner) return { unwrapped: true, command: inner };
+        break;
+      }
+      if (POWERSHELL_STANDALONE_FLAGS.has(lower)) {
+        cursor = next.nextIndex;
+        continue;
+      }
+      if (POWERSHELL_VALUE_FLAGS.has(lower)) {
+        const val = readLeadingToken(trimmed, next.nextIndex);
+        if (!val) break;
+        cursor = val.nextIndex;
+        continue;
+      }
+      break;
+    }
+  } else if (isExecutableNamed(exe.token, ['cmd', 'cmd.exe'])) {
+    let cursor = exe.nextIndex;
+    while (cursor < trimmed.length) {
+      const next = readLeadingToken(trimmed, cursor);
+      if (!next) break;
+      const lower = next.token.toLowerCase();
+      if (lower === '/c') {
+        const rest = trimmed.slice(next.nextIndex).trim();
+        const inner = unwrapMatchingQuotes(rest);
+        if (inner) return { unwrapped: true, command: inner };
+        break;
+      }
+      if (CMD_SAFE_FLAGS.has(lower)) {
+        cursor = next.nextIndex;
+        continue;
+      }
+      break;
+    }
   }
-  const cmdMatch = trimmed.match(WINDOWS_CMD_PREFIX_RE);
-  if (cmdMatch) {
-    const inner = unwrapMatchingQuotes(cmdMatch[1]);
-    if (inner) return { unwrapped: true, command: inner };
-  }
+
   return { unwrapped: false, command: trimmed };
 }

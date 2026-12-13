@@ -2214,14 +2214,22 @@ async function resolveWorktreeReadableRoots(worktreePath: string, workspacePath?
   let foundCommonDir = false;
   const gitPointerPath = path.join(resolvedWorktree, '.git');
   try {
-    const stat = fs.lstatSync(gitPointerPath);
-    if (stat.isFile()) {
-      const content = fs.readFileSync(gitPointerPath, 'utf8');
+    const fd = fs.openSync(gitPointerPath, 'r');
+    let content = '';
+    try {
+      const stat = fs.fstatSync(fd);
+      if (stat.isFile()) {
+        content = fs.readFileSync(fd, 'utf8');
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (content) {
       const match = content.match(/^gitdir:\s*(.+)$/im);
       if (match?.[1]) {
         const gitDir = path.resolve(resolvedWorktree, match[1].trim());
         const commonDirFile = path.join(gitDir, 'commondir');
-        if (fs.existsSync(commonDirFile)) {
+        try {
           const commonRel = fs.readFileSync(commonDirFile, 'utf8').trim();
           if (commonRel) {
             const commonDir = path.resolve(gitDir, commonRel);
@@ -2229,6 +2237,8 @@ async function resolveWorktreeReadableRoots(worktreePath: string, workspacePath?
             addRoot(path.dirname(commonDir));
             foundCommonDir = true;
           }
+        } catch {
+          // Missing or unreadable commondir; fall back to path heuristic below.
         }
         if (!foundCommonDir) {
           const normalizedGitDir = gitDir.replace(/\\/g, '/');

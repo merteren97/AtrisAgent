@@ -252,20 +252,29 @@ function sleepSync(ms: number): void {
   }
 }
 
-function writeJsonAtomic(filename: string, value: unknown): void {
-  fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
-  const temp = `${filename}.${process.pid}.${randomUUID()}.tmp`;
-  fs.writeFileSync(temp, JSON.stringify(value, null, 2), { encoding: 'utf8', mode: 0o600 });
+function writeJsonAtomic(rootDir: string, fileName: string, value: unknown): void {
+  const resolvedRoot = path.resolve(rootDir);
+  const safeBaseName = path.basename(fileName);
+  const targetFile = path.resolve(resolvedRoot, safeBaseName);
+  if (!targetFile.startsWith(resolvedRoot + path.sep)) {
+    throw Object.assign(new Error('Invalid state file path.'), { status: 400 });
+  }
+  fs.mkdirSync(resolvedRoot, { recursive: true, mode: 0o700 });
+  const tempFile = path.resolve(resolvedRoot, `${safeBaseName}.${process.pid}.${randomUUID()}.tmp`);
+  if (!tempFile.startsWith(resolvedRoot + path.sep)) {
+    throw Object.assign(new Error('Invalid temporary state file path.'), { status: 400 });
+  }
+  fs.writeFileSync(tempFile, JSON.stringify(value, null, 2), { encoding: 'utf8', mode: 0o600 });
   const maxAttempts = 4;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
-      fs.renameSync(temp, filename);
+      fs.renameSync(tempFile, targetFile);
       return;
     } catch (error: any) {
       const code = error?.code;
       const retryable = code === 'EPERM' || code === 'EBUSY' || code === 'EACCES';
       if (!retryable || attempt === maxAttempts) {
-        try { fs.rmSync(temp, { force: true }); } catch { /* ignore */ }
+        try { fs.rmSync(tempFile, { force: true }); } catch { /* ignore */ }
         throw error;
       }
       sleepSync(15 * attempt);
@@ -323,25 +332,26 @@ export class ManualSubagentManager {
   private closing = false;
 
   constructor(options: ManualSubagentManagerOptions) {
-    this.storageDir = path.join(options.dataDir, 'manual-subagents');
+    this.storageDir = path.resolve(options.dataDir, 'manual-subagents');
     this.runtimeHost = options.runtimeHost;
     this.createAdapter = options.createAdapter ?? defaultCreateAdapter;
     this.turnTimeoutMs = Math.max(1_000, options.turnTimeoutMs ?? DEFAULT_TURN_TIMEOUT_MS);
   }
 
-  private stateFile(parentAgentId: string): string {
+  private stateFileName(parentAgentId: string): string {
     if (!SAFE_ID_RE.test(parentAgentId)) {
       throw Object.assign(new Error('Invalid parent agent identifier.'), { status: 400 });
     }
-    return path.join(this.storageDir, `${parentAgentId}.json`);
+    return `${parentAgentId}.json`;
   }
 
   private loadParentState(parentAgentId: string): PersistedParentState | undefined {
     const cached = this.parents.get(parentAgentId);
     if (cached) return cached;
     if (!SAFE_ID_RE.test(parentAgentId)) return undefined;
-    const filename = this.stateFile(parentAgentId);
-    if (!fs.existsSync(filename)) return undefined;
+    const resolvedRoot = path.resolve(this.storageDir);
+    const filename = path.resolve(resolvedRoot, this.stateFileName(parentAgentId));
+    if (!filename.startsWith(resolvedRoot + path.sep)) return undefined;
     try {
       const parsed = JSON.parse(fs.readFileSync(filename, 'utf8')) as PersistedParentState;
       if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.subagents)) return undefined;
@@ -394,7 +404,7 @@ export class ManualSubagentManager {
     const state = this.parents.get(parentAgentId);
     if (!state) return;
     try {
-      writeJsonAtomic(this.stateFile(parentAgentId), state);
+      writeJsonAtomic(this.storageDir, this.stateFileName(parentAgentId), state);
     } catch (error) {
       console.warn('[ManualSubagents] Could not persist subagent state:', error instanceof Error ? error.message : error);
     }
@@ -1483,7 +1493,11 @@ export class ManualSubagentManager {
     if (removePersisted) {
       this.parents.delete(parentAgentId);
       try {
-        fs.rmSync(this.stateFile(parentAgentId), { force: true });
+        const resolvedRoot = path.resolve(this.storageDir);
+        const target = path.resolve(resolvedRoot, this.stateFileName(parentAgentId));
+        if (target.startsWith(resolvedRoot + path.sep)) {
+          fs.rmSync(target, { force: true });
+        }
       } catch {
         // Ignore cleanup failure.
       }
