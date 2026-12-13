@@ -53,6 +53,7 @@ export function SchematicCanvas({ missionId, onSelectScope }: SchematicCanvasPro
   const snapshot = useOrchestrationGraphStore((s) => s.snapshotsByMission[missionId]);
   const loading = useOrchestrationGraphStore((s) => Boolean(s.loadingByMission[missionId]));
   const error = useOrchestrationGraphStore((s) => s.errorByMission[missionId]);
+  const outcomeByTaskId = useOrchestrationGraphStore((s) => s.outcomeByTaskId);
   const selectedNodeId = useOrchestrationGraphStore((s) => s.selectedNodeId);
   const canvasMode = useOrchestrationGraphStore((s) => s.canvasMode);
   const hydrateMissionGraph = useOrchestrationGraphStore((s) => s.hydrateMissionGraph);
@@ -61,6 +62,7 @@ export function SchematicCanvas({ missionId, onSelectScope }: SchematicCanvasPro
 
   const [positions, setPositions] = useState<LayoutPositionMap>({});
   const flowInstanceRef = useRef<ReactFlowInstance<SchematicFlowNode, Edge> | null>(null);
+  const hasInitialFitRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (!missionId) return;
@@ -84,16 +86,19 @@ export function SchematicCanvas({ missionId, onSelectScope }: SchematicCanvasPro
     }).then((computed) => {
       if (cancelled) return;
       setPositions(computed);
-      window.requestAnimationFrame(() => {
-        if (!cancelled) {
-          flowInstanceRef.current?.fitView({ padding: 0.2, duration: 150 });
-        }
-      });
+      if (!hasInitialFitRef.current.has(missionId)) {
+        window.requestAnimationFrame(() => {
+          if (!cancelled && flowInstanceRef.current && !hasInitialFitRef.current.has(missionId)) {
+            hasInitialFitRef.current.add(missionId);
+            flowInstanceRef.current.fitView({ padding: 0.2, duration: 150 });
+          }
+        });
+      }
     });
     return () => {
       cancelled = true;
     };
-  }, [structuralKey]);
+  }, [missionId, structuralKey]);
 
   const handleSelectScope = useCallback(
     (scope: { taskId: string | null; agentId: string | null }) => {
@@ -110,6 +115,8 @@ export function SchematicCanvas({ missionId, onSelectScope }: SchematicCanvasPro
       ['running', 'claimed'].includes(t.status.toLowerCase()),
     ).length;
 
+    const latestDecision = snapshot.decisions?.[snapshot.decisions.length - 1];
+
     const nodes: SchematicFlowNode[] = [
       {
         id: ORCHESTRATOR_NODE_ID,
@@ -122,6 +129,7 @@ export function SchematicCanvas({ missionId, onSelectScope }: SchematicCanvasPro
           taskCount: structure.activeTasks.length,
           activeCount,
           selected: selectedNodeId === null,
+          latestDecision,
         },
       },
     ];
@@ -134,6 +142,7 @@ export function SchematicCanvas({ missionId, onSelectScope }: SchematicCanvasPro
       const pendingApproval = snapshot.approvals.find(
         (ap) => ap.taskId === task.id && ap.status === 'pending',
       );
+      const outcome = outcomeByTaskId[task.id] || snapshot.taskOutcomes?.[task.id];
       nodes.push({
         id: task.id,
         type: 'agentTask',
@@ -144,6 +153,7 @@ export function SchematicCanvas({ missionId, onSelectScope }: SchematicCanvasPro
           agent,
           latestAttempt,
           pendingApproval,
+          outcome,
           selected: selectedNodeId === task.id,
         },
       });
@@ -177,7 +187,7 @@ export function SchematicCanvas({ missionId, onSelectScope }: SchematicCanvasPro
     }
 
     return nodes;
-  }, [snapshot, structure, positions, missionId, selectedNodeId]);
+  }, [snapshot, structure, positions, missionId, selectedNodeId, outcomeByTaskId]);
 
   const flowEdges = useMemo<Edge[]>(() => {
     if (!snapshot || !structure) return [];
@@ -195,12 +205,18 @@ export function SchematicCanvas({ missionId, onSelectScope }: SchematicCanvasPro
       const targetApproval = targetTask
         ? snapshot.approvals.find((ap) => ap.taskId === targetTask.id && ap.status === 'pending')
         : undefined;
+      const targetOutcome = targetTask
+        ? outcomeByTaskId[targetTask.id] || snapshot.taskOutcomes?.[targetTask.id]
+        : undefined;
 
       const targetVisual = targetTask
-        ? resolveTaskVisualState(targetTask, targetAgent, targetApproval, targetLatestAttempt)
+        ? resolveTaskVisualState(targetTask, targetAgent, targetApproval, targetLatestAttempt, targetOutcome)
         : 'idle';
       const sourceLatestAttempt = sourceTask
         ? snapshot.attempts.filter((a) => a.taskId === sourceTask.id).slice(-1)[0]
+        : undefined;
+      const sourceOutcome = sourceTask
+        ? outcomeByTaskId[sourceTask.id] || snapshot.taskOutcomes?.[sourceTask.id]
         : undefined;
       const sourceVisual = sourceTask
         ? resolveTaskVisualState(
@@ -208,22 +224,32 @@ export function SchematicCanvas({ missionId, onSelectScope }: SchematicCanvasPro
             findAgentForTask(snapshot.agents, sourceTask.id, sourceTask.assignedAgentId),
             undefined,
             sourceLatestAttempt,
+            sourceOutcome,
           )
         : 'idle';
 
-      const isActive = targetVisual === 'running' || sourceVisual === 'running';
+      const isHierarchy = edge.kind === 'hierarchy';
+      const isActive = !isHierarchy && (targetVisual === 'running' || sourceVisual === 'running');
       const isFailureOrRetry =
-        targetVisual === 'failed' ||
-        targetTask?.status === 'revision_requested' ||
-        targetVisual === 'waiting_approval';
+        !isHierarchy &&
+        (targetVisual === 'failed' ||
+          targetVisual === 'revising' ||
+          targetVisual === 'env_blocked' ||
+          targetVisual === 'waiting_approval');
 
-      const strokeColor = isFailureOrRetry
-        ? targetVisual === 'waiting_approval'
-          ? 'hsl(var(--warning))'
-          : 'hsl(var(--destructive))'
-        : isActive
-          ? 'hsl(var(--primary))'
-          : 'hsl(var(--muted-foreground) / 0.45)';
+      const strokeColor = isHierarchy
+        ? 'hsl(var(--muted-foreground) / 0.35)'
+        : isFailureOrRetry
+          ? targetVisual === 'waiting_approval'
+            ? 'hsl(var(--warning))'
+            : targetVisual === 'revising'
+              ? 'rgb(168 85 247)'
+              : targetVisual === 'env_blocked'
+                ? 'rgb(249 115 22)'
+                : 'hsl(var(--destructive))'
+          : isActive
+            ? 'hsl(var(--primary))'
+            : 'hsl(var(--muted-foreground) / 0.45)';
 
       return {
         id: edge.id,
@@ -233,18 +259,22 @@ export function SchematicCanvas({ missionId, onSelectScope }: SchematicCanvasPro
         animated: isActive,
         style: {
           stroke: strokeColor,
-          strokeWidth: isActive ? 2 : 1.5,
-          ...(isFailureOrRetry ? { strokeDasharray: '6 4' } : {}),
+          strokeWidth: isHierarchy ? 1.25 : isActive ? 2 : 1.5,
+          ...(isHierarchy
+            ? { strokeDasharray: '4 4' }
+            : isFailureOrRetry
+              ? { strokeDasharray: '6 4' }
+              : {}),
         },
         markerEnd: {
           type: MarkerType.ArrowClosed,
           color: strokeColor,
-          width: 14,
-          height: 14,
+          width: isHierarchy ? 11 : 14,
+          height: isHierarchy ? 11 : 14,
         },
       };
     });
-  }, [snapshot, structure]);
+  }, [snapshot, structure, outcomeByTaskId]);
 
   const onNodeClick = useCallback(
     (_: unknown, node: Node) => {
@@ -392,8 +422,13 @@ export function SchematicCanvas({ missionId, onSelectScope }: SchematicCanvasPro
             onNodeClick={onNodeClick}
             onInit={(instance) => {
               flowInstanceRef.current = instance;
+              if (Object.keys(positions).length > 0 && !hasInitialFitRef.current.has(missionId)) {
+                hasInitialFitRef.current.add(missionId);
+                window.requestAnimationFrame(() => {
+                  instance.fitView({ padding: 0.2, duration: 150 });
+                });
+              }
             }}
-            fitView
             fitViewOptions={{ padding: 0.24 }}
             minZoom={0.25}
             maxZoom={1.75}

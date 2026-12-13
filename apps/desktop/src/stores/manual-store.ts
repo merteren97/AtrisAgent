@@ -32,6 +32,9 @@ export interface ManualToolItem {
   detail?: string;
   output?: string;
   status: 'running' | 'completed' | 'failed';
+  mcpServer?: string;
+  mcpTool?: string;
+  toolCategory?: 'coordination' | 'subagent' | 'artifact' | 'standard';
   subagent?: ManualToolSubagent;
   artifact?: ManualToolArtifact;
 }
@@ -67,6 +70,11 @@ export interface ManualSwarmMember {
   workspaceMode?: 'inherit' | 'share' | 'branch';
   state: 'working' | 'waiting' | 'stopped' | 'killed';
   completedSignaled?: boolean;
+  failed?: boolean;
+  error?: string;
+  statusMessage?: string;
+  runtimeType?: string;
+  accessMode?: 'read-only' | 'workspace-write';
   task?: string;
   threadTitle?: string;
 }
@@ -93,6 +101,8 @@ export interface ManualSwarmSummary {
   latestBoardSeq: number;
 }
 export interface ManualSwarmBoardMessage {
+  id?: string;
+  source?: 'native' | 'managed';
   seq: number;
   agent: string;
   text: string;

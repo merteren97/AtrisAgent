@@ -37,7 +37,7 @@ import {
   revokeControlPlaneAgent,
   type PreparedControlPlaneSession,
 } from '../control-plane';
-import { findExecutable, getHelpText, redactSecrets, runCommand, runtimeProfileEnv, spawnHidden, terminateProcessTree } from '../runtime-utils';
+import { findExecutable, getHelpText, redactSecrets, runCommand, runtimeProfileEnv, sanitizedChildEnv, spawnHidden, terminateProcessTree } from '../runtime-utils';
 
 const MAX_AUTH_OUTPUT_CHARS = 32_768;
 const MAX_STREAM_BUFFER_CHARS = 2 * 1024 * 1024;
@@ -168,7 +168,7 @@ export class ClaudeCodeAdapter extends BaseRuntimeAdapter {
     if (typeof options.email === 'string' && method !== 'setup_token') args.push('--email', options.email);
 
     const child = spawnHidden('claude', args, {
-      env: { ...process.env, ...this.env(profileId) },
+      env: { ...sanitizedChildEnv(process.env), ...this.env(profileId) },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     const flow: PendingAuth = { process: child, profileId, output: '' };
@@ -329,12 +329,17 @@ export class ClaudeCodeAdapter extends BaseRuntimeAdapter {
     const cwd = options.worktreePath || options.cwd || process.cwd();
     const controlPlane = prepareControlPlaneSession(options, sessionId);
     const mcpConfig = createClaudeMcpConfig(controlPlane);
-    const stagedAttachments = stageWorkspaceAttachments(cwd, options.attachments);
+    const readOnly = isReadOnlyAgentRole(options.role) && options.accessMode !== 'workspace-write';
+    const stagedAttachments = stageWorkspaceAttachments(cwd, options.attachments, {
+      readOnly,
+      sessionId,
+    });
     const prompt = appendStagedAttachmentsToPrompt(
       appendControlPlaneInstructions(options.prompt, controlPlane, cwd),
       stagedAttachments.staged,
     );
-    const args = buildClaudeSpawnArgs(options, prompt, capabilities, mcpConfig.path, controlPlane);
+    const extraReadableRoots = readOnly && stagedAttachments.stageDir ? [stagedAttachments.stageDir] : [];
+    const args = buildClaudeSpawnArgs(options, prompt, capabilities, mcpConfig.path, controlPlane, extraReadableRoots);
 
     const session: AgentSession = {
       id: sessionId, agentInstanceId: sessionId, runtimeSessionId: options.providerSessionId || '',
@@ -346,8 +351,9 @@ export class ClaudeCodeAdapter extends BaseRuntimeAdapter {
       child = this.spawnProcess('claude', args, {
         cwd,
         env: {
-          ...process.env,
+          ...sanitizedChildEnv(process.env),
           ...this.env(options.profileId),
+          GIT_OPTIONAL_LOCKS: '0',
           ...options.env,
           ...controlPlaneEnv(controlPlane),
         },
@@ -534,14 +540,21 @@ function correlationFields(message: Record<string, any>): { runId?: string; atte
 
 const CLAUDE_BUILDER_SAFE_TOOLS = ['Bash', 'Read', 'Edit', 'Write', 'MultiEdit', 'Glob', 'Grep'] as const;
 const CLAUDE_READ_ONLY_TOOLS = ['Read', 'Glob', 'Grep'] as const;
+const CLAUDE_READ_ONLY_GIT_TOOLS = [
+  'Bash(git status:*)',
+  'Bash(git diff:*)',
+  'Bash(git log:*)',
+  'Bash(git show:*)',
+] as const;
 const SHELL_CAPABILITY_HINTS = new Set(['run_command', 'testing', 'build', 'lint']);
 
 export function buildClaudeSpawnArgs(
-  options: Pick<SpawnAgentOptions, 'model' | 'reasoningLevel' | 'role' | 'accessMode' | 'providerSessionId' | 'profileCapabilities'>,
+  options: Pick<SpawnAgentOptions, 'model' | 'reasoningLevel' | 'role' | 'accessMode' | 'providerSessionId' | 'profileCapabilities' | 'readableRoots'>,
   prompt: string,
   capabilities: Pick<CapabilitySnapshot, 'reasoningControl'>,
   mcpConfigPath?: string,
   controlPlane?: Pick<PreparedControlPlaneSession, 'serverName' | 'planningScope'>,
+  extraReadableRoots: string[] = [],
 ): string[] {
   const args = ['-p', prompt, '--output-format', 'stream-json', '--verbose'];
   if (options.providerSessionId && options.providerSessionId.trim()) {
@@ -554,6 +567,11 @@ export function buildClaudeSpawnArgs(
   const readOnly = isReadOnlyAgentRole(options.role) && options.accessMode !== 'workspace-write';
   args.push('--permission-mode', readOnly ? 'plan' : 'acceptEdits');
 
+  const addDirs = [...new Set([...(options.readableRoots || []), ...extraReadableRoots].filter(Boolean))];
+  for (const dir of addDirs) {
+    args.push('--add-dir', dir);
+  }
+
   const needsShellForQa = roleLower === 'qa' && (
     !options.profileCapabilities?.length
     || options.profileCapabilities.some((cap) => SHELL_CAPABILITY_HINTS.has(String(cap).toLowerCase()))
@@ -563,6 +581,8 @@ export function buildClaudeSpawnArgs(
     allowedTools.push(...CLAUDE_BUILDER_SAFE_TOOLS);
   } else if (needsShellForQa) {
     allowedTools.push('Bash', ...CLAUDE_READ_ONLY_TOOLS);
+  } else if (roleLower === 'reviewer' || roleLower === 'researcher') {
+    allowedTools.push(...CLAUDE_READ_ONLY_TOOLS, ...CLAUDE_READ_ONLY_GIT_TOOLS);
   } else if (mcpConfigPath) {
     allowedTools.push(...CLAUDE_READ_ONLY_TOOLS);
   }

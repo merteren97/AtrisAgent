@@ -25,6 +25,10 @@ export interface SupervisorTurnRuntimeRequest {
   profileId?: string;
   agentProfile?: Record<string, unknown>;
   profile?: Record<string, unknown>;
+  /** When true, attaches Atris mission coordination MCP bound to the real missionId so the Orchestrator can control subagents live. */
+  enableCoordinationMcp?: boolean;
+  /** Semantic phase for observability events. */
+  phase?: 'decision' | 'reentry' | 'synthesis' | 'turn';
 }
 
 export interface SupervisorPlanningModel {

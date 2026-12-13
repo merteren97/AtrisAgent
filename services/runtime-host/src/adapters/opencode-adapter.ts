@@ -42,6 +42,7 @@ import {
   redactSecrets,
   runCommand,
   runtimeProfileEnv,
+  sanitizedChildEnv,
   spawnHidden,
   terminateProcessTree,
   waitForHttp,
@@ -108,11 +109,12 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
   private v2Forms = new Map<string, V2Field[]>();
   private v2ToolNames = new Map<string, Map<string, string>>();
   private abortControllers = new Map<string, AbortController>();
-  private sessionContext = new Map<string, { missionId: string; taskId: string; attemptId?: string; runId?: string; serverKey: string; runtimeSessionId: string }>();
+  private sessionContext = new Map<string, { missionId: string; taskId: string; attemptId?: string; runId?: string; serverKey: string; runtimeSessionId: string; preserveProviderSession?: boolean }>();
+  private accumulatedTextBySession = new Map<string, { text: string; lastPartId?: string; lastSnapshot?: string }>();
   private pendingQuestions = new Map<string, QuestionAsked>();
   private questionDeliveries = new Set<string>();
   private profileModes = new Map<string, 'isolated' | 'shared_cli'>();
-  private reusableSessions = new Map<string, { serverKey: string; profileId: string; cwd: string }>();
+  private reusableSessions = new Map<string, { serverKey: string; profileId: string; cwd: string; controlPlaneSessionId?: string }>();
   private reasoningBuffers = new Map<string, {
     buffer: string;
     lastPartId?: string;
@@ -189,7 +191,19 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
     this.reusableSessions.delete(providerSessionId);
     if (!remembered) return;
     const server = this.servers.get(remembered.serverKey);
-    if (server) await this.fetchServer(server, this.apiPath(server, `/session/${encodeURIComponent(providerSessionId)}`), { method: 'DELETE' }, 2_000).catch(() => undefined);
+    if (server) {
+      await this.fetchServer(server, this.apiPath(server, `/session/${encodeURIComponent(providerSessionId)}`), { method: 'DELETE' }, 2_000).catch(() => undefined);
+      if (server.dedicated) {
+        const stillInUse = [...this.sessionContext.values()].some((ctx) => ctx.serverKey === server.key);
+        if (!stillInUse) {
+          void terminateProcessTree(server.process).catch(() => undefined);
+          this.servers.delete(server.key);
+          if (remembered.controlPlaneSessionId) {
+            revokeControlPlaneAgent(remembered.controlPlaneSessionId);
+          }
+        }
+      }
+    }
   }
 
   constructor(eventBus?: LocalEventBus) {
@@ -814,6 +828,9 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
       }
     }
     await Promise.all([...this.servers.values()].map((server) => terminateProcessTree(server.process).catch(() => undefined)));
+    for (const remembered of this.reusableSessions.values()) {
+      if (remembered.controlPlaneSessionId) revokeControlPlaneAgent(remembered.controlPlaneSessionId);
+    }
     this.servers.clear();
     this.reusableSessions.clear();
     await super.shutdown();
@@ -826,7 +843,11 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
     const controlPlane = prepareControlPlaneSession(options, agentInstanceId);
 
     try {
-      const server = await this.ensureServer(profileId, workspaceCwd, controlPlane, agentInstanceId);
+      const remembered = options.providerSessionId ? this.reusableSessions.get(options.providerSessionId) : undefined;
+      const rememberedServer = remembered ? this.servers.get(remembered.serverKey) : undefined;
+      const server = rememberedServer && !rememberedServer.process.killed && rememberedServer.process.exitCode === null
+        ? rememberedServer
+        : await this.ensureServer(profileId, workspaceCwd, controlPlane, agentInstanceId);
       const v2 = isOpenCodeV2(server.version);
       let runtimeSessionId = options.providerSessionId;
       if (runtimeSessionId && !(await this.probeProviderSession(runtimeSessionId, { profileId, cwd: workspaceCwd }))) {
@@ -835,7 +856,7 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
       if (!runtimeSessionId) {
         const createBody: Record<string, unknown> = { title: `${options.role || 'agent'} · ${options.taskId}` };
         if (v2) {
-          createBody.agent = this.mapAgentMode(options.role);
+          createBody.agent = this.mapAgentMode(options.role, options.accessMode);
           if (options.model) {
             const ref = v2ModelRef(options.model, options.reasoningLevel);
             if (ref) createBody.model = ref;
@@ -866,6 +887,7 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
         endedAt: null,
       };
       this.activeSessions.set(agentInstanceId, session);
+      this.accumulatedTextBySession.delete(agentInstanceId);
       this.sessionContext.set(agentInstanceId, {
         missionId: options.missionId,
         taskId: options.taskId,
@@ -873,6 +895,7 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
         runId: options.runId,
         serverKey: server.key,
         runtimeSessionId,
+        preserveProviderSession: Boolean(options.preserveProviderSession),
       });
       this.emitEvent({ id: crypto.randomUUID(), type: 'agent_started', missionId: options.missionId, agentInstanceId, role: String(options.role || 'builder'), model: options.model || 'OpenCode default', timestamp: new Date().toISOString() });
 
@@ -885,7 +908,13 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
         });
       });
       if (options.preserveProviderSession) {
-        this.reusableSessions.set(runtimeSessionId, { serverKey: server.key, profileId, cwd: workspaceCwd });
+        const existingReusable = this.reusableSessions.get(runtimeSessionId);
+        this.reusableSessions.set(runtimeSessionId, {
+          serverKey: server.key,
+          profileId,
+          cwd: workspaceCwd,
+          controlPlaneSessionId: existingReusable?.controlPlaneSessionId || (controlPlane ? agentInstanceId : undefined),
+        });
       }
       const prompt = appendControlPlaneInstructions(options.prompt, controlPlane, workspaceCwd);
       const validAttachments = validateLocalAttachments(options.attachments);
@@ -907,7 +936,7 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             ...openCodePromptRoute(options.model, options.reasoningLevel),
-            agent: this.mapAgentMode(options.role),
+            agent: this.mapAgentMode(options.role, options.accessMode),
             parts: [{ type: 'text', text: prompt }, ...fileParts],
           }),
         });
@@ -922,7 +951,9 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
     }
   }
 
-  private mapAgentMode(role?: string): 'build' | 'plan' {
+  private mapAgentMode(role?: string, accessMode?: SpawnAgentOptions['accessMode']): 'build' | 'plan' {
+    if (accessMode === 'workspace-write') return 'build';
+    if (accessMode === 'read-only') return 'plan';
     const normalized = String(role || 'builder').toLowerCase();
     return normalized === 'builder' ? 'build' : 'plan';
   }
@@ -958,6 +989,7 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
       cwd,
       env: {
         ...processEnv(this.profileEnv(profileId)),
+        GIT_OPTIONAL_LOCKS: '0',
         ...controlPlaneEnv(controlPlane),
         ...(inlineControlPlaneConfig ? { OPENCODE_CONFIG_CONTENT: inlineControlPlaneConfig } : {}),
         OPENCODE_SERVER_USERNAME: username,
@@ -1176,6 +1208,7 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
       const text = properties.delta || part.text;
       if (part.type === 'text' && text) {
         this.flushReasoningBuffer(sessionId);
+        this.appendTextDelta(sessionId, part, typeof properties.delta === 'string' ? properties.delta : undefined);
         this.emitEvent({ id: crypto.randomUUID(), type: 'text_delta', missionId: context.missionId, agentInstanceId: sessionId, content: text, timestamp });
       }
       if (part.type === 'reasoning') {
@@ -1216,15 +1249,59 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
       this.flushReasoningBuffer(sessionId);
       if (this.isAwaitingUser(sessionId)) return;
       this.recordProviderUsage(sessionId, properties);
-      this.emitEvent({ id: crypto.randomUUID(), type: 'task_completed', missionId: context.missionId, taskId: context.taskId, agentInstanceId: sessionId, result: 'OpenCode session completed', timestamp });
+      const accumulatedText = this.accumulatedTextBySession.get(sessionId)?.text.trim();
+      this.emitEvent({
+        id: crypto.randomUUID(),
+        type: 'task_completed',
+        missionId: context.missionId,
+        taskId: context.taskId,
+        agentInstanceId: sessionId,
+        result: accumulatedText || 'OpenCode session completed',
+        timestamp,
+      });
       const session = this.activeSessions.get(sessionId);
       if (session) session.endedAt = timestamp;
-      this.cleanupSession(sessionId);
+      this.cleanupSession(sessionId, { preserveServer: Boolean(context.preserveProviderSession) });
     } else if (type === 'session.error') {
       if (relatedSessionId !== context.runtimeSessionId) return;
       this.flushReasoningBuffer(sessionId);
       this.emitFailure(sessionId, properties.error?.message || properties.error || 'OpenCode session failed');
       this.cleanupSession(sessionId);
+    }
+  }
+
+  private appendTextDelta(sessionId: string, part: Record<string, any>, delta?: string): void {
+    let entry = this.accumulatedTextBySession.get(sessionId);
+    if (!entry) {
+      entry = { text: '' };
+      this.accumulatedTextBySession.set(sessionId, entry);
+    }
+    const partId = typeof part.id === 'string' ? part.id : undefined;
+    const partText = typeof part.text === 'string' ? part.text : '';
+    let increment = '';
+
+    if (delta) {
+      increment = delta;
+      if (partText) {
+        entry.lastPartId = partId;
+        entry.lastSnapshot = partText;
+      }
+    } else if (partText) {
+      if (partId && entry.lastPartId && partId !== entry.lastPartId) {
+        entry.lastSnapshot = '';
+      }
+      entry.lastPartId = partId;
+      const prev = entry.lastSnapshot || '';
+      if (prev && partText.startsWith(prev)) {
+        increment = partText.slice(prev.length);
+      } else if (partText !== prev) {
+        increment = partText;
+      }
+      entry.lastSnapshot = partText;
+    }
+
+    if (increment) {
+      entry.text += increment;
     }
   }
 
@@ -1327,8 +1404,9 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
     this.reasoningBuffers.delete(sessionId);
   }
 
-  private cleanupSession(sessionId: string): void {
+  private cleanupSession(sessionId: string, options: { preserveServer?: boolean } = {}): void {
     this.clearReasoningBuffer(sessionId);
+    this.accumulatedTextBySession.delete(sessionId);
     const context = this.sessionContext.get(sessionId);
     for (const [key, question] of this.pendingQuestions) {
       if (question.agentInstanceId !== sessionId) continue;
@@ -1343,10 +1421,12 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
     this.abortControllers.get(sessionId)?.abort();
     this.abortControllers.delete(sessionId);
     this.activeSessions.delete(sessionId);
-    revokeControlPlaneAgent(sessionId);
+    if (!options.preserveServer) {
+      revokeControlPlaneAgent(sessionId);
+    }
     if (context) {
       const server = this.servers.get(context.serverKey);
-      if (server?.dedicated) {
+      if (server?.dedicated && !options.preserveServer) {
         void terminateProcessTree(server.process).catch(() => undefined);
         this.servers.delete(context.serverKey);
       }
@@ -1362,7 +1442,7 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
 }
 
 function processEnv(extra: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  return { ...process.env, ...extra };
+  return { ...sanitizedChildEnv(process.env), ...extra };
 }
 
 export function normalizeOpenCodeQuestions(value: unknown): QuestionInfo[] | undefined {

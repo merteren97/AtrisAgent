@@ -3,9 +3,10 @@ import type { TaskSelect } from '@atris-agent-code/database';
 import {
   parseQualityResultEnvelope,
   type QualityResultEnvelope,
+  type QualityResultVerdict,
 } from '@atris-agent-code/domain';
 
-export { parseQualityResultEnvelope, type QualityResultEnvelope };
+export { parseQualityResultEnvelope, type QualityResultEnvelope, type QualityResultVerdict };
 
 export const MAX_QUALITY_SUMMARY_CHARS = 4_000;
 
@@ -54,9 +55,44 @@ export function validateDoneCheckCommand(command: string): { valid: boolean; rea
 
 export interface QualityVerdict {
   passed: boolean;
+  verdictKind: QualityResultVerdict;
+  envBlocked: boolean;
+  reason: 'approved' | 'failed' | 'ambiguous' | 'blocked_by_env';
   summary: string;
   findingCount: number;
-  reason: 'approved' | 'failed' | 'ambiguous';
+  findings: string[];
+  evidence: string[];
+  reviewPackHash?: string;
+}
+
+const ENV_BLOCK_PATTERNS: RegExp[] = [
+  /\bblocked\s+by\s+(?:policy|sandbox|permission|security)\b/i,
+  /\brejected\s*:\s*blocked\s+by\s+policy\b/i,
+  /\bMCP\s*(?:error\s*)?-32603\b/i,
+  /onay\s+politikas[ıi]\s+nedeniyle/iu,
+  /\b(?:sandbox\s+(?:blocked|denied|restriction|policy|prevented|forbids?|error)|blocked\s+(?:by|in)\s+(?:the\s+)?sandbox|read[\s-]?only\s+sandbox)\b/i,
+  /\b(?:permission\s+denied|access\s+denied|EACCES|EPERM|operation\s+not\s+permitted)\b/i,
+  /\b(?:cannot|can't|unable\s+to|could\s+not|failed\s+to)\s+(?:run|execute|access|inspect)\s+(?:git\s+diff|git\s+status|shell|command|terminal|worktree)\b/i,
+  /\b(?:tool\s+execution\s+(?:blocked|denied|rejected)|shell\s+commands?\s+(?:are\s+)?(?:disabled|blocked|denied))\b/i,
+  /\b(?:git\s+diff|shell\s+tool|terminal\s+tool)\s+(?:was\s+)?(?:blocked|denied|rejected)\b/i,
+];
+
+const CODE_DEFECT_PATTERNS: RegExp[] = [
+  /\b(?:test|tests|unit\s+tests?|integration\s+tests?|e2e\s+tests?|spec|specs|build|compile|tsc|typecheck|lint|eslint)\s+(?:failed|failing|error|errors)\b/i,
+  /\bfailing\s+(?:unit\s+|integration\s+|e2e\s+)?(?:tests?|checks?|builds?|lint)\b/i,
+  /\b(?:syntax|type|runtime|compilation|reference|null\s+pointer|logic|security|regression)\s+(?:error|errors|bug|bugs|defect|defects|issue|issues|vulnerability)\b/i,
+  /\b(?:missing\s+(?:validation|error\s+handling|check|test|guard)|changes?\s+requested|revision\s+requested|blocking\s+(?:code|logic|security|test)\s+(?:issue|defect|finding))\b/i,
+  /\b(?:failed\s+with\s+\d+\s+errors?|exit\s+code\s+[1-9]\d*|assertion\s+failed|AssertionError|TypeError|SyntaxError|ReferenceError)\b/i,
+];
+
+export function hasEnvironmentBlockSignal(text: string): boolean {
+  const evaluable = clearNegatedQualitySignals(text);
+  return ENV_BLOCK_PATTERNS.some((pattern) => pattern.test(evaluable));
+}
+
+export function hasCodeDefectSignal(text: string): boolean {
+  const evaluable = clearNegatedQualitySignals(text);
+  return CODE_DEFECT_PATTERNS.some((pattern) => pattern.test(evaluable));
 }
 
 export function clearNegatedQualitySignals(text: string): string {
@@ -117,6 +153,25 @@ export function hasQualityFailureSignal(text: string, allowResolvedFindings = tr
   ].some((pattern) => pattern.test(evaluableText));
 }
 
+function collectEnvelopeFindings(envelope: QualityResultEnvelope): string[] {
+  const items: string[] = [];
+  if (Array.isArray(envelope.findings)) {
+    for (const item of envelope.findings) {
+      const trimmed = String(item || '').trim();
+      if (trimmed) items.push(trimmed);
+    }
+  }
+  if (Array.isArray(envelope.structuredFindings)) {
+    for (const finding of envelope.structuredFindings) {
+      if (!finding || typeof finding.problem !== 'string' || !finding.problem.trim()) continue;
+      const location = finding.file ? `${finding.file}${finding.line ? `:${finding.line}` : ''}` : '';
+      const formatted = `[${finding.severity}${finding.category ? `/${finding.category}` : ''}]${location ? ` ${location}:` : ''} ${finding.problem.trim()}`;
+      if (!items.includes(formatted)) items.push(formatted);
+    }
+  }
+  return items;
+}
+
 export function inferQualityVerdict(
   role: TaskSelect['assignedRole'],
   rawResult: unknown,
@@ -127,34 +182,121 @@ export function inferQualityVerdict(
   if (envelope === 'invalid' || (envelope && envelope.role !== role)) {
     return {
       passed: false,
+      verdictKind: 'inconclusive',
+      envBlocked: false,
       summary: 'Invalid or mismatched structured quality result.',
       findingCount: 1,
+      findings: ['Invalid or mismatched structured quality result.'],
+      evidence: [],
       reason: 'ambiguous',
     };
   }
   if (envelope) {
-    const detail = [envelope.summary, ...(envelope.findings || []), ...(envelope.evidence || [])].join('\n');
+    const findings = collectEnvelopeFindings(envelope);
+    const evidence = (envelope.evidence || []).map((item) => String(redactSensitiveValue(item))).filter(Boolean);
+    const detail = [envelope.summary, ...findings, ...(envelope.evidence || [])].join('\n');
     // Evidence is supporting material and commonly contains path names such
     // as `error-boundary.tsx` or raw command output. Only the summary/findings
     // express the quality judgment; scanning evidence creates false failures
     // for an otherwise explicit structured pass.
-    const judgment = [envelope.summary, ...(envelope.findings || [])].join('\n');
-    const contradictory = envelope.verdict === 'pass' && hasQualityFailureSignal(judgment, true);
-    const passed = envelope.verdict === 'pass' && !contradictory;
-    const failureDetails = [envelope.summary, ...(envelope.findings || [])].filter((text) => hasQualityFailureSignal(text, true));
+    const judgment = [envelope.summary, ...findings].join('\n');
+
+    if (envelope.verdict === 'blocked_by_env') {
+      return {
+        passed: false,
+        verdictKind: 'blocked_by_env',
+        envBlocked: true,
+        reason: 'blocked_by_env',
+        summary: String(redactSensitiveValue(detail)).slice(0, MAX_QUALITY_SUMMARY_CHARS),
+        findingCount: 0,
+        findings: findings.map((item) => String(redactSensitiveValue(item))),
+        evidence,
+        ...(envelope.reviewPackHash ? { reviewPackHash: envelope.reviewPackHash } : {}),
+      };
+    }
+
+    if (envelope.verdict === 'inconclusive') {
+      const envBlocked = hasEnvironmentBlockSignal(judgment) && !hasCodeDefectSignal(judgment);
+      return {
+        passed: false,
+        verdictKind: envBlocked ? 'blocked_by_env' : 'inconclusive',
+        envBlocked,
+        reason: envBlocked ? 'blocked_by_env' : 'ambiguous',
+        summary: String(redactSensitiveValue(detail)).slice(0, MAX_QUALITY_SUMMARY_CHARS),
+        findingCount: envBlocked ? 0 : findings.length,
+        findings: findings.map((item) => String(redactSensitiveValue(item))),
+        evidence,
+        ...(envelope.reviewPackHash ? { reviewPackHash: envelope.reviewPackHash } : {}),
+      };
+    }
+
+    if (envelope.verdict === 'fail') {
+      const structuredBlocking = (envelope.structuredFindings || []).filter((item) => item.blocking);
+      const allStructuredEnv = structuredBlocking.length > 0
+        && structuredBlocking.every((item) => item.category === 'environment');
+      const envBlocked = allStructuredEnv || (hasEnvironmentBlockSignal(judgment) && !hasCodeDefectSignal(judgment));
+      if (envBlocked) {
+        return {
+          passed: false,
+          verdictKind: 'blocked_by_env',
+          envBlocked: true,
+          reason: 'blocked_by_env',
+          summary: String(redactSensitiveValue(detail)).slice(0, MAX_QUALITY_SUMMARY_CHARS),
+          findingCount: 0,
+          findings: findings.map((item) => String(redactSensitiveValue(item))),
+          evidence,
+          ...(envelope.reviewPackHash ? { reviewPackHash: envelope.reviewPackHash } : {}),
+        };
+      }
+      return {
+        passed: false,
+        verdictKind: 'fail',
+        envBlocked: false,
+        reason: 'failed',
+        summary: String(redactSensitiveValue(detail)).slice(0, MAX_QUALITY_SUMMARY_CHARS),
+        findingCount: Math.max(1, findings.length),
+        findings: findings.map((item) => String(redactSensitiveValue(item))),
+        evidence,
+        ...(envelope.reviewPackHash ? { reviewPackHash: envelope.reviewPackHash } : {}),
+      };
+    }
+
+    // envelope.verdict === 'pass'
+    const contradictory = hasQualityFailureSignal(judgment, true);
+    const passed = !contradictory;
+    const failureDetails = [envelope.summary, ...findings].filter((text) => hasQualityFailureSignal(text, true));
     const resultSummary = contradictory
       ? `Quality approval was not accepted: the agent reported pass but also reported a failed check or unresolved issue. ${failureDetails.join('\n')}\nResolve the reported issue and rerun the quality gate before applying changes.\n\n${detail}`
       : detail;
     return {
       passed,
+      verdictKind: passed ? 'pass' : 'inconclusive',
+      envBlocked: false,
       summary: String(redactSensitiveValue(resultSummary)).slice(0, MAX_QUALITY_SUMMARY_CHARS),
-      findingCount: passed ? 0 : Math.max(1, envelope.findings?.length || 0),
-      reason: passed ? 'approved' : contradictory ? 'ambiguous' : 'failed',
+      findingCount: passed ? 0 : Math.max(1, findings.length),
+      findings: passed ? [] : findings.map((item) => String(redactSensitiveValue(item))),
+      evidence,
+      reason: passed ? 'approved' : 'ambiguous',
+      ...(envelope.reviewPackHash ? { reviewPackHash: envelope.reviewPackHash } : {}),
     };
   }
 
   const rawText = typeof rawResult === 'string' ? rawResult.trim() : '';
   const safeResult = rawText ? String(redactSensitiveValue(rawText)).slice(0, MAX_QUALITY_SUMMARY_CHARS) : '';
+
+  if (rawText && hasEnvironmentBlockSignal(rawText) && !hasCodeDefectSignal(rawText)) {
+    return {
+      passed: false,
+      verdictKind: 'blocked_by_env',
+      envBlocked: true,
+      reason: 'blocked_by_env',
+      summary: safeResult,
+      findingCount: 0,
+      findings: [safeResult],
+      evidence: [],
+    };
+  }
+
   const hasFailure = hasQualityFailureSignal(rawText, true);
   const hasNegatedExplicitPass = /\b(?:no|without|zero)\s+explicit\s+(?:approve|approval|pass|verdict)\b/i.test(rawText);
   const hasExplicitPass = !hasNegatedExplicitPass && (
@@ -163,14 +305,19 @@ export function inferQualityVerdict(
   );
   const passed = !hasFailure && hasExplicitPass;
   const reason: QualityVerdict['reason'] = passed ? 'approved' : hasFailure ? 'failed' : 'ambiguous';
+  const verdictKind: QualityResultVerdict = passed ? 'pass' : hasFailure ? 'fail' : 'inconclusive';
   const summary = `[legacy_compatibility_fallback] ${safeResult || (role === 'reviewer'
     ? 'No explicit review approval or revision verdict was reported.'
     : 'No explicit QA pass or failure verdict was reported.')}`.slice(0, MAX_QUALITY_SUMMARY_CHARS);
 
   return {
     passed,
+    verdictKind,
+    envBlocked: false,
     summary,
     findingCount: passed || !rawText ? 0 : 1,
+    findings: passed || !safeResult ? [] : [safeResult],
+    evidence: [],
     reason,
   };
 }

@@ -28,6 +28,7 @@ export type {
   ManualMemoryInput,
 } from './project-memory';
 export { hasExplicitImplementationIntent } from './supervisor-turn';
+export { promptRequestsOrchestration, extractPromptDirectModelRoute } from './request-policy';
 export {
   parseQualityResultEnvelope,
   inferQualityVerdict,
@@ -38,3 +39,13 @@ export {
   type QualityResultEnvelope,
   type QualityVerdict,
 } from './quality-gate';
+export {
+  compileTaskBrief,
+  validateTaskBrief,
+  jaccardTokenSimilarity,
+  scopePathsOverlap,
+  TaskBriefCompiler,
+  TaskBriefValidator,
+  type ValidateTaskBriefOptions,
+  type ValidateTaskBriefSibling,
+} from './task-brief';

@@ -25,7 +25,55 @@ export const SWARM_COORDINATION_TOOLS = new Set([
   'post_message',
   'swarm_wait',
   'swarm',
+  'agent_send_message',
+  'agent_read_messages',
+  'agent_await',
+  'agent_list',
+  'agent_stop',
+  'agent_list_models',
 ]);
+
+export type TurnProcessToolItem = SharedToolItem & {
+  mcpServer?: string;
+  mcpTool?: string;
+  toolCategory?: 'coordination' | 'subagent' | 'artifact' | 'standard';
+};
+
+function isSwarmCoordinationTool(tool: TurnProcessToolItem): boolean {
+  if (tool.toolCategory === 'coordination' || tool.toolCategory === 'subagent') {
+    return true;
+  }
+  if (tool.toolCategory === 'artifact' || tool.toolCategory === 'standard') {
+    return false;
+  }
+  if (tool.mcpTool) {
+    return SWARM_COORDINATION_TOOLS.has(tool.mcpTool);
+  }
+  if (SWARM_COORDINATION_TOOLS.has(tool.name)) return true;
+  if (tool.name === 'call_mcp_tool') {
+    const summary = (tool.summary || '').toLowerCase();
+    return summary.startsWith('message @')
+      || summary === 'message subagent'
+      || summary.startsWith('await ')
+      || summary === 'read subagent messages'
+      || summary === 'list subagents'
+      || summary.startsWith('list models')
+      || summary.startsWith('list available models')
+      || summary.startsWith('stop ');
+  }
+  return false;
+}
+
+function isSubagentTool(tool: TurnProcessToolItem): boolean {
+  return (
+    tool.name === 'invoke_subagent' ||
+    tool.name === 'agent_spawn' ||
+    tool.mcpTool === 'agent_spawn' ||
+    tool.mcpTool === 'invoke_subagent' ||
+    tool.toolCategory === 'subagent' ||
+    Boolean(tool.subagent)
+  );
+}
 
 export interface SharedSwarmMember {
   name: string;
@@ -120,7 +168,7 @@ export function SubagentActivityCards({
   swarm,
   onOpenSubagent,
 }: {
-  subagents: SharedToolItem[];
+  subagents: TurnProcessToolItem[];
   swarm?: SharedSwarmSummary;
   onOpenSubagent?: (conversationId: string, label?: string) => void;
 }) {
@@ -230,7 +278,7 @@ export function SubagentActivityCards({
   );
 }
 
-export function SwarmCoordinationGroup({ tools }: { tools: SharedToolItem[] }) {
+export function SwarmCoordinationGroup({ tools }: { tools: TurnProcessToolItem[] }) {
   if (!tools.length) return null;
   return (
     <details className="group rounded-xl border border-border/60 bg-muted/20 px-3 py-2 text-xs">
@@ -268,7 +316,7 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
 }: {
   thinking?: string;
   thinkingTokens?: number;
-  tools?: Array<Omit<SharedToolItem, 'artifact'> & { artifact?: TArtifact }>;
+  tools?: Array<Omit<TurnProcessToolItem, 'artifact'> & { artifact?: TArtifact }>;
   cwd?: string;
   swarm?: SharedSwarmSummary;
   onOpenSubagent?: (conversationId: string, label?: string) => void;
@@ -281,13 +329,13 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
   const setActiveArtifact = isControlled ? onOpenArtifact : setInternalArtifact;
 
   const trimmedThinking = thinking?.trim() ? thinking : undefined;
-  const subagents = (tools || []).filter((t) => t.name === 'invoke_subagent' || Boolean(t.subagent));
+  const subagents = (tools || []).filter((t) => isSubagentTool(t));
   const artifacts = (tools || []).filter((t) => Boolean(t.artifact));
   const coordinationTools = (tools || []).filter(
-    (t) => t.name !== 'invoke_subagent' && !t.subagent && !t.artifact && SWARM_COORDINATION_TOOLS.has(t.name),
+    (t) => !isSubagentTool(t) && !t.artifact && isSwarmCoordinationTool(t),
   );
   const otherTools = (tools || []).filter(
-    (t) => t.name !== 'invoke_subagent' && !t.subagent && !t.artifact && !SWARM_COORDINATION_TOOLS.has(t.name),
+    (t) => !isSubagentTool(t) && !t.artifact && !isSwarmCoordinationTool(t),
   );
 
   if (!trimmedThinking && !subagents.length && !coordinationTools.length && !otherTools.length && !artifacts.length) {

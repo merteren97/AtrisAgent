@@ -52,6 +52,9 @@ export interface PlanGenerated extends BaseEvent {
   planId: string;
   taskCount: number;
   summary: string;
+  orchestrationMode?: 'prompt_driven' | 'fixed';
+  directSingleAgent?: boolean;
+  requestOptions?: Record<string, unknown>;
 }
 
 export interface PlanRevised extends BaseEvent {
@@ -91,6 +94,12 @@ export interface TaskCreated extends BaseEvent {
     | { kind: 'workspace_root' }
     | { kind: 'existing_project'; projectName: string }
     | { kind: 'new_sibling_project'; projectName: string };
+  planId?: string;
+  parentTaskId?: string | null;
+  revisionOfTaskId?: string | null;
+  dependsOn?: string[];
+  accessMode?: 'read-only' | 'workspace-write';
+  sandboxTier?: 'inspect' | 'implement' | 'verify';
 }
 
 export interface TaskAssigned extends BaseEvent {
@@ -136,6 +145,12 @@ export interface AgentStarted extends BaseEvent {
   spawnReason?: string;
   taskId?: string | null;
   workspaceMode?: 'shared' | 'isolated_worktree' | 'read_only';
+  runtimeType?: string;
+  modelCatalogId?: string;
+  runtimeModelId?: string;
+  reasoningLevel?: string;
+  accountProfileId?: string;
+  accessMode?: 'read-only' | 'workspace-write';
 }
 
 export interface AgentSpawned extends BaseEvent {
@@ -151,6 +166,12 @@ export interface AgentSpawned extends BaseEvent {
   taskId?: string | null;
   model?: string;
   workspaceMode?: 'shared' | 'isolated_worktree' | 'read_only';
+  runtimeType?: string;
+  modelCatalogId?: string;
+  runtimeModelId?: string;
+  reasoningLevel?: string;
+  accountProfileId?: string;
+  accessMode?: 'read-only' | 'workspace-write';
 }
 
 export interface AgentProgressed extends BaseEvent {
@@ -180,8 +201,10 @@ export interface AgentMessageSent extends BaseEvent {
   fromAgentId: string;
   toAgentId: string;
   content: string;
-  kind: 'message' | 'handoff' | 'review_request' | 'summary';
+  kind: 'message' | 'handoff' | 'review_request' | 'summary' | 'status' | 'error';
   replyToMessageId?: string | null;
+  taskId?: string | null;
+  deliveryMode?: 'mailbox' | 'live_steer' | 'queued_follow_up';
 }
 
 export interface AgentMessageRead extends BaseEvent {
@@ -236,6 +259,9 @@ export interface ToolCallStarted extends BaseEvent {
   toolCallId?: string;
   runId?: string;
   attemptId?: string;
+  mcpServer?: string;
+  mcpTool?: string;
+  toolCategory?: 'coordination' | 'subagent' | 'artifact' | 'standard';
 }
 
 export interface ToolCallCompleted extends BaseEvent {
@@ -247,6 +273,9 @@ export interface ToolCallCompleted extends BaseEvent {
   toolCallId?: string;
   runId?: string;
   attemptId?: string;
+  mcpServer?: string;
+  mcpTool?: string;
+  toolCategory?: 'coordination' | 'subagent' | 'artifact' | 'standard';
 }
 
 export interface FileChanged extends BaseEvent {
@@ -450,6 +479,40 @@ export interface ChangesApplied extends BaseEvent {
   checkpointId: string;
 }
 
+export interface ArtifactCreated extends BaseEvent {
+  type: 'artifact_created';
+  artifactId: string;
+  taskId?: string | null;
+  agentInstanceId?: string | null;
+  artifactType: string;
+  name: string;
+  path?: string | null;
+  contentHash?: string | null;
+  sizeBytes?: number | null;
+}
+
+export interface SupervisorDecisionLogged extends BaseEvent {
+  type: 'supervisor_decision';
+  decisionId: string;
+  epoch: number;
+  kind: 'plan' | 'spawn' | 'steer' | 'revise' | 'recover_env' | 'replan' | 'synthesize' | 'escalate';
+  summary: string;
+  affectedTaskIds?: string[];
+  artifactIds?: string[];
+}
+
+export interface TaskOutcomeRecorded extends BaseEvent {
+  type: 'task_outcome_recorded';
+  taskId: string;
+  agentInstanceId?: string | null;
+  role?: string | null;
+  execution: 'completed' | 'interrupted' | 'timed_out' | 'provider_error' | 'policy_denied' | 'cancelled';
+  verdict?: 'pass' | 'fail' | 'blocked_by_env' | 'inconclusive';
+  summary: string;
+  findingCount?: number;
+  retryable?: boolean;
+}
+
 export interface MissionCompleted extends BaseEvent {
   type: 'mission_completed';
   summary: string;
@@ -586,6 +649,9 @@ export type AgentEvent =
   | RevisionRequested
   | CandidateSelected
   | ChangesApplied
+  | ArtifactCreated
+  | SupervisorDecisionLogged
+  | TaskOutcomeRecorded
   | MissionCompleted
   | MissionFailed;
 

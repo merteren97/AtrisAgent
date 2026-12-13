@@ -187,7 +187,9 @@ export function TierRoutingPopover({
         >
           <SlidersHorizontal className="h-3.5 w-3.5" />
           <span>
-            Routing: {hasTierOverrides ? 'Custom' : selectedSpecialists ? `${selectedSpecialists} specialists` : 'Auto'}
+            {preferences.orchestrationMode === 'prompt_driven'
+              ? 'Prompt-driven'
+              : `Fixed: ${hasTierOverrides ? 'Custom' : selectedSpecialists ? `${selectedSpecialists} specialists` : 'Auto'}`}
           </span>
           {connectedCount > 0 && (
             <span className="rounded-full bg-emerald-500/15 px-1.5 py-0 text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
@@ -254,8 +256,53 @@ export function TierRoutingPopover({
           })}
         </div>
 
+        {/* Orchestration Mode Toggle */}
+        <div className="space-y-1.5 rounded-lg border border-border/70 bg-muted/20 p-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-foreground">Orchestration mode</span>
+            <span className="text-[10px] text-muted-foreground">
+              {preferences.orchestrationMode === 'prompt_driven' ? 'Default' : 'Pinned'}
+            </span>
+          </div>
+          <div className="grid grid-cols-2 gap-1.5" role="group" aria-label="Orchestration mode">
+            <button
+              type="button"
+              aria-pressed={preferences.orchestrationMode === 'prompt_driven'}
+              onClick={() => updatePreferences({ orchestrationMode: 'prompt_driven' })}
+              className={cn(
+                'rounded-md border px-2 py-1.5 text-left text-[11px] transition-colors',
+                preferences.orchestrationMode === 'prompt_driven'
+                  ? 'border-primary/50 bg-primary/10 font-medium text-primary'
+                  : 'border-border/70 bg-background text-muted-foreground hover:text-foreground',
+              )}
+            >
+              <div>Prompt-driven</div>
+              <div className="text-[10px] font-normal opacity-80">Single agent or prompt team</div>
+            </button>
+            <button
+              type="button"
+              aria-pressed={preferences.orchestrationMode === 'fixed'}
+              onClick={() => updatePreferences({ orchestrationMode: 'fixed' })}
+              className={cn(
+                'rounded-md border px-2 py-1.5 text-left text-[11px] transition-colors',
+                preferences.orchestrationMode === 'fixed'
+                  ? 'border-primary/50 bg-primary/10 font-medium text-primary'
+                  : 'border-border/70 bg-background text-muted-foreground hover:text-foreground',
+              )}
+            >
+              <div>Fixed settings</div>
+              <div className="text-[10px] font-normal opacity-80">Always use tier defaults</div>
+            </button>
+          </div>
+        </div>
+
         {/* 2 Simple Tier Defaults */}
-        <div className="space-y-2">
+        <div className={cn('space-y-2', preferences.orchestrationMode === 'prompt_driven' && 'opacity-70')}>
+          {preferences.orchestrationMode === 'prompt_driven' && (
+            <p className="text-[10px] leading-4 text-muted-foreground">
+              Tier defaults below apply when switched to <strong>Fixed settings</strong>. In Prompt-driven mode, models and CLIs mentioned in your prompt take priority.
+            </p>
+          )}
           {renderTierControl('worker', 'Worker Tier', 'Inspect & implement')}
           {renderTierControl('review', 'Deep / Review Tier', 'Verify & review')}
         </div>

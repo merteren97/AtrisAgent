@@ -1,6 +1,6 @@
 import { CoordinationMCP, getControlPlaneBridgeScriptPath } from '@atris-agent-code/coordination-mcp';
 import { configureRuntimeControlPlaneBridge } from '@atris-agent-code/runtime-host';
-import { app, server, eventBus, workspaceManager, orchestrator, shutdownCoordinator, startupRecovery, startBackgroundStartupRecovery, db, manualConversationStore, planningStore } from './index';
+import { app, server, eventBus, workspaceManager, orchestrator, runtimeHost, shutdownCoordinator, startupRecovery, startBackgroundStartupRecovery, db, manualConversationStore, planningStore } from './index';
 import { ControlPlaneGrantRegistry } from './control-plane-grants';
 import { installControlPlaneRoutes } from './control-plane-router';
 import { installProjectMemoryRoutes } from './project-memory-routes';
@@ -40,6 +40,9 @@ installControlPlaneRoutes(app, {
   grants,
   integrations: missionIntegrations,
   planningStore,
+  runtimeHost,
+  orchestrator,
+  db,
 });
 installManualCoordinationRoutes(app, manualConversationStore);
 

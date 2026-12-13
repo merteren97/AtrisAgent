@@ -1,11 +1,25 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, Bot, Check, ChevronRight, Loader2, MessageSquareText, Users } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { formatRuntimeCliLabel, type RuntimeType } from '@atris-agent-code/domain';
+import {
+  AlertCircle,
+  ArrowLeft,
+  ArrowRight,
+  Bot,
+  Check,
+  ChevronRight,
+  Loader2,
+  MessageSquareText,
+  Send,
+  Square,
+  Users,
+} from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { fetchSubagentMessages, fetchSwarmBoard } from '@/lib/api-client';
+import { RuntimeBrandIcon } from '@/components/runtime/runtime-brand-icon';
+import { apiRequest, fetchSubagentMessages, fetchSwarmBoard } from '@/lib/api-client';
 import type {
   ManualChatSnapshot,
   ManualSwarmBoardMessage,
@@ -21,7 +35,35 @@ export interface SwarmInspectorTarget {
 
 export type SwarmInspectorTab = 'overview' | 'board' | 'transcript';
 
+const KNOWN_RUNTIMES = new Set<string>([
+  'codex',
+  'claude_code',
+  'antigravity',
+  'opencode',
+  'openai_compatible',
+]);
+
+function asRuntimeType(value?: string): RuntimeType | null {
+  return value && KNOWN_RUNTIMES.has(value) ? (value as RuntimeType) : null;
+}
+
+function isManagedWorker(member?: ManualSwarmMember): boolean {
+  return Boolean(member && member.role !== 'coordinator' && (member.accessMode || member.runtimeType));
+}
+
 function MemberStatusBadge({ member }: { member: ManualSwarmMember }) {
+  if (member.failed) {
+    return (
+      <Badge
+        variant="destructive"
+        title={member.error || 'Worker failed'}
+        className="text-[10px]"
+      >
+        <AlertCircle className="mr-1 h-2.5 w-2.5" />
+        Failed
+      </Badge>
+    );
+  }
   if (member.state === 'working') {
     return (
       <Badge variant="outline" className="border-primary/40 bg-primary/10 text-[10px] text-primary">
@@ -101,10 +143,26 @@ export function ManualSwarmInspector({
   const [transcriptSnapshot, setTranscriptSnapshot] = useState<ManualChatSnapshot | null>(null);
   const [transcriptLoading, setTranscriptLoading] = useState(false);
   const [transcriptError, setTranscriptError] = useState<string | null>(null);
+  const [followUpDraft, setFollowUpDraft] = useState('');
+  const [sendingFollowUp, setSendingFollowUp] = useState(false);
+  const [followUpError, setFollowUpError] = useState<string | null>(null);
+  const [followUpStatus, setFollowUpStatus] = useState<string | null>(null);
+  const [stoppingWorker, setStoppingWorker] = useState(false);
+  const [stopWorkerError, setStopWorkerError] = useState<string | null>(null);
   const lastRevisionRef = useRef<string | undefined>(undefined);
   const anchorRef = useRef<string | undefined>(undefined);
 
   const activeTarget = transcriptStack[transcriptStack.length - 1];
+  const activeMember = activeTarget
+    ? swarm.members.find(
+        (m) => m.conversationId === activeTarget.conversationId || m.name === activeTarget.label,
+      )
+    : undefined;
+  const activeSubagent = activeTarget
+    ? swarm.subagents.find((s) => s.conversationId === activeTarget.conversationId)
+    : undefined;
+  const activeIsManaged = isManagedWorker(activeMember);
+  const activeRuntime = asRuntimeType(activeMember?.runtimeType);
 
   const loadBoard = useCallback(async (beforeSeq?: number) => {
     setBoardLoading(true);
@@ -113,8 +171,8 @@ export function ManualSwarmInspector({
       const response = await fetchSwarmBoard(agentId, beforeSeq, 50);
       setBoardMessages((prev) => {
         if (beforeSeq === undefined) return response.messages;
-        const seen = new Set(response.messages.map((m) => m.seq));
-        return [...response.messages, ...prev.filter((m) => !seen.has(m.seq))];
+        const seen = new Set(response.messages.map((m) => m.id ?? String(m.seq)));
+        return [...response.messages, ...prev.filter((m) => !seen.has(m.id ?? String(m.seq)))];
       });
       setBoardHasMore(response.hasMore);
       setBoardOldestSeq(response.oldestSeq);
@@ -128,13 +186,17 @@ export function ManualSwarmInspector({
   useEffect(() => {
     if (!open || tab !== 'board') return;
     void loadBoard();
-  }, [open, tab, swarm.latestBoardSeq, loadBoard]);
+  }, [open, tab, swarm.latestBoardSeq, swarm.totalBoardCount, loadBoard]);
 
   useEffect(() => {
     lastRevisionRef.current = undefined;
     anchorRef.current = undefined;
     setTranscriptSnapshot(null);
     setTranscriptError(null);
+    setFollowUpDraft('');
+    setFollowUpError(null);
+    setFollowUpStatus(null);
+    setStopWorkerError(null);
     if (!open || tab !== 'transcript' || !activeTarget) return;
 
     const abort = new AbortController();
@@ -196,6 +258,71 @@ export function ManualSwarmInspector({
     } finally {
       setTranscriptLoading(false);
     }
+  };
+
+  const refreshTranscriptNow = useCallback(async () => {
+    if (!activeTarget) return;
+    try {
+      const result = await fetchSubagentMessages(agentId, activeTarget.conversationId, {
+        anchor: anchorRef.current,
+      });
+      if (result.messages !== undefined) {
+        lastRevisionRef.current = result.revision;
+        setTranscriptSnapshot(result);
+      }
+    } catch {
+      // Polling loop will surface persistent errors.
+    }
+  }, [agentId, activeTarget]);
+
+  const handleStopActiveWorker = async () => {
+    if (!activeTarget || stoppingWorker) return;
+    setStoppingWorker(true);
+    setStopWorkerError(null);
+    try {
+      await apiRequest(
+        `/manual/agents/${encodeURIComponent(agentId)}/subagents/${encodeURIComponent(activeTarget.conversationId)}/stop`,
+        { method: 'POST', body: JSON.stringify({}) },
+      );
+      await refreshTranscriptNow();
+    } catch (error) {
+      setStopWorkerError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setStoppingWorker(false);
+    }
+  };
+
+  const handleSendFollowUp = async () => {
+    const content = followUpDraft.trim();
+    if (!activeTarget || !content || sendingFollowUp) return;
+    setSendingFollowUp(true);
+    setFollowUpError(null);
+    setFollowUpStatus(null);
+    try {
+      const res = await apiRequest<{ mode?: string }>(
+        `/manual/agents/${encodeURIComponent(agentId)}/subagents/${encodeURIComponent(activeTarget.conversationId)}/messages`,
+        { method: 'POST', body: JSON.stringify({ content }) },
+      );
+      setFollowUpDraft('');
+      setFollowUpStatus(
+        res.mode === 'live_steer'
+          ? 'Delivered as live steer'
+          : res.mode === 'queued_follow_up'
+            ? 'Queued behind active turn'
+            : 'Follow-up turn started',
+      );
+      await refreshTranscriptNow();
+    } catch (error) {
+      setFollowUpError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setSendingFollowUp(false);
+    }
+  };
+
+  const handleFollowUpKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.nativeEvent.isComposing || event.key !== 'Enter' || event.shiftKey) return;
+    event.preventDefault();
+    void handleSendFollowUp();
   };
 
   const memberByName = new Map(swarm.members.map((m) => [m.name, m]));
@@ -301,13 +428,22 @@ export function ManualSwarmInspector({
                       Members
                     </h3>
                     <div className="space-y-2">
-                      {ungroupedMembers.map((member) => (
+                      {ungroupedMembers.map((member) => {
+                        const memberRuntime = asRuntimeType(member.runtimeType);
+                        return (
                         <div
-                          key={member.name}
+                          key={member.conversationId || member.name}
                           className="flex items-center justify-between gap-3 rounded-xl border border-border/70 bg-card/70 px-3.5 py-2.5 text-xs"
                         >
                           <div className="min-w-0">
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              {memberRuntime && (
+                                <RuntimeBrandIcon
+                                  runtimeId={memberRuntime}
+                                  title={formatRuntimeCliLabel(memberRuntime)}
+                                  className="h-3.5 w-3.5 shrink-0 text-primary"
+                                />
+                              )}
                               <span className="font-medium text-foreground">{member.name}</span>
                               {member.role === 'coordinator' && (
                                 <Badge variant="secondary" className="text-[10px]">Coordinator</Badge>
@@ -315,12 +451,24 @@ export function ManualSwarmInspector({
                               {member.model && (
                                 <span className="text-[11px] text-muted-foreground">{member.model}</span>
                               )}
-                              {member.workspaceMode && (
+                              {member.accessMode && (
+                                <Badge variant="outline" className="text-[10px]">{member.accessMode}</Badge>
+                              )}
+                              {member.workspaceMode && !member.accessMode && (
                                 <span className="text-[10px] text-muted-foreground">· {member.workspaceMode}</span>
                               )}
                             </div>
-                            {member.task && (
-                              <p className="mt-0.5 truncate text-[11px] text-muted-foreground">{member.task}</p>
+                            {(member.error || member.statusMessage || member.task) && (
+                              <p
+                                className={`mt-0.5 truncate text-[11px] ${
+                                  member.failed ? 'text-destructive' : 'text-muted-foreground'
+                                }`}
+                                title={member.error || member.statusMessage || member.task}
+                              >
+                                {member.failed && member.error
+                                  ? member.error
+                                  : member.statusMessage || member.task}
+                              </p>
                             )}
                           </div>
                           <div className="flex shrink-0 items-center gap-2">
@@ -339,7 +487,8 @@ export function ManualSwarmInspector({
                             )}
                           </div>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 )}
@@ -415,7 +564,7 @@ export function ManualSwarmInspector({
                 {boardMessages.map((msg) => {
                   const isDone = /\[done\]/i.test(msg.text);
                   return (
-                    <div key={msg.seq} className="rounded-xl border border-border/70 bg-card/70 p-3.5 text-xs">
+                    <div key={msg.id ?? msg.seq} className="rounded-xl border border-border/70 bg-card/70 p-3.5 text-xs">
                       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
                           <span className="font-mono text-[11px] text-muted-foreground">#{msg.seq}</span>
@@ -476,6 +625,69 @@ export function ManualSwarmInspector({
                   )}
                 </div>
 
+                {/* Worker Header */}
+                {(activeMember || activeSubagent) && (
+                  <div className="shrink-0 border-b border-border/60 bg-card/60 px-6 py-2 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2 min-w-0">
+                        {activeRuntime ? (
+                          <RuntimeBrandIcon
+                            runtimeId={activeRuntime}
+                            title={formatRuntimeCliLabel(activeRuntime)}
+                            className="h-3.5 w-3.5 shrink-0 text-primary"
+                          />
+                        ) : (
+                          <Bot className="h-3.5 w-3.5 shrink-0 text-primary" />
+                        )}
+                        {activeRuntime && (
+                          <span className="font-medium text-foreground">
+                            {formatRuntimeCliLabel(activeRuntime)}
+                          </span>
+                        )}
+                        {(activeMember?.model || activeSubagent?.model) && (
+                          <Badge variant="secondary" className="max-w-[220px] truncate text-[10px]">
+                            {activeMember?.model || activeSubagent?.model}
+                          </Badge>
+                        )}
+                        {activeMember?.accessMode && (
+                          <Badge variant="outline" className="text-[10px]">
+                            {activeMember.accessMode}
+                          </Badge>
+                        )}
+                        {activeMember && <MemberStatusBadge member={activeMember} />}
+                      </div>
+
+                      {activeIsManaged && activeMember?.state === 'working' && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={stoppingWorker}
+                          onClick={() => void handleStopActiveWorker()}
+                          className="h-7 gap-1 border-destructive/40 px-2.5 text-[11px] text-destructive hover:bg-destructive/10 hover:text-destructive"
+                        >
+                          {stoppingWorker ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Square className="h-3 w-3 fill-current" />
+                          )}
+                          Stop
+                        </Button>
+                      )}
+                    </div>
+                    {(activeMember?.error || activeMember?.statusMessage || stopWorkerError) && (
+                      <p
+                        className={`mt-1 truncate text-[11px] ${
+                          activeMember?.failed || stopWorkerError ? 'text-destructive' : 'text-muted-foreground'
+                        }`}
+                        title={stopWorkerError || activeMember?.error || activeMember?.statusMessage}
+                      >
+                        {stopWorkerError || (activeMember?.failed && activeMember?.error ? activeMember.error : activeMember?.statusMessage)}
+                      </p>
+                    )}
+                  </div>
+                )}
+
                 <ScrollArea className="min-h-0 flex-1 px-6 py-4">
                   <div className="mx-auto max-w-3xl space-y-6">
                     {transcriptError && (
@@ -525,6 +737,7 @@ export function ManualSwarmInspector({
                             thinking={message.thinking}
                             thinkingTokens={message.thinkingTokens}
                             tools={message.tools}
+                            swarm={swarm}
                             readOnly
                             onOpenSubagent={(childConvId, label) =>
                               onPushTranscript({ conversationId: childConvId, label: label || 'Subagent' })
@@ -535,6 +748,62 @@ export function ManualSwarmInspector({
                     })}
                   </div>
                 </ScrollArea>
+
+                {activeIsManaged && (
+                  <div className="shrink-0 border-t border-border bg-background/95 px-6 py-3">
+                    <div className="mx-auto max-w-3xl">
+                      <div className="rounded-xl border border-input bg-card p-2 shadow-sm focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-ring/15">
+                        <textarea
+                          aria-label={`Send follow-up or steer ${activeTarget.label}`}
+                          rows={2}
+                          disabled={sendingFollowUp || activeMember?.state === 'killed'}
+                          value={followUpDraft}
+                          onChange={(event) => {
+                            setFollowUpDraft(event.target.value);
+                            setFollowUpError(null);
+                          }}
+                          onKeyDown={handleFollowUpKeyDown}
+                          placeholder={
+                            activeMember?.state === 'killed'
+                              ? 'This worker was stopped/killed. Spawn a new worker to continue.'
+                              : activeMember?.state === 'working'
+                                ? `Steer ${activeTarget.label} mid-turn or queue a follow-up…`
+                                : `Send a follow-up message to ${activeTarget.label}…`
+                          }
+                          className="block w-full resize-none bg-transparent text-xs leading-5 outline-none placeholder:text-muted-foreground disabled:opacity-60"
+                        />
+                        <div className="mt-1.5 flex items-center justify-between gap-2 border-t border-border/60 pt-1.5">
+                          <span className="text-[10px] text-muted-foreground">
+                            {followUpStatus || (activeMember?.state === 'working' ? 'Worker active · live steer or queued follow-up' : 'Starts a follow-up turn')}
+                          </span>
+                          <Button
+                            type="button"
+                            size="sm"
+                            className="h-7 gap-1.5 px-2.5 text-xs"
+                            disabled={
+                              sendingFollowUp ||
+                              activeMember?.state === 'killed' ||
+                              !followUpDraft.trim()
+                            }
+                            onClick={() => void handleSendFollowUp()}
+                          >
+                            {sendingFollowUp ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Send className="h-3.5 w-3.5" />
+                            )}
+                            Send
+                          </Button>
+                        </div>
+                      </div>
+                      {followUpError && (
+                        <p role="alert" className="mt-1.5 text-xs text-destructive">
+                          {followUpError}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                )}
               </>
             )}
           </TabsContent>

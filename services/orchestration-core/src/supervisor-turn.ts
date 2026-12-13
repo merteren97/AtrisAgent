@@ -2,6 +2,7 @@ import type {
   OrchestratorDecision,
   OrchestratorDelegation,
   OrchestratorTurnAction,
+  OrchestrationMode,
   BuilderTargetDescriptor,
   TaskRoutePreference,
   WorkMode,
@@ -12,11 +13,84 @@ import type {
   SandboxTier,
   OrchestratorRoutingDefaults,
   TierRouteDefault,
+  TaskBrief,
+  TaskBriefScope,
+  TaskBriefContext,
 } from '@atris-agent-code/domain';
-import { parseBuilderTargetDescriptor, roleToSandboxTier, validateDirectChildProjectName } from '@atris-agent-code/domain';
+import {
+  parseBuilderTargetDescriptor,
+  resolveModelRouteHint,
+  roleToSandboxTier,
+  validateDirectChildProjectName,
+} from '@atris-agent-code/domain';
 import type { SupervisorPlanningModel, SupervisorPlanningResources, SupervisorPlanningSpecialist } from '@atris-agent-code/event-bus';
 import type { StructuredTaskPlan } from './orchestrator';
 import { attachmentContext, effectiveWorkMode } from './request-policy';
+import { compileTaskBrief } from './task-brief';
+
+export interface DelegationBriefFields {
+  rationale?: string;
+  scope?: TaskBriefScope;
+  context?: TaskBriefContext;
+  deliverables?: string[];
+  acceptanceCriteria?: string[];
+  escalationConditions?: string[];
+  accessMode?: 'read-only' | 'workspace-write';
+  taskBrief?: TaskBrief;
+}
+
+type EnrichedOrchestratorDelegation = OrchestratorDelegation & DelegationBriefFields;
+
+function cleanStringArray(value: unknown, limit = 20): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const cleaned = value
+    .map((item) => (typeof item === 'string' ? item.trim() : ''))
+    .filter(Boolean)
+    .slice(0, limit);
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function normalizeBriefScope(value: unknown): TaskBriefScope | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const allowedPaths = cleanStringArray(record.allowedPaths, 30);
+  const forbiddenPaths = cleanStringArray(record.forbiddenPaths, 30);
+  const nonGoals = cleanStringArray(record.nonGoals, 15);
+  if (!allowedPaths && !forbiddenPaths && !nonGoals) return undefined;
+  return {
+    ...(allowedPaths ? { allowedPaths } : {}),
+    ...(forbiddenPaths ? { forbiddenPaths } : {}),
+    ...(nonGoals ? { nonGoals } : {}),
+  };
+}
+
+function normalizeBriefContext(value: unknown): TaskBriefContext | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const artifactRefs = cleanStringArray(record.artifactRefs, 20);
+  const relevantFiles = cleanStringArray(record.relevantFiles, 30);
+  const establishedFacts = cleanStringArray(record.establishedFacts, 20);
+  const unresolvedQuestions = cleanStringArray(record.unresolvedQuestions, 15);
+  if (!artifactRefs && !relevantFiles && !establishedFacts && !unresolvedQuestions) return undefined;
+  return {
+    ...(artifactRefs ? { artifactRefs } : {}),
+    ...(relevantFiles ? { relevantFiles } : {}),
+    ...(establishedFacts ? { establishedFacts } : {}),
+    ...(unresolvedQuestions ? { unresolvedQuestions } : {}),
+  };
+}
+
+function hasStructuredBriefFields(delegation: EnrichedOrchestratorDelegation): boolean {
+  return Boolean(
+    delegation.taskBrief
+    || delegation.rationale?.trim()
+    || delegation.scope
+    || delegation.context
+    || delegation.deliverables?.length
+    || delegation.acceptanceCriteria?.length
+    || delegation.escalationConditions?.length
+  );
+}
 
 const ACTIONS = new Set<OrchestratorTurnAction>(['respond', 'clarify', 'delegate', 'execute', 'plan_only']);
 const WORKER_ROLES = new Set<OrchestratorDelegation['role']>(['researcher', 'builder', 'reviewer', 'qa']);
@@ -112,6 +186,7 @@ export interface SupervisorTurnContext {
   routingDefaults?: OrchestratorRoutingDefaults;
   workMode?: WorkMode;
   teamLaunch?: TeamLaunch;
+  orchestrationMode?: OrchestrationMode;
   attachments?: ProviderAttachment[];
 }
 
@@ -136,14 +211,52 @@ function normalizeRoutePreference(
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const record = value as Record<string, unknown>;
   const modelCatalogId = typeof record.modelCatalogId === 'string' ? record.modelCatalogId.trim() : '';
-  const model = resources.models.find((candidate) => candidate.catalogId === modelCatalogId
-    && candidate.supportedRoles.includes(role)
-    && routeAllowedBySpecialist(candidate, specialist));
+  const modelHint = typeof record.model === 'string' ? record.model.trim() : '';
+  const cliHint = typeof record.cli === 'string' ? record.cli.trim() : typeof record.runtimeType === 'string' ? record.runtimeType.trim() : '';
+  const rawReasoning = typeof record.reasoningLevel === 'string' ? record.reasoningLevel.trim() : undefined;
+
+  const eligibleModels = resources.models.filter((candidate) =>
+    candidate.supportedRoles.includes(role) && routeAllowedBySpecialist(candidate, specialist),
+  );
+  let model = modelCatalogId
+    ? eligibleModels.find((candidate) => candidate.catalogId === modelCatalogId)
+    : undefined;
+  let resolvedReasoning: TaskRoutePreference['reasoningLevel'] | undefined;
+
+  if (!model && (modelCatalogId || modelHint || cliHint)) {
+    const resolved = resolveModelRouteHint(
+      {
+        modelCatalogId: modelCatalogId || undefined,
+        model: modelHint || undefined,
+        cli: cliHint || undefined,
+        reasoningLevel: rawReasoning,
+        role,
+      },
+      eligibleModels.map((candidate) => ({
+        catalogId: candidate.catalogId,
+        accountProfileId: candidate.accountProfileId,
+        runtimeId: candidate.runtimeId,
+        runtimeModelId: candidate.runtimeModelId,
+        displayName: candidate.displayName,
+        routeLabel: candidate.routeLabel,
+        availability: 'available',
+        supportedReasoning: candidate.supportedReasoning,
+        defaultReasoning: candidate.defaultReasoning,
+        supportedRoles: candidate.supportedRoles,
+      })),
+    );
+    if (resolved.ok) {
+      model = eligibleModels.find((candidate) => candidate.catalogId === resolved.model.catalogId);
+      resolvedReasoning = resolved.reasoningLevel;
+    }
+  }
   if (!model) return undefined;
-  const reasoningLevel = typeof record.reasoningLevel === 'string'
-    && model.supportedReasoning.includes(record.reasoningLevel as SupervisorPlanningModel['supportedReasoning'][number])
-    ? record.reasoningLevel as TaskRoutePreference['reasoningLevel']
-    : model.defaultReasoning;
+  const reasoningLevel = rawReasoning
+    && model.supportedReasoning.includes(rawReasoning as SupervisorPlanningModel['supportedReasoning'][number])
+    ? rawReasoning as TaskRoutePreference['reasoningLevel']
+    : resolvedReasoning && model.supportedReasoning.includes(resolvedReasoning)
+      ? resolvedReasoning
+      : model.defaultReasoning;
   const fallbackCatalogIds = Array.isArray(record.fallbackCatalogIds)
     ? Array.from(new Set(record.fallbackCatalogIds
         .filter((id): id is string => typeof id === 'string')
@@ -242,25 +355,32 @@ export function normalizeSupervisorDecision(
   }
 
   if (delegations.length === 0) {
-    if (!options?.reusePriorResearch) {
-      delegations = [
-        { id: 'research-1', role: 'researcher', objective: `Inspect the codebase and constraints needed to implement: ${context.userMessage}`, requiredCapabilities: ['research', 'codebase-analysis'] },
-        { id: 'builder-1', role: 'builder', objective: context.userMessage, requiredCapabilities: ['implementation', 'workspace-write'], dependsOnDelegationIds: ['research-1'] },
-      ];
-    } else {
-      delegations = [
-        { id: 'builder-1', role: 'builder', objective: context.userMessage, requiredCapabilities: ['implementation', 'workspace-write'] },
-      ];
-    }
+    delegations = [
+      {
+        id: 'builder-1',
+        role: 'builder',
+        objective: context.userMessage,
+        requiredCapabilities: ['implementation', 'workspace-write'],
+      },
+    ];
   } else if (!delegations.some((item) => item.role === 'builder')) {
     const researchers = delegations.filter((item) => item.role === 'researcher');
-    delegations.push({
+    const scopedBuilder: EnrichedOrchestratorDelegation = {
       id: 'builder-1',
       role: 'builder',
-      objective: context.userMessage,
+      objective: researchers.length > 0
+        ? `Implement the requested changes using the completed research findings: ${context.userMessage}`
+        : context.userMessage,
       requiredCapabilities: ['implementation', 'workspace-write'],
       dependsOnDelegationIds: researchers.map((item) => item.id),
-    });
+      ...(researchers.length > 0
+        ? {
+            deliverables: ['Implemented code changes aligned with upstream research findings', 'Targeted verification results'],
+            acceptanceCriteria: ['Changes satisfy the user request and pass relevant typecheck/tests'],
+          }
+        : {}),
+    };
+    delegations.push(scopedBuilder);
   }
   return { ...normalized, delegations: normalizeBuilderTargets(delegations, context.userMessage) };
 }
@@ -327,7 +447,33 @@ function normalizeDelegations(
       ? rawSandboxTier
       : undefined;
     const routeSpecialist = specialist || resources.defaultSpecialists?.[role];
-    result.push({
+    const nestedBrief = (record.taskBrief && typeof record.taskBrief === 'object' && !Array.isArray(record.taskBrief))
+      ? record.taskBrief as Record<string, unknown>
+      : undefined;
+    const rationaleRaw = typeof record.rationale === 'string'
+      ? record.rationale
+      : typeof nestedBrief?.rationale === 'string'
+        ? nestedBrief.rationale
+        : '';
+    const rationale = rationaleRaw.trim() ? rationaleRaw.trim().slice(0, 600) : undefined;
+    const scope = normalizeBriefScope(record.scope ?? nestedBrief?.scope);
+    const briefContext = normalizeBriefContext(
+      record.context
+      ?? nestedBrief?.context
+      ?? (record.artifactRefs ? { artifactRefs: record.artifactRefs } : undefined),
+    );
+    const deliverables = cleanStringArray(record.deliverables ?? nestedBrief?.deliverables, 12);
+    const acceptanceCriteria = cleanStringArray(record.acceptanceCriteria ?? nestedBrief?.acceptanceCriteria, 12);
+    const escalationConditions = cleanStringArray(record.escalationConditions ?? nestedBrief?.escalationConditions, 10);
+    const rawAccessMode = typeof (record.accessMode ?? nestedBrief?.accessMode) === 'string'
+      ? String(record.accessMode ?? nestedBrief?.accessMode).trim()
+      : '';
+    const accessMode: 'read-only' | 'workspace-write' | undefined =
+      role === 'builder'
+        ? (rawAccessMode === 'read-only' ? 'read-only' : 'workspace-write')
+        : 'read-only';
+
+    const enrichedDelegation: EnrichedOrchestratorDelegation = {
       id,
       role,
       objective,
@@ -339,8 +485,16 @@ function normalizeDelegations(
       specialty,
       ...(displayName ? { displayName } : {}),
       ...(sandboxTier ? { sandboxTier } : {}),
+      ...(rationale ? { rationale } : {}),
+      ...(scope ? { scope } : {}),
+      ...(briefContext ? { context: briefContext } : {}),
+      ...(deliverables ? { deliverables } : {}),
+      ...(acceptanceCriteria ? { acceptanceCriteria } : {}),
+      ...(escalationConditions ? { escalationConditions } : {}),
+      ...(accessMode ? { accessMode } : {}),
       routePreference: normalizeRoutePreference(record.routePreference ?? record.route, role, resources, routeSpecialist),
-    });
+    };
+    result.push(enrichedDelegation);
     roleCounts.set(role, currentRoleCount + 1);
   }
 
@@ -385,6 +539,7 @@ export function parseSupervisorDecision(
     delegations: normalizeDelegations(parsed.delegations, action, resources),
     workerRoutes: normalizeWorkerRoutes(parsed.workerRoutes, resources),
     needsUserApproval: Boolean(parsed.needsUserApproval),
+    ...(parsed.skipAutoQualityGates === true ? { skipAutoQualityGates: true } : {}),
   };
 }
 
@@ -448,10 +603,19 @@ export function buildSupervisorDecisionPrompt(context: SupervisorTurnContext): s
     '- Never imply a route is guaranteed before dispatch. User-fixed routes and role policies take precedence where applicable; an unavailable fixed route must fail closed instead of silently switching models.',
     '- Never invent completed work. If current code/evidence must be inspected, delegate it.',
     '- When the user asks @github for live GitHub information, delegate a focused read-only task to a Researcher. Preserve @github and the target repository or issue in the objective. Workers may discover GitHub tools through Atris MCP; availability depends on the connected account. Never invent a tool result.',
-    '- Keep delegations focused; each objective should be independently understandable.',
+    '- Keep delegations focused; each objective should be independently understandable. NEVER clone the raw user prompt verbatim across multiple delegated workers.',
+    '- Write sharp, role-scoped task briefs: provide `scope` (`allowedPaths`, `forbiddenPaths`, `nonGoals`), `context` (`artifactRefs`, `relevantFiles`, `establishedFacts`), `deliverables`, and `acceptanceCriteria` on each delegation, or defer Builder creation until research evidence is gathered so each Builder receives exact file paths and non-overlapping write scopes.',
+    '- Talking about the word "orchestrator" or mentioning a provider adapter in code (e.g. "Explain how our orchestrator works" or "Fix the Codex adapter bug") is NOT a multi-agent trigger by itself.',
+    '- When live mission coordination MCP tools are active, you may inspect and coordinate workers dynamically using `agent_list_models`, `agent_spawn`, `agent_steer`, `agent_await`, `agent_stop`, `task_revise`, `plan_mutate`, `artifact_read`, and `task_get_diff`.',
     '- Work mode is independent of trust/action approval policy. Explicit plan means preview only: no workers, writes or execution, even under Auto trust. Research means read-only research, never Builder dispatch. Execute permits implementation when intent and requirements are clear. Auto infers the appropriate action from this turn.',
     '- Honor explicit natural-language stopping boundaries such as "analyze then wait" and "show a plan, do not implement". Research followed by waiting is not permission to build. If execution intent is genuinely ambiguous, clarify before any write delegation.',
     '- Team launch confirm means propose a concrete team/task plan for approval before any worker starts. Direct answers and blocking clarification require no team launch. This approval is independent of tool/action trust.',
+    ...(context.orchestrationMode === 'prompt_driven'
+      ? [
+          '- PROMPT-DRIVEN ORCHESTRATION MODE IS ACTIVE: Follow the user prompt directly for which workers/subagents, roles, CLIs, and models to create. You may assign workers across ANY connected CLI/model in the live catalog below (Codex, Claude Code, Antigravity, OpenCode, Local/API).',
+          '- In prompt-driven mode, if the user asked for specific worker(s)/subagent(s) without requesting separate Reviewer or QA agents, you may set "skipAutoQualityGates": true so only the requested worker(s) execute without extra auto-generated Reviewer/QA tasks.',
+        ]
+      : []),
     '',
     'Return STRICT JSON only with this shape:',
     '{',
@@ -459,12 +623,18 @@ export function buildSupervisorDecisionPrompt(context: SupervisorTurnContext): s
     '  "response": "user-facing response when action is respond/clarify, otherwise a short intent summary",',
     '  "clarifyingQuestions": ["..."],',
     '  "needsUserApproval": false,',
+    ...(context.orchestrationMode === 'prompt_driven' ? ['  "skipAutoQualityGates": false,'] : []),
     '  "workerRoutes": { "researcher": { "modelCatalogId": "catalog-id", "reasoningLevel": "high", "fallbackCatalogIds": [], "reason": "..." } },',
     '  "delegations": [',
     '    {',
     '      "id": "stable-short-id",',
     '      "role": "researcher|builder|reviewer|qa",',
-    '      "objective": "focused objective",',
+    '      "objective": "focused role-specific objective (never clone raw prompt across workers)",',
+    '      "rationale": "optional why this task exists",',
+    '      "scope": { "allowedPaths": ["optional/paths/**"], "forbiddenPaths": [], "nonGoals": ["..."] },',
+    '      "context": { "artifactRefs": ["optional-artifact-id"], "relevantFiles": ["..."] },',
+    '      "deliverables": ["concrete output expected from this worker"],',
+    '      "acceptanceCriteria": ["verifiable done criteria"],',
     '      "requiredCapabilities": ["..."],',
     '      "dependsOnDelegationIds": ["..."],',
     '      "preferredParallelGroup": "optional-group",',
@@ -486,7 +656,7 @@ export function buildSupervisorDecisionPrompt(context: SupervisorTurnContext): s
     '',
     'Effective role-default specialists used when a task does not name one (or an explicit user profile selection):',
     JSON.stringify(defaultSpecialists),
-    ...(context.routingDefaults && (context.routingDefaults.worker || context.routingDefaults.review)
+    ...(context.orchestrationMode !== 'prompt_driven' && context.routingDefaults && (context.routingDefaults.worker || context.routingDefaults.review)
       ? [
           '',
           'Tier routing defaults (user-configured subagent model preferences; explicit user selections take precedence over LLM route guesses):',
@@ -526,7 +696,7 @@ export function fallbackSupervisorDecision(context: SupervisorTurnContext): Orch
   const planRequested = command === 'plan' || /\b(plan|planla|planlama|plan oluştur|plan yap)\b/i.test(text);
   const implementationRequested = context.workMode === 'execute' || hasExplicitImplementationIntent(context);
   const researchRequested = targetRole === 'researcher'
-    || /(araştır|research|analiz|incele|investigate|karşılaştır|compare)/i.test(text);
+    || /(araştır|research|analiz|incele|investigate|karşılaştır|compare|explain|how\s+does|what\s+does|inspect|summarize|nasıl\s+çalış|açıkla|acikla|anlat|özetle|ozetle)/i.test(text);
 
   if (planRequested) {
     return {
@@ -542,10 +712,9 @@ export function fallbackSupervisorDecision(context: SupervisorTurnContext): Orch
     return {
       turnId: context.turnId,
       action: 'execute',
-      response: 'İsteği mevcut konuşma bağlamını koruyarak uygulama çalışmasına dönüştürüyorum.',
+      response: 'İsteği mevcut konuşma bağlamını koruyarak odaklı bir uygulama çalışmasına dönüştürüyorum.',
       delegations: [
-        { id: 'research-1', role: 'researcher', objective: `Inspect the codebase and constraints needed to implement: ${context.userMessage}`, requiredCapabilities: ['research', 'codebase-analysis'] },
-        { id: 'builder-1', role: 'builder', objective: context.userMessage, requiredCapabilities: ['implementation'], dependsOnDelegationIds: ['research-1'] },
+        { id: 'builder-1', role: 'builder', objective: context.userMessage, requiredCapabilities: ['implementation', 'workspace-write'] },
       ],
     };
   }
@@ -627,6 +796,7 @@ function topologicallyOrderDelegations(delegations: OrchestratorDelegation[]): O
 export interface DecisionToTaskPlanOptions {
   routingDefaults?: OrchestratorRoutingDefaults;
   planningResources?: SupervisorPlanningResources;
+  orchestrationMode?: OrchestrationMode;
 }
 
 function resolveTierRouteDefault(
@@ -705,11 +875,37 @@ function toStructuredTaskPlan(
   const orderedDelegations = topologicallyOrderDelegations(delegations);
   const idToIndex = new Map(orderedDelegations.map((item, index) => [item.id, index]));
 
-  return orderedDelegations.map((item) => {
+  return orderedDelegations.map((rawItem) => {
+    const item = rawItem as EnrichedOrchestratorDelegation;
     const effectiveSandboxTier = item.sandboxTier || roleToSandboxTier(item.role);
+    const effectiveAccessMode: 'read-only' | 'workspace-write' = item.accessMode
+      ?? (item.role === 'builder' ? 'workspace-write' : 'read-only');
+    const resolvedRoutePreference = options?.orchestrationMode === 'prompt_driven'
+      ? (item.routePreference || workerRoutes?.[item.role])
+      : (resolveTierRouteDefault(item.role, effectiveSandboxTier, options?.routingDefaults, options?.planningResources)
+        || item.routePreference
+        || workerRoutes?.[item.role]);
+    const structuredBrief: TaskBrief | undefined = hasStructuredBriefFields(item)
+      ? {
+          ...(item.taskBrief || {}),
+          objective: item.taskBrief?.objective || item.objective,
+          role: item.role,
+          ...(item.rationale ? { rationale: item.rationale } : {}),
+          ...(item.displayName ? { displayName: item.displayName } : {}),
+          ...(item.specialty ? { specialty: item.specialty } : {}),
+          ...(item.scope ? { scope: item.scope } : {}),
+          ...(item.context ? { context: item.context } : {}),
+          ...(item.deliverables ? { deliverables: item.deliverables } : {}),
+          ...(item.acceptanceCriteria ? { acceptanceCriteria: item.acceptanceCriteria } : {}),
+          ...(item.escalationConditions ? { escalationConditions: item.escalationConditions } : {}),
+          accessMode: effectiveAccessMode,
+          ...(resolvedRoutePreference ? { routePreference: resolvedRoutePreference } : {}),
+        }
+      : undefined;
+    const compiledDescription = structuredBrief ? compileTaskBrief(structuredBrief) : item.objective;
     return {
       title: `${item.role.charAt(0).toUpperCase() + item.role.slice(1)}${item.specialty ? ` · ${item.specialty}` : ''}: ${item.objective}`,
-      description: item.objective,
+      description: compiledDescription,
       role: item.role,
       priority: item.role === 'builder' || item.role === 'reviewer' || item.role === 'qa' ? 'high' : 'medium',
       requiredCapabilities: item.requiredCapabilities.length
@@ -729,9 +925,9 @@ function toStructuredTaskPlan(
       specialty: item.specialty,
       ...(item.displayName ? { displayName: item.displayName } : {}),
       sandboxTier: effectiveSandboxTier,
-      routePreference: resolveTierRouteDefault(item.role, effectiveSandboxTier, options?.routingDefaults, options?.planningResources)
-        || item.routePreference
-        || workerRoutes?.[item.role],
+      accessMode: effectiveAccessMode,
+      ...(structuredBrief ? { taskBrief: structuredBrief } : {}),
+      routePreference: resolvedRoutePreference,
     };
   });
 }
@@ -811,32 +1007,38 @@ export function decisionToTaskPlan(
       dependsOnDelegationIds: (item.dependsOnDelegationIds || []).filter((depId) => retainedIds.has(depId)),
     }));
 
-    for (const builder of builders) {
-      let reviewerIdsForQa = explicitReviewerIdsByBuilder.get(builder.id) || [];
-      if (!coveredByReviewer.has(builder.id)) {
-        const reviewerId = allocateGeneratedDelegationId(`review-${builder.id}`);
-        delegations.push({
-          id: reviewerId,
-          role: 'reviewer',
-          objective: `Review Builder lane "${builder.objective}" against the user request, repository rules, architecture and security constraints.`,
-          requiredCapabilities: ['code-review', 'security-review', 'architecture-review'],
-          dependsOnDelegationIds: [builder.id],
-          routePreference: resolveTierRouteDefault('reviewer', 'verify', options?.routingDefaults, options?.planningResources)
-            || decision.workerRoutes?.reviewer,
-        });
-        reviewerIdsForQa = [reviewerId];
-      }
-      if (!coveredByQa.has(builder.id)) {
-        const qaId = allocateGeneratedDelegationId(`qa-${builder.id}`);
-        delegations.push({
-          id: qaId,
-          role: 'qa',
-          objective: `Validate the reviewed Builder lane "${builder.objective}" with the safest relevant build, tests, lint and static checks.`,
-          requiredCapabilities: ['testing', 'build', 'lint', 'validation'],
-          dependsOnDelegationIds: reviewerIdsForQa.length ? reviewerIdsForQa : [builder.id],
-          routePreference: resolveTierRouteDefault('qa', 'verify', options?.routingDefaults, options?.planningResources)
-            || decision.workerRoutes?.qa,
-        });
+    if (!(options?.orchestrationMode === 'prompt_driven' && decision.skipAutoQualityGates === true)) {
+      for (const builder of builders) {
+        let reviewerIdsForQa = explicitReviewerIdsByBuilder.get(builder.id) || [];
+        if (!coveredByReviewer.has(builder.id)) {
+          const reviewerId = allocateGeneratedDelegationId(`review-${builder.id}`);
+          delegations.push({
+            id: reviewerId,
+            role: 'reviewer',
+            objective: `Review Builder lane "${builder.objective}" against the user request, repository rules, architecture and security constraints.`,
+            requiredCapabilities: ['code-review', 'security-review', 'architecture-review'],
+            dependsOnDelegationIds: [builder.id],
+            routePreference: options?.orchestrationMode === 'prompt_driven'
+              ? decision.workerRoutes?.reviewer
+              : (resolveTierRouteDefault('reviewer', 'verify', options?.routingDefaults, options?.planningResources)
+                || decision.workerRoutes?.reviewer),
+          });
+          reviewerIdsForQa = [reviewerId];
+        }
+        if (!coveredByQa.has(builder.id)) {
+          const qaId = allocateGeneratedDelegationId(`qa-${builder.id}`);
+          delegations.push({
+            id: qaId,
+            role: 'qa',
+            objective: `Validate the reviewed Builder lane "${builder.objective}" with the safest relevant build, tests, lint and static checks.`,
+            requiredCapabilities: ['testing', 'build', 'lint', 'validation'],
+            dependsOnDelegationIds: reviewerIdsForQa.length ? reviewerIdsForQa : [builder.id],
+            routePreference: options?.orchestrationMode === 'prompt_driven'
+              ? decision.workerRoutes?.qa
+              : (resolveTierRouteDefault('qa', 'verify', options?.routingDefaults, options?.planningResources)
+                || decision.workerRoutes?.qa),
+          });
+        }
       }
     }
   }

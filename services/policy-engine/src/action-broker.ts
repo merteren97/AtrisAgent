@@ -144,7 +144,7 @@ export class ActionBroker {
         .filter((capability): capability is string => Boolean(capability))),
     ])];
 
-    if (request.role && !this.policyEngine.canExecuteTool(request.role, request.toolName || ACTION_TO_TOOL[request.action])) {
+    if (request.role && !this.policyEngine.canExecuteTool(request.role, request.toolName || ACTION_TO_TOOL[request.action], request.command)) {
       return {
         action: request.action,
         decision,

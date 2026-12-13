@@ -102,6 +102,27 @@ export interface InteractiveTerminalLaunch {
   env: NodeJS.ProcessEnv;
 }
 
+const STRIPPED_CHILD_ENV_KEYS = new Set([
+  'ATRIS_RUNTIME_TOKEN',
+  'ATRIS_CONTROL_PLANE_TOKEN',
+  'ATRIS_CONTROL_PLANE_URL',
+]);
+
+/**
+ * Strip Atris internal runtime/hub tokens from an inherited environment before
+ * merging explicit child overrides (such as session-scoped `controlPlaneEnv()`).
+ */
+export function sanitizedChildEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const sanitized: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined) continue;
+    const upper = key.toUpperCase();
+    if (STRIPPED_CHILD_ENV_KEYS.has(upper) || upper.startsWith('ATRIS_HUB_')) continue;
+    sanitized[key] = value;
+  }
+  return sanitized;
+}
+
 export function prepareBackgroundSpawnOptions(
   options: SpawnOptions = {},
   platform: NodeJS.Platform = process.platform,
@@ -743,7 +764,7 @@ export function prepareInteractiveTerminalLaunch(
 export function spawnHidden(command: string, args: string[], options: SpawnOptions = {}): ChildProcess {
   const cwd = typeof options.cwd === 'string' ? options.cwd : undefined;
   assertRuntimeLaunchPreconditions(command, cwd);
-  const environment = { ...process.env, ...options.env };
+  const environment = { ...sanitizedChildEnv(process.env), ...options.env };
   const prepared = prepareRuntimeCommand(command, args, process.platform, environment);
   const bridgeContext = applyWindowsBridgeContext(prepared, environment, cwd);
   const child = spawn(prepared.command, prepared.args, {

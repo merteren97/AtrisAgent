@@ -45,6 +45,7 @@ import {
   redactSecrets,
   runCommand,
   runtimeProfileEnv,
+  sanitizedChildEnv,
   spawnHidden,
   terminateProcessTree,
 } from '../runtime-utils';
@@ -233,7 +234,7 @@ export class CodexAdapter extends BaseRuntimeAdapter {
     }
 
     const child = spawnHidden('codex', args, {
-      env: { ...process.env, ...this.env(profileId) },
+      env: { ...sanitizedChildEnv(process.env), ...this.env(profileId) },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     const flow: PendingAuth = { process: child, profileId, output: '' };
@@ -377,7 +378,7 @@ export class CodexAdapter extends BaseRuntimeAdapter {
   private async listModelsFromAppServer(profileId?: string): Promise<CodexRpcModel[]> {
     return new Promise((resolve, reject) => {
       const child = spawnHidden('codex', ['app-server'], {
-        env: { ...process.env, ...this.env(profileId) },
+        env: { ...sanitizedChildEnv(process.env), ...this.env(profileId) },
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       let settled = false;
@@ -627,8 +628,9 @@ export class CodexAdapter extends BaseRuntimeAdapter {
       child = this.spawnProcess('codex', args, {
         cwd,
         env: {
-          ...process.env,
+          ...sanitizedChildEnv(process.env),
           ...this.env(options.profileId),
+          GIT_OPTIONAL_LOCKS: '0',
           ...options.env,
           ...controlPlaneEnv(controlPlane),
         },
@@ -758,7 +760,7 @@ export class CodexAdapter extends BaseRuntimeAdapter {
       this.writeAppServerMessage(state, { method: 'initialized', params: {} });
 
       const sandbox = resolveCodexSandboxMode(options, permissionMode);
-      const approvalPolicy = permissionMode === undefined || permissionMode === 'full-access' ? 'never' : 'on-request';
+      const approvalPolicy = resolveCodexApprovalPolicy(options, permissionMode);
       const threadResult = options.providerSessionId
         ? await this.sendAppServerRpc(state, 'thread/resume', {
           threadId: options.providerSessionId,
@@ -848,8 +850,9 @@ export class CodexAdapter extends BaseRuntimeAdapter {
       child = this.spawnProcess('codex', args, {
         cwd,
         env: {
-          ...process.env,
+          ...sanitizedChildEnv(process.env),
           ...this.env(options.profileId),
+          GIT_OPTIONAL_LOCKS: '0',
           ...options.env,
           ...controlPlaneEnv(controlPlane),
         },
@@ -1093,9 +1096,32 @@ export class CodexAdapter extends BaseRuntimeAdapter {
     const sessionId = state.sessionId;
     const context = this.sessionContext.get(sessionId);
     if (message.id !== undefined && typeof message.method === 'string') {
-      if (message.method.includes('requestApproval') && context && !this.isSessionCancelled(sessionId)) {
+      const methodLower = message.method.toLowerCase();
+      if (message.method.includes('requestApproval')) {
+        if (!context || this.isSessionCancelled(sessionId)) {
+          try {
+            this.writeAppServerMessage(state, { id: message.id, result: { decision: 'decline' } });
+          } catch {
+            // Ignore if stdin is already closed.
+          }
+          return;
+        }
         const approvalId = String(message.id);
         const params = message.params || {};
+        const isMcp = methodLower.includes('mcp')
+          || Boolean(params.serverName || params.mcpServer)
+          || (Boolean(params.toolName || params.tool) && !methodLower.includes('command') && !methodLower.includes('file'));
+        const isFile = !isMcp && methodLower.includes('file');
+        const approvalType = isMcp ? 'mcp_tool' : isFile ? 'file_change' : 'command_execution';
+        const toolName = isMcp
+          ? (typeof params.toolName === 'string' && params.toolName.trim()
+              ? params.toolName.trim()
+              : typeof params.tool === 'string' && params.tool.trim()
+                ? params.tool.trim()
+                : 'mcp_tool')
+          : isFile
+            ? 'file_change'
+            : 'shell';
         state.pendingApprovals.set(approvalId, { rpcId: message.id, method: message.method, params });
         this.emitEvent({
           id: crypto.randomUUID(),
@@ -1104,13 +1130,30 @@ export class CodexAdapter extends BaseRuntimeAdapter {
           taskId: context.taskId,
           agentInstanceId: sessionId,
           approvalId: `${sessionId}:${approvalId}`,
-          approvalType: message.method.toLowerCase().includes('file') ? 'file_change' : 'command_execution',
-          toolName: message.method.toLowerCase().includes('file') ? 'file_change' : 'shell',
+          approvalType,
+          toolName,
           command: typeof params.command === 'string' ? params.command : Array.isArray(params.parsedCmd) ? params.parsedCmd.join(' ') : undefined,
           path: typeof params.path === 'string' ? params.path : typeof params.filePath === 'string' ? params.filePath : undefined,
           description: typeof params.reason === 'string' ? params.reason : typeof params.description === 'string' ? params.description : `Codex requested approval (${message.method})`,
           timestamp: new Date().toISOString(),
         });
+        return;
+      }
+      if (message.method === 'mcpServer/elicitation/request' || methodLower.includes('elicitation')) {
+        try {
+          this.writeAppServerMessage(state, { id: message.id, result: { action: 'decline' } });
+        } catch {
+          // Ignore if stdin is already closed.
+        }
+        return;
+      }
+      try {
+        this.writeAppServerMessage(state, {
+          id: message.id,
+          error: { code: -32601, message: `Unsupported Codex app-server request: ${message.method}` },
+        });
+      } catch {
+        // Ignore if stdin is already closed.
       }
       return;
     }
@@ -1213,22 +1256,40 @@ export function resolveCodexSandboxMode(
     : mode === 'read-only' ? 'read-only' : mode === 'full-access' ? 'danger-full-access' : 'workspace-write';
 }
 
+export function resolveCodexApprovalPolicy(
+  options: Pick<SpawnAgentOptions, 'accessMode' | 'planningControls' | 'trustProfile'>,
+  explicitMode?: CodexPermissionMode,
+): 'never' | 'on-request' {
+  const mode = explicitMode ?? planningPermissionMode(options);
+  if (mode !== undefined) {
+    return mode === 'full-access' ? 'never' : 'on-request';
+  }
+  if (options.trustProfile === 'ask') {
+    return 'on-request';
+  }
+  return 'never';
+}
+
 export function buildCodexAppServerArgs(
-  options: Pick<SpawnAgentOptions, 'accessMode' | 'model' | 'reasoningLevel' | 'role' | 'planningControls'>,
+  options: Pick<SpawnAgentOptions, 'accessMode' | 'model' | 'reasoningLevel' | 'role' | 'planningControls' | 'readableRoots' | 'trustProfile'>,
   cwd: string,
   controlPlaneArgs: string[] = [],
   explicitMode?: CodexPermissionMode,
 ): string[] {
   const mode = explicitMode ?? planningPermissionMode(options);
   const sandbox = resolveCodexSandboxMode(options, mode);
-  const approvalPolicy = mode === undefined || mode === 'full-access' ? 'never' : 'on-request';
+  const approvalPolicy = resolveCodexApprovalPolicy(options, mode);
+  const trustedDirs = [...new Set([cwd, ...(options.readableRoots || [])].filter(Boolean))];
+  const trustArgs = trustedDirs.flatMap((dir) => [
+    '-c', `projects.${JSON.stringify(dir)}.trust_level="trusted"`,
+  ]);
   return [
     'app-server',
     '--stdio',
     ...controlPlaneArgs,
     ...(options.model ? ['-c', `model=${JSON.stringify(options.model)}`] : []),
     ...(options.reasoningLevel ? ['-c', `model_reasoning_effort=${JSON.stringify(options.reasoningLevel)}`] : []),
-    '-c', `projects.${JSON.stringify(cwd)}.trust_level="trusted"`,
+    ...trustArgs,
     '-c', `sandbox_mode=${JSON.stringify(sandbox)}`,
     '-c', `approval_policy=${JSON.stringify(approvalPolicy)}`,
     ...(mode === undefined ? [] : ['-c', `approvals_reviewer=${JSON.stringify(mode === 'approve-for-me' ? 'auto_review' : 'user')}`]),
@@ -1270,7 +1331,7 @@ function normalizeAppServerItem(item: Record<string, any>): Record<string, any> 
 }
 
 export function buildCodexExecArgs(
-  options: Pick<SpawnAgentOptions, 'accessMode' | 'model' | 'reasoningLevel' | 'role' | 'planningControls' | 'attachments'>,
+  options: Pick<SpawnAgentOptions, 'accessMode' | 'model' | 'reasoningLevel' | 'role' | 'planningControls' | 'attachments' | 'trustProfile'>,
   prompt: string,
   controlPlaneArgs: string[] = [],
 ): string[] {
@@ -1278,6 +1339,7 @@ export function buildCodexExecArgs(
   // Planning's explicit sandbox preference overrides the role-derived default;
   // the researcher's read-only content instructions remain in the prompt.
   const accessMode = resolveCodexSandboxMode(options, mode);
+  const approvalPolicy = resolveCodexApprovalPolicy(options, mode);
   const validAttachments = validateLocalAttachments(options.attachments);
   const imageArgs: string[] = [];
   const nonImageLines: string[] = [];
@@ -1295,7 +1357,7 @@ export function buildCodexExecArgs(
     '--sandbox',
     accessMode,
     '-c',
-    `approval_policy="${mode === undefined || mode === 'full-access' ? 'never' : 'on-request'}"`,
+    `approval_policy="${approvalPolicy}"`,
     // exec has no --ask-for-approval flag. Match Manual through config overrides.
     // Requests needing a human cannot be answered in exec; never auto-bypass them.
     ...(mode === undefined ? [] : ['-c', `approvals_reviewer="${mode === 'approve-for-me' ? 'auto_review' : 'user'}"`]),

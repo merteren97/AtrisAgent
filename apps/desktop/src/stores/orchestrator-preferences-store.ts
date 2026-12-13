@@ -1,7 +1,7 @@
 import { useCallback, useMemo } from 'react';
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
-import type { WorkMode, TeamLaunch } from '@atris-agent-code/domain';
+import type { WorkMode, TeamLaunch, OrchestrationMode } from '@atris-agent-code/domain';
 import { useSettingsStore, normalizeAgentProfileSelections, type AgentProfileSelections, type TrustMode } from './settings-store';
 import { useMissionStore } from './mission-store';
 import { useWorkspaceStore } from './workspace-store';
@@ -17,6 +17,7 @@ export interface OrchestratorPreferences {
   automationSettings: { fileWrite: boolean | null; gitCommit: boolean | null; packageInstall: boolean | null };
   workMode: WorkMode;
   teamLaunch: TeamLaunch;
+  orchestrationMode: OrchestrationMode;
 }
 
 export function normalizeOrchestratorPreferences(value: Partial<OrchestratorPreferences>, base: OrchestratorPreferences): OrchestratorPreferences {
@@ -36,6 +37,11 @@ export function normalizeOrchestratorPreferences(value: Partial<OrchestratorPref
     automationSettings: { fileWrite: permission('fileWrite'), gitCommit: permission('gitCommit'), packageInstall: permission('packageInstall') },
     workMode: ['auto', 'research', 'plan', 'execute'].includes(value.workMode || '') ? value.workMode! : base.workMode,
     teamLaunch: value.teamLaunch === 'confirm' ? 'confirm' : value.teamLaunch === 'automatic' ? 'automatic' : base.teamLaunch,
+    orchestrationMode: value.orchestrationMode === 'fixed'
+      ? 'fixed'
+      : value.orchestrationMode === 'prompt_driven'
+        ? 'prompt_driven'
+        : base.orchestrationMode,
   };
 }
 
@@ -44,7 +50,7 @@ const INITIAL: OrchestratorPreferences = {
   selectedModel: legacy.selectedModel, reasoningLevel: legacy.reasoningLevel,
   teamTemplate: legacy.teamTemplate, agentProfileIds: legacy.agentProfileIds,
   trustMode: legacy.trustMode, automationSettings: legacy.automationSettings,
-  modelScope: 'coordinator', workMode: 'auto', teamLaunch: 'automatic',
+  modelScope: 'coordinator', workMode: 'auto', teamLaunch: 'automatic', orchestrationMode: 'prompt_driven',
 };
 
 interface PreferenceState {

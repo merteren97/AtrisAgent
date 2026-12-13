@@ -20,6 +20,32 @@ export interface GraphTaskRoutePreference {
   [key: string]: unknown;
 }
 
+export interface GraphTaskBrief {
+  objective?: string;
+  rationale?: string;
+  role?: string;
+  displayName?: string;
+  specialty?: string;
+  scope?: {
+    allowedPaths?: string[];
+    forbiddenPaths?: string[];
+    nonGoals?: string[];
+  };
+  context?: {
+    artifactRefs?: string[];
+    relevantFiles?: string[];
+    establishedFacts?: string[];
+    unresolvedQuestions?: string[];
+  };
+  deliverables?: string[];
+  acceptanceCriteria?: string[];
+  escalationConditions?: string[];
+  accessMode?: 'read-only' | 'workspace-write' | string;
+  revisionOfTaskId?: string;
+  revisionRound?: number;
+  [key: string]: unknown;
+}
+
 export interface GraphTaskNode {
   id: string;
   missionId: string;
@@ -37,6 +63,11 @@ export interface GraphTaskNode {
   dependsOn: string[];
   worktreeId: string | null;
   targetDescriptor: Record<string, unknown> | null;
+  parentTaskId?: string | null;
+  accessMode?: 'read-only' | 'workspace-write' | string | null;
+  taskBrief?: GraphTaskBrief | null;
+  taskBriefJson?: GraphTaskBrief | null;
+  revisionOfTaskId?: string | null;
   createdAt: string;
   updatedAt: string;
   completedAt: string | null;
@@ -85,6 +116,9 @@ export interface GraphAgent {
   profileId: string | null;
   agentProfileId: string | null;
   modelProfileId: string;
+  modelCatalogId?: string | null;
+  reasoningLevel?: string | null;
+  accessMode?: 'read-only' | 'workspace-write' | string | null;
   accountProfileId: string;
   runtimeAdapterId: string;
   sessionId: string | null;
@@ -140,6 +174,57 @@ export interface GraphDirective {
   appliedAt: string | null;
 }
 
+export interface GraphAgentMessage {
+  id: string;
+  missionId: string;
+  fromAgentId: string;
+  toAgentId: string;
+  content: string;
+  kind: string;
+  replyToMessageId?: string | null;
+  taskId?: string | null;
+  deliveryMode?: string | null;
+  status?: string;
+  createdAt: string;
+  readAt?: string | null;
+}
+
+export interface GraphArtifact {
+  id: string;
+  taskId?: string | null;
+  agentInstanceId?: string | null;
+  type: string;
+  name: string;
+  path?: string | null;
+  contentHash?: string | null;
+  sizeBytes?: number | null;
+  createdAt: string;
+}
+
+export interface GraphSupervisorDecision {
+  id: string;
+  decisionId?: string;
+  sequence?: number | null;
+  epoch: number;
+  kind: string;
+  summary: string;
+  affectedTaskIds?: string[];
+  artifactIds?: string[];
+  timestamp: string;
+}
+
+export interface GraphTaskOutcome {
+  taskId: string;
+  agentInstanceId?: string | null;
+  role?: string | null;
+  execution: string;
+  verdict?: 'pass' | 'fail' | 'blocked_by_env' | 'inconclusive' | string;
+  summary: string;
+  findingCount?: number;
+  retryable?: boolean;
+  timestamp?: string;
+}
+
 export interface GraphMissionSummary {
   id: string;
   workspaceId: string;
@@ -151,6 +236,8 @@ export interface GraphMissionSummary {
   activeRunId: string | null;
   executionMode?: string | null;
   automationPolicy?: Record<string, unknown> | null;
+  orchestrationMode?: string | null;
+  directSingleAgent?: boolean;
   createdAt: string;
   updatedAt: string;
   completedAt: string | null;
@@ -160,6 +247,8 @@ export interface MissionGraphSnapshot {
   sequence: number;
   mission: GraphMissionSummary;
   activePlanId: string | null;
+  orchestrationMode?: string | null;
+  directSingleAgent?: boolean;
   plans: Array<{ id: string; isActive: boolean; taskCount: number }>;
   runs: Array<{
     id: string;
@@ -181,6 +270,10 @@ export interface MissionGraphSnapshot {
   approvals: GraphApproval[];
   questions: GraphQuestion[];
   directives: GraphDirective[];
+  messages?: GraphAgentMessage[];
+  artifacts?: GraphArtifact[];
+  decisions?: GraphSupervisorDecision[];
+  taskOutcomes?: Record<string, GraphTaskOutcome>;
   runtimeCapabilities?: Record<string, RuntimeAdapterCapabilities>;
   routingDefaults?: OrchestratorRoutingDefaults;
 }
@@ -188,9 +281,11 @@ export interface MissionGraphSnapshot {
 export const ORCHESTRATOR_NODE_ID = '__orchestrator__';
 export const VERIFICATION_GATE_ID = '__verification_gate__';
 
+export type SchematicEdgeKind = 'dependency' | 'hierarchy' | 'root' | 'gate';
+
 export interface SchematicGraphStructure {
   activeTasks: GraphTaskNode[];
-  rawEdges: Array<{ id: string; source: string; target: string }>;
+  rawEdges: Array<{ id: string; source: string; target: string; kind?: SchematicEdgeKind }>;
   layoutNodes: Array<{ id: string; width: number; height: number }>;
   hasGate: boolean;
   builderTasks: GraphTaskNode[];
@@ -215,8 +310,25 @@ export function findAgentForTask(
 
 export function selectActivePlanTasks(snapshot: MissionGraphSnapshot): GraphTaskNode[] {
   return snapshot.activePlanId
-    ? snapshot.tasks.filter((task) => task.planId === snapshot.activePlanId)
+    ? snapshot.tasks.filter((task) => task.planId === snapshot.activePlanId || !task.planId)
     : snapshot.tasks;
+}
+
+export function resolveAutoLayoutPreset(
+  snapshot: MissionGraphSnapshot | undefined,
+  currentPreset: OrchestratorLayoutPreset,
+  hasUserOverride: boolean,
+): OrchestratorLayoutPreset {
+  if (!snapshot || hasUserOverride) return currentPreset;
+  const direct = snapshot.directSingleAgent ?? snapshot.mission.directSingleAgent;
+  const activeCount = selectActivePlanTasks(snapshot).length;
+  if (direct === true && activeCount <= 1) {
+    return 'chat';
+  }
+  if (currentPreset === 'chat' && (activeCount > 1 || direct === false)) {
+    return 'split';
+  }
+  return currentPreset;
 }
 
 export function buildSchematicGraphStructure(
@@ -226,20 +338,42 @@ export function buildSchematicGraphStructure(
   const taskIds = new Set(activeTasks.map((t) => t.id));
   const incomingCounts = new Map<string, number>();
   const edgeKeys = new Set<string>();
-  const rawEdges: Array<{ id: string; source: string; target: string }> = [];
+  const rawEdges: Array<{ id: string; source: string; target: string; kind?: SchematicEdgeKind }> = [];
+
+  const pushEdge = (source: string, target: string, id: string, kind: SchematicEdgeKind) => {
+    if (!taskIds.has(source) || !taskIds.has(target)) return;
+    if (source === target) return;
+    const key = `${source}->${target}`;
+    if (edgeKeys.has(key)) return;
+    edgeKeys.add(key);
+    rawEdges.push({ id, source, target, kind });
+    incomingCounts.set(target, (incomingCounts.get(target) || 0) + 1);
+  };
 
   for (const dep of snapshot.dependencies) {
-    if (!taskIds.has(dep.taskId) || !taskIds.has(dep.dependsOnTaskId)) continue;
-    if (dep.taskId === dep.dependsOnTaskId) continue;
-    const key = `${dep.dependsOnTaskId}->${dep.taskId}`;
-    if (edgeKeys.has(key)) continue;
-    edgeKeys.add(key);
-    rawEdges.push({
-      id: dep.id || `dep:${key}`,
-      source: dep.dependsOnTaskId,
-      target: dep.taskId,
-    });
-    incomingCounts.set(dep.taskId, (incomingCounts.get(dep.taskId) || 0) + 1);
+    pushEdge(dep.dependsOnTaskId, dep.taskId, dep.id || `dep:${dep.dependsOnTaskId}->${dep.taskId}`, 'dependency');
+  }
+
+  for (const task of activeTasks) {
+    if (!Array.isArray(task.dependsOn)) continue;
+    for (const depId of task.dependsOn) {
+      if (typeof depId !== 'string' || !depId) continue;
+      pushEdge(depId, task.id, `dep:${depId}->${task.id}`, 'dependency');
+    }
+  }
+
+  const agentById = new Map(snapshot.agents.map((a) => [a.id, a]));
+  for (const task of activeTasks) {
+    if (task.parentTaskId && taskIds.has(task.parentTaskId) && task.parentTaskId !== task.id) {
+      pushEdge(task.parentTaskId, task.id, `parent:${task.parentTaskId}->${task.id}`, 'hierarchy');
+      continue;
+    }
+    const agent = findAgentForTask(snapshot.agents, task.id, task.assignedAgentId);
+    const parentAgent = agent?.parentAgentId ? agentById.get(agent.parentAgentId) : undefined;
+    const parentTaskId = parentAgent?.taskId;
+    if (parentTaskId && taskIds.has(parentTaskId) && parentTaskId !== task.id) {
+      pushEdge(parentTaskId, task.id, `agent-parent:${parentTaskId}->${task.id}`, 'hierarchy');
+    }
   }
 
   for (const task of activeTasks) {
@@ -248,6 +382,7 @@ export function buildSchematicGraphStructure(
         id: `root->${task.id}`,
         source: ORCHESTRATOR_NODE_ID,
         target: task.id,
+        kind: 'root',
       });
     }
   }
@@ -270,19 +405,20 @@ export function buildSchematicGraphStructure(
           id: `${task.id}->gate`,
           source: task.id,
           target: VERIFICATION_GATE_ID,
+          kind: 'gate',
         });
       }
     }
   }
 
   const layoutNodes = [
-    { id: ORCHESTRATOR_NODE_ID, width: 248, height: 108 },
-    ...activeTasks.map((t) => ({ id: t.id, width: 272, height: 132 })),
+    { id: ORCHESTRATOR_NODE_ID, width: 256, height: 124 },
+    ...activeTasks.map((t) => ({ id: t.id, width: 276, height: 138 })),
     ...(hasGate ? [{ id: VERIFICATION_GATE_ID, width: 216, height: 76 }] : []),
   ];
 
   const structuralKey = `${layoutNodes.map((n) => n.id).sort().join(',')}|${rawEdges
-    .map((e) => `${e.source}->${e.target}`)
+    .map((e) => `${e.source}->${e.target}:${e.kind || 'dependency'}`)
     .sort()
     .join(',')}`;
 
@@ -299,6 +435,10 @@ interface OrchestrationGraphState {
   snapshotsByMission: Record<string, MissionGraphSnapshot>;
   loadingByMission: Record<string, boolean>;
   errorByMission: Record<string, string | null>;
+  latestThoughtByAgent: Record<string, string>;
+  orchestratorThoughtByMission: Record<string, string>;
+  outcomeByTaskId: Record<string, GraphTaskOutcome>;
+  userLayoutOverrideByMission: Record<string, boolean>;
   selectedNodeId: string | null;
   selectedAgentId: string | null;
   canvasMode: CanvasViewMode;
@@ -307,7 +447,11 @@ interface OrchestrationGraphState {
   applyMissionEvent: (missionId: string, event: Record<string, unknown>) => void;
   selectNode: (nodeId: string | null, agentId?: string | null) => void;
   setCanvasMode: (mode: CanvasViewMode) => void;
-  setLayoutPreset: (preset: OrchestratorLayoutPreset) => void;
+  setLayoutPreset: (
+    preset: OrchestratorLayoutPreset,
+    options?: { missionId?: string; manual?: boolean },
+  ) => void;
+  syncAutoLayoutForMission: (missionId: string) => void;
   updateTaskRoute: (missionId: string, taskId: string, route: TaskRouteUpdateInput) => Promise<void>;
 }
 
@@ -316,13 +460,19 @@ const HYDRATE_REFRESH_EVENTS = new Set([
   'stream_gap',
   'plan_generated',
   'plan_revised',
+  'task_created',
   'task_assigned',
+  'task_split',
+  'task_merged',
   'task_completed',
   'task_failed',
+  'revision_requested',
   'agent_spawned',
   'agent_completed',
   'approval_requested',
   'approval_responded',
+  'artifact_created',
+  'task_outcome_recorded',
 ]);
 
 const hydrateTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -331,6 +481,20 @@ const hydrateRequestCounter = new Map<string, number>();
 
 function str(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value : undefined;
+}
+
+function compactThoughtSnippet(raw: unknown, previous?: string): string | undefined {
+  if (typeof raw !== 'string') return previous;
+  const combined = previous && raw.length < 48 && !raw.includes('\n')
+    ? `${previous}${raw}`
+    : raw;
+  const lines = combined
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const tail = lines[lines.length - 1] || combined.trim();
+  if (!tail) return previous;
+  return tail.length > 180 ? `…${tail.slice(-179)}` : tail;
 }
 
 function roleToSandboxTier(role?: string | null): 'inspect' | 'implement' | 'verify' {
@@ -389,9 +553,24 @@ function upsertAgentInList(
 ): GraphAgent[] {
   const agentId = str(event.agentInstanceId);
   if (!agentId) return agents;
+  const runtimeAdapterId = str(event.runtimeAdapterId) || str(event.runtimeType);
+  const modelCatalogId = str(event.modelCatalogId);
+  const reasoningLevel = str(event.reasoningLevel);
+  const accessMode = str(event.accessMode);
+  const modelProfileId = str(event.runtimeModelId) || str(event.model);
   const existing = agents.find((agent) => agent.id === agentId);
   if (existing) {
-    return agents.map((agent) => (agent.id === agentId ? { ...agent, ...patch } : agent));
+    return agents.map((agent) => (agent.id === agentId
+      ? {
+          ...agent,
+          ...(runtimeAdapterId ? { runtimeAdapterId } : {}),
+          ...(modelCatalogId ? { modelCatalogId } : {}),
+          ...(reasoningLevel ? { reasoningLevel } : {}),
+          ...(accessMode ? { accessMode } : {}),
+          ...(modelProfileId ? { modelProfileId } : {}),
+          ...patch,
+        }
+      : agent));
   }
   const role = str(event.role) || str(event.agentRole) || 'builder';
   const created: GraphAgent = {
@@ -401,9 +580,12 @@ function upsertAgentInList(
     sandboxTier: roleToSandboxTier(role),
     profileId: str(event.profileId) ?? null,
     agentProfileId: str(event.agentProfileId) ?? null,
-    modelProfileId: str(event.model) || '',
+    modelProfileId: modelProfileId || '',
+    modelCatalogId: modelCatalogId ?? null,
+    reasoningLevel: reasoningLevel ?? null,
+    accessMode: accessMode ?? null,
     accountProfileId: str(event.accountProfileId) || '',
-    runtimeAdapterId: str(event.runtimeAdapterId) || '',
+    runtimeAdapterId: runtimeAdapterId || '',
     sessionId: str(event.sessionId) ?? null,
     status: patch.status || 'idle',
     taskId: str(event.taskId) ?? null,
@@ -427,6 +609,10 @@ export const useOrchestrationGraphStore = create<OrchestrationGraphState>((set, 
   snapshotsByMission: {},
   loadingByMission: {},
   errorByMission: {},
+  latestThoughtByAgent: {},
+  orchestratorThoughtByMission: {},
+  outcomeByTaskId: {},
+  userLayoutOverrideByMission: {},
   selectedNodeId: null,
   selectedAgentId: null,
   canvasMode: 'dag',
@@ -462,10 +648,20 @@ export const useOrchestrationGraphStore = create<OrchestrationGraphState>((set, 
           selectedTask?.assignedAgentId && selectedTask.assignedAgentId !== state.selectedAgentId
             ? selectedTask.assignedAgentId
             : state.selectedAgentId;
+        const nextOutcomeByTaskId = snapshot.taskOutcomes
+          ? { ...state.outcomeByTaskId, ...snapshot.taskOutcomes }
+          : state.outcomeByTaskId;
+        const nextLayoutPreset = resolveAutoLayoutPreset(
+          snapshot,
+          state.layoutPreset,
+          Boolean(state.userLayoutOverrideByMission[missionId]),
+        );
         return {
           snapshotsByMission: { ...state.snapshotsByMission, [missionId]: snapshot },
+          outcomeByTaskId: nextOutcomeByTaskId,
           loadingByMission: { ...state.loadingByMission, [missionId]: false },
           errorByMission: { ...state.errorByMission, [missionId]: null },
+          ...(nextLayoutPreset !== state.layoutPreset ? { layoutPreset: nextLayoutPreset } : {}),
           ...(nextSelectedAgentId !== state.selectedAgentId ? { selectedAgentId: nextSelectedAgentId } : {}),
         };
       });
@@ -500,11 +696,21 @@ export const useOrchestrationGraphStore = create<OrchestrationGraphState>((set, 
     if (!currentSnapshot) return;
 
     const timestamp = str(event.timestamp) || new Date().toISOString();
+    let nextActivePlanId = currentSnapshot.activePlanId;
+    let nextOrchestrationMode = currentSnapshot.orchestrationMode;
+    let nextDirectSingleAgent = currentSnapshot.directSingleAgent;
     let nextMission = currentSnapshot.mission;
     let nextTasks = currentSnapshot.tasks;
+    let nextDependencies = currentSnapshot.dependencies;
     let nextAgents = currentSnapshot.agents;
     let nextApprovals = currentSnapshot.approvals;
     let nextDirectives = currentSnapshot.directives;
+    let nextMessages = currentSnapshot.messages;
+    let nextArtifacts = currentSnapshot.artifacts;
+    let nextDecisions = currentSnapshot.decisions;
+    let nextTaskOutcomes = currentSnapshot.taskOutcomes;
+    let thoughtPatch: { agentId?: string; isOrchestrator?: boolean; snippet?: string } | undefined;
+    let recordedOutcome: GraphTaskOutcome | undefined;
 
     switch (eventType) {
       case 'mission_started':
@@ -519,15 +725,53 @@ export const useOrchestrationGraphStore = create<OrchestrationGraphState>((set, 
       case 'mission_cancelled':
         nextMission = { ...nextMission, status: 'cancelled', updatedAt: timestamp };
         break;
+      case 'plan_generated': {
+        const planId = str(event.planId);
+        if (planId) {
+          nextActivePlanId = planId;
+          nextMission = { ...nextMission, planId, updatedAt: timestamp };
+        }
+        const mode = str(event.orchestrationMode);
+        if (mode) {
+          nextOrchestrationMode = mode;
+          nextMission = { ...nextMission, orchestrationMode: mode };
+        }
+        if (typeof event.directSingleAgent === 'boolean') {
+          nextDirectSingleAgent = event.directSingleAgent;
+          nextMission = { ...nextMission, directSingleAgent: event.directSingleAgent };
+        }
+        break;
+      }
+      case 'plan_revised': {
+        const planId = str(event.planId);
+        if (planId) {
+          nextActivePlanId = planId;
+          nextMission = { ...nextMission, planId, updatedAt: timestamp };
+        }
+        break;
+      }
       case 'task_created': {
         const taskId = str(event.taskId);
+        const dependsOn = Array.isArray(event.dependsOn)
+          ? event.dependsOn.filter((d): d is string => typeof d === 'string' && Boolean(d.trim()))
+          : [];
+        const resolvedPlanId = str(event.planId) ?? nextActivePlanId ?? nextMission.planId ?? null;
+        const routePreference = event.routePreference && typeof event.routePreference === 'object'
+          ? (event.routePreference as GraphTaskRoutePreference)
+          : (str(event.modelCatalogId) || str(event.reasoningLevel))
+            ? {
+                ...(str(event.modelCatalogId) ? { modelCatalogId: str(event.modelCatalogId) } : {}),
+                ...(str(event.reasoningLevel) ? { reasoningLevel: str(event.reasoningLevel) } : {}),
+                ...(str(event.accountProfileId) ? { accountProfileId: str(event.accountProfileId) } : {}),
+              }
+            : null;
         if (taskId && !nextTasks.some((t) => t.id === taskId)) {
           nextTasks = [
             ...nextTasks,
             {
               id: taskId,
               missionId,
-              planId: str(event.planId) ?? nextMission.planId,
+              planId: resolvedPlanId,
               title: str(event.title) || taskId,
               description: str(event.description) || '',
               status: 'ready',
@@ -536,11 +780,14 @@ export const useOrchestrationGraphStore = create<OrchestrationGraphState>((set, 
               assignedRole: str(event.assignedRole) ?? null,
               agentProfileId: str(event.agentProfileId) ?? null,
               specialty: str(event.specialty) ?? null,
-              routePreference: null,
+              routePreference,
               requiredCapabilities: [],
-              dependsOn: Array.isArray(event.dependsOn) ? (event.dependsOn as string[]) : [],
+              dependsOn,
               worktreeId: null,
               targetDescriptor: null,
+              parentTaskId: str(event.parentTaskId) ?? null,
+              accessMode: str(event.accessMode) ?? null,
+              revisionOfTaskId: str(event.revisionOfTaskId) ?? null,
               createdAt: timestamp,
               updatedAt: timestamp,
               completedAt: null,
@@ -549,10 +796,35 @@ export const useOrchestrationGraphStore = create<OrchestrationGraphState>((set, 
         } else {
           nextTasks = patchTaskInList(nextTasks, taskId, {
             status: 'ready',
+            ...(resolvedPlanId ? { planId: resolvedPlanId } : {}),
             ...(str(event.assignedRole) ? { assignedRole: str(event.assignedRole)! } : {}),
             ...(str(event.agentInstanceId) ? { assignedAgentId: str(event.agentInstanceId)! } : {}),
+            ...(dependsOn.length > 0 ? { dependsOn } : {}),
+            ...(str(event.parentTaskId) ? { parentTaskId: str(event.parentTaskId)! } : {}),
+            ...(str(event.revisionOfTaskId) ? { revisionOfTaskId: str(event.revisionOfTaskId)! } : {}),
+            ...(str(event.accessMode) ? { accessMode: str(event.accessMode)! } : {}),
             updatedAt: timestamp,
           });
+        }
+        if (taskId && dependsOn.length > 0) {
+          const existingEdgeKeys = new Set(
+            nextDependencies.map((edge) => `${edge.taskId}:${edge.dependsOnTaskId}`),
+          );
+          const addedEdges: GraphDependencyEdge[] = [];
+          for (const depId of dependsOn) {
+            if (depId === taskId) continue;
+            const key = `${taskId}:${depId}`;
+            if (existingEdgeKeys.has(key)) continue;
+            existingEdgeKeys.add(key);
+            addedEdges.push({
+              id: `live:${key}`,
+              taskId,
+              dependsOnTaskId: depId,
+            });
+          }
+          if (addedEdges.length > 0) {
+            nextDependencies = [...nextDependencies, ...addedEdges];
+          }
         }
         break;
       }
@@ -662,6 +934,98 @@ export const useOrchestrationGraphStore = create<OrchestrationGraphState>((set, 
           updatedAt: timestamp,
         });
         break;
+      case 'agent_thought': {
+        const agentId = str(event.agentInstanceId);
+        const role = str(event.agentRole) || str(event.role);
+        const isOrchestrator = role === 'orchestrator'
+          || (agentId ? agentId.startsWith('orchestrator-') : true);
+        const prevThought = agentId
+          ? get().latestThoughtByAgent[agentId]
+          : get().orchestratorThoughtByMission[missionId];
+        const snippet = compactThoughtSnippet(event.thought, prevThought);
+        if (snippet) {
+          thoughtPatch = { agentId, isOrchestrator, snippet };
+        }
+        break;
+      }
+      case 'agent_message_sent': {
+        const msgId = str(event.messageId) || str(event.id) || crypto.randomUUID();
+        const currentMessages = nextMessages || [];
+        if (!currentMessages.some((m) => m.id === msgId)) {
+          const appended: GraphAgentMessage = {
+            id: msgId,
+            missionId,
+            fromAgentId: str(event.fromAgentId) || '',
+            toAgentId: str(event.toAgentId) || '',
+            content: typeof event.content === 'string' ? event.content : '',
+            kind: str(event.kind) || 'message',
+            replyToMessageId: str(event.replyToMessageId) ?? null,
+            taskId: str(event.taskId) ?? null,
+            deliveryMode: str(event.deliveryMode) ?? null,
+            status: 'delivered',
+            createdAt: timestamp,
+            readAt: null,
+          };
+          nextMessages = [...currentMessages, appended].slice(-200);
+        }
+        break;
+      }
+      case 'artifact_created': {
+        const artifactId = str(event.artifactId) || str(event.id) || crypto.randomUUID();
+        const currentArtifacts = nextArtifacts || [];
+        if (!currentArtifacts.some((a) => a.id === artifactId)) {
+          const created: GraphArtifact = {
+            id: artifactId,
+            taskId: str(event.taskId) ?? null,
+            agentInstanceId: str(event.agentInstanceId) ?? null,
+            type: str(event.artifactType) || 'artifact',
+            name: str(event.name) || 'Artifact',
+            path: str(event.path) ?? null,
+            contentHash: str(event.contentHash) ?? null,
+            sizeBytes: typeof event.sizeBytes === 'number' ? event.sizeBytes : null,
+            createdAt: timestamp,
+          };
+          nextArtifacts = [...currentArtifacts, created];
+        }
+        break;
+      }
+      case 'supervisor_decision': {
+        const decisionId = str(event.decisionId) || str(event.id) || crypto.randomUUID();
+        const currentDecisions = nextDecisions || [];
+        if (!currentDecisions.some((d) => d.id === decisionId || d.decisionId === decisionId)) {
+          const decision: GraphSupervisorDecision = {
+            id: decisionId,
+            decisionId,
+            sequence: eventSeq ?? null,
+            epoch: typeof event.epoch === 'number' ? event.epoch : 0,
+            kind: str(event.kind) || 'plan',
+            summary: typeof event.summary === 'string' ? event.summary : '',
+            affectedTaskIds: Array.isArray(event.affectedTaskIds) ? (event.affectedTaskIds as string[]) : [],
+            artifactIds: Array.isArray(event.artifactIds) ? (event.artifactIds as string[]) : [],
+            timestamp,
+          };
+          nextDecisions = [...currentDecisions, decision].slice(-100);
+        }
+        break;
+      }
+      case 'task_outcome_recorded': {
+        const taskId = str(event.taskId);
+        if (taskId) {
+          recordedOutcome = {
+            taskId,
+            agentInstanceId: str(event.agentInstanceId) ?? null,
+            role: str(event.role) ?? null,
+            execution: str(event.execution) || 'completed',
+            ...(str(event.verdict) ? { verdict: str(event.verdict)! } : {}),
+            summary: typeof event.summary === 'string' ? event.summary : '',
+            ...(typeof event.findingCount === 'number' ? { findingCount: event.findingCount } : {}),
+            ...(typeof event.retryable === 'boolean' ? { retryable: event.retryable } : {}),
+            timestamp,
+          };
+          nextTaskOutcomes = { ...(nextTaskOutcomes || {}), [taskId]: recordedOutcome };
+        }
+        break;
+      }
       case 'agent_tool_call':
       case 'tool_call_started':
         if (str(event.agentInstanceId)) {
@@ -760,11 +1124,19 @@ export const useOrchestrationGraphStore = create<OrchestrationGraphState>((set, 
     const nextSnapshot: MissionGraphSnapshot = {
       ...currentSnapshot,
       sequence: nextSequence,
+      activePlanId: nextActivePlanId,
+      ...(nextOrchestrationMode !== undefined ? { orchestrationMode: nextOrchestrationMode } : {}),
+      ...(nextDirectSingleAgent !== undefined ? { directSingleAgent: nextDirectSingleAgent } : {}),
       mission: nextMission,
       tasks: nextTasks,
+      dependencies: nextDependencies,
       agents: nextAgents,
       approvals: nextApprovals,
       directives: nextDirectives,
+      ...(nextMessages !== undefined ? { messages: nextMessages } : {}),
+      ...(nextArtifacts !== undefined ? { artifacts: nextArtifacts } : {}),
+      ...(nextDecisions !== undefined ? { decisions: nextDecisions } : {}),
+      ...(nextTaskOutcomes !== undefined ? { taskOutcomes: nextTaskOutcomes } : {}),
     };
 
     set((state) => {
@@ -775,11 +1147,41 @@ export const useOrchestrationGraphStore = create<OrchestrationGraphState>((set, 
         selectedTask?.assignedAgentId && selectedTask.assignedAgentId !== state.selectedAgentId
           ? selectedTask.assignedAgentId
           : state.selectedAgentId;
+      const nextLayoutPreset = resolveAutoLayoutPreset(
+        nextSnapshot,
+        state.layoutPreset,
+        Boolean(state.userLayoutOverrideByMission[missionId]),
+      );
       return {
         snapshotsByMission: {
           ...state.snapshotsByMission,
           [missionId]: nextSnapshot,
         },
+        ...(thoughtPatch?.agentId && thoughtPatch.snippet
+          ? {
+              latestThoughtByAgent: {
+                ...state.latestThoughtByAgent,
+                [thoughtPatch.agentId]: thoughtPatch.snippet,
+              },
+            }
+          : {}),
+        ...(thoughtPatch?.isOrchestrator && thoughtPatch.snippet
+          ? {
+              orchestratorThoughtByMission: {
+                ...state.orchestratorThoughtByMission,
+                [missionId]: thoughtPatch.snippet,
+              },
+            }
+          : {}),
+        ...(recordedOutcome
+          ? {
+              outcomeByTaskId: {
+                ...state.outcomeByTaskId,
+                [recordedOutcome.taskId]: recordedOutcome,
+              },
+            }
+          : {}),
+        ...(nextLayoutPreset !== state.layoutPreset ? { layoutPreset: nextLayoutPreset } : {}),
         ...(nextSelectedAgentId !== state.selectedAgentId ? { selectedAgentId: nextSelectedAgentId } : {}),
       };
     });
@@ -793,8 +1195,32 @@ export const useOrchestrationGraphStore = create<OrchestrationGraphState>((set, 
     set({ canvasMode: mode });
   },
 
-  setLayoutPreset: (preset) => {
-    set({ layoutPreset: preset });
+  setLayoutPreset: (preset, options) => {
+    set((state) => ({
+      layoutPreset: preset,
+      ...(options?.manual && options.missionId
+        ? {
+            userLayoutOverrideByMission: {
+              ...state.userLayoutOverrideByMission,
+              [options.missionId]: true,
+            },
+          }
+        : {}),
+    }));
+  },
+
+  syncAutoLayoutForMission: (missionId) => {
+    const state = get();
+    const snapshot = state.snapshotsByMission[missionId];
+    if (!snapshot) return;
+    const nextLayoutPreset = resolveAutoLayoutPreset(
+      snapshot,
+      state.layoutPreset,
+      Boolean(state.userLayoutOverrideByMission[missionId]),
+    );
+    if (nextLayoutPreset !== state.layoutPreset) {
+      set({ layoutPreset: nextLayoutPreset });
+    }
   },
 
   updateTaskRoute: async (missionId, taskId, route) => {

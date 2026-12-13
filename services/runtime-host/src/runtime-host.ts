@@ -55,6 +55,7 @@ import { ModelCatalogService } from './model-catalog-service';
 import { Scheduler, type ResolvedRuntimeRoute } from './scheduler';
 import { ExternalWorker, externalWorkerLink, type ExternalWorkerDispatch } from './external-worker';
 import { classifyRuntimeFailure } from './runtime-failure';
+import { runCommand } from './runtime-utils';
 
 export interface MissionRoutingPreference {
   externalMcpRoles?: Record<string, string>;
@@ -216,6 +217,8 @@ export class RuntimeHost {
     lastHeartbeatAt?: number;
     probeFailures: number;
     taskEvent?: TaskCreated;
+    worktreePath?: string;
+    cwd?: string;
     excludedCatalogIds?: Set<string>;
     rateLimitRetries?: number;
     preferredTier?: ModelRoutingTier;
@@ -1318,9 +1321,9 @@ export class RuntimeHost {
       role === 'builder'
          ? `Work only inside the assigned isolated worktree. Preserve the existing architecture, make the smallest correct change, run relevant checks, and report exactly what changed. Inspect installed framework versions and project scripts before selecting checks. Fix invalid verification scripts rather than deleting or bypassing checks; Next.js 16+ requires a configured ESLint CLI or another supported linter, not next lint. Build success is not evidence that lint passed.${degradedApprovalActions.length ? ` Governed approval notice: ${adapter.name} cannot pause mid-turn for (${degradedApprovalActions.join(', ')}); work strictly inside the isolated worktree and report all changes for post-task review.${degradedApprovalActions.includes('gitCommit') ? ' Do not run git commit; leave changes uncommitted for review.' : ''}` : approvalRequired.length ? ` Request approval before: ${approvalRequired.map((item) => item.action).join(', ')}.` : ''}`
         : role === 'reviewer'
-          ? 'Review only. Do not modify source files. Return exactly one QualityResultEnvelope JSON object: {"type":"quality_result","version":1,"role":"reviewer","verdict":"pass|fail","summary":"...","findings":["..."],"evidence":["file:line ..."]}. Do not wrap it in prose or Markdown.'
+          ? 'Review only. Do not modify source files. You can inspect changes via Atris MCP tools (`task_get_changed_files`, `task_get_diff`, `artifact_read`) without shelling out to `git diff`. Return exactly one QualityResultEnvelope JSON object: {"type":"quality_result","version":1,"role":"reviewer","verdict":"pass|fail|blocked_by_env|inconclusive","summary":"...","findings":["..."],"evidence":["file:line ..."]}. Use verdict blocked_by_env if environment or tooling prevents inspection, or inconclusive if evidence is insufficient. Do not wrap it in prose or Markdown.'
           : role === 'qa'
-            ? 'Validate the selected Builder result without implementing product changes. Inspect project scripts, installed tool versions and configuration before choosing commands. A broken verification script is an unresolved finding, not a passing check. For Next.js 16+, next lint is unavailable and next build does not run lint. Do not silently skip or replace required checks. Return exactly one QualityResultEnvelope JSON object: {"type":"quality_result","version":1,"role":"qa","verdict":"pass|fail","summary":"...","findings":["..."],"evidence":["exact command and result"]}. Use verdict fail if any required check failed, could not run, or remains unresolved; describe the blocker and repair needed in summary/findings. Use verdict pass only when all required checks have successful evidence, with no contradictory failure findings. A finished QA session is not itself a passing quality gate. Do not wrap it in prose or Markdown.'
+            ? 'Validate the selected Builder result without implementing product changes. Inspect project scripts, installed tool versions and configuration before choosing commands. A broken verification script is an unresolved finding, not a passing check. For Next.js 16+, next lint is unavailable and next build does not run lint. Do not silently skip or replace required checks. Return exactly one QualityResultEnvelope JSON object: {"type":"quality_result","version":1,"role":"qa","verdict":"pass|fail|blocked_by_env|inconclusive","summary":"...","findings":["..."],"evidence":["exact command and result"]}. Use verdict fail if any required check failed, could not run, or remains unresolved; use verdict blocked_by_env if an external environment/sandbox/tooling outage prevents running checks, or inconclusive if evidence is insufficient; describe the blocker and repair needed in summary/findings. Use verdict pass only when all required checks have successful evidence, with no contradictory failure findings. A finished QA session is not itself a passing quality gate. Do not wrap it in prose or Markdown.'
             : role === 'orchestrator'
               ? 'Plan, coordinate, and evaluate. Do not implement source changes directly.'
               : 'Investigate and report evidence. Do not modify source files.',
@@ -1398,6 +1401,9 @@ export class RuntimeHost {
           isolated: executionAccess.requiresIsolatedWorktree,
           worktreePath: execution.worktreePath,
           cwd: execution.cwd,
+          ...(execution.readableRoots?.length ? { readableRoots: execution.readableRoots } : {}),
+          ...(execution.env ? { env: execution.env } : {}),
+          ...(mission ? { trustProfile: effectiveTrustProfile } : {}),
           attachments,
           // Additive metadata for adapters/auditors that understand named
           // profiles; older adapters safely ignore these fields.
@@ -1491,6 +1497,8 @@ export class RuntimeHost {
         lastProtocolResponseAt: startedAt,
         probeFailures: 0,
         taskEvent: event,
+        worktreePath: execution.worktreePath,
+        cwd: execution.cwd,
         excludedCatalogIds: retryState.excludedCatalogIds,
         rateLimitRetries: retryState.rateLimitRetries ?? 0,
         preferredTier: retryState.preferredTier || route.model?.tier,
@@ -1537,7 +1545,7 @@ export class RuntimeHost {
     event: TaskCreated,
     role: AgentRole,
     external = false,
-  ): Promise<{ cwd: string; worktreePath?: string; promptContext?: string }> {
+  ): Promise<{ cwd: string; worktreePath?: string; promptContext?: string; readableRoots?: string[]; env?: Record<string, string> }> {
     if (!this.workspaceManager) {
       if (role === 'builder') throw new Error('Builder tasks require a WorkspaceManager so they can run in an isolated worktree.');
       return { cwd: this.config.workspacePath || process.cwd() };
@@ -1561,16 +1569,25 @@ export class RuntimeHost {
           throw new Error(`Persisted Builder worktree is not a real directory for task ${event.taskId}.`);
         }
         await this.config.onBuilderWorktreeReady?.(event.taskId, true);
+        const readableRoots = await resolveWorktreeReadableRoots(worktreePath, workspace?.path);
         return {
           cwd: worktreePath,
           worktreePath,
+          readableRoots,
+          env: { GIT_OPTIONAL_LOCKS: '0' },
           promptContext: 'This is a revision or resumed attempt. Continue in the existing Builder worktree; do not create a second implementation branch.',
         };
       }
       try {
         const worktreePath = await this.workspaceManager.createWorktreeForTask(event.taskId);
         await this.config.onBuilderWorktreeReady?.(event.taskId, false);
-        return { cwd: worktreePath, worktreePath };
+        const readableRoots = await resolveWorktreeReadableRoots(worktreePath, workspace?.path);
+        return {
+          cwd: worktreePath,
+          worktreePath,
+          readableRoots,
+          env: { GIT_OPTIONAL_LOCKS: '0' },
+        };
       } catch (error: unknown) {
         const message = error instanceof Error ? error.message : String(error);
         throw new Error(`Could not create an isolated worktree for task ${event.taskId}: ${message}`);
@@ -1615,9 +1632,12 @@ export class RuntimeHost {
     }
     if (candidates.length === 1) {
       const candidate = candidates[0];
+      const readableRoots = await resolveWorktreeReadableRoots(candidate.path, workspace?.path);
       return {
         cwd: candidate.path,
         worktreePath: candidate.path,
+        readableRoots,
+        env: { GIT_OPTIONAL_LOCKS: '0' },
         promptContext: `Inspect and validate the Builder result from task "${candidate.title}" (${candidate.taskId}) in this worktree.`,
       };
     }
@@ -1626,8 +1646,16 @@ export class RuntimeHost {
         throw new Error('QA cannot run against multiple candidate worktrees. Complete the candidate comparison and select one Builder result before starting QA.');
       }
       const reviewPackPath = await this.createCandidateReviewPack(event.missionId, event.taskId, candidates);
+      const readableRoots = [
+        ...new Set([
+          ...candidates.map((c) => path.resolve(c.path)),
+          ...(workspace?.path ? [path.resolve(workspace.path)] : []),
+        ]),
+      ];
       return {
         cwd: reviewPackPath,
+        readableRoots,
+        env: { GIT_OPTIONAL_LOCKS: '0' },
         promptContext: `Multiple Builder candidates exist. Compare the candidate manifests and unified diffs in ${reviewPackPath}. Do not assume either candidate is selected.`,
       };
     }
@@ -1690,6 +1718,35 @@ export class RuntimeHost {
       probeFailures: 0,
     });
     return session.id;
+  }
+
+  async sendInput(
+    sessionIdOrAgentId: string,
+    input: { content: string; attachments?: any[] },
+  ): Promise<boolean> {
+    let targetSessionId = sessionIdOrAgentId;
+    let active = this.activeSessions.get(sessionIdOrAgentId);
+    if (!active) {
+      for (const [candidateSessionId, candidate] of this.activeSessions.entries()) {
+        if (candidate.session.agentInstanceId === sessionIdOrAgentId) {
+          targetSessionId = candidateSessionId;
+          active = candidate;
+          break;
+        }
+      }
+    }
+    if (!active || active.external) return false;
+    const adapter = this.adapters.get(active.adapterId);
+    if (!adapter || !adapter.getAdapterCapabilities().liveSteer || typeof adapter.sendInput !== 'function') {
+      return false;
+    }
+    await adapter.sendInput(targetSessionId, {
+      type: 'text',
+      content: input.content,
+      ...(input.attachments?.length ? { attachments: input.attachments } : {}),
+    } as any);
+    active.lastProtocolResponseAt = Date.now();
+    return true;
   }
 
   async stopSession(sessionId: string): Promise<void> {
@@ -1841,6 +1898,14 @@ export class RuntimeHost {
       const workspace = mission?.workspaceId && this.workspaceManager
         ? await this.workspaceManager.getWorkspace(mission.workspaceId)
         : null;
+      let effectiveWorkspacePath = active.worktreePath || active.cwd || workspace?.path;
+      const approvalTaskId = pending?.taskId || active.taskId;
+      if (!active.worktreePath && approvalTaskId && this.workspaceManager) {
+        const taskRecord = await this.workspaceManager.getTask(approvalTaskId).catch(() => null);
+        if (taskRecord?.worktreeId && path.isAbsolute(taskRecord.worktreeId)) {
+          effectiveWorkspacePath = taskRecord.worktreeId;
+        }
+      }
       const runtimeCapabilities = await adapter.probeCapabilities();
       new ActionBroker().assertAllowed({
         action: automationActionForApproval(pending?.approvalType || 'tool'),
@@ -1850,7 +1915,7 @@ export class RuntimeHost {
         toolName: pending?.toolName,
         path: pending?.path,
         command: pending?.command,
-        workspacePath: workspace?.path,
+        workspacePath: effectiveWorkspacePath,
         boundary: active.role === 'builder' ? 'isolated' : 'control_plane',
         runtimeCapabilities,
       });
@@ -2129,4 +2194,84 @@ function normalizeAgentRole(role: unknown): AgentRole | undefined {
   return ['orchestrator', 'builder', 'reviewer', 'researcher', 'qa'].includes(normalized)
     ? normalized as AgentRole
     : undefined;
+}
+
+async function resolveWorktreeReadableRoots(worktreePath: string, workspacePath?: string): Promise<string[]> {
+  const roots = new Set<string>();
+  const resolvedWorktree = path.resolve(worktreePath);
+  const addRoot = (candidate?: string) => {
+    if (!candidate) return;
+    const resolved = path.resolve(candidate);
+    if (resolved !== resolvedWorktree) roots.add(resolved);
+  };
+
+  if (workspacePath) {
+    addRoot(workspacePath);
+    const workspaceGit = path.join(workspacePath, '.git');
+    if (fs.existsSync(workspaceGit)) addRoot(workspaceGit);
+  }
+
+  let foundCommonDir = false;
+  const gitPointerPath = path.join(resolvedWorktree, '.git');
+  try {
+    const stat = fs.lstatSync(gitPointerPath);
+    if (stat.isFile()) {
+      const content = fs.readFileSync(gitPointerPath, 'utf8');
+      const match = content.match(/^gitdir:\s*(.+)$/im);
+      if (match?.[1]) {
+        const gitDir = path.resolve(resolvedWorktree, match[1].trim());
+        const commonDirFile = path.join(gitDir, 'commondir');
+        if (fs.existsSync(commonDirFile)) {
+          const commonRel = fs.readFileSync(commonDirFile, 'utf8').trim();
+          if (commonRel) {
+            const commonDir = path.resolve(gitDir, commonRel);
+            addRoot(commonDir);
+            addRoot(path.dirname(commonDir));
+            foundCommonDir = true;
+          }
+        }
+        if (!foundCommonDir) {
+          const normalizedGitDir = gitDir.replace(/\\/g, '/');
+          const wtIndex = normalizedGitDir.toLowerCase().lastIndexOf('/.git/worktrees/');
+          if (wtIndex > 0) {
+            const repoRoot = gitDir.slice(0, wtIndex);
+            addRoot(repoRoot);
+            addRoot(path.join(repoRoot, '.git'));
+            foundCommonDir = true;
+          }
+        }
+      }
+    }
+  } catch {
+    // Non-git or inaccessible worktree pointer; fall back to path/git inspection.
+  }
+
+  if (!foundCommonDir) {
+    const lowerPath = resolvedWorktree.toLowerCase();
+    const markerIdx = lowerPath.indexOf(`${path.sep}.atris-worktrees`) >= 0
+      ? lowerPath.indexOf(`${path.sep}.atris-worktrees`)
+      : lowerPath.indexOf('/.atris-worktrees');
+    if (markerIdx > 0) {
+      const parentCandidate = resolvedWorktree.slice(0, markerIdx);
+      addRoot(parentCandidate);
+      const parentGit = path.join(parentCandidate, '.git');
+      if (fs.existsSync(parentGit)) addRoot(parentGit);
+    }
+  }
+
+  if (!foundCommonDir && fs.existsSync(gitPointerPath)) {
+    try {
+      const result = await runCommand('git', ['rev-parse', '--git-common-dir'], { cwd: resolvedWorktree, timeoutMs: 3_000 });
+      const raw = result.stdout.trim();
+      if (raw) {
+        const commonDir = path.resolve(resolvedWorktree, raw);
+        addRoot(commonDir);
+        addRoot(path.dirname(commonDir));
+      }
+    } catch {
+      // Git CLI unavailable or not a git repository.
+    }
+  }
+
+  return [...roots];
 }

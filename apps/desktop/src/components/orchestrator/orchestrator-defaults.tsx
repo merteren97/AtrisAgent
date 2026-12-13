@@ -8,6 +8,13 @@ const SELECT = 'mt-1.5 h-9 w-full rounded-md border border-input bg-background p
 
 export function OrchestratorPreferenceFields({ value, onChange }: { value: OrchestratorPreferences; onChange(patch: Partial<OrchestratorPreferences>): void }) {
   return <div className="grid gap-4 sm:grid-cols-2">
+    <label className="text-sm font-medium sm:col-span-2">Orchestration mode
+      <select aria-label="Orchestration mode" className={SELECT} value={value.orchestrationMode} onChange={event => onChange({ orchestrationMode: event.target.value as OrchestratorPreferences['orchestrationMode'] })}>
+        <option value="prompt_driven">Prompt-driven (Default) — single agent unless orchestrated in prompt</option>
+        <option value="fixed">Fixed settings — always use configured orchestrator &amp; tier defaults</option>
+      </select>
+      <span className="mt-1.5 block text-xs font-normal leading-5 text-muted-foreground">In Prompt-driven mode, normal prompts run directly with a single agent; mentioning orchestration, workers, subagents, or other CLIs/models in your prompt dynamically spawns them.</span>
+    </label>
     <label className="text-sm font-medium">Team launch
       <select aria-label="Team launch" className={SELECT} value={value.teamLaunch} onChange={event => onChange({ teamLaunch: event.target.value as OrchestratorPreferences['teamLaunch'] })}>
         <option value="automatic">Choose and launch automatically</option><option value="confirm">Show team plan before launching</option>

@@ -394,6 +394,12 @@ export interface AgentSpawnRequest {
   routeSelectionMode?: 'auto' | 'prefer' | 'fixed';
   runtimeAdapterId?: string;
   workspaceMode?: AgentWorkspaceMode;
+  planId?: string;
+  parentTaskId?: string;
+  dependsOn?: string[];
+  accessMode?: 'read-only' | 'workspace-write';
+  revisionOfTaskId?: string;
+  taskBrief?: import('./task-brief').TaskBrief;
 }
 
 export interface AgentMessage {
@@ -404,6 +410,9 @@ export interface AgentMessage {
   content: string;
   createdAt: string;
   readAt?: string | null;
-  kind?: 'message' | 'handoff' | 'review_request' | 'summary';
+  kind?: 'message' | 'handoff' | 'review_request' | 'summary' | 'status' | 'error';
   replyToMessageId?: string | null;
+  taskId?: string | null;
+  deliveryMode?: 'mailbox' | 'live_steer' | 'queued_follow_up';
+  status?: 'pending' | 'delivered' | 'read' | 'failed';
 }

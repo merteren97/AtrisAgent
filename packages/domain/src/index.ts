@@ -23,3 +23,5 @@ export * from './memory';
 export * from './quality-result';
 export * from './orchestrator-request';
 export * from './manual-permissions';
+export * from './model-route-resolver';
+export * from './task-brief';

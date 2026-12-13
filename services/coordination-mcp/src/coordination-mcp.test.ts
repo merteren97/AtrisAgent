@@ -77,7 +77,8 @@ async function runTests() {
         id TEXT PRIMARY KEY, mission_id TEXT NOT NULL, role TEXT NOT NULL,
         profile_id TEXT,
         agent_profile_id TEXT,
-        model_profile_id TEXT DEFAULT '', account_profile_id TEXT DEFAULT '', runtime_adapter_id TEXT DEFAULT '',
+        model_profile_id TEXT DEFAULT '', model_catalog_id TEXT, reasoning_level TEXT, provider_session_id TEXT, access_mode TEXT,
+        account_profile_id TEXT DEFAULT '', runtime_adapter_id TEXT DEFAULT '',
         session_id TEXT, status TEXT DEFAULT 'idle', task_id TEXT, parent_agent_id TEXT,
         display_name TEXT, specialty TEXT, spawn_reason TEXT, status_message TEXT, progress INTEGER,
         workspace_mode TEXT, started_at TEXT, completed_at TEXT, created_at TEXT NOT NULL
@@ -85,7 +86,8 @@ async function runTests() {
       CREATE TABLE agent_messages (
         id TEXT PRIMARY KEY, mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
         from_agent_id TEXT NOT NULL, to_agent_id TEXT NOT NULL, content TEXT NOT NULL,
-        created_at TEXT NOT NULL, read_at TEXT, kind TEXT NOT NULL DEFAULT 'message', reply_to_message_id TEXT
+        created_at TEXT NOT NULL, read_at TEXT, kind TEXT NOT NULL DEFAULT 'message', reply_to_message_id TEXT,
+        task_id TEXT, delivery_mode TEXT, status TEXT NOT NULL DEFAULT 'delivered'
       );
     `);
     sqlite.prepare('INSERT INTO missions (id) VALUES (?)').run('durable-mission');
@@ -121,7 +123,7 @@ async function runTests() {
     } as any);
     await firstCoordination.sendAgentMessage({
       missionId: 'durable-mission', fromAgentId: 'durable-agent', toAgentId: 'durable-agent',
-      content: 'Persist this handoff.', kind: 'handoff',
+      content: 'Persist this handoff.', kind: 'handoff', taskId: 'durable-task', deliveryMode: 'live_steer',
     });
     const restartedCoordination = new CoordinationMCP({ db, workspacePath: os.tmpdir() });
     assert(restartedCoordination.listAgents('durable-mission')[0]?.displayName === 'Durable Researcher'
@@ -129,7 +131,8 @@ async function runTests() {
       && restartedCoordination.listAgents('durable-mission')[0]?.profileId === 'durable-researcher', 'agent registry and named profile survive a CoordinationMCP restart');
     const persistedAgent = sqlite.prepare('SELECT profile_id, agent_profile_id FROM agent_instances WHERE id = ?').get('durable-agent') as { profile_id: string; agent_profile_id: string };
     assert(persistedAgent.profile_id === 'durable-researcher' && persistedAgent.agent_profile_id === 'durable-researcher', 'CoordinationMCP persists both canonical and compatibility profile identity columns');
-    assert(restartedCoordination.readAgentMessages('durable-agent', true, false)[0]?.kind === 'handoff', 'agent mailbox survives a CoordinationMCP restart');
+    const restartedMsg = restartedCoordination.readAgentMessages('durable-agent', true, false)[0];
+    assert(restartedMsg?.kind === 'handoff' && restartedMsg?.taskId === 'durable-task' && restartedMsg?.deliveryMode === 'live_steer', 'agent mailbox and v30 delivery metadata survive a CoordinationMCP restart');
     sqlite.close();
   }
 
@@ -161,6 +164,7 @@ async function runTests() {
         const task = {
           id: input.id || `t-${tasks.length + 100}`,
           missionId: input.missionId,
+          planId: input.planId || '',
           title: input.title,
           description: input.description || '',
           status: input.status || 'planned',
@@ -170,6 +174,10 @@ async function runTests() {
           priority: input.priority || 'medium',
           requiredCapabilities: input.requiredCapabilities || [],
           dependsOn: input.dependsOn || [],
+          parentTaskId: input.parentTaskId ?? null,
+          accessMode: input.accessMode ?? null,
+          taskBriefJson: input.taskBriefJson ?? null,
+          revisionOfTaskId: input.revisionOfTaskId ?? null,
         };
         tasks.push(task);
         return task;
@@ -178,7 +186,7 @@ async function runTests() {
       async reserveAgentCapacity() {},
       async getMission(missionId: string) {
         return missionId === 'm-100'
-          ? { id: missionId, workspaceId: 'w-100', title: 'Production hardening', status: 'running', executionMode: 'balanced' }
+          ? { id: missionId, workspaceId: 'w-100', planId: 'plan-m100', title: 'Production hardening', status: 'running', executionMode: 'balanced' }
           : null;
       },
       async getWorkspace(workspaceId: string) {
@@ -243,10 +251,91 @@ async function runTests() {
       specialty: 'Authentication research',
       spawnReason: 'The builder needs isolated read-only evidence before changing auth code.',
       workspaceMode: 'read_only',
+      dependsOn: ['t-100'],
+      parentTaskId: 't-100',
+      accessMode: 'read-only',
+      modelCatalogId: 'codex:acc-1:gpt-5.2-codex',
+      reasoningLevel: 'medium',
+      taskBrief: {
+        objective: 'Inspect authentication boundaries',
+        role: 'researcher',
+        deliverables: ['Boundary report'],
+      },
     });
     assert(spawned.status === 'scheduled' && Boolean(spawned.agentInstanceId), 'spawnAgent creates a scheduled durable child agent');
+    const createdSpawnTask = tasks.find((t) => t.id === spawned.taskId);
+    assert(
+      createdSpawnTask?.planId === 'plan-m100'
+        && Array.isArray(createdSpawnTask?.dependsOn) && createdSpawnTask.dependsOn[0] === 't-100'
+        && createdSpawnTask?.parentTaskId === 't-100'
+        && createdSpawnTask?.accessMode === 'read-only'
+        && createdSpawnTask?.taskBriefJson?.objective === 'Inspect authentication boundaries',
+      'spawnAgent propagates mission planId, dependsOn, parentTaskId, accessMode, and taskBriefJson onto created task',
+    );
+    assert(
+      spawnedEvents.at(-1)?.runtimeType === 'codex'
+        && spawnedEvents.at(-1)?.modelCatalogId === 'codex:acc-1:gpt-5.2-codex'
+        && spawnedEvents.at(-1)?.reasoningLevel === 'medium'
+        && spawnedEvents.at(-1)?.accessMode === 'read-only'
+        && createdEvents.at(-1)?.planId === 'plan-m100'
+        && createdEvents.at(-1)?.dependsOn?.[0] === 't-100'
+        && createdEvents.at(-1)?.parentTaskId === 't-100'
+        && createdEvents.at(-1)?.accessMode === 'read-only',
+      'spawnAgent emits planId/dependsOn/parentTaskId/accessMode on task_created and runtime/model metadata on agent_spawned',
+    );
     assert(coordination.listAgents('m-100').some((agent) => agent.id === spawned.agentInstanceId && agent.parentAgentId === 'builder-agent-1' && agent.agentProfileId === 'research-specialist'), 'spawnAgent preserves parent/child lineage and named profile');
     assert(spawnedEvents.at(-1)?.agentProfileId === 'research-specialist' && createdEvents.at(-1)?.agentProfileId === 'research-specialist', 'spawnAgent carries canonical named profile identity through lifecycle events');
+
+    // Active child limit counts ONLY active children (not completed/cancelled) and allows 6 active for orchestrator
+    eventBus.emit({
+      id: crypto.randomUUID(),
+      type: 'agent_started',
+      missionId: 'm-100',
+      agentInstanceId: 'orch-parent-1',
+      role: 'orchestrator',
+      model: 'orch-model',
+      timestamp: new Date().toISOString(),
+    });
+    const orchChildren: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      const child = await coordination.spawnAgent({
+        missionId: 'm-100',
+        parentAgentId: 'orch-parent-1',
+        role: 'researcher',
+        instruction: `Active orchestrator child ${i}`,
+        spawnReason: 'Parallel research wave',
+      });
+      orchChildren.push(child.agentInstanceId);
+    }
+    let seventhBlocked = false;
+    try {
+      await coordination.spawnAgent({
+        missionId: 'm-100',
+        parentAgentId: 'orch-parent-1',
+        role: 'researcher',
+        instruction: 'Seventh active child should be blocked',
+        spawnReason: 'Over active limit',
+      });
+    } catch (error: any) {
+      seventhBlocked = /active child limit reached \(6\)/i.test(error?.message || '');
+    }
+    assert(seventhBlocked, 'orchestrator parent enforces 6 active child limit');
+    eventBus.emit({
+      id: crypto.randomUUID(),
+      type: 'agent_completed',
+      missionId: 'm-100',
+      agentInstanceId: orchChildren[0],
+      summary: 'Wave 1 done',
+      timestamp: new Date().toISOString(),
+    });
+    const replacementChild = await coordination.spawnAgent({
+      missionId: 'm-100',
+      parentAgentId: 'orch-parent-1',
+      role: 'researcher',
+      instruction: 'Follow-up child after first completed',
+      spawnReason: 'Completed children should not count against active cap',
+    });
+    assert(Boolean(replacementChild.agentInstanceId), 'completed children release active child capacity for subsequent spawns');
 
     const message = await coordination.sendAgentMessage({
       missionId: 'm-100',
@@ -413,6 +502,12 @@ async function runTests() {
       const appended = await queryTools();
       assert(appended.includes('agent_spawn') && appended.includes('github__list_issues'),
         'control-plane-bridge preserves base tools and appends array results for backwards compatibility');
+      const expectedNewTools = [
+        'agent_list_models', 'agent_steer', 'agent_stop', 'task_revise', 'plan_mutate',
+        'artifact_list', 'artifact_read', 'task_get_changed_files', 'task_get_diff',
+      ];
+      assert(expectedNewTools.every((name) => appended.includes(name)),
+        'control-plane-bridge exposes all 9 new mission control-plane tools');
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

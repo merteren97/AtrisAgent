@@ -597,5 +597,51 @@ try {
   const touches = bridge.recentFileTouches(third, Date.now() - 60_000);
   assert.deepEqual(touches.map(t => ({ path: t.path, kind: t.kind })), [{ path: '/repo/fresh-edit.ts', kind: 'write' }]);
 
+  // 8. Structured mcpServer / mcpTool / toolCategory & call_mcp_tool agent_spawn conversationId extraction
+  const mcpSpawnConvId = randomUUID();
+  const mcpSpawnRows = [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'Spawn codex worker' }),
+    JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      source: 'MODEL',
+      status: 'DONE',
+      tool_calls: [
+        {
+          name: 'call_mcp_tool',
+          args: {
+            ServerName: '"atris_workspace"',
+            ToolName: '"agent_spawn"',
+            Arguments: JSON.stringify({ name: 'codex-audit', cli: 'codex', model: 'GPT 5.2 medium', instruction: 'Audit gateway' }),
+          },
+        },
+        {
+          name: 'call_mcp_tool',
+          args: {
+            ServerName: '"atris_workspace"',
+            ToolName: '"workspace_claim_paths"',
+            Arguments: JSON.stringify({ paths: ['src/index.ts'], intent: 'edit' }),
+          },
+        },
+      ],
+    }),
+    JSON.stringify({
+      step_index: 2,
+      type: 'GENERIC',
+      status: 'DONE',
+      content: `Created At: 2026-12-01T10:00:00Z\n${JSON.stringify({ content: [{ type: 'text', text: JSON.stringify({ id: mcpSpawnConvId, conversationId: mcpSpawnConvId, name: 'codex-audit', cliLabel: 'Codex', model: 'Codex · GPT-5.2' }) }] })}`,
+    }),
+    JSON.stringify({ step_index: 3, type: 'GENERIC', status: 'DONE', content: '{"claims":[]}' }),
+  ].join('\n');
+  const mcpParsed = parseAntigravityTranscript(mcpSpawnRows, session);
+  const mcpTurn = mcpParsed.find((m) => m.id === `${session}:1`)!;
+  assert.equal(mcpTurn.tools?.[0].mcpServer, 'atris_workspace');
+  assert.equal(mcpTurn.tools?.[0].mcpTool, 'agent_spawn');
+  assert.equal(mcpTurn.tools?.[0].toolCategory, 'subagent');
+  assert.equal(mcpTurn.tools?.[0].subagent?.conversationId, mcpSpawnConvId);
+  assert.equal(mcpTurn.tools?.[1].mcpServer, 'atris_workspace');
+  assert.equal(mcpTurn.tools?.[1].mcpTool, 'workspace_claim_paths');
+  assert.equal(mcpTurn.tools?.[1].toolCategory, 'coordination');
+
   console.log('Antigravity transcript parsing, isolated log binding, resume and ambiguity tests passed.');
 } finally { fs.rmSync(root,{recursive:true,force:true}); }

@@ -70,7 +70,7 @@ async function hydrate(state: unknown) {
 }
 
 test('first-run defaults inherit existing legacy settings without changing them', () => {
-  assert.deepEqual(initial, { ...legacyPreferences, modelScope: 'coordinator', workMode: 'auto', teamLaunch: 'automatic' });
+  assert.deepEqual(initial, { ...legacyPreferences, modelScope: 'coordinator', workMode: 'auto', teamLaunch: 'automatic', orchestrationMode: 'prompt_driven' });
   store.getState().saveDefaults(preferences({ selectedModel: '', workMode: 'plan' }));
   capturePreferences().updatePreferences({ trustMode: 'Autonomous' });
   assert.deepEqual(useSettingsStore.getState(), legacyState, 'Orchestrator changes cannot mutate settings used by existing providers');
@@ -167,6 +167,7 @@ test('preferences, conversation overrides and independent drafts survive real pe
 test('invalid enums and profile IDs normalize while valid choices remain intact', async () => {
   await hydrate({ defaults: {
     selectedModel: 42, modelScope: 'workers', trustMode: 'unsafe', workMode: 'destroy', teamLaunch: 'later',
+    orchestrationMode: 'chaos',
     reasoningLevel: 'HIGH', teamTemplate: ' Core Dev Team ',
     agentProfileIds: { builder: ' profile-a ', qa: '', reviewer: 42, unknown: 'leak' },
   }, drafts: { good: 'Keep me', bad: 42 } });
@@ -174,6 +175,8 @@ test('invalid enums and profile IDs normalize while valid choices remain intact'
     ...initial, reasoningLevel: 'high', teamTemplate: 'default-core-dev-team', agentProfileIds: { builder: 'profile-a' },
   });
   assert.deepEqual(store.getState().drafts, { good: 'Keep me' });
+  assert.equal(normalizeOrchestratorPreferences({ orchestrationMode: 'fixed' }, initial).orchestrationMode, 'fixed');
+  assert.equal(normalizeOrchestratorPreferences({ orchestrationMode: 'prompt_driven' }, initial).orchestrationMode, 'prompt_driven');
 });
 
 test('malformed persisted team template IDs fall back without crashing hydration', async () => {

@@ -17,6 +17,10 @@ assert.equal(decision({ action: 'fileWrite', profile: 'auto', role: 'builder', b
 assert.equal(decision({ action: 'fileWrite', profile: 'auto', role: 'builder', boundary: 'isolated', requiredCapabilities: ['workspace-write'], runtimeCapabilities: { worktreeAwareness: false } }).allowed, false);
 assert.equal(decision({ action: 'commandExecution', profile: 'review', role: 'qa', boundary: 'isolated', command: 'node --version', runtimeCapabilities: { structuredEventStreaming: true } }).allowed, true);
 assert.equal(decision({ action: 'commandExecution', profile: 'review', role: 'qa', boundary: 'control_plane', command: 'node --version', runtimeCapabilities: { structuredEventStreaming: true } }).requiresApproval, true);
+assert.equal(decision({ action: 'commandExecution', profile: 'auto', role: 'reviewer', boundary: 'control_plane', command: 'git diff --stat', runtimeCapabilities: { structuredEventStreaming: true } }).allowed, true);
+assert.equal(decision({ action: 'commandExecution', profile: 'auto', role: 'reviewer', boundary: 'control_plane', command: 'powershell.exe -NoProfile -Command "git status"', runtimeCapabilities: { structuredEventStreaming: true } }).allowed, true);
+assert.equal(decision({ action: 'commandExecution', profile: 'auto', role: 'reviewer', boundary: 'control_plane', command: 'git commit -m "no"', runtimeCapabilities: { structuredEventStreaming: true } }).allowed, false);
+assert.equal(decision({ action: 'commandExecution', profile: 'auto', role: 'reviewer', boundary: 'control_plane', runtimeCapabilities: { structuredEventStreaming: true } }).allowed, false);
 
 try {
   broker.assertAllowed({ action: 'workspaceApply', profile: 'ask', role: 'builder', boundary: 'workspace' });

@@ -166,8 +166,10 @@ export class PolicyEngine {
 
   /**
    * Determine whether an agent role can execute a given tool.
+   * For reviewer/researcher, shell tools remain blocked by default unless a
+   * validated read-only inspection command is supplied.
    */
-  canExecuteTool(agentRole: string, toolName: string): boolean {
+  canExecuteTool(agentRole: string, toolName: string, command?: string): boolean {
     const role = agentRole.trim().toLowerCase();
     const tool = toolName.trim().toLowerCase().replace(/[.\s-]+/g, '_');
     const writeMarkers = [
@@ -176,7 +178,7 @@ export class PolicyEngine {
       'truncate', 'symlink', 'save_file', 'copy_file',
       'git_reset', 'git_checkout', 'git_merge', 'git_rebase', 'git_clean', 'git_revert', 'git_cherry_pick',
     ];
-    const shellMarkers = ['shell', 'terminal', 'command', 'exec', 'spawn'];
+    const shellMarkers = ['shell', 'terminal', 'command', 'exec', 'spawn', 'bash'];
     const releaseMarkers = ['commit', 'push', 'pull_request', 'publish', 'deploy', 'migration', 'package_install'];
     const containsAny = (markers: string[]) => markers.some((marker) => tool.includes(marker));
 
@@ -184,11 +186,54 @@ export class PolicyEngine {
     if (role === 'qa') {
       return !containsAny(writeMarkers) && !containsAny(releaseMarkers);
     }
-    if (role === 'orchestrator' || role === 'reviewer' || role === 'researcher') {
+    if (role === 'reviewer' || role === 'researcher') {
+      if (containsAny(writeMarkers) || containsAny(releaseMarkers)) return false;
+      if (containsAny(shellMarkers)) {
+        return command ? this.isSafeReadOnlyCommand(command) : false;
+      }
+      return true;
+    }
+    if (role === 'orchestrator') {
       return !containsAny(writeMarkers) && !containsAny(shellMarkers) && !containsAny(releaseMarkers);
     }
     // Unknown roles default to least privilege instead of inheriting Builder access.
     return !containsAny(writeMarkers) && !containsAny(shellMarkers) && !containsAny(releaseMarkers);
+  }
+
+  /**
+   * Validate whether a command is a safe, non-mutating read-only inspection command
+   * (git status/diff/log/show/rev-parse, rg, dir, ls), including when wrapped in
+   * a standard Windows PowerShell or cmd.exe invocation.
+   */
+  isSafeReadOnlyCommand(command?: string): boolean {
+    if (!command || !command.trim()) return false;
+    if (!this.validateCommand(command).allowed) return false;
+    const { command: inner } = unwrapWindowsShellCommand(command);
+    if (!inner) return false;
+    if (/[<>]/.test(inner)) return false;
+
+    const normalized = inner.replace(/\s+/g, ' ').trim();
+    const lower = normalized.toLowerCase();
+
+    if (/^git\s+/i.test(normalized)) {
+      if (/(?:^|\s)(?:-c|--config-env|--ext-diff|--output(?:=|\s|$))/i.test(normalized)) {
+        return false;
+      }
+      const withoutGit = normalized.replace(/^git\s+/i, '');
+      const strippedGlobals = withoutGit.replace(/^(?:(?:--no-pager|-C\s+(?:"[^"]+"|'[^']+'|\S+))\s+)*/i, '');
+      return /^(?:status|diff|log|show|rev-parse)(?:\s|$)/i.test(strippedGlobals);
+    }
+
+    if (/^rg(?:\s|$)/i.test(lower)) {
+      if (/(?:^|\s)--pre(?:=|\s|$)/i.test(lower)) return false;
+      return true;
+    }
+
+    if (/^(?:dir|ls)(?:\s|$)/i.test(lower)) {
+      return true;
+    }
+
+    return false;
   }
 
   /**
@@ -288,12 +333,20 @@ export class PolicyEngine {
   validateCommand(command: string): { allowed: boolean; reason?: string } {
     if (!command) return { allowed: true };
     const trimmed = command.trim();
-    const normalizedCmd = trimmed.replace(/\s+/g, ' ').toLowerCase();
 
-    // 1. Block shell chaining, command substitution, and subshell bypasses
+    // 1. Block shell chaining, command substitution, and newline injection on the raw invocation
     if (/(&&|\|\||[;|`]|\$\(|\r|\n)/.test(trimmed)) {
       return { allowed: false, reason: `Command execution blocked due to shell chaining or substitution: ${command}` };
     }
+
+    // Unwrap a single outer Windows CLI shell wrapper (powershell.exe/pwsh -Command, cmd.exe /c)
+    // so Windows tool executions are validated by their real inner command rather than blindly rejected.
+    const { command: effectiveCmd } = unwrapWindowsShellCommand(trimmed);
+    if (/(&&|\|\||[;|`]|\$\(|\r|\n)/.test(effectiveCmd)) {
+      return { allowed: false, reason: `Command execution blocked due to shell chaining or substitution: ${command}` };
+    }
+    const normalizedCmd = effectiveCmd.replace(/\s+/g, ' ').toLowerCase();
+
     if (/\b(?:ba|z|da|k)?sh\s+-[a-z]*c\b|\bcmd(?:\.exe)?\s+\/c\b|\b(?:powershell|pwsh)(?:\.exe)?\s+-(?:c|command|enc|encodedcommand)\b/i.test(normalizedCmd)) {
       return { allowed: false, reason: `Command execution blocked due to subshell invocation: ${command}` };
     }
@@ -460,3 +513,46 @@ export class PolicyEngine {
 
 import fs from 'node:fs';
 import path from 'node:path';
+
+const WINDOWS_POWERSHELL_PREFIX_RE = /^(?:"[^"]*?(?:powershell|pwsh)(?:\.exe)?"|(?:[a-z]:[\\/][^"\s]*?[\\/])?(?:powershell|pwsh)(?:\.exe)?)(?:\s+(?:-noprofile|-nop|-nologo|-noninteractive|-noni|-sta|-mta|-executionpolicy\s+\S+|-ep\s+\S+|-outputformat\s+\S+|-inputformat\s+\S+|-windowstyle\s+\S+))*\s+-(?:command|c)\s+([\s\S]+)$/i;
+const WINDOWS_CMD_PREFIX_RE = /^(?:"[^"]*?cmd(?:\.exe)?"|(?:[a-z]:[\\/][^"\s]*?[\\/])?cmd(?:\.exe)?)(?:\s+\/(?:d|s|q|a|u|e:(?:on|off)|v:(?:on|off)))*\s+\/c\s+([\s\S]+)$/i;
+
+function unwrapMatchingQuotes(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.length < 2) return trimmed;
+  const quote = trimmed[0];
+  if ((quote !== '"' && quote !== "'") || trimmed[trimmed.length - 1] !== quote) {
+    return trimmed;
+  }
+  for (let i = 1; i < trimmed.length - 1; i += 1) {
+    const ch = trimmed[i];
+    if (ch === '\\' && quote === '"') {
+      i += 1;
+      continue;
+    }
+    if (ch === quote) {
+      if (trimmed[i + 1] === quote) {
+        i += 1;
+        continue;
+      }
+      return trimmed;
+    }
+  }
+  const inner = trimmed.slice(1, -1).trim();
+  return quote === '"' ? inner.replace(/\\"/g, '"') : inner.replace(/''/g, "'");
+}
+
+function unwrapWindowsShellCommand(command: string): { unwrapped: boolean; command: string } {
+  const trimmed = command.trim();
+  const psMatch = trimmed.match(WINDOWS_POWERSHELL_PREFIX_RE);
+  if (psMatch) {
+    const inner = unwrapMatchingQuotes(psMatch[1]);
+    if (inner) return { unwrapped: true, command: inner };
+  }
+  const cmdMatch = trimmed.match(WINDOWS_CMD_PREFIX_RE);
+  if (cmdMatch) {
+    const inner = unwrapMatchingQuotes(cmdMatch[1]);
+    if (inner) return { unwrapped: true, command: inner };
+  }
+  return { unwrapped: false, command: trimmed };
+}

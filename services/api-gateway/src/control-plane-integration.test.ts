@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -28,10 +29,20 @@ try {
   await new Promise<void>(resolve => server.once('listening',resolve));
   const address = server.address(); assert(address && typeof address !== 'string');
   const origin = `http://127.0.0.1:${address.port}`;
-  const script = path.resolve(process.cwd(),'../coordination-mcp/src/control-plane-bridge.mjs');
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  const script = path.resolve(currentDir, '../../coordination-mcp/src/control-plane-bridge.mjs');
   const transport = new StdioClientTransport({command:process.execPath,args:[script],env:{...process.env as Record<string,string>,ATRIS_CONTROL_PLANE_URL:origin,ATRIS_CONTROL_PLANE_TOKEN:grant.token,ATRIS_MANUAL_COORDINATION:'0',ATRIS_RUNTIME_TOKEN:''}});
   await client.connect(transport);
-  assert((await client.listTools()).tools.some(tool => tool.name === 'github__list_issues'));
+  const listedTools = (await client.listTools()).tools;
+  assert(listedTools.some(tool => tool.name === 'github__list_issues'));
+  for (const readOnlyName of ['agent_get_context', 'agent_list', 'agent_read_messages', 'agent_await', 'workspace_get_rules', 'agent_list_models', 'artifact_list', 'artifact_read', 'task_get_changed_files', 'task_get_diff']) {
+    const toolDef = listedTools.find(tool => tool.name === readOnlyName);
+    assert(toolDef, `Expected bridge tool ${readOnlyName} to be listed`);
+    assert.equal(toolDef.annotations?.readOnlyHint, true, `Expected ${readOnlyName} to expose readOnlyHint annotation`);
+  }
+  for (const writeName of ['agent_steer', 'agent_stop', 'task_revise', 'plan_mutate']) {
+    assert(listedTools.some(tool => tool.name === writeName), `Expected bridge tool ${writeName} to be listed`);
+  }
   assert.equal(identity.agentId,'worker'); assert.equal(identity.cwd,'mission'); assert(!identity.sessionKey.includes(grant.token));
   const response = await client.callTool({name:'github__list_issues',arguments:{}});
   assert.match(JSON.stringify(response.content),/fixture issues/);

@@ -9,6 +9,7 @@ import {
   prepareBackgroundSpawnOptions,
   prepareRuntimeCommand,
   runCommand,
+  sanitizedChildEnv,
   spawnHiddenChecked,
   terminateProcessTree,
   waitForHttp,
@@ -30,6 +31,28 @@ async function runTests() {
   }
 
   const decodeBase64 = (value: string | undefined) => Buffer.from(value || '', 'base64').toString('utf8');
+
+  const cleanedEnv = sanitizedChildEnv({
+    PATH: '/usr/bin',
+    ATRIS_RUNTIME_TOKEN: 'secret-rt',
+    ATRIS_CONTROL_PLANE_TOKEN: 'secret-cp',
+    ATRIS_CONTROL_PLANE_URL: 'http://127.0.0.1:3001',
+    ATRIS_HUB_API_KEY: 'secret-hub',
+    ATRIS_HUB_SESSION: 'hub-sess',
+    ATRIS_AGENT_DATA_DIR: '/data/atris',
+  });
+  assert(
+    !('ATRIS_RUNTIME_TOKEN' in cleanedEnv)
+      && !('ATRIS_CONTROL_PLANE_TOKEN' in cleanedEnv)
+      && !('ATRIS_CONTROL_PLANE_URL' in cleanedEnv)
+      && !('ATRIS_HUB_API_KEY' in cleanedEnv)
+      && !('ATRIS_HUB_SESSION' in cleanedEnv),
+    'sanitizedChildEnv strips internal Atris runtime/control-plane/hub tokens',
+  );
+  assert(
+    cleanedEnv.PATH === '/usr/bin' && cleanedEnv.ATRIS_AGENT_DATA_DIR === '/data/atris',
+    'sanitizedChildEnv preserves unrelated environment variables',
+  );
 
   const windowsBackgroundOptions = prepareBackgroundSpawnOptions({
     shell: true,
