@@ -27,6 +27,7 @@ import { configuredPlaywrightCommand } from './integration-connections';
 import { ManualChangeReview } from './manual-change-review';
 import { liveUndoSelection, type LiveProjectChanges } from './live-project-changes';
 import { DirectProjectReview } from './direct-project-review';
+import { ManualSubagentManager, mergeSwarmSummaries } from './manual-subagents';
 
 export interface ManualAgent {
   id: string; conversationId: string; name: string; catalogId: string;
@@ -96,11 +97,13 @@ export function parseManualTranscript(source: string, sessionId: string): Manual
 export class ManualConversationStore {
   readonly codexSessions = new ManualCodexSessions();
   readonly openCodeSessions = new ManualOpenCodeV2Sessions();
+  readonly subagents: ManualSubagentManager;
   readonly changeReview: ManualChangeReview;
   readonly projectReview: DirectProjectReview;
   private preparations = new Map<string, { workspaceId: string; job: Promise<ManualConversation> }>();
   private turnHints = new Map<string, { conversationId: string; workspaceId: string; at: number }>();
-  constructor(private sqlite: Database.Database, private dataDir = path.dirname(sqlite.name), private live?: LiveProjectChanges, private fenced: (id: string) => boolean = () => false) {
+  constructor(private sqlite: Database.Database, private dataDir = path.dirname(sqlite.name), private live?: LiveProjectChanges, private fenced: (id: string) => boolean = () => false, runtime?: RuntimeHost) {
+    this.subagents = new ManualSubagentManager({ dataDir, runtimeHost: runtime });
     this.changeReview = new ManualChangeReview(dataDir);
     this.projectReview = new DirectProjectReview(
       sqlite,
@@ -260,7 +263,10 @@ export class ManualConversationStore {
   }
   remove(id: string): void {
     const agentIds = (this.sqlite.prepare('SELECT id FROM manual_agent_sessions WHERE conversation_id = ?').all(id) as Array<{ id: string }>).map(row => row.id);
-    for (const agentId of agentIds) this.turnHints.delete(agentId);
+    for (const agentId of agentIds) {
+      this.turnHints.delete(agentId);
+      this.subagents.cleanupParent(agentId, true);
+    }
     this.sqlite.transaction(() => {
       this.live?.removeManualConversation(id);
       this.projectReview.clearConversation(id);
@@ -421,6 +427,7 @@ export class ManualConversationStore {
     })();
     void this.codexSessions.get(id)?.close().catch(() => {});
     void this.openCodeSessions.get(id)?.close().catch(() => {});
+    this.subagents.cleanupParent(id, true);
     if (workspaceId) await this.pauseProjectReview(workspaceId);
     if (row && this.live) await this.live.pauseManualWhenEmpty(`manual:${row.conversation_id}`, () =>
       !this.sqlite.prepare('SELECT 1 FROM manual_agent_sessions WHERE conversation_id = ? LIMIT 1').get(row.conversation_id));
@@ -774,12 +781,21 @@ function sendPaginatedChatSnapshot(
 }
 
 export function installManualConversations(app: Application, sqlite: Database.Database, runtime: RuntimeHost, dataDir = path.dirname(sqlite.name), live?: LiveProjectChanges, fenced?: (id: string) => boolean): ManualConversationStore {
-  const store = new ManualConversationStore(sqlite, dataDir, live, fenced);
+  const store = new ManualConversationStore(sqlite, dataDir, live, fenced, runtime);
+  manualCoordination.setSubagentManager(store.subagents);
   const bridge = new ManualProviderBridge(dataDir);
   const route = (handler: (req: Request, res: Response) => unknown) => (req: Request, res: Response) => {
     Promise.resolve().then(() => handler(req, res)).catch((error) => res.status(error.status || 500).json({ error: error.message || 'Manual session operation failed.' }));
   };
   const idParam = (req: Request, key: string) => required(req.params[key], key);
+  const resolveParentAccess = (agent: ManualAgent): { maxAccessMode: 'read-only' | 'workspace-write'; mcpAccess?: string } => {
+    const row = sqlite.prepare('SELECT access FROM manual_mcp WHERE conversation_id = ?').get(agent.conversationId) as { access?: string } | undefined;
+    const mcpAccess = row?.access;
+    const maxAccessMode: 'read-only' | 'workspace-write' = mcpAccess === 'read' || agent.codexPermissionMode === 'read-only'
+      ? 'read-only'
+      : 'workspace-write';
+    return { maxAccessMode, mcpAccess };
+  };
   const reviewTarget = (req: Request) => {
     const { id, workspaceId } = store.conversation(idParam(req, 'conversationId'));
     return { id, workspaceId, project: store.workspace(workspaceId).path };
@@ -952,7 +968,8 @@ export function installManualConversations(app: Application, sqlite: Database.Da
       await verifyManualCodexCompatibility(installation.path);
       args = bridge.prepareCodex(agent, true);
       if (store.codexSessions.get(agent.id)) return fail('A Codex terminal is already open or starting for this agent.', 409);
-      const coordination = manualCoordination.isConfigured() ? manualCoordination.issue(agent) : undefined;
+      const { maxAccessMode, mcpAccess } = resolveParentAccess(agent);
+      const coordination = manualCoordination.isConfigured() ? manualCoordination.issue({ ...agent, maxAccessMode, mcpAccess }) : undefined;
       let endpoint: Awaited<ReturnType<typeof store.codexSessions.create>>;
       try {
         endpoint = await store.codexSessions.create(agent.id, {executable:installation.path, cwd:agent.cwd, env, model:agent.model, reasoning:agent.reasoning, coordination, playwright:configuredPlaywrightCommand(sqlite),
@@ -966,7 +983,8 @@ export function installManualConversations(app: Application, sqlite: Database.Da
     if (agent.runtimeType === 'opencode') {
       if (isOpenCodeV2(installation.version)) {
         if (store.openCodeSessions.get(agent.id)) return fail('An OpenCode terminal is already open or starting for this agent.', 409);
-        const grant = manualCoordination.isConfigured() ? manualCoordination.issue(agent) : undefined;
+        const { maxAccessMode, mcpAccess } = resolveParentAccess(agent);
+        const grant = manualCoordination.isConfigured() ? manualCoordination.issue({ ...agent, maxAccessMode, mcpAccess }) : undefined;
         let endpoint: Awaited<ReturnType<typeof store.openCodeSessions.create>>;
         try {
           endpoint = await store.openCodeSessions.create(agent.id, {
@@ -997,7 +1015,10 @@ export function installManualConversations(app: Application, sqlite: Database.Da
       }
       const prepared = bridge.prepareOpenCode(agent, installation.version); args = prepared.args; Object.assign(env, prepared.env);
     }
-    const grant = agent.runtimeType !== 'codex' && manualCoordination.isConfigured() ? manualCoordination.issue(agent) : undefined;
+    const { maxAccessMode: defaultMaxAccessMode, mcpAccess: defaultMcpAccess } = resolveParentAccess(agent);
+    const grant = agent.runtimeType !== 'codex' && manualCoordination.isConfigured()
+      ? manualCoordination.issue({ ...agent, maxAccessMode: defaultMaxAccessMode, mcpAccess: defaultMcpAccess })
+      : undefined;
     try {
       const coordination = grant ? prepareManualCoordination(agent, dataDir, grant, installation.version) : undefined;
       if (agent.runtimeType === 'antigravity') args.push(...new ManualAntigravityBridge(dataDir).prepare(agent));
@@ -1019,10 +1040,60 @@ export function installManualConversations(app: Application, sqlite: Database.Da
     }
 
     const agent = store.agent(id);
-    const { messages, inbox, ...metadata } = store.readMessages(id);
-    const swarm = agent.runtimeType === 'antigravity'
+    const { messages: rawMessages, inbox, ...metadata } = store.readMessages(id);
+    const nativeSwarm = agent.runtimeType === 'antigravity'
       ? new ManualAntigravityBridge(dataDir).readSwarmState(agent)
       : undefined;
+    const managedSwarm = store.subagents.readSwarmState(agent);
+    const swarm = mergeSwarmSummaries(nativeSwarm, managedSwarm);
+    // Attach inline subagent cards for any managed cross-CLI subagents not already
+    // represented by a parsed tool call in the transcript (e.g. Codex/Claude/OpenCode).
+    const managedToolItems = store.subagents.buildSubagentToolItems(agent.id);
+    let messages = rawMessages;
+    if (managedToolItems.length > 0) {
+      const existingSubagentIds = new Set<string>();
+      const existingUnresolvedSpawnRoles = new Set<string>();
+      for (const msg of rawMessages) {
+        for (const tool of msg.tools || []) {
+          if (tool.subagent?.conversationId) {
+            existingSubagentIds.add(tool.subagent.conversationId.toLowerCase());
+          } else if (
+            (tool.mcpTool === 'agent_spawn' || tool.name === 'agent_spawn')
+            && tool.subagent?.role
+          ) {
+            existingUnresolvedSpawnRoles.add(tool.subagent.role.toLowerCase());
+          }
+        }
+      }
+      const missingTools = managedToolItems.filter((item) => {
+        const convId = item.subagent?.conversationId?.toLowerCase();
+        if (!convId || existingSubagentIds.has(convId)) return false;
+        const roleKey = item.subagent?.role?.toLowerCase();
+        if (roleKey && existingUnresolvedSpawnRoles.has(roleKey)) return false;
+        return true;
+      });
+      if (missingTools.length > 0) {
+        messages = rawMessages.map((msg) => ({ ...msg, ...(msg.tools ? { tools: [...msg.tools] } : {}) }));
+        let lastAssistantIdx = -1;
+        for (let i = messages.length - 1; i >= 0; i -= 1) {
+          if (messages[i].role === 'assistant') {
+            lastAssistantIdx = i;
+            break;
+          }
+        }
+        if (lastAssistantIdx >= 0) {
+          const target = messages[lastAssistantIdx];
+          target.tools = [...(target.tools || []), ...missingTools];
+        } else {
+          messages.push({
+            id: `atris-subagents-summary:${agent.id}`,
+            role: 'assistant',
+            text: '',
+            tools: missingTools,
+          });
+        }
+      }
+    }
     const steerCapabilities = agent.runtimeType === 'opencode' && store.openCodeSessions.get(id)
       ? { mode: 'opencode_v2_inbox' as const }
       : agent.runtimeType === 'antigravity'
@@ -1041,7 +1112,6 @@ export function installManualConversations(app: Application, sqlite: Database.Da
   }));
   app.get('/api/manual/agents/:id/swarm/board', route((req, res) => {
     const agent = store.agent(idParam(req, 'id'));
-    if (agent.runtimeType !== 'antigravity') return fail('Swarm board is only available for Antigravity agents.');
     const rawBefore = req.query.beforeSeq;
     const rawLimit = req.query.limit;
     let beforeSeq: number | undefined;
@@ -1055,18 +1125,95 @@ export function installManualConversations(app: Application, sqlite: Database.Da
       if (!Number.isInteger(limit) || limit < 1 || limit > 200) return fail('Invalid limit parameter.');
     }
     res.set('Cache-Control', 'no-store');
-    res.json(new ManualAntigravityBridge(dataDir).readSwarmBoard(agent, { beforeSeq, limit }));
+    const nativeBoard = agent.runtimeType === 'antigravity'
+      ? new ManualAntigravityBridge(dataDir).readSwarmBoard(agent, { limit: 200 })
+      : { messages: [], totalCount: 0, hasMore: false };
+    const managedBoard = store.subagents.readSwarmBoard(agent.id, { limit: 200 });
+    if (!nativeBoard.messages.length) {
+      return res.json(store.subagents.readSwarmBoard(agent.id, { beforeSeq, limit }));
+    }
+    if (!managedBoard.messages.length) {
+      return res.json(new ManualAntigravityBridge(dataDir).readSwarmBoard(agent, { beforeSeq, limit }));
+    }
+    const tagged = [
+      ...nativeBoard.messages.map((msg) => ({
+        msg: { ...msg, id: msg.id || `native:${msg.seq}`, source: 'native' as const },
+        timeMs: parseBoardTimestampMs(msg.time),
+        sourceOrder: 0,
+        origSeq: msg.seq,
+      })),
+      ...managedBoard.messages.map((msg) => ({
+        msg: { ...msg, id: msg.id || `managed:${msg.seq}`, source: 'managed' as const },
+        timeMs: parseBoardTimestampMs(msg.time),
+        sourceOrder: 1,
+        origSeq: msg.seq,
+      })),
+    ];
+    tagged.sort((a, b) => {
+      if (a.timeMs !== b.timeMs) return a.timeMs - b.timeMs;
+      if (a.sourceOrder !== b.sourceOrder) return a.sourceOrder - b.sourceOrder;
+      return a.origSeq - b.origSeq;
+    });
+    const combined = tagged.map((entry, idx) => ({ ...entry.msg, seq: idx + 1 }));
+    const effectiveLimit = Math.min(200, Math.max(1, Math.floor(limit ?? 50)));
+    const filtered = beforeSeq !== undefined ? combined.filter((msg) => msg.seq < beforeSeq!) : combined;
+    const page = filtered.slice(-effectiveLimit);
+    res.json({
+      messages: page,
+      totalCount: nativeBoard.totalCount + managedBoard.totalCount,
+      hasMore: filtered.length > page.length || nativeBoard.hasMore || managedBoard.hasMore,
+      ...(page.length ? { oldestSeq: page[0].seq } : {}),
+      ...(combined.length ? { latestSeq: combined[combined.length - 1].seq } : {}),
+    });
+  }));
+  app.post('/api/manual/agents/:id/subagents/:subagentId/messages', route(async (req, res) => {
+    const agent = store.agent(idParam(req, 'id'));
+    const subagentId = idParam(req, 'subagentId');
+    const content = required(req.body?.content, 'message content', 20_000);
+    const { maxAccessMode } = resolveParentAccess(agent);
+    const result = await store.subagents.sendUserMessage(
+      {
+        agentId: agent.id,
+        cwd: agent.cwd,
+        name: agent.name,
+        runtimeType: agent.runtimeType,
+        model: agent.model,
+        maxAccessMode,
+      },
+      subagentId,
+      content,
+    );
+    res.json(result);
+  }));
+  app.post('/api/manual/agents/:id/subagents/:subagentId/stop', route(async (req, res) => {
+    const agent = store.agent(idParam(req, 'id'));
+    const subagentId = idParam(req, 'subagentId');
+    const reason = req.body?.reason === undefined ? undefined : required(req.body.reason, 'stop reason', 500);
+    const result = await store.subagents.stopSubagent(agent.id, subagentId, reason);
+    res.json(result);
   }));
   app.get('/api/manual/agents/:id/subagents/:conversationId/messages', route((req, res) => {
     const agent = store.agent(idParam(req, 'id'));
-    if (agent.runtimeType !== 'antigravity') return fail('Subagent transcripts are only available for Antigravity agents.');
     const { anchor, older, known } = req.query;
     if ((anchor !== undefined && (typeof anchor !== 'string' || !anchor || anchor.length > 2048))
       || (older !== undefined && (older !== '1' || !anchor))
       || (known !== undefined && (typeof known !== 'string' || !/^[\da-f]{64}$/.test(known)))) {
       return fail('Invalid chat history request.');
     }
-    const { messages, ...metadata } = new ManualAntigravityBridge(dataDir).readSubagentTranscript(agent, idParam(req, 'conversationId'));
+    const childId = idParam(req, 'conversationId');
+    const managedTranscript = store.subagents.readSubagentTranscript(agent.id, childId);
+    if (managedTranscript) {
+      const { messages, ...metadata } = managedTranscript;
+      return sendPaginatedChatSnapshot(res, { supported: true, ...metadata }, messages, {
+        anchor: anchor as string | undefined,
+        older: older === '1',
+        known: known as string | undefined,
+      });
+    }
+    if (agent.runtimeType !== 'antigravity') {
+      return fail('Subagent conversation was not found in this agent.', 404);
+    }
+    const { messages, ...metadata } = new ManualAntigravityBridge(dataDir).readSubagentTranscript(agent, childId);
     return sendPaginatedChatSnapshot(res, { supported: true, ...metadata }, messages, {
       anchor: anchor as string | undefined,
       older: older === '1',
@@ -1185,6 +1332,17 @@ export function installManualConversations(app: Application, sqlite: Database.Da
     res.json(updated);
   }));
   return store;
+}
+
+function parseBoardTimestampMs(raw?: string): number {
+  if (typeof raw !== 'string') return 0;
+  const trimmed = raw.trim();
+  if (!trimmed) return 0;
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(trimmed)
+    ? `${trimmed.replace(' ', 'T')}Z`
+    : trimmed;
+  const parsed = Date.parse(normalized);
+  return Number.isFinite(parsed) ? parsed : 0;
 }
 
 function readAntigravityQueuedMessagesSetting(): 'queue' | 'send-immediately' {

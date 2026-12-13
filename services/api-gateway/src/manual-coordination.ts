@@ -5,8 +5,30 @@ import type { ManualConversationStore } from './manual-conversations';
 import type { ManualIntegrationGateway, ManualIntegrationIdentity } from './manual-integration-gateway';
 import { executePlanningMcpTool, isPlanningMcpTool, PLANNING_MCP_TOOLS } from './planning-mcp-tools';
 import type { PlanningStore } from './planning-store';
+import type { ManualSubagentManager, ManualSubagentParent } from './manual-subagents';
 
-type Grant = { agentId: string; session?: string; cwd: string; name: string; provider: string; expiresAt: number; windowStart: number; requests: number };
+const MANUAL_SUBAGENT_TOOLS = new Set([
+  'agent_list_models',
+  'agent_spawn',
+  'agent_list',
+  'agent_send_message',
+  'agent_read_messages',
+  'agent_await',
+  'agent_stop',
+]);
+
+type Grant = {
+  agentId: string;
+  session?: string;
+  cwd: string;
+  name: string;
+  provider: string;
+  maxAccessMode: 'read-only' | 'workspace-write';
+  allowDelegation: boolean;
+  expiresAt: number;
+  windowStart: number;
+  requests: number;
+};
 type Configuration = { endpoint: string; script: string };
 const hash = (token: string) => createHash('sha256').update(token).digest('hex');
 
@@ -17,9 +39,12 @@ export class ManualCoordination {
   private integrations?: ManualIntegrationGateway;
   private planningStore?: PlanningStore;
   private resolveWorkspaceIdByCwd?: (cwd: string) => string | undefined;
+  private subagents?: ManualSubagentManager;
 
   setIntegrationGateway(gateway?: ManualIntegrationGateway): void { this.integrations = gateway; }
   integrationGateway(): ManualIntegrationGateway | undefined { return this.integrations; }
+  setSubagentManager(manager?: ManualSubagentManager): void { this.subagents = manager; }
+  subagentManager(): ManualSubagentManager | undefined { return this.subagents; }
   setPlanningStore(store?: PlanningStore, resolveWorkspaceIdByCwd?: (cwd: string) => string | undefined): void {
     this.planningStore = store;
     this.resolveWorkspaceIdByCwd = resolveWorkspaceIdByCwd;
@@ -33,7 +58,16 @@ export class ManualCoordination {
   configure(configuration?: Configuration): void { this.configuration = configuration; if (!configuration) { this.grants.clear(); this.live.clearState(); } }
   isConfigured(): boolean { return Boolean(this.configuration); }
 
-  issue(agent: { id: string; cwd: string; name: string; runtimeType: string }) {
+  issue(agent: {
+    id: string;
+    cwd: string;
+    name: string;
+    runtimeType: string;
+    maxAccessMode?: 'read-only' | 'workspace-write';
+    allowDelegation?: boolean;
+    mcpAccess?: 'read' | 'edit' | 'build' | 'delegate' | string;
+    codexPermissionMode?: string;
+  }) {
     if (!this.configuration) throw new Error('Live coordination is unavailable; retry after the gateway starts.');
     const now = Date.now();
     for (const [key, grant] of this.grants) if (grant.expiresAt <= now) this.grants.delete(key);
@@ -41,7 +75,21 @@ export class ManualCoordination {
     if (existing) throw Object.assign(new Error('This agent already has an active coordination session. Close it before reopening.'), {status:409});
     this.revoke(agent.id);
     const token = randomBytes(32).toString('base64url');
-    this.grants.set(hash(token), { agentId: agent.id, cwd: agent.cwd, name: agent.name, provider: agent.runtimeType, expiresAt: now + 8 * 60 * 60 * 1000, windowStart: now, requests: 0 });
+    const maxAccessMode: 'read-only' | 'workspace-write' = agent.maxAccessMode === 'read-only' || agent.maxAccessMode === 'workspace-write'
+      ? agent.maxAccessMode
+      : (agent.mcpAccess === 'read' || agent.codexPermissionMode === 'read-only' ? 'read-only' : 'workspace-write');
+    const allowDelegation = typeof agent.allowDelegation === 'boolean' ? agent.allowDelegation : true;
+    this.grants.set(hash(token), {
+      agentId: agent.id,
+      cwd: agent.cwd,
+      name: agent.name,
+      provider: agent.runtimeType,
+      maxAccessMode,
+      allowDelegation,
+      expiresAt: now + 8 * 60 * 60 * 1000,
+      windowStart: now,
+      requests: 0,
+    });
     return { ...this.configuration, token };
   }
 
@@ -76,6 +124,19 @@ export class ManualCoordination {
   integrationIdentity(header: string | undefined): ManualIntegrationIdentity {
     const {key,grant} = this.authorize(header);
     return {agentId:grant.agentId,cwd:grant.cwd,sessionKey:key,expiresAt:grant.expiresAt};
+  }
+
+  subagentParent(header: string | undefined): ManualSubagentParent {
+    const {grant} = this.authorize(header);
+    if (!grant.session) grant.session = this.live.join(grant.cwd, grant.agentId, grant.name, grant.provider);
+    return {
+      agentId: grant.agentId,
+      cwd: grant.cwd,
+      name: grant.name,
+      runtimeType: grant.provider,
+      maxAccessMode: grant.maxAccessMode,
+      allowDelegation: grant.allowDelegation,
+    };
   }
 
   call(header: string | undefined, tool: string, args: Record<string, any>): unknown {
@@ -122,6 +183,23 @@ export function installManualCoordinationCallRoute(app: Express, jsonParser: any
           ? [...(await gateway.list(identity)), ...(planning ? PLANNING_MCP_TOOLS : [])]
           : await gateway.call(identity,args.name,args.arguments);
         return void res.json({result});
+      }
+      if (MANUAL_SUBAGENT_TOOLS.has(tool)) {
+        const parent = manualCoordination.subagentParent(req.headers.authorization);
+        const manager = manualCoordination.subagentManager();
+        if (!manager) return void res.status(503).json({ error: 'Cross-CLI subagent service is unavailable.' });
+        const args = req.body?.arguments && typeof req.body.arguments === 'object' ? req.body.arguments : {};
+        let result: unknown;
+        switch (tool) {
+          case 'agent_list_models': result = await manager.listAvailableModels(args); break;
+          case 'agent_spawn': result = await manager.spawn(parent, args); break;
+          case 'agent_list': result = manager.list(parent.agentId); break;
+          case 'agent_send_message': result = await manager.sendMessage(parent, args); break;
+          case 'agent_read_messages': result = manager.readMessages(parent.agentId, args); break;
+          case 'agent_await': result = await manager.awaitSubagents(parent.agentId, args); break;
+          case 'agent_stop': result = manager.stop(parent.agentId, args); break;
+        }
+        return void res.json({ result });
       }
       if (isPlanningMcpTool(tool)) {
         const identity = manualCoordination.integrationIdentity(req.headers.authorization);

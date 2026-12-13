@@ -740,7 +740,31 @@ export function ManualWorkspace() {
       </div>
     )}
     {!conversation || !agent ? <div className="flex flex-1 items-center justify-center p-6"><div className="max-w-md text-center"><Bot className="mx-auto mb-4 h-8 w-8 text-muted-foreground" /><h2 className="text-lg font-medium">Your agents, your workflow</h2><p className="mt-2 text-sm leading-6 text-muted-foreground">Group independent agents in a conversation. Each agent keeps its own context and stays under your control.</p><Button className="mt-5" disabled={!workspaceId} onClick={() => conversation ? setAdding(true) : setCreating(true)}><Plus className="mr-2 h-4 w-4" />{conversation ? 'Add first agent' : 'New manual conversation'}</Button></div></div> : <>
-       {surface === 'code' ? native ? visibleAgents.length ? <TerminalCanvas agents={visibleAgents} statuses={statuses} selectedId={agentId} pending={Boolean(pending)} generation={generation} onSelect={item => selectAgent(conversation.id, item.id)} onOpen={item => void action('open', () => launch(item))} onInterrupt={interrupt} onClose={setDeleteTarget} onRestart={restart} onHandoff={setHandoff} onMove={(source, target) => useManualStore.getState().moveAgent(conversation.id, source, target)} /> : <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6"><Bot className="h-8 w-8 text-muted-foreground" /><h2 className="text-base font-medium">All terminal panes closed</h2><p className="text-sm text-muted-foreground">No terminals are running. Open an offline agent in Chat or add a new one.</p><Button variant="outline" onClick={() => setSurface(conversation.id, 'chat')}>View agents</Button></div> : <p className="p-6 text-sm text-muted-foreground">Interactive Code is available in the desktop app.</p> : (
+       {surface === 'code' ? native ? visibleAgents.length ? (
+         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+           {snapshot?.swarm && (snapshot.swarm.members.length > 0 || snapshot.swarm.subagents.length > 0) && (
+             <ManualSwarmPanel
+               agentId={agent.id}
+               swarm={snapshot.swarm}
+               compact
+               onOpenOverview={() => {
+                 setSwarmInspectorTab('overview');
+                 setSwarmInspectorOpen(true);
+               }}
+               onOpenBoard={() => {
+                 setSwarmInspectorTab('board');
+                 setSwarmInspectorOpen(true);
+               }}
+               onInspectWorker={(conversationId, label) => {
+                 setSwarmTranscriptStack([{ conversationId, label }]);
+                 setSwarmInspectorTab('transcript');
+                 setSwarmInspectorOpen(true);
+               }}
+             />
+           )}
+           <TerminalCanvas agents={visibleAgents} statuses={statuses} selectedId={agentId} pending={Boolean(pending)} generation={generation} onSelect={item => selectAgent(conversation.id, item.id)} onOpen={item => void action('open', () => launch(item))} onInterrupt={interrupt} onClose={setDeleteTarget} onRestart={restart} onHandoff={setHandoff} onMove={(source, target) => useManualStore.getState().moveAgent(conversation.id, source, target)} />
+         </div>
+       ) : <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6"><Bot className="h-8 w-8 text-muted-foreground" /><h2 className="text-base font-medium">All terminal panes closed</h2><p className="text-sm text-muted-foreground">No terminals are running. Open an offline agent in Chat or add a new one.</p><Button variant="outline" onClick={() => setSurface(conversation.id, 'chat')}>View agents</Button></div> : <p className="p-6 text-sm text-muted-foreground">Interactive Code is available in the desktop app.</p> : (
         <div className="flex min-h-0 min-w-0 flex-1 flex-col p-2 sm:p-2.5">
           <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border bg-background shadow-sm">
             <div className="mx-auto flex w-full max-w-3xl shrink-0 items-center justify-between gap-3 px-6 py-1.5 border-b border-border/40">
@@ -749,6 +773,7 @@ export function ManualWorkspace() {
             </div>
             {snapshot?.swarm && (
               <ManualSwarmPanel
+                agentId={agent.id}
                 swarm={snapshot.swarm}
                 onOpenOverview={() => {
                   setSwarmInspectorTab('overview');

@@ -340,12 +340,26 @@ try {
     assert.ok(qaArgs.includes('Bash') && !qaArgs.includes('Edit'), 'QA gets Bash without Edit/Write');
 
     const researcherArgs = buildClaudeSpawnArgs(
-      { role: 'researcher' },
+      { role: 'researcher', readableRoots: [tempRoot] },
       'Read files',
       { reasoningControl: true },
     );
-    assert.ok(!researcherArgs.includes('Bash'), 'Researcher does not get Bash');
-    console.log('[PASS] ClaudeCodeAdapter --resume, builder/QA tool policy, and staged attachments');
+    assert.ok(!researcherArgs.includes('Bash'), 'Researcher does not get unrestricted Bash');
+    assert.ok(
+      researcherArgs.includes('Bash(git status:*)')
+        && researcherArgs.includes('Bash(git diff:*)')
+        && researcherArgs.includes('Bash(git log:*)')
+        && researcherArgs.includes('Bash(git show:*)'),
+      'Researcher gets scoped read-only git inspection tools alongside Read/Glob/Grep',
+    );
+    assert.ok(researcherArgs.includes('--add-dir') && researcherArgs.includes(tempRoot), 'ClaudeCodeAdapter passes --add-dir for readableRoots');
+    const reviewerArgs = buildClaudeSpawnArgs(
+      { role: 'reviewer' },
+      'Review diff',
+      { reasoningControl: true },
+    );
+    assert.ok(!reviewerArgs.includes('Bash') && reviewerArgs.includes('Bash(git diff:*)'), 'Reviewer gets scoped read-only git Bash tools without unrestricted Bash');
+    console.log('[PASS] ClaudeCodeAdapter --resume, builder/QA/reviewer tool policy, readableRoots, and staged attachments');
   }
 
   // 4. Antigravity & OpenCode attachments + RuntimeHost / RuntimeHostV2 forwarding
@@ -359,12 +373,16 @@ try {
     assert.equal(fs.existsSync(path.join(agyWorkspace, '.atris-attachments')), false, 'stageWorkspaceAttachments cleanup removes staged files and empty dir');
 
     const agyArgsList: string[][] = [];
+    const agyEnvs: Array<Record<string, string | undefined>> = [];
+    const expectedTempStageDir = path.join(os.tmpdir(), 'AtrisAgent', 'attachments', 'agy-1');
     const agy = new AntigravityAdapter(
       new LocalEventBus(),
       { getHelpText: async () => '--print --output-format stream-json --sandbox --mode --model', runCommand: async () => ({ stdout: '', stderr: '', exitCode: 0 }) } as any,
-      (async (_cmd: string, args: string[]) => {
+      (async (_cmd: string, args: string[], opts: any) => {
         agyArgsList.push(args);
-        assert.ok(fs.existsSync(path.join(agyWorkspace, '.atris-attachments', 'diagram.png')), 'attachment is staged while process runs');
+        agyEnvs.push(opts?.env || {});
+        assert.equal(fs.existsSync(path.join(agyWorkspace, '.atris-attachments')), false, 'read-only Antigravity role does not dirty workspace with .atris-attachments/');
+        assert.ok(fs.existsSync(path.join(expectedTempStageDir, 'diagram.png')), 'read-only attachment is staged in %TEMP%/AtrisAgent/attachments/<sessionId> while process runs');
         const child = new MockChildProcess();
         setTimeout(() => {
           child.sendJson({ type: 'result', result: 'ok' });
@@ -382,15 +400,20 @@ try {
       prompt: 'Check files',
       role: 'researcher',
       cwd: agyWorkspace,
+      readableRoots: [tempRoot],
       attachments,
       enableCoordinationMcp: false,
     });
     await new Promise((r) => setTimeout(r, 250));
-    assert.ok(agyArgsList[0][1].includes('.atris-attachments/diagram.png'));
-    assert.equal(fs.existsSync(path.join(agyWorkspace, '.atris-attachments')), false, 'AntigravityAdapter cleans up .atris-attachments/ after exit');
+    assert.ok(agyArgsList[0][1].includes('diagram.png'));
+    assert.ok(agyArgsList[0].includes('--add-dir') && agyArgsList[0].includes(tempRoot), 'Antigravity passes --add-dir for readableRoots');
+    assert.ok(agyArgsList[0].includes(expectedTempStageDir), 'Antigravity adds temp attachment dir via --add-dir for read-only roles');
+    assert.equal(agyEnvs[0].GIT_OPTIONAL_LOCKS, '0', 'Antigravity injects GIT_OPTIONAL_LOCKS=0');
+    assert.equal(fs.existsSync(expectedTempStageDir), false, 'AntigravityAdapter cleans up temp attachment dir after exit');
 
-    // OpenCode attachments in prompt payload
+    // OpenCode attachments, accessMode mapping, accumulated text on session.idle, and preserved dedicated server
     const opencodeBodies: any[] = [];
+    const opencodeEvents: any[] = [];
     const origFetch = globalThis.fetch;
     globalThis.fetch = (async (url: string, init?: RequestInit) => {
       if (url.endsWith('/global/health')) {
@@ -402,6 +425,8 @@ try {
       if (url.endsWith('/event')) {
         const stream = new ReadableStream({
           start(controller) {
+            controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type: 'message.part.updated', properties: { sessionID: 'oc-sess-1', part: { id: 'p1', type: 'text', text: 'Hello ' }, delta: 'Hello ' } })}\n\n`));
+            controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type: 'message.part.updated', properties: { sessionID: 'oc-sess-1', part: { id: 'p1', type: 'text', text: 'Hello world!' }, delta: 'world!' } })}\n\n`));
             controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type: 'session.idle', properties: { sessionID: 'oc-sess-1' } })}\n\n`));
           },
         });
@@ -414,32 +439,48 @@ try {
       return new Response('{}', { status: 200 });
     }) as any;
     try {
-      const oc = new OpenCodeAdapter(new LocalEventBus());
-      (oc as any).ensureServer = async () => ({
-        key: 'k', profileId: 'default', cwd: tempRoot, url: 'http://127.0.0.1:1',
-        username: 'u', password: 'p', process: { killed: false, exitCode: null } as any, diagnostics: '',
-      });
+      const ocBus = new LocalEventBus();
+      ocBus.on('*', (event) => { opencodeEvents.push(event); });
+      const oc = new OpenCodeAdapter(ocBus);
+      let dedicatedKilled = false;
+      const dedicatedServer = {
+        key: 'k-dedicated', profileId: 'default', cwd: tempRoot, url: 'http://127.0.0.1:1',
+        username: 'u', password: 'p', dedicated: true,
+        process: { killed: false, exitCode: null, kill: () => { dedicatedKilled = true; return true; } } as any,
+        diagnostics: '',
+      };
+      (oc as any).servers.set(dedicatedServer.key, dedicatedServer);
+      (oc as any).ensureServer = async () => dedicatedServer;
       await oc.spawnAgent({
         sessionId: 'oc-1',
         missionId: 'm-4',
         taskId: 't-4',
         prompt: 'Check attachment',
-        role: 'builder',
+        role: 'researcher',
+        accessMode: 'workspace-write',
         cwd: tempRoot,
         attachments,
+        preserveProviderSession: true,
         enableCoordinationMcp: false,
       });
+      await new Promise((r) => setTimeout(r, 30));
       assert.equal(opencodeBodies.length, 1);
+      assert.equal(opencodeBodies[0].agent, 'build', 'OpenCode mapAgentMode respects workspace-write accessMode');
       assert.equal(opencodeBodies[0].parts.length, 3);
       assert.equal(opencodeBodies[0].parts[1].type, 'file');
       assert.equal(opencodeBodies[0].parts[1].url, pathToFileURL(imagePath).href);
+      const completed = opencodeEvents.find((e) => e.type === 'task_completed');
+      assert.equal(completed?.result, 'Hello world!', 'OpenCode session.idle emits accumulated assistant text instead of hardcoded fallback');
+      assert.equal(dedicatedKilled, false, 'OpenCode does not kill dedicated server on session.idle when preserveProviderSession is true');
+      assert.equal((oc as any).servers.has('k-dedicated'), true, 'OpenCode keeps preserved dedicated server registered');
     } finally {
       globalThis.fetch = origFetch;
     }
 
-    // RuntimeHost task_created forwarding + RuntimeHostV2 runSupervisorTurn forwarding
+    // RuntimeHost task_created forwarding + RuntimeHost.sendInput() + RuntimeHostV2 runSupervisorTurn forwarding
     const bus = new LocalEventBus();
     const spawnedCalls: any[] = [];
+    const receivedInputs: Array<{ sessionId: string; input: any }> = [];
     const host = new RuntimeHost(bus, { watchdogInterval: 0 });
     host.registerAdapter({
       id: 'codex', name: 'Codex', runtimeType: 'codex',
@@ -448,33 +489,148 @@ try {
       discoverModels: async () => [],
       getAdapterCapabilities: () => ({ liveSteer: true, interactiveApproval: true, sessionResume: true, reuseWhileAlive: true, nativeAttachments: true }),
       probeCapabilities: async () => ({ structuredEventStreaming: true }),
+      sendInput: async (sessionId: string, input: any) => {
+        receivedInputs.push({ sessionId, input });
+      },
       spawnAgent: async (opts: any) => {
         spawnedCalls.push(opts);
-        return { id: opts.sessionId, agentInstanceId: opts.sessionId, runtimeSessionId: 'r1', startedAt: new Date().toISOString(), endedAt: null };
+        const sid = opts.sessionId || 'sess-att-1';
+        return { id: sid, agentInstanceId: `agent-${sid}`, runtimeSessionId: 'r1', startedAt: new Date().toISOString(), endedAt: null };
       },
       shutdown: async () => {},
       cancel: async () => {},
     } as any);
     (host as any).profileManager.getProfiles = async () => [{
       id: 'profile-primary', provider: 'openai', runtimeType: 'codex', profileName: 'Primary', authStatus: 'connected',
-      configDir: '', supportedModels: ['gpt-5'], usageScope: null, createdAt: '', updatedAt: '', allowedRoles: ['researcher'], schedulerAuto: true,
+      configDir: '', supportedModels: ['gpt-5'], usageScope: null, createdAt: '', updatedAt: '', allowedRoles: ['researcher', 'reviewer'], schedulerAuto: true,
     }];
     (host as any).catalogService.getCachedCatalog = () => [{
       catalogId: 'c1', runtimeId: 'codex', accountProfileId: 'profile-primary', providerId: 'openai', runtimeModelId: 'gpt-5',
-      displayName: 'GPT-5', supportedRoles: ['researcher'], supportedReasoning: ['medium'], inputModalities: ['text'], availability: 'available', source: 'discovered',
+      displayName: 'GPT-5', supportedRoles: ['researcher', 'reviewer'], supportedReasoning: ['medium'], inputModalities: ['text'], availability: 'available', source: 'discovered',
     }];
-    await host.handleTaskCreated({
+    const spawnedSession = await host.handleTaskCreated({
       id: 'evt-att-1',
       type: 'task_created',
       missionId: 'm-att',
       taskId: 't-att',
+      agentInstanceId: 'sess-att-1',
       title: 'With attachment',
       assignedRole: 'researcher',
       attachments,
       timestamp: new Date().toISOString(),
     } as any);
     assert.equal(spawnedCalls[0]?.attachments?.length, 3, 'RuntimeHost forwards task_created attachments to spawnAgent');
+    assert.equal(await host.sendInput(spawnedSession.id, { content: 'Steer by sessionId' }), true, 'RuntimeHost.sendInput delivers input by sessionId');
+    assert.equal(await host.sendInput(spawnedSession.agentInstanceId, { content: 'Steer by agentInstanceId' }), true, 'RuntimeHost.sendInput delivers input by agentInstanceId');
+    assert.equal(await host.sendInput('missing-session', { content: 'Nope' }), false, 'RuntimeHost.sendInput returns false for unknown session');
+    assert.equal(receivedInputs.length, 2);
+    assert.equal(receivedInputs[0].input.content, 'Steer by sessionId');
+    assert.equal(receivedInputs[1].input.content, 'Steer by agentInstanceId');
+
+    await host.handleTaskCreated({
+      id: 'evt-rev-1',
+      type: 'task_created',
+      missionId: 'm-att',
+      taskId: 't-rev',
+      agentInstanceId: 'sess-rev-1',
+      title: 'Review worktree',
+      assignedRole: 'reviewer',
+      timestamp: new Date().toISOString(),
+    } as any);
+    const reviewerPrompt = String(spawnedCalls[1]?.prompt || '');
+    assert.ok(reviewerPrompt.includes('blocked_by_env') && reviewerPrompt.includes('inconclusive'), 'Reviewer prompt includes blocked_by_env and inconclusive verdicts');
+    assert.ok(reviewerPrompt.includes('task_get_changed_files') && reviewerPrompt.includes('task_get_diff') && reviewerPrompt.includes('artifact_read'), 'Reviewer prompt mentions MCP diff/artifact inspection tools');
     await host.stopAll();
+
+    // RuntimeHost worktree readableRoots + GIT_OPTIONAL_LOCKS + respondToRuntimeApproval worktree containment
+    {
+      const repoRoot = path.join(tempRoot, 'wt-repo');
+      const gitCommonDir = path.join(repoRoot, '.git');
+      const gitWorktreeDir = path.join(gitCommonDir, 'worktrees', 'task-wt');
+      const worktreeRoot = path.join(repoRoot, '.atris-worktrees', 'task-wt');
+      fs.mkdirSync(gitWorktreeDir, { recursive: true });
+      fs.mkdirSync(worktreeRoot, { recursive: true });
+      fs.writeFileSync(path.join(gitWorktreeDir, 'commondir'), '../..\n', 'utf8');
+      fs.writeFileSync(path.join(worktreeRoot, '.git'), `gitdir: ${gitWorktreeDir}\n`, 'utf8');
+
+      const wtBus = new LocalEventBus();
+      const wtSpawns: any[] = [];
+      let approvedIds: string[] = [];
+      const wtManager: any = {
+        async getTask(id: string) {
+          return { id, missionId: 'm-wt', title: 'Build in worktree', assignedRole: 'builder', worktreeId: null, dependsOn: [], priority: 'medium' };
+        },
+        async getMission() {
+          return { id: 'm-wt', workspaceId: 'ws-wt', executionMode: 'autonomous', automationPolicy: { profile: 'auto' } };
+        },
+        async getWorkspace() {
+          return { id: 'ws-wt', path: path.join(tempRoot, 'other-base-workspace') };
+        },
+        async createWorktreeForTask() { return worktreeRoot; },
+        async claimTaskAttempt() { return { id: 'att-wt-1', attemptNumber: 1 }; },
+        async markTaskAttemptRunning() { return true; },
+        async finishTaskAttempt() { return true; },
+        async updateTask() {},
+        async resolveRoleExecutionPolicy() { return undefined; },
+      };
+      const wtHost = new RuntimeHost(wtBus, { watchdogInterval: 0, workspaceManager: wtManager });
+      wtHost.registerAdapter({
+        id: 'codex', name: 'Codex', runtimeType: 'codex',
+        setEventBus() {},
+        configureProfile() {},
+        discoverModels: async () => [],
+        getAdapterCapabilities: () => ({ liveSteer: true, interactiveApproval: true, sessionResume: true, reuseWhileAlive: true, nativeAttachments: true }),
+        probeCapabilities: async () => ({ structuredEventStreaming: true, worktreeAwareness: true, interactiveApproval: true }),
+        approveToolCall: async (reqId: string) => { approvedIds.push(reqId); },
+        spawnAgent: async (opts: any) => {
+          wtSpawns.push(opts);
+          return { id: opts.sessionId, agentInstanceId: opts.sessionId, runtimeSessionId: 'r-wt', startedAt: new Date().toISOString(), endedAt: null };
+        },
+        shutdown: async () => {},
+        cancel: async () => {},
+      } as any);
+      (wtHost as any).profileManager.getProfiles = async () => [{
+        id: 'p-wt', provider: 'openai', runtimeType: 'codex', profileName: 'Primary', authStatus: 'connected',
+        configDir: '', supportedModels: ['gpt-5'], usageScope: null, createdAt: '', updatedAt: '', allowedRoles: ['builder'], schedulerAuto: true,
+        capabilitySnapshot: { worktreeAwareness: true, structuredEventStreaming: true },
+      }];
+      (wtHost as any).catalogService.getCachedCatalog = () => [{
+        catalogId: 'c-wt', runtimeId: 'codex', accountProfileId: 'p-wt', providerId: 'openai', runtimeModelId: 'gpt-5',
+        displayName: 'GPT-5', supportedRoles: ['builder'], supportedReasoning: ['medium'], inputModalities: ['text'], availability: 'available', source: 'discovered',
+      }];
+
+      await wtHost.handleTaskCreated({
+        id: 'evt-wt-1',
+        type: 'task_created',
+        missionId: 'm-wt',
+        taskId: 't-wt',
+        agentInstanceId: 'sess-wt-1',
+        title: 'Build in worktree',
+        assignedRole: 'builder',
+        timestamp: new Date().toISOString(),
+      } as any);
+      assert.equal(wtSpawns[0]?.env?.GIT_OPTIONAL_LOCKS, '0', 'Worktree spawn injects GIT_OPTIONAL_LOCKS=0');
+      assert.ok(wtSpawns[0]?.readableRoots?.includes(path.resolve(repoRoot)), 'Worktree spawn resolves parent repo root in readableRoots');
+      assert.ok(wtSpawns[0]?.readableRoots?.includes(path.resolve(gitCommonDir)), 'Worktree spawn resolves git common dir in readableRoots');
+
+      // Emit a runtime approval targeting a file inside the worktree (outside other-base-workspace)
+      wtBus.emit({
+        id: 'ev-appr-wt',
+        type: 'approval_requested',
+        missionId: 'm-wt',
+        taskId: 't-wt',
+        agentInstanceId: 'sess-wt-1',
+        approvalId: 'sess-wt-1:req-wt-1',
+        approvalType: 'file_change',
+        toolName: 'file_change',
+        path: path.join(worktreeRoot, 'src', 'app.ts'),
+        description: 'Edit file in worktree',
+        timestamp: new Date().toISOString(),
+      } as any);
+      await wtHost.respondToRuntimeApproval('sess-wt-1:req-wt-1', 'approved');
+      assert.deepEqual(approvedIds, ['sess-wt-1:req-wt-1'], 'respondToRuntimeApproval validates file path against effective worktreePath');
+      await wtHost.stopAll();
+    }
 
     const v2 = new RuntimeHostV2(undefined, { watchdogInterval: 0 });
     const v2Spawns: any[] = [];

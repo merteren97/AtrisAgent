@@ -24,7 +24,7 @@ import type {
   AgentRole,
   RuntimeAdapterCapabilities,
 } from '@atris-agent-code/domain';
-import { appendStagedAttachmentsToPrompt, BaseRuntimeAdapter, stageWorkspaceAttachments, type SpawnAgentOptions } from './base-adapter';
+import { appendStagedAttachmentsToPrompt, BaseRuntimeAdapter, isReadOnlyAgentRole, stageWorkspaceAttachments, type SpawnAgentOptions } from './base-adapter';
 import { parseAntigravityStreamLine } from './antigravity-stream';
 import { resolveAntigravityPrintTimeout } from '../antigravity-run-policy';
 
@@ -61,6 +61,7 @@ import {
   getHelpText,
   redactSecrets,
   runCommand,
+  sanitizedChildEnv,
   spawnHidden,
   spawnHiddenChecked,
   terminateProcessTree,
@@ -783,9 +784,17 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
     const controlPlane = prepareControlPlaneSession(options, sessionId);
     const overlay = createAntigravityMcpOverlay(controlPlane, sessionId, workspaceCwd);
     const cwd = overlay?.cwd || workspaceCwd;
-    const stagedAttachments = stageWorkspaceAttachments(workspaceCwd, options.attachments);
+    const isReadOnly = isReadOnlyAgentRole(options.role) && options.accessMode !== 'workspace-write';
+    const stagedAttachments = stageWorkspaceAttachments(workspaceCwd, options.attachments, {
+      readOnly: isReadOnly,
+      sessionId,
+    });
+    const overlayGuidance = overlay
+      ? `IMPORTANT: Your process starts in a temporary MCP overlay directory (${overlay.cwd}), not the repository. Always read, edit, search, and run commands inside your assigned workspace/worktree directory: ${workspaceCwd}`
+      : undefined;
+    const basePrompt = overlayGuidance ? `${options.prompt}\n\n${overlayGuidance}` : options.prompt;
     const prompt = appendStagedAttachmentsToPrompt(
-      appendControlPlaneInstructions(options.prompt, controlPlane, workspaceCwd),
+      appendControlPlaneInstructions(basePrompt, controlPlane, workspaceCwd),
       stagedAttachments.staged,
     );
     const printTimeout = resolveAntigravityPrintTimeout(options.env?.ATRIS_ANTIGRAVITY_PRINT_TIMEOUT);
@@ -799,7 +808,22 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
       resolveAntigravityExecutionMode(options.accessMode),
     ];
     if (this.cliOptions.supportsPrintTimeout) args.push('--print-timeout', printTimeout);
-    if (overlay) args.push(...overlay.extraArgs);
+    const addedDirs = new Set<string>();
+    if (overlay) {
+      args.push(...overlay.extraArgs);
+      addedDirs.add(path.resolve(workspaceCwd));
+    }
+    const extraReadableRoots = [
+      ...(options.readableRoots || []),
+      ...(isReadOnly && stagedAttachments.stageDir ? [stagedAttachments.stageDir] : []),
+    ];
+    for (const root of extraReadableRoots) {
+      if (!root) continue;
+      const resolvedRoot = path.resolve(root);
+      if (addedDirs.has(resolvedRoot) || (!overlay && resolvedRoot === path.resolve(workspaceCwd))) continue;
+      addedDirs.add(resolvedRoot);
+      args.push('--add-dir', root);
+    }
     args.push(...selection.args);
 
     const session: AgentSession = { id: sessionId, agentInstanceId: sessionId, runtimeSessionId: '', startedAt: new Date().toISOString(), endedAt: null };
@@ -808,7 +832,8 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
       child = await this.spawnProcess(install.path, args, {
         cwd,
         env: {
-          ...process.env,
+          ...sanitizedChildEnv(process.env),
+          GIT_OPTIONAL_LOCKS: '0',
           ...options.env,
           ...controlPlaneEnv(controlPlane),
         },

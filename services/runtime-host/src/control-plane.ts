@@ -18,6 +18,15 @@ export const ATRIS_MCP_ALLOWED_TOOLS = [
   'agent_report_progress',
   'agent_attach_context',
   'workspace_get_rules',
+  'agent_list_models',
+  'agent_steer',
+  'agent_stop',
+  'task_revise',
+  'plan_mutate',
+  'artifact_list',
+  'artifact_read',
+  'task_get_changed_files',
+  'task_get_diff',
 ] as const;
 export const ATRIS_PLANNING_MCP_ALLOWED_TOOLS = [
   'plan_read',
@@ -185,6 +194,13 @@ export function appendControlPlaneInstructions(
 export function codexControlPlaneArgs(session?: PreparedControlPlaneSession): string[] {
   if (!session) return [];
   const serverName = session.serverName || ATRIS_MCP_SERVER_NAME;
+  const approvedTools: readonly string[] = session.planningScope
+    ? ATRIS_PLANNING_MCP_ALLOWED_TOOLS
+    : ATRIS_MCP_ALLOWED_TOOLS;
+  const toolApprovalArgs = approvedTools.flatMap((tool) => [
+    '-c',
+    `mcp_servers.${serverName}.tools.${tool}.approval_mode="approve"`,
+  ]);
   return [
     '-c', `mcp_servers.${serverName}.command=${JSON.stringify(process.execPath)}`,
     '-c', `mcp_servers.${serverName}.args=${JSON.stringify([session.bridgeScriptPath])}`,
@@ -192,6 +208,7 @@ export function codexControlPlaneArgs(session?: PreparedControlPlaneSession): st
     // Forward names only: bearer tokens must never appear in argv/config.
     '-c', `mcp_servers.${serverName}.env_vars=${JSON.stringify(Object.keys(controlPlaneEnv(session)))}`,
     '-c', `mcp_servers.${serverName}.startup_timeout_sec=30`,
+    ...toolApprovalArgs,
   ];
 }
 
@@ -233,6 +250,10 @@ export function opencodeControlPlaneConfig(session: PreparedControlPlaneSession 
   if (!session) return undefined;
   const serverName = session.serverName || ATRIS_MCP_SERVER_NAME;
   const command = [process.execPath, session.bridgeScriptPath];
+  const permission: Record<string, string> = {
+    'atris_*': 'allow',
+    [`${serverName}_*`]: 'allow',
+  };
   const major = Number(String(version || '').match(/(\d+)/)?.[1] || 1);
   if (major >= 2) {
     return JSON.stringify({
@@ -246,6 +267,7 @@ export function opencodeControlPlaneConfig(session: PreparedControlPlaneSession 
           },
         },
       },
+      permission,
     });
   }
   return JSON.stringify({
@@ -256,6 +278,7 @@ export function opencodeControlPlaneConfig(session: PreparedControlPlaneSession 
         enabled: true,
       },
     },
+    permission,
   });
 }
 

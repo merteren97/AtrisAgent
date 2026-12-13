@@ -1,10 +1,13 @@
 import { and, desc, eq, inArray, lte, max } from 'drizzle-orm';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
 import {
   workspaces,
   missions,
   tasks,
   taskAttempts,
   worktrees,
+  artifacts,
   agentInstances,
   agentProfiles,
   agentProfileBindings,
@@ -22,13 +25,15 @@ import {
   type TaskAttemptInsert,
   type WorktreeSelect,
   type WorktreeInsert,
+  type ArtifactSelect,
+  type ArtifactInsert,
   type ExecutionPolicyScope,
   type AgentProfileSelect,
   type AgentProfileBindingSelect,
   type AtrisDatabase,
 } from '@atris-agent-code/database';
 import path from 'path';
-import { WorktreeManager } from './worktree-manager';
+import { WorktreeManager, type ChangedFile } from './worktree-manager';
 import { CheckpointManager } from './checkpoint-manager';
 import type { LocalEventBus } from '@atris-agent-code/event-bus';
 import type {
@@ -58,6 +63,8 @@ import type {
   AgentProfileResolution,
   AgentProfileResolutionRequest,
   AgentProfileScopeType,
+  ArtifactType,
+  TaskBrief,
 } from '@atris-agent-code/domain';
 import {
   defaultAgentProfile,
@@ -105,7 +112,54 @@ export interface CreateTaskInput {
   dependsOn?: string[];
   worktreeId?: string | null;
   targetDescriptor?: BuilderTargetDescriptor | null;
+  parentTaskId?: string | null;
+  accessMode?: 'read-only' | 'workspace-write' | null;
+  taskBriefJson?: TaskBrief | null;
+  /** Ergonomic alias for taskBriefJson. */
+  taskBrief?: TaskBrief | null;
+  revisionOfTaskId?: string | null;
   id?: string;
+}
+
+export interface CreateArtifactInput {
+  id?: string;
+  missionId: string;
+  taskId?: string | null;
+  runId?: string | null;
+  agentInstanceId?: string | null;
+  type: ArtifactType;
+  name: string;
+  path?: string | null;
+  content?: string | null;
+  contentHash?: string | null;
+  metadataJson?: Record<string, unknown> | null;
+  metadata?: Record<string, unknown> | null;
+  sizeBytes?: number | null;
+}
+
+export interface ListArtifactsOptions {
+  taskId?: string;
+  type?: ArtifactType | string;
+}
+
+export interface TaskReviewPackDiffStat {
+  filesChanged: number;
+  added: number;
+  modified: number;
+  deleted: number;
+  renamed: number;
+  insertions: number;
+  deletions: number;
+  summary: string;
+}
+
+export interface TaskReviewPack {
+  taskId: string;
+  worktreePath: string | null;
+  changedFiles: ChangedFile[];
+  diffStat: TaskReviewPackDiffStat;
+  unifiedDiff: string;
+  contentHash: string;
 }
 
 export interface ClaimTaskAttemptInput {
@@ -146,6 +200,9 @@ export interface ReserveAgentCapacityInput {
   missionId: string;
   role: AgentRole;
   modelProfileId?: string;
+  modelCatalogId?: string | null;
+  reasoningLevel?: string | null;
+  accessMode?: 'read-only' | 'workspace-write' | null;
   /** Canonical named profile identity; DB keeps profile_id for legacy rows. */
   agentProfileId?: string | null;
   parentAgentId?: string | null;
@@ -323,7 +380,7 @@ export class WorkspaceManager {
 
   constructor(
     private db: AtrisDatabase,
-    _eventBus?: LocalEventBus
+    private eventBus?: LocalEventBus
   ) {
     this.checkpointManager = new CheckpointManager(db);
   }
@@ -894,7 +951,7 @@ export class WorkspaceManager {
         id: input.id,
         missionId: input.missionId,
         role: input.role,
-        modelProfileId: input.modelProfileId || '',
+        modelProfileId: input.modelProfileId || input.modelCatalogId || '',
         accountProfileId: '',
         runtimeAdapterId: '',
         status: 'idle',
@@ -905,6 +962,9 @@ export class WorkspaceManager {
         workspaceMode: input.workspaceMode,
         createdAt: input.createdAt,
       };
+      if (input.modelCatalogId !== undefined) agentRecord.modelCatalogId = input.modelCatalogId || null;
+      if (input.reasoningLevel !== undefined) agentRecord.reasoningLevel = input.reasoningLevel || null;
+      if (input.accessMode !== undefined) agentRecord.accessMode = input.accessMode || null;
       // Keep compatibility with pre-profile standalone databases while using
       // the durable profile_id column whenever a profile was selected.
       if (input.agentProfileId !== undefined) {
@@ -914,8 +974,18 @@ export class WorkspaceManager {
       try {
         tx.insert(agentInstances).values(agentRecord).run();
       } catch (error) {
-        if (input.agentProfileId === undefined) throw error;
-        const { agentProfileId: _canonical, ...legacyAgentRecord } = agentRecord;
+        const hasOptionalCols = input.agentProfileId !== undefined
+          || input.modelCatalogId !== undefined
+          || input.reasoningLevel !== undefined
+          || input.accessMode !== undefined;
+        if (!hasOptionalCols) throw error;
+        const {
+          agentProfileId: _canonical,
+          modelCatalogId: _modelCatalogId,
+          reasoningLevel: _reasoningLevel,
+          accessMode: _accessMode,
+          ...legacyAgentRecord
+        } = agentRecord;
         tx.insert(agentInstances).values(legacyAgentRecord).run();
       }
     });
@@ -1024,6 +1094,7 @@ export class WorkspaceManager {
   /** Create a new task record under a mission. */
   async createTask(input: CreateTaskInput): Promise<TaskSelect> {
     const now = new Date().toISOString();
+    const taskBrief = input.taskBriefJson !== undefined ? input.taskBriefJson : input.taskBrief;
     const newTask: TaskInsert = {
       id: input.id ?? crypto.randomUUID(),
       missionId: input.missionId,
@@ -1040,6 +1111,10 @@ export class WorkspaceManager {
       targetDescriptor: input.targetDescriptor ?? null,
       specialty: input.specialty ?? null,
       routePreference: input.routePreference ?? null,
+      parentTaskId: input.parentTaskId ?? null,
+      accessMode: input.accessMode ?? null,
+      taskBriefJson: taskBrief ?? null,
+      revisionOfTaskId: input.revisionOfTaskId ?? null,
       createdAt: now,
       updatedAt: now,
     };
@@ -1368,5 +1443,181 @@ export class WorkspaceManager {
 
   removeWorkspaceCheckpoints(workspacePath: string): void {
     this.checkpointManager.removeWorkspaceCheckpoints(workspacePath);
+  }
+
+  // -----------------------------------------------------------------------
+  // Durable mission artifacts & review packs
+  // -----------------------------------------------------------------------
+
+  /** Persist a durable artifact and emit artifact_created when eventBus is wired. */
+  async createArtifact(input: CreateArtifactInput): Promise<ArtifactSelect> {
+    const now = new Date().toISOString();
+    const id = input.id ?? crypto.randomUUID();
+    const content = input.content ?? null;
+    const sizeBytes = input.sizeBytes !== undefined
+      ? input.sizeBytes
+      : (content !== null ? Buffer.byteLength(content, 'utf8') : null);
+    const contentHash = input.contentHash !== undefined
+      ? input.contentHash
+      : (content !== null ? createHash('sha256').update(content).digest('hex') : null);
+    const metadataJson = input.metadataJson !== undefined
+      ? input.metadataJson
+      : (input.metadata ?? null);
+
+    const record: ArtifactInsert = {
+      id,
+      missionId: input.missionId,
+      taskId: input.taskId ?? null,
+      runId: input.runId ?? null,
+      agentInstanceId: input.agentInstanceId ?? null,
+      type: input.type,
+      name: input.name,
+      path: input.path ?? null,
+      content,
+      contentHash,
+      metadataJson,
+      sizeBytes,
+      createdAt: now,
+    };
+
+    await this.db.insert(artifacts).values(record);
+    const created = await this.getArtifact(id);
+    if (!created) throw new Error(`Failed to retrieve newly created artifact "${id}"`);
+
+    this.eventBus?.emit({
+      id: crypto.randomUUID(),
+      type: 'artifact_created',
+      missionId: created.missionId,
+      artifactId: created.id,
+      taskId: created.taskId ?? null,
+      agentInstanceId: created.agentInstanceId ?? null,
+      artifactType: created.type,
+      name: created.name,
+      path: created.path ?? null,
+      contentHash: created.contentHash ?? null,
+      sizeBytes: created.sizeBytes ?? null,
+      timestamp: now,
+    });
+
+    return created;
+  }
+
+  /** Alias for createArtifact. */
+  async saveArtifact(input: CreateArtifactInput): Promise<ArtifactSelect> {
+    return this.createArtifact(input);
+  }
+
+  /** Read a single durable artifact by ID, optionally scoped to missionId. */
+  async getArtifact(id: string, missionId?: string): Promise<ArtifactSelect | null> {
+    const predicates = [eq(artifacts.id, id)];
+    if (missionId) predicates.push(eq(artifacts.missionId, missionId));
+    const rows = await this.db.select().from(artifacts).where(and(...predicates));
+    return rows[0] ?? null;
+  }
+
+  /** List durable artifacts for a mission, optionally filtered by taskId and/or type. */
+  async listArtifacts(missionId: string, options: ListArtifactsOptions = {}): Promise<ArtifactSelect[]> {
+    const predicates = [eq(artifacts.missionId, missionId)];
+    if (options.taskId) predicates.push(eq(artifacts.taskId, options.taskId));
+    if (options.type) predicates.push(eq(artifacts.type, options.type as ArtifactType));
+    return this.db.select().from(artifacts).where(and(...predicates)).orderBy(desc(artifacts.createdAt));
+  }
+
+  /**
+   * Build a deterministic, sandbox-immune review pack for any Builder task's
+   * isolated worktree using WorktreeManager's review change & diff inspection.
+   */
+  async buildTaskReviewPack(taskId: string): Promise<TaskReviewPack> {
+    const task = await this.getTask(taskId);
+    if (!task) throw new Error(`Task with ID "${taskId}" not found`);
+
+    let worktreePath = task.worktreeId || null;
+    if (!worktreePath) {
+      const worktree = await this.getWorktreeForTask(taskId).catch(() => null);
+      if (worktree?.path) worktreePath = worktree.path;
+    }
+
+    if (!worktreePath || !fs.existsSync(worktreePath)) {
+      const emptyHash = createHash('sha256').update('').digest('hex');
+      return {
+        taskId,
+        worktreePath: null,
+        changedFiles: [],
+        diffStat: {
+          filesChanged: 0,
+          added: 0,
+          modified: 0,
+          deleted: 0,
+          renamed: 0,
+          insertions: 0,
+          deletions: 0,
+          summary: '0 files changed',
+        },
+        unifiedDiff: '',
+        contentHash: emptyHash,
+      };
+    }
+
+    let changedFiles: ChangedFile[] = [];
+    let unifiedDiff = '';
+    try {
+      const review = await this.worktreeManager.getReviewChanges(worktreePath);
+      changedFiles = review.files;
+      unifiedDiff = review.diff;
+    } catch {
+      const [files, diff] = await Promise.all([
+        this.worktreeManager.getChangedFiles(worktreePath),
+        this.worktreeManager.getDiff(worktreePath),
+      ]);
+      changedFiles = files;
+      unifiedDiff = diff;
+    }
+
+    let added = 0;
+    let modified = 0;
+    let deleted = 0;
+    let renamed = 0;
+    for (const file of changedFiles) {
+      if (file.status === 'added') added += 1;
+      else if (file.status === 'modified') modified += 1;
+      else if (file.status === 'deleted') deleted += 1;
+      else if (file.status === 'renamed') renamed += 1;
+    }
+
+    let insertions = 0;
+    let deletions = 0;
+    if (unifiedDiff) {
+      for (const line of unifiedDiff.split(/\r?\n/)) {
+        if (line.startsWith('+') && !line.startsWith('+++')) insertions += 1;
+        else if (line.startsWith('-') && !line.startsWith('---')) deletions += 1;
+      }
+    }
+
+    const sortedFiles = [...changedFiles].sort((a, b) => a.path.localeCompare(b.path));
+    const hashPayload = `${JSON.stringify(sortedFiles)}\n---\n${unifiedDiff}`;
+    const contentHash = createHash('sha256').update(hashPayload).digest('hex');
+    const summaryParts = [
+      `${changedFiles.length} file${changedFiles.length === 1 ? '' : 's'} changed`,
+      ...(insertions > 0 ? [`+${insertions}`] : []),
+      ...(deletions > 0 ? [`-${deletions}`] : []),
+    ];
+
+    return {
+      taskId,
+      worktreePath,
+      changedFiles,
+      diffStat: {
+        filesChanged: changedFiles.length,
+        added,
+        modified,
+        deleted,
+        renamed,
+        insertions,
+        deletions,
+        summary: summaryParts.join(', '),
+      },
+      unifiedDiff,
+      contentHash,
+    };
   }
 }

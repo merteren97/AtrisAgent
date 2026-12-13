@@ -24,6 +24,7 @@ export function OrchestratorWorkspace() {
 
   const layoutPreset = useOrchestrationGraphStore((state) => state.layoutPreset);
   const setLayoutPreset = useOrchestrationGraphStore((state) => state.setLayoutPreset);
+  const syncAutoLayoutForMission = useOrchestrationGraphStore((state) => state.syncAutoLayoutForMission);
   const setCanvasMode = useOrchestrationGraphStore((state) => state.setCanvasMode);
   const selectNode = useOrchestrationGraphStore((state) => state.selectNode);
   const selectedNodeId = useOrchestrationGraphStore((state) => state.selectedNodeId);
@@ -49,9 +50,10 @@ export function OrchestratorWorkspace() {
     setSubTab('chat');
     selectNode(null, null);
     if (activeMissionId) {
+      syncAutoLayoutForMission(activeMissionId);
       void hydrateMissionGraph(activeMissionId);
     }
-  }, [activeMissionId, hydrateMissionGraph, selectNode]);
+  }, [activeMissionId, hydrateMissionGraph, selectNode, syncAutoLayoutForMission]);
 
   useEffect(() => {
     if (inspectorCollapsed) return;
@@ -140,7 +142,7 @@ export function OrchestratorWorkspace() {
               type="button"
               aria-pressed={layoutPreset === preset.id}
               disabled={!activeMissionId && preset.id !== 'chat'}
-              onClick={() => setLayoutPreset(preset.id)}
+              onClick={() => setLayoutPreset(preset.id, { missionId: activeMissionId ?? undefined, manual: true })}
               className={cn(
                 'flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-45',
                 layoutPreset === preset.id
@@ -212,7 +214,7 @@ export function OrchestratorWorkspace() {
                   size="sm"
                   variant="secondary"
                   className="h-8 gap-1.5 border border-border bg-card/95 shadow-md backdrop-blur-sm"
-                  onClick={() => setLayoutPreset('split')}
+                  onClick={() => setLayoutPreset('split', { missionId: activeMissionId ?? undefined, manual: true })}
                 >
                   <Columns2 className="h-3.5 w-3.5" />
                   Open Split Inspector

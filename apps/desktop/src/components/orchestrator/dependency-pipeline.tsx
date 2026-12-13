@@ -8,7 +8,9 @@ import {
 import {
   findAgentForTask,
   selectActivePlanTasks,
+  useOrchestrationGraphStore,
   type GraphTaskNode,
+  type GraphTaskOutcome,
   type MissionGraphSnapshot,
 } from '@/stores/orchestration-graph-store';
 import { cn } from '@/lib/utils';
@@ -32,6 +34,7 @@ const COLUMNS: Array<{ id: PipelineColumnId; label: string; accent: string }> = 
 function classifyTaskColumn(
   task: GraphTaskNode,
   snapshot: MissionGraphSnapshot,
+  outcomeByTaskId: Record<string, GraphTaskOutcome>,
 ): PipelineColumnId {
   const agent = findAgentForTask(snapshot.agents, task.id, task.assignedAgentId);
   const latestAttempt = snapshot.attempts
@@ -40,13 +43,15 @@ function classifyTaskColumn(
   const pendingApproval = snapshot.approvals.find(
     (ap) => ap.taskId === task.id && ap.status === 'pending',
   );
-  const visual = resolveTaskVisualState(task, agent, pendingApproval, latestAttempt);
+  const outcome = outcomeByTaskId[task.id] || snapshot.taskOutcomes?.[task.id];
+  const visual = resolveTaskVisualState(task, agent, pendingApproval, latestAttempt, outcome);
 
   if (visual === 'waiting_approval') return 'approval';
-  if (visual === 'completed' || visual === 'failed') return 'done';
+  if (visual === 'running') return 'running';
+  if (visual === 'completed' || visual === 'failed' || visual === 'env_blocked') return 'done';
+  if (visual === 'revising') return 'queued';
   const tier = roleToTier(agent?.role || task.assignedRole, agent?.sandboxTier);
   if (tier === 'verify') return 'verify';
-  if (visual === 'running') return 'running';
   return 'queued';
 }
 
@@ -55,6 +60,7 @@ export function DependencyPipeline({
   selectedNodeId,
   onSelectScope,
 }: DependencyPipelineProps) {
+  const outcomeByTaskId = useOrchestrationGraphStore((s) => s.outcomeByTaskId);
   const tasks = selectActivePlanTasks(snapshot);
   if (tasks.length === 0) {
     return (
@@ -68,7 +74,7 @@ export function DependencyPipeline({
     COLUMNS.map((col) => [col.id, []]),
   );
   for (const task of tasks) {
-    const col = classifyTaskColumn(task, snapshot);
+    const col = classifyTaskColumn(task, snapshot, outcomeByTaskId);
     buckets.get(col)!.push(task);
   }
 
@@ -106,8 +112,10 @@ export function DependencyPipeline({
                     const pendingApproval = snapshot.approvals.find(
                       (ap) => ap.taskId === task.id && ap.status === 'pending',
                     );
+                    const outcome = outcomeByTaskId[task.id] || snapshot.taskOutcomes?.[task.id];
                     const modelName =
                       (task.routePreference?.modelDisplayName as string | undefined) ||
+                      latestAttempt?.routeRuntimeModelId ||
                       latestAttempt?.routeModelCatalogId ||
                       agent?.modelProfileId ||
                       'Auto';
@@ -117,13 +125,20 @@ export function DependencyPipeline({
                     );
                     const tier = roleToTier(agent?.role || task.assignedRole, agent?.sandboxTier);
                     const isSelected = selectedNodeId === task.id;
-                    const visualStatus = resolveTaskVisualState(task, agent, pendingApproval, latestAttempt);
+                    const visualStatus = resolveTaskVisualState(task, agent, pendingApproval, latestAttempt, outcome);
                     const isFailed = visualStatus === 'failed';
+                    const isRevising = visualStatus === 'revising';
+                    const isEnvBlocked = visualStatus === 'env_blocked';
                     const safeStatusMessage =
                       (visualStatus === 'completed' || visualStatus === 'running') &&
                       (agent?.status === 'failed' || agent?.status === 'cancelled')
                         ? undefined
                         : agent?.statusMessage;
+                    const statusText = isEnvBlocked
+                      ? 'Env blocked'
+                      : isRevising
+                        ? 'Revising'
+                        : task.status.replace(/_/g, ' ');
 
                     return (
                       <button
@@ -141,7 +156,11 @@ export function DependencyPipeline({
                             ? 'border-primary ring-1 ring-primary/40 shadow-sm'
                             : isFailed
                               ? 'border-destructive/50'
-                              : 'border-border/80',
+                              : isRevising
+                                ? 'border-purple-500/60'
+                                : isEnvBlocked
+                                  ? 'border-orange-500/60'
+                                  : 'border-border/80',
                         )}
                       >
                         <div className="flex items-center justify-between gap-1.5">
@@ -153,14 +172,22 @@ export function DependencyPipeline({
                           </span>
                         </div>
                         <p className="mt-1 truncate text-[10px] text-muted-foreground">
-                          {safeStatusMessage || task.description || task.status}
+                          {safeStatusMessage || (isEnvBlocked ? outcome?.summary : undefined) || task.description || task.status}
                         </p>
                         <div className="mt-2 flex items-center justify-between text-[10px] text-muted-foreground">
                           <span className="inline-flex items-center gap-1 truncate">
                             <RuntimeBrandIcon runtimeId={runtimeType} className="h-3 w-3 text-primary shrink-0" />
                             <span className="truncate">{shortModelLabel(modelName)}</span>
                           </span>
-                          <span className="capitalize">{task.status.replace(/_/g, ' ')}</span>
+                          <span
+                            className={cn(
+                              'capitalize',
+                              isRevising && 'font-medium text-purple-600 dark:text-purple-400',
+                              isEnvBlocked && 'font-medium text-orange-600 dark:text-orange-400',
+                            )}
+                          >
+                            {statusText}
+                          </span>
                         </div>
                       </button>
                     );

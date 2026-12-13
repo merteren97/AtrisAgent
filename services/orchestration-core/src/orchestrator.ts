@@ -19,6 +19,7 @@ import type {
   ProviderAttachment,
   SandboxTier,
   OrchestratorRoutingDefaults,
+  TaskBrief,
 } from '@atris-agent-code/domain';
 import { parseBuilderTargetDescriptor } from '@atris-agent-code/domain';
 import { PolicyEngine, resolveAutomationAction } from '@atris-agent-code/policy-engine';
@@ -33,6 +34,9 @@ export interface OrchestratorConfig {
   db?: AtrisDatabase;
   workspaceManager?: WorkspaceManager;
   maxTaskRetries?: number;
+  maxBuilderRevisions?: number;
+  maxEnvRecoveryRetries?: number;
+  maxSupervisorReentries?: number;
   applyTaskChanges?: (taskId: string, operation?: ApplyTaskChangesContext) => Promise<{ success: boolean; output?: string; filesChanged?: number; checkpointId?: string }>;
   postApplyVerification?: (context: PostApplyVerificationContext) => Promise<PostApplyVerificationResult>;
   executeApplyVerificationOperation?: (context: PostApplyVerificationContext) => Promise<ApplyVerificationOperationResult>;
@@ -53,6 +57,10 @@ export interface StructuredTaskPlan {
   displayName?: string;
   sandboxTier?: SandboxTier;
   routePreference?: TaskRoutePreference;
+  accessMode?: 'read-only' | 'workspace-write';
+  taskBrief?: TaskBrief;
+  parentTaskId?: string | null;
+  revisionOfTaskId?: string | null;
 }
 
 export interface StructuredPlan {
@@ -461,6 +469,11 @@ export class Orchestrator {
     attachments?: ProviderAttachment[];
     routePreference?: TaskRoutePreference | null;
     targetDescriptor?: BuilderTargetDescriptor;
+    planId?: string | null;
+    dependsOn?: string[];
+    parentTaskId?: string | null;
+    revisionOfTaskId?: string | null;
+    accessMode?: 'read-only' | 'workspace-write' | null;
   }): void {
     const missionId = params.missionId ?? this.config.missionId ?? '';
     this.emitEvent({
@@ -476,6 +489,11 @@ export class Orchestrator {
       ...(params.displayName ? { displayName: params.displayName } : {}),
       ...(params.sandboxTier ? { sandboxTier: params.sandboxTier } : {}),
       ...(params.attachments?.length ? { attachments: params.attachments } : {}),
+      ...(params.planId ? { planId: params.planId } : {}),
+      ...(params.dependsOn?.length ? { dependsOn: params.dependsOn } : {}),
+      ...(params.parentTaskId ? { parentTaskId: params.parentTaskId } : {}),
+      ...(params.revisionOfTaskId ? { revisionOfTaskId: params.revisionOfTaskId } : {}),
+      ...(params.accessMode ? { accessMode: params.accessMode } : {}),
       routePreference: params.routePreference || undefined,
       targetDescriptor: params.targetDescriptor,
       timestamp: new Date().toISOString(),
@@ -1083,6 +1101,10 @@ export class Orchestrator {
             dependsOn: dependsOnTaskIds,
             worktreeId,
             targetDescriptor: taskSpec.targetDescriptor,
+            parentTaskId: taskSpec.parentTaskId ?? null,
+            accessMode: taskSpec.accessMode ?? (taskSpec.role === 'builder' ? 'workspace-write' : 'read-only'),
+            taskBriefJson: taskSpec.taskBrief ?? null,
+            revisionOfTaskId: taskSpec.revisionOfTaskId ?? null,
           });
         } else {
           taskRecord = {
@@ -1102,6 +1124,10 @@ export class Orchestrator {
             agentProfileId: taskAgentProfileId || null,
             specialty: taskSpec.specialty || null,
             routePreference: taskSpec.routePreference || null,
+            parentTaskId: taskSpec.parentTaskId ?? null,
+            accessMode: taskSpec.accessMode ?? (taskSpec.role === 'builder' ? 'workspace-write' : 'read-only'),
+            taskBriefJson: taskSpec.taskBrief ?? null,
+            revisionOfTaskId: taskSpec.revisionOfTaskId ?? null,
             createdAt: now,
             updatedAt: now,
             completedAt: null,
@@ -1368,6 +1394,11 @@ export class Orchestrator {
       displayName: persona?.displayName,
       sandboxTier: persona?.sandboxTier,
       attachments,
+      planId: task?.planId,
+      dependsOn: Array.isArray(task?.dependsOn) ? (task.dependsOn as string[]) : undefined,
+      parentTaskId: task?.parentTaskId,
+      revisionOfTaskId: task?.revisionOfTaskId,
+      accessMode: task?.accessMode ?? (roleToAssign === 'builder' ? 'workspace-write' : 'read-only'),
       routePreference: task?.routePreference,
       targetDescriptor: task?.targetDescriptor ?? undefined,
     });
@@ -1392,6 +1423,10 @@ export class Orchestrator {
       dependsOn: [],
       worktreeId: null,
       targetDescriptor: null,
+      parentTaskId: null,
+      accessMode: null,
+      taskBriefJson: null,
+      revisionOfTaskId: null,
       createdAt: now,
       updatedAt: now,
       completedAt: null,
@@ -1442,6 +1477,10 @@ export class Orchestrator {
     // adapters may report both an explicit turn failure and a non-zero process
     // close for the same session, and those events must not schedule two retries.
     this.handledRuntimeTerminalSessions.add(agentInstanceId);
+    return false;
+  }
+
+  protected async isDirectExecutionPlan(_missionId: string, _planId: string | null | undefined): Promise<boolean> {
     return false;
   }
 
@@ -1523,7 +1562,11 @@ export class Orchestrator {
       }
       const executionMode = (mission?.executionMode || this.config.executionMode || 'balanced') as ExecutionMode;
       const automationPolicy = mission?.automationPolicy as any;
-      const reviewerDone = allTasks.some((task) => task.assignedRole === 'reviewer' && task.status === 'done');
+      const directExecution = await this.isDirectExecutionPlan(missionId, activePlanId);
+      const hasReviewerTask = allTasks.some((task) => task.assignedRole === 'reviewer');
+      const reviewerDone = hasReviewerTask
+        ? allTasks.some((task) => task.assignedRole === 'reviewer' && task.status === 'done')
+        : directExecution;
       const qaTasks = allTasks.filter((task) => task.assignedRole === 'qa');
       const qaDone = qaTasks.length === 0 || qaTasks.every((task) => task.status === 'done');
 
@@ -1537,10 +1580,12 @@ export class Orchestrator {
         type: 'review_completed',
         missionId,
         taskId,
-        reviewerAgentId: reviewerDone ? 'reviewer' : 'orchestrator',
+        reviewerAgentId: hasReviewerTask ? 'reviewer' : 'orchestrator',
         approved: reviewerDone && qaDone,
         findings: reviewerDone && qaDone
-          ? 'Execution, review, and configured QA tasks completed. Changes are ready for the apply policy.'
+          ? directExecution && !hasReviewerTask
+            ? 'Direct single-agent execution completed. Changes are ready for the apply policy.'
+            : 'Execution, review, and configured QA tasks completed. Changes are ready for the apply policy.'
           : 'Execution finished, but a dedicated Reviewer or required QA task did not complete.',
         timestamp: now,
       });

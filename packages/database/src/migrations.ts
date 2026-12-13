@@ -5,7 +5,7 @@ export interface SQLiteMigrationDatabase {
   transaction<T extends (...args: any[]) => any>(fn: T): T;
 }
 
-export const DATABASE_SCHEMA_VERSION = 29;
+export const DATABASE_SCHEMA_VERSION = 30;
 
 const createPlanningWorkspaceLinks = `
   CREATE TABLE IF NOT EXISTS planning_workspace_links (
@@ -973,5 +973,33 @@ export function migrateDatabase(sqlite: SQLiteMigrationDatabase): void {
   if (current < 29) sqlite.transaction(() => {
     ensurePerformanceIndexes(sqlite);
     sqlite.exec('PRAGMA user_version = 29');
+  })();
+  current = Number(sqlite.pragma('user_version', { simple: true }) || 0);
+  if (current < 30) sqlite.transaction(() => {
+    if (hasTable(sqlite, 'tasks')) {
+      if (!hasColumn(sqlite, 'tasks', 'parent_task_id')) sqlite.exec('ALTER TABLE tasks ADD COLUMN parent_task_id TEXT');
+      if (!hasColumn(sqlite, 'tasks', 'access_mode')) sqlite.exec('ALTER TABLE tasks ADD COLUMN access_mode TEXT');
+      if (!hasColumn(sqlite, 'tasks', 'task_brief_json')) sqlite.exec('ALTER TABLE tasks ADD COLUMN task_brief_json TEXT');
+      if (!hasColumn(sqlite, 'tasks', 'revision_of_task_id')) sqlite.exec('ALTER TABLE tasks ADD COLUMN revision_of_task_id TEXT');
+      sqlite.exec('CREATE INDEX IF NOT EXISTS idx_tasks_parent_task ON tasks(parent_task_id)');
+      sqlite.exec('CREATE INDEX IF NOT EXISTS idx_tasks_revision_of ON tasks(revision_of_task_id)');
+    }
+    if (hasTable(sqlite, 'agent_instances')) {
+      if (!hasColumn(sqlite, 'agent_instances', 'model_catalog_id')) sqlite.exec('ALTER TABLE agent_instances ADD COLUMN model_catalog_id TEXT');
+      if (!hasColumn(sqlite, 'agent_instances', 'reasoning_level')) sqlite.exec('ALTER TABLE agent_instances ADD COLUMN reasoning_level TEXT');
+      if (!hasColumn(sqlite, 'agent_instances', 'provider_session_id')) sqlite.exec('ALTER TABLE agent_instances ADD COLUMN provider_session_id TEXT');
+      if (!hasColumn(sqlite, 'agent_instances', 'access_mode')) sqlite.exec('ALTER TABLE agent_instances ADD COLUMN access_mode TEXT');
+    }
+    if (hasTable(sqlite, 'agent_messages')) {
+      if (!hasColumn(sqlite, 'agent_messages', 'task_id')) sqlite.exec('ALTER TABLE agent_messages ADD COLUMN task_id TEXT');
+      if (!hasColumn(sqlite, 'agent_messages', 'delivery_mode')) sqlite.exec('ALTER TABLE agent_messages ADD COLUMN delivery_mode TEXT');
+      if (!hasColumn(sqlite, 'agent_messages', 'status')) sqlite.exec("ALTER TABLE agent_messages ADD COLUMN status TEXT NOT NULL DEFAULT 'delivered'");
+    }
+    if (hasTable(sqlite, 'artifacts')) {
+      if (!hasColumn(sqlite, 'artifacts', 'agent_instance_id')) sqlite.exec('ALTER TABLE artifacts ADD COLUMN agent_instance_id TEXT');
+      if (!hasColumn(sqlite, 'artifacts', 'content_hash')) sqlite.exec('ALTER TABLE artifacts ADD COLUMN content_hash TEXT');
+      if (!hasColumn(sqlite, 'artifacts', 'metadata_json')) sqlite.exec('ALTER TABLE artifacts ADD COLUMN metadata_json TEXT');
+    }
+    sqlite.exec('PRAGMA user_version = 30');
   })();
 }

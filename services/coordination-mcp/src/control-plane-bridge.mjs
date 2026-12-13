@@ -23,19 +23,50 @@ if (!endpoint || !token) {
 const origin = assertLoopbackEndpoint(endpoint);
 const server = new Server(
   { name: 'atris-control-plane', version: '0.3.0' },
-  { capabilities: { tools: {} }, ...(manual ? { instructions: 'Coordinate with other agents in this workspace. Before editing, read workspace state and messages, join with your task summary, and claim exact workspace-relative paths. Stop on conflicts and message the owner. Before builds or tests, refresh state. Release claims when finished. Do not include source code or secrets in coordination messages. Claims are advisory and cannot block shell commands or unsupported tools.' } : {}) },
+  {
+    capabilities: { tools: {} },
+    ...(manual
+      ? {
+          instructions: [
+            'Coordinate with other agents in this workspace and spawn cross-CLI subagents when requested by the user.',
+            'Before editing shared files, read workspace state and messages, join with your task summary, and claim exact workspace-relative paths. Stop on conflicts and message the owner. Release claims when finished. Do not include source code or secrets in coordination messages.',
+            'Cross-CLI Subagent & Orchestrator Delegation: Whenever the user asks you to create/spawn a worker or subagent on another model or another CLI (for example Codex CLI, Claude Code, Antigravity, OpenCode, or a specific model like "GPT 5.2 medium"), or asks for orchestrator-style multi-agent delegation, use this server\'s agent_list_models, agent_spawn, agent_await, agent_send_message, agent_read_messages, agent_list, and agent_stop tools so the subagent runs on the requested CLI/model and appears live in AtrisAgent\'s Swarm & Subagents panel. Prefer these tools over CLI-native same-provider subagent tools whenever the user specifies a different CLI or model.',
+          ].join(' '),
+        }
+      : {}),
+  },
 );
+
+const READ_ONLY_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
 
 const tools = [
   {
     name: 'agent_get_context',
     description: 'Read your server-bound mission identity, current task, active team, activity state, and unread coordination count.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'agent_list',
     description: 'List agents in your current mission, including status, role, task, parent relationship and model when available.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'agent_list_models',
+    description: 'List connected CLIs and available models with their catalogId, runtimeType, displayName, supportedReasoning, and supportedRoles.',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cli: { type: 'string', description: 'Optional CLI filter (e.g. "codex", "claude_code", "antigravity", "opencode", "openai_compatible").' },
+      },
+    },
   },
   {
     name: 'agent_spawn',
@@ -50,7 +81,25 @@ const tools = [
         spawnReason: { type: 'string' },
         capabilities: { type: 'array', items: { type: 'string' } },
         priority: { type: 'string', enum: ['low', 'medium', 'high', 'critical'] },
+        dependsOn: { type: 'array', items: { type: 'string' }, description: 'Optional upstream task IDs that must complete before this child runs.' },
+        parentTaskId: { type: 'string', description: 'Optional parent task ID for DAG lineage.' },
+        accessMode: { type: 'string', enum: ['read-only', 'workspace-write'], description: 'Workspace access mode (non-builder roles are always read-only).' },
+        scope: {
+          type: 'object',
+          description: 'Structured scope boundaries for the child task brief.',
+          properties: {
+            allowedPaths: { type: 'array', items: { type: 'string' } },
+            forbiddenPaths: { type: 'array', items: { type: 'string' } },
+            nonGoals: { type: 'array', items: { type: 'string' } },
+          },
+        },
+        deliverables: { type: 'array', items: { type: 'string' }, description: 'Expected concrete deliverables for the child task.' },
+        acceptanceCriteria: { type: 'array', items: { type: 'string' }, description: 'Acceptance criteria used to evaluate completion.' },
+        artifactRefs: { type: 'array', items: { type: 'string' }, description: 'Relevant mission artifact IDs to attach to the brief.' },
         modelCatalogId: { type: 'string', description: 'Orchestrator-only route override. Other roles are routed by Atris policy.' },
+        model: { type: 'string', description: 'Orchestrator-only natural-language model name or ID (e.g. "GPT 5.2 medium", "claude-opus-4-6", "gemini-4-neon"). Resolved against connected models.' },
+        cli: { type: 'string', description: 'Orchestrator-only target CLI/runtime hint (e.g. "codex", "claude_code", "antigravity", "opencode", "openai_compatible").' },
+        runtimeType: { type: 'string', description: 'Orchestrator-only alias for cli runtime hint.' },
         accountProfileId: { type: 'string', description: 'Orchestrator-only account route override.' },
         reasoningLevel: { type: 'string' },
         fallbackCatalogIds: { type: 'array', items: { type: 'string' } },
@@ -74,8 +123,34 @@ const tools = [
     },
   },
   {
+    name: 'agent_steer',
+    description: 'Steer a running agent live when supported, or queue a durable follow-up directive and coordination message for another agent in the same mission.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        toAgentId: { type: 'string', description: 'Target agent instance ID in the current mission.' },
+        content: { type: 'string', description: 'Steering instruction or follow-up directive.' },
+        urgent: { type: 'boolean', default: false, description: 'Mark the steering directive as urgent.' },
+      },
+      required: ['toAgentId', 'content'],
+    },
+  },
+  {
+    name: 'agent_stop',
+    description: 'Stop/cancel a running agent in the current mission and mark its task cancelled. Allowed for the orchestrator or the agent parent.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agentId: { type: 'string', description: 'Target agent instance ID to stop.' },
+        reason: { type: 'string', description: 'Optional audit reason for stopping the agent.' },
+      },
+      required: ['agentId'],
+    },
+  },
+  {
     name: 'agent_read_messages',
     description: 'Read messages addressed to your current agent identity. You cannot read another agent mailbox.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
@@ -86,14 +161,15 @@ const tools = [
   },
   {
     name: 'agent_await',
-    description: 'Wait briefly for one or more agents in the same mission to complete or fail. Maximum wait per call is 20 seconds.',
+    description: 'Wait for one or more agents in the same mission to complete, fail, or be cancelled. Maximum wait per call is 120 seconds. Returns terminal result summaries, errors, and artifact IDs.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
         agentId: { type: 'string' },
         agentIds: { type: 'array', items: { type: 'string' }, maxItems: 8 },
         waitFor: { type: 'string', enum: ['all', 'any'], default: 'all' },
-        timeoutMs: { type: 'number', minimum: 50, maximum: 20000 },
+        timeoutMs: { type: 'number', minimum: 50, maximum: 120000 },
       },
     },
   },
@@ -152,8 +228,93 @@ const tools = [
     },
   },
   {
+    name: 'task_revise',
+    description: 'Orchestrator-only. Append structured revision findings to a Builder task and re-queue/retry it in its existing worktree.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string', description: 'Target Builder task ID in the current mission.' },
+        instruction: { type: 'string', description: 'Revision instruction explaining what must be fixed.' },
+        findings: { type: 'array', items: { type: 'string' }, description: 'Optional concrete review/QA findings to address.' },
+      },
+      required: ['taskId', 'instruction'],
+    },
+  },
+  {
+    name: 'plan_mutate',
+    description: 'Orchestrator-only. Mutate the active mission plan DAG by adding a task, cancelling a task, or adding a dependency edge.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['add_task', 'cancel_task', 'add_dependency'] },
+        title: { type: 'string', description: 'Task title (for add_task).' },
+        description: { type: 'string', description: 'Task description/instruction (for add_task).' },
+        role: { type: 'string', enum: ['builder', 'reviewer', 'researcher', 'qa'], description: 'Assigned role (for add_task).' },
+        priority: { type: 'string', enum: ['low', 'medium', 'high', 'critical'] },
+        dependsOn: { type: 'array', items: { type: 'string' }, description: 'Upstream task IDs (for add_task).' },
+        parentTaskId: { type: 'string', description: 'Parent task ID (for add_task).' },
+        accessMode: { type: 'string', enum: ['read-only', 'workspace-write'] },
+        specialty: { type: 'string' },
+        taskId: { type: 'string', description: 'Target task ID (for cancel_task or add_dependency).' },
+        dependsOnTaskId: { type: 'string', description: 'Upstream dependency task ID (for add_dependency).' },
+        reason: { type: 'string', description: 'Audit reason for the plan mutation.' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'artifact_list',
+    description: 'List durable artifacts produced in the current mission, optionally filtered by taskId or type.',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string', description: 'Optional task ID filter.' },
+        type: { type: 'string', description: 'Optional artifact type filter (e.g. diff, review_pack, test_report, log, report).' },
+      },
+    },
+  },
+  {
+    name: 'artifact_read',
+    description: 'Read a mission-scoped artifact by ID (bounded content size).',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        artifactId: { type: 'string', description: 'Durable artifact ID within the current mission.' },
+        maxChars: { type: 'number', minimum: 256, maximum: 200000, description: 'Optional character limit for returned content.' },
+      },
+      required: ['artifactId'],
+    },
+  },
+  {
+    name: 'task_get_changed_files',
+    description: 'Inspect changed files in a Builder task worktree via Atris WorktreeManager. Omit taskId to auto-resolve the upstream Builder task.',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string', description: 'Optional Builder task ID in the current mission.' },
+      },
+    },
+  },
+  {
+    name: 'task_get_diff',
+    description: 'Read a bounded unified diff from a Builder task worktree via Atris WorktreeManager. Omit taskId to auto-resolve the upstream Builder task.',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string', description: 'Optional Builder task ID in the current mission.' },
+        path: { type: 'string', description: 'Optional relative file path within the worktree.' },
+        maxChars: { type: 'number', minimum: 256, maximum: 200000, description: 'Optional max character count for the returned diff.' },
+      },
+    },
+  },
+  {
     name: 'workspace_get_rules',
     description: 'Read Atris workspace safety and agent concurrency policy for this runtime.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: { type: 'object', properties: {} },
   },
 ];
@@ -165,6 +326,88 @@ const manualTools = [
   {name:'workspace_release_paths',description:'Release your claims by claim ID.',inputSchema:{type:'object',properties:{claimIds:{type:'array',items:{type:'string'}}},required:['claimIds']}},
   {name:'workspace_send_message',description:'Send a brief message to an agent, or broadcast to the workspace.',inputSchema:{type:'object',properties:{toAgentId:{type:'string'},body:{type:'string'}},required:['body']}},
   {name:'workspace_read_messages',description:'Read unread coordination messages for your session.',inputSchema:{type:'object',properties:{}}},
+  {
+    name: 'agent_list_models',
+    description: 'List all connected CLIs (Codex, Claude Code, Antigravity, OpenCode, Local/API) and available models with their catalogId and supported reasoning levels.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cli: { type: 'string', description: 'Optional CLI filter such as "codex", "claude_code", "antigravity", or "opencode".' },
+      },
+    },
+  },
+  {
+    name: 'agent_spawn',
+    description: 'Spawn a cross-CLI subagent/worker running on ANY connected CLI and model (e.g. Codex GPT-5.2 medium, Claude Code Opus, Antigravity Gemini, OpenCode). Live progress, board feed, and transcript appear in the AtrisAgent Swarm & Subagents panel.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        instruction: { type: 'string', description: 'Clear task prompt for the subagent.' },
+        role: { type: 'string', description: 'Worker role such as "worker", "builder", "researcher", "reviewer", or "qa". Defaults to "worker".' },
+        name: { type: 'string', description: 'Optional short worker name (e.g. "codex-worker", "reviewer").' },
+        displayName: { type: 'string', description: 'Alias for name.' },
+        model: { type: 'string', description: 'Requested model name, model ID, or natural description (e.g. "GPT 5.2 medium", "gpt-5.2-codex", "claude opus").' },
+        modelCatalogId: { type: 'string', description: 'Exact catalogId from agent_list_models.' },
+        cli: { type: 'string', description: 'Target CLI runtime such as "codex", "claude_code", "antigravity", "opencode", or "openai_compatible".' },
+        runtimeType: { type: 'string', description: 'Alias for cli.' },
+        reasoningLevel: { type: 'string', description: 'Optional reasoning effort: none, minimal, low, medium, high, xhigh, max.' },
+        accessMode: { type: 'string', enum: ['read-only', 'workspace-write'], description: 'Optional workspace access mode.' },
+        swarmTitle: { type: 'string', description: 'Optional title shown in the Swarm & Subagents bar.' },
+      },
+      required: ['instruction'],
+    },
+  },
+  {
+    name: 'agent_list',
+    description: 'List all cross-CLI subagents spawned in this manual chat session along with their CLI, model, live state, and latest output.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'agent_send_message',
+    description: 'Send a follow-up message or instruction to a spawned subagent (by id or worker name). Automatically wakes waiting workers for a new turn and posts to the Swarm Board.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        toAgentId: { type: 'string', description: 'Subagent ID (conversationId) or worker name.' },
+        content: { type: 'string', description: 'Message or follow-up instruction to deliver.' },
+      },
+      required: ['toAgentId', 'content'],
+    },
+  },
+  {
+    name: 'agent_read_messages',
+    description: 'Read replies and status updates sent back from spawned subagents.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        unreadOnly: { type: 'boolean', default: true },
+        markRead: { type: 'boolean', default: true },
+      },
+    },
+  },
+  {
+    name: 'agent_await',
+    description: 'Wait up to 20 seconds per call for one or more spawned subagents to finish their current turn and return their latest output.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agentId: { type: 'string', description: 'Single subagent ID or worker name.' },
+        agentIds: { type: 'array', items: { type: 'string' }, maxItems: 8, description: 'Multiple subagent IDs or worker names.' },
+        waitFor: { type: 'string', enum: ['all', 'any'], default: 'all' },
+        timeoutMs: { type: 'number', minimum: 50, maximum: 20000 },
+      },
+    },
+  },
+  {
+    name: 'agent_stop',
+    description: 'Stop a running subagent (by agentId/name), or stop all currently running subagents if omitted.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agentId: { type: 'string' },
+      },
+    },
+  },
 ];
 server.setRequestHandler(ListToolsRequestSchema, async () => {
   try {
@@ -193,7 +436,12 @@ if (manual) {
 
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), request.params.name.startsWith('github__') ? 65_000 : 30_000);
+  const requestTimeoutMs = request.params.name === 'agent_await'
+    ? 130_000
+    : request.params.name.startsWith('github__')
+      ? 65_000
+      : 30_000;
+  const timer = setTimeout(() => controller.abort(), requestTimeoutMs);
   try {
     const response = await fetch(`${origin}${manual ? '/api/internal/manual-coordination/call' : '/api/internal/control-plane/call'}`, {
       method: 'POST',

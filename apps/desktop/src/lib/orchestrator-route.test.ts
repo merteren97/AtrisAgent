@@ -25,7 +25,7 @@ const worker = model('antigravity:account-b:worker', {
 const base: OrchestratorPreferences = {
   selectedModel: coordinator.catalogId, modelScope: 'coordinator', reasoningLevel: 'high',
   teamTemplate: 'default-core-dev-team', agentProfileIds: {}, trustMode: 'Balanced',
-  automationSettings: { fileWrite: null, gitCommit: null, packageInstall: null }, workMode: 'auto', teamLaunch: 'automatic',
+  automationSettings: { fileWrite: null, gitCommit: null, packageInstall: null }, workMode: 'auto', teamLaunch: 'automatic', orchestrationMode: 'prompt_driven',
 };
 function resolve(text: string, patch: Partial<OrchestratorPreferences> = {}, models = [coordinator, worker]) {
   return resolveOrchestratorRoute(parseAgentDirective(text, models), { ...base, ...patch }, models);

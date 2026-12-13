@@ -22,6 +22,26 @@ function routeParam(value: string | string[]): string {
   return Array.isArray(value) ? value[0] || '' : value;
 }
 
+function safeParseJson<T>(raw: unknown, fallback: T): T {
+  if (raw === null || raw === undefined) return fallback;
+  if (typeof raw !== 'string') return raw as T;
+  if (!raw.trim()) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function getTableColumns(sqlite: Database.Database, tableName: string): Set<string> {
+  try {
+    const rows = sqlite.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name?: string }>;
+    return new Set(rows.map((row) => String(row.name || '')).filter(Boolean));
+  } catch {
+    return new Set();
+  }
+}
+
 export function normalizeFallbackCatalogIds(value: unknown, primaryCatalogId?: string): string[] {
   const values: unknown[] = Array.isArray(value) ? value : [];
   return Array.from(new Set(
@@ -173,7 +193,7 @@ export function installOrchestratorGraphRoutes(
       let reason: string | undefined;
 
       const hostWithSend = runtimeHost as unknown as {
-        sendInput?: (targetAgentId: string, input: { content: string; attachments?: unknown[] }) => Promise<void>;
+        sendInput?: (targetAgentId: string, input: { content: string; attachments?: unknown[] }) => Promise<boolean | void>;
         getAdapterCapabilities?: (adapterId: string) => { liveSteer?: boolean } | undefined;
       };
       const adapter = agent.runtime_adapter_id ? runtimeHost.getAdapter(String(agent.runtime_adapter_id)) : undefined;
@@ -186,9 +206,13 @@ export function installOrchestratorGraphRoutes(
         reason = `Runtime adapter '${agent.runtime_adapter_id}' does not support live mid-turn steering; persisted as pending directive.`;
       } else if (typeof hostWithSend.sendInput === 'function') {
         try {
-          await hostWithSend.sendInput(agentId, { content, attachments });
-          deliveredLive = true;
-          effectiveDelivery = 'live_steer';
+          const sent = await hostWithSend.sendInput(agentId, { content, attachments });
+          if (sent === false) {
+            reason = 'No active live runtime session for this agent; persisted as pending directive.';
+          } else {
+            deliveredLive = true;
+            effectiveDelivery = 'live_steer';
+          }
         } catch (err: any) {
           reason = err?.message || 'Live sendInput failed; persisted as pending directive.';
         }
@@ -301,6 +325,7 @@ export function installOrchestratorGraphRoutes(
         const taskWorktreeByTaskId = new Map<string, string>();
         const tasks = taskRows.map((row) => {
           if (row.worktree_id) taskWorktreeByTaskId.set(row.id, row.worktree_id);
+          const parsedTaskBrief = safeParseJson<Record<string, unknown> | null>(row.task_brief_json, null);
           return {
             id: row.id,
             missionId: row.mission_id,
@@ -313,11 +338,16 @@ export function installOrchestratorGraphRoutes(
             assignedRole: row.assigned_role || null,
             agentProfileId: row.agent_profile_id || null,
             specialty: row.specialty || null,
-            routePreference: row.route_preference ? JSON.parse(row.route_preference) : null,
-            requiredCapabilities: row.required_capabilities ? JSON.parse(row.required_capabilities) : [],
-            dependsOn: row.depends_on ? JSON.parse(row.depends_on) : [],
+            routePreference: safeParseJson<Record<string, unknown> | null>(row.route_preference, null),
+            requiredCapabilities: safeParseJson<string[]>(row.required_capabilities, []),
+            dependsOn: safeParseJson<string[]>(row.depends_on, []),
             worktreeId: row.worktree_id || null,
-            targetDescriptor: row.target_descriptor ? JSON.parse(row.target_descriptor) : null,
+            targetDescriptor: safeParseJson<Record<string, unknown> | null>(row.target_descriptor, null),
+            parentTaskId: row.parent_task_id || null,
+            accessMode: row.access_mode || null,
+            taskBrief: parsedTaskBrief,
+            taskBriefJson: parsedTaskBrief,
+            revisionOfTaskId: row.revision_of_task_id || null,
             createdAt: row.created_at,
             updatedAt: row.updated_at,
             completedAt: row.completed_at || null,
@@ -394,6 +424,9 @@ export function installOrchestratorGraphRoutes(
             profileId: row.profile_id || null,
             agentProfileId: row.agent_profile_id || null,
             modelProfileId: row.model_profile_id || '',
+            modelCatalogId: row.model_catalog_id || null,
+            reasoningLevel: row.reasoning_level || null,
+            accessMode: row.access_mode || null,
             accountProfileId: row.account_profile_id || '',
             runtimeAdapterId: row.runtime_adapter_id || '',
             sessionId: row.session_id || null,
@@ -439,11 +472,132 @@ export function installOrchestratorGraphRoutes(
             targetAgentId: row.target_agent_id || null,
             delivery: row.delivery,
             content: row.content,
-            attachmentIds: JSON.parse(row.attachment_ids_json || '[]'),
+            attachmentIds: safeParseJson<string[]>(row.attachment_ids_json, []),
             status: row.status,
             createdAt: row.created_at,
             appliedAt: row.applied_at || null,
           }));
+        const hasMessagesTable = sqlite.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'agent_messages'").all().length > 0;
+        const messages = hasMessagesTable
+          ? (sqlite.prepare(`SELECT * FROM (
+              SELECT * FROM agent_messages WHERE mission_id = ? ORDER BY created_at DESC LIMIT 200
+            ) ORDER BY created_at ASC`).all(missionId) as any[])
+              .map((row) => ({
+                id: row.id,
+                missionId: row.mission_id,
+                fromAgentId: row.from_agent_id,
+                toAgentId: row.to_agent_id,
+                content: row.content,
+                kind: row.kind || 'message',
+                replyToMessageId: row.reply_to_message_id || null,
+                taskId: row.task_id || null,
+                deliveryMode: row.delivery_mode || null,
+                status: row.status || 'delivered',
+                createdAt: row.created_at,
+                readAt: row.read_at || null,
+              }))
+          : [];
+        const artifactCols = getTableColumns(sqlite, 'artifacts');
+        const artifacts = artifactCols.size > 0
+          ? (sqlite.prepare(`SELECT
+              id,
+              task_id,
+              ${artifactCols.has('agent_instance_id') ? 'agent_instance_id' : 'NULL AS agent_instance_id'},
+              type,
+              name,
+              path,
+              ${artifactCols.has('content_hash') ? 'content_hash' : 'NULL AS content_hash'},
+              size_bytes,
+              created_at
+            FROM artifacts WHERE mission_id = ? ORDER BY created_at ASC`).all(missionId) as any[])
+              .map((row) => ({
+                id: row.id,
+                taskId: row.task_id || null,
+                agentInstanceId: row.agent_instance_id || null,
+                type: row.type,
+                name: row.name,
+                path: row.path || null,
+                contentHash: row.content_hash || null,
+                sizeBytes: row.size_bytes ?? null,
+                createdAt: row.created_at,
+              }))
+          : [];
+        const decisions = (sqlite.prepare(`SELECT id, sequence, payload, created_at FROM (
+            SELECT id, sequence, payload, created_at FROM mission_events
+            WHERE mission_id = ? AND type = 'supervisor_decision'
+            ORDER BY sequence DESC, created_at DESC LIMIT 100
+          ) ORDER BY sequence ASC, created_at ASC`).all(missionId) as any[])
+          .map((row) => {
+            const payload = safeParseJson<Record<string, unknown>>(row.payload, {});
+            return {
+              id: typeof payload.decisionId === 'string' && payload.decisionId ? payload.decisionId : row.id,
+              decisionId: typeof payload.decisionId === 'string' && payload.decisionId ? payload.decisionId : row.id,
+              sequence: row.sequence ?? null,
+              epoch: typeof payload.epoch === 'number' ? payload.epoch : 0,
+              kind: typeof payload.kind === 'string' && payload.kind ? payload.kind : 'plan',
+              summary: typeof payload.summary === 'string' ? payload.summary : '',
+              affectedTaskIds: Array.isArray(payload.affectedTaskIds) ? payload.affectedTaskIds : [],
+              artifactIds: Array.isArray(payload.artifactIds) ? payload.artifactIds : [],
+              timestamp: typeof payload.timestamp === 'string' && payload.timestamp ? payload.timestamp : row.created_at,
+            };
+          });
+        const outcomeRows = sqlite.prepare(`SELECT payload, created_at FROM mission_events
+          WHERE mission_id = ? AND type = 'task_outcome_recorded'
+          ORDER BY sequence ASC, created_at ASC`).all(missionId) as any[];
+        const taskOutcomes: Record<string, {
+          taskId: string;
+          agentInstanceId: string | null;
+          role: string | null;
+          execution: string;
+          verdict?: string;
+          summary: string;
+          findingCount?: number;
+          retryable?: boolean;
+          timestamp: string;
+        }> = {};
+        for (const row of outcomeRows) {
+          const payload = safeParseJson<Record<string, unknown>>(row.payload, {});
+          const taskId = typeof payload.taskId === 'string' && payload.taskId.trim() ? payload.taskId : null;
+          if (!taskId) continue;
+          taskOutcomes[taskId] = {
+            taskId,
+            agentInstanceId: typeof payload.agentInstanceId === 'string' ? payload.agentInstanceId : null,
+            role: typeof payload.role === 'string' ? payload.role : null,
+            execution: typeof payload.execution === 'string' ? payload.execution : 'completed',
+            ...(typeof payload.verdict === 'string' ? { verdict: payload.verdict } : {}),
+            summary: typeof payload.summary === 'string' ? payload.summary : '',
+            ...(typeof payload.findingCount === 'number' ? { findingCount: payload.findingCount } : {}),
+            ...(typeof payload.retryable === 'boolean' ? { retryable: payload.retryable } : {}),
+            timestamp: typeof payload.timestamp === 'string' && payload.timestamp ? payload.timestamp : row.created_at,
+          };
+        }
+
+        let orchestrationMode: string | null = null;
+        let directSingleAgent: boolean | undefined;
+        const latestPlanEvent = sqlite.prepare(`SELECT payload FROM mission_events
+          WHERE mission_id = ? AND type = 'plan_generated'
+          ORDER BY sequence DESC, created_at DESC LIMIT 1`).get(missionId) as { payload?: string } | undefined;
+        if (latestPlanEvent?.payload) {
+          const planPayload = safeParseJson<Record<string, unknown>>(latestPlanEvent.payload, {});
+          if (typeof planPayload.orchestrationMode === 'string' && planPayload.orchestrationMode.trim()) {
+            orchestrationMode = planPayload.orchestrationMode.trim();
+          }
+          if (typeof planPayload.directSingleAgent === 'boolean') {
+            directSingleAgent = planPayload.directSingleAgent;
+          }
+        }
+        for (let i = turns.length - 1; i >= 0; i -= 1) {
+          const turnOptions = turns[i]?.options as Record<string, unknown> | undefined;
+          if (!turnOptions || typeof turnOptions !== 'object') continue;
+          if (!orchestrationMode && typeof turnOptions.orchestrationMode === 'string' && turnOptions.orchestrationMode.trim()) {
+            orchestrationMode = turnOptions.orchestrationMode.trim();
+          }
+          if (directSingleAgent === undefined && typeof turnOptions.directSingleAgent === 'boolean') {
+            directSingleAgent = turnOptions.directSingleAgent;
+          }
+          if (orchestrationMode && directSingleAgent !== undefined) break;
+        }
+
         const mission = {
           id: missionRow.id,
           workspaceId: missionRow.workspace_id,
@@ -454,7 +608,9 @@ export function installOrchestratorGraphRoutes(
           planId: missionRow.plan_id || null,
           activeRunId: missionRow.active_run_id || null,
           executionMode: missionRow.execution_mode,
-          automationPolicy: missionRow.automation_policy ? JSON.parse(missionRow.automation_policy) : null,
+          automationPolicy: safeParseJson<Record<string, unknown> | null>(missionRow.automation_policy, null),
+          ...(orchestrationMode ? { orchestrationMode } : {}),
+          ...(directSingleAgent !== undefined ? { directSingleAgent } : {}),
           createdAt: missionRow.created_at,
           updatedAt: missionRow.updated_at,
           completedAt: missionRow.completed_at || null,
@@ -463,6 +619,8 @@ export function installOrchestratorGraphRoutes(
           sequence,
           mission,
           activePlanId: mission.planId,
+          ...(orchestrationMode ? { orchestrationMode } : {}),
+          ...(directSingleAgent !== undefined ? { directSingleAgent } : {}),
           plans,
           runs,
           turns,
@@ -473,6 +631,10 @@ export function installOrchestratorGraphRoutes(
           approvals,
           questions,
           directives,
+          messages,
+          artifacts,
+          decisions,
+          taskOutcomes,
         };
       })();
       if (!snapshot) return void res.status(404).json({ error: 'Mission not found' });

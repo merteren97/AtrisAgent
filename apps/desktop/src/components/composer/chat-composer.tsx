@@ -226,7 +226,11 @@ export function ChatComposer() {
         ...liveRoute.options,
         ...uploaded,
         ...(!submittedBusy || submittedDelivery !== 'steer' || uploaded.attachmentIds.length
-          ? { workMode: submittedPreferences.workMode, teamLaunch: submittedPreferences.teamLaunch }
+          ? {
+              workMode: submittedPreferences.workMode,
+              teamLaunch: submittedPreferences.teamLaunch,
+              orchestrationMode: submittedPreferences.orchestrationMode,
+            }
           : {}),
       };
 
@@ -439,7 +443,9 @@ export function ChatComposer() {
                 ? 'Open a project to begin…'
                 : busy
                   ? 'Add a follow-up or guide the current work…'
-                  : 'Describe your goal. AtrisAgent will assemble the right team…'
+                  : preferences.orchestrationMode === 'prompt_driven'
+                    ? 'Describe your goal (runs 1 agent directly, or ask for subagents/models/CLIs in your prompt)…'
+                    : 'Describe your goal. AtrisAgent will assemble the right team…'
             }
             onChange={(event) => {
               const value = event.target.value;

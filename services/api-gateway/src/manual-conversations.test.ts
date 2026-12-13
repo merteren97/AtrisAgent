@@ -720,6 +720,117 @@ try {
     assert.equal(subagentRes.messages[0].text, 'Worker A output');
     assert.equal((await fetch(`${base}/agents/${agyAgent.id}/subagents/${rootSession}/messages?view=chat`)).status, 400);
     assert.equal((await fetch(`${base}/agents/${agyAgent.id}/subagents/${randomUUID()}/messages?view=chat`)).status, 404);
+
+    // Chronological merged board (native + managed) & REST subagent message/stop routes & dedup synthetic cards
+    const managedSubId = randomUUID();
+    fs.writeFileSync(path.join(swarmDir, 'board.jsonl'), [
+      JSON.stringify({ seq: 1, agent: 'coordinator', text: 'native-1', time: '2026-12-01T10:00:00.000Z' }),
+      JSON.stringify({ seq: 2, agent: 'worker-a', text: 'native-3', time: '2026-12-01T10:00:30.000Z' }),
+    ].join('\n') + '\n');
+    const managedDir = path.resolve(temporary, 'manual-subagents');
+    fs.mkdirSync(managedDir, { recursive: true });
+    const safeAgyAgentId = String(agyAgent.id).replace(/[^a-zA-Z0-9._-]/g, '');
+    const managedStateFile = path.resolve(managedDir, `${safeAgyAgentId}.json`);
+    assert(managedStateFile.startsWith(managedDir + path.sep), 'Test state path stays inside temp dir');
+    fs.writeFileSync(managedStateFile, JSON.stringify({
+      version: 1,
+      parentAgentId: agyAgent.id,
+      parentName: agyAgent.name,
+      parentRuntimeType: agyAgent.runtimeType,
+      nextBoardSeq: 3,
+      subagents: [{
+        id: managedSubId,
+        parentAgentId: agyAgent.id,
+        name: 'codex-helper',
+        role: 'worker',
+        runtimeType: 'codex',
+        modelCatalogId: 'codex:acc:gpt-5.2',
+        runtimeModelId: 'gpt-5.2',
+        modelDisplayName: 'GPT-5.2',
+        accountProfileId: 'acc',
+        cwd: agyAgent.cwd,
+        instruction: 'Check board',
+        accessMode: 'read-only',
+        state: 'waiting',
+        completedSignaled: true,
+        statusMessage: 'Idle',
+        createdAt: '2026-12-01T10:00:10.000Z',
+        updatedAt: '2026-12-01T10:00:20.000Z',
+        messages: [{ id: `${managedSubId}:user:1`, role: 'user', text: 'Check board' }],
+      }],
+      board: [
+        { seq: 1, agent: agyAgent.name, text: 'managed-2', time: '2026-12-01T10:00:15.000Z', kind: 'assignment' },
+        { seq: 2, agent: 'codex-helper', text: 'managed-4', time: '2026-12-01T10:00:45.000Z', kind: 'reply' },
+      ],
+      mailbox: [],
+    }));
+
+    const mergedBoardRes = await (await fetch(`${base}/agents/${agyAgent.id}/swarm/board?limit=10`)).json();
+    assert.deepEqual(
+      mergedBoardRes.messages.map((m: any) => m.text),
+      ['native-1', 'managed-2', 'native-3', 'managed-4'],
+      'Merged swarm board must order native + managed messages chronologically by timestamp',
+    );
+    assert.deepEqual(
+      mergedBoardRes.messages.map((m: any) => m.id),
+      ['native:1', 'managed:1', 'native:2', 'managed:2'],
+      'Merged board messages must carry stable unique keys',
+    );
+
+    // Avoid duplicating synthetic subagent card when transcript already has call_mcp_tool agent_spawn with same conversationId
+    fs.writeFileSync(path.join(swarmSysDir, 'logs', 'transcript.jsonl'), [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'Delegate to codex' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        tool_calls: [{
+          name: 'call_mcp_tool',
+          args: {
+            ServerName: '"atris_workspace"',
+            ToolName: '"agent_spawn"',
+            Arguments: JSON.stringify({ name: 'codex-helper', instruction: 'Check board' }),
+          },
+        }],
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: JSON.stringify({ id: managedSubId, conversationId: managedSubId, name: 'codex-helper', cliLabel: 'Codex', model: 'Codex · GPT-5.2' }),
+      }),
+    ].join('\n') + '\n');
+    const dedupChat = await (await fetch(`${base}/agents/${agyAgent.id}/messages?view=chat`)).json();
+    const spawnTools = (dedupChat.messages as any[])
+      .flatMap((m: any) => m.tools || [])
+      .filter((t: any) => t.subagent?.conversationId === managedSubId);
+    assert.equal(spawnTools.length, 1, 'Synthetic subagent card must not duplicate existing transcript agent_spawn card');
+
+    // REST POST /api/manual/agents/:id/subagents/:subagentId/messages & /stop
+    const origSendUser = installedStore.subagents.sendUserMessage.bind(installedStore.subagents);
+    let sentUserCall: { subId: string; content: string; maxAccessMode?: string } | undefined;
+    installedStore.subagents.sendUserMessage = async (parentArg, subId, content) => {
+      sentUserCall = { subId, content, maxAccessMode: parentArg.maxAccessMode };
+      return { delivered: true, mode: 'follow_up_turn', targetId: subId, targetName: 'codex-helper', state: 'working' };
+    };
+    try {
+      const msgRes = await post(`/agents/${agyAgent.id}/subagents/${managedSubId}/messages`, { content: 'Check tests next' });
+      assert.equal(msgRes.status, 200);
+      const msgJson = await msgRes.json();
+      assert.equal(msgJson.delivered, true);
+      assert.deepEqual(sentUserCall, { subId: managedSubId, content: 'Check tests next', maxAccessMode: 'workspace-write' });
+      assert.equal((await post(`/agents/${agyAgent.id}/subagents/${managedSubId}/messages`, { content: '   ' })).status, 400);
+    } finally {
+      installedStore.subagents.sendUserMessage = origSendUser;
+    }
+
+    const stopRes = await post(`/agents/${agyAgent.id}/subagents/${managedSubId}/stop`, { reason: 'User cancelled' });
+    assert.equal(stopRes.status, 200);
+    const stopJson = await stopRes.json();
+    assert.equal(stopJson.stopped, true);
+    assert.equal(stopJson.state, 'killed');
+    assert.equal((await post(`/agents/${agyAgent.id}/subagents/${randomUUID()}/stop`, {})).status, 404);
   } finally {
     if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
     if (prevUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevUserProfile;

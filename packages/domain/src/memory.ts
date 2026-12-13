@@ -192,5 +192,7 @@ export interface OrchestratorDecision {
   /** Default model route for generated or role-wide worker lanes. */
   workerRoutes?: Partial<Record<OrchestratorWorkerRole, TaskRoutePreference>>;
   needsUserApproval?: boolean;
+  /** When true in prompt-driven mode, preserve the requested delegation graph without auto-injecting extra Reviewer/QA tasks. */
+  skipAutoQualityGates?: boolean;
   memoryQueries?: MemoryQuery[];
 }

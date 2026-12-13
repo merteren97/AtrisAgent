@@ -27,6 +27,7 @@ import type {
   PostApplyVerificationResult,
   WorkMode,
   TeamLaunch,
+  OrchestrationMode,
   ProviderAttachment,
   OrchestratorRoutingDefaults,
 } from '@atris-agent-code/domain';
@@ -44,13 +45,20 @@ import {
   buildSupervisorDecisionPrompt,
   decisionToTaskPlan,
   fallbackSupervisorDecision,
+  hasExplicitImplementationIntent,
   isPriorResearchImplementationFollowUp,
   normalizeSupervisorDecision,
   parseSupervisorDecision,
   type SupervisorTurnContext,
 } from './supervisor-turn';
+import { compileTaskBrief } from './task-brief';
 import { allocateWorkerBatch } from './worker-pool';
-import { attachmentContext, effectiveWorkMode } from './request-policy';
+import {
+  attachmentContext,
+  effectiveWorkMode,
+  extractPromptDirectModelRoute,
+  promptRequestsOrchestration,
+} from './request-policy';
 
 const TERMINAL_MISSION_STATUSES = new Set(['completed', 'failed', 'cancelled']);
 const NON_PROGRESSING_MISSION_STATUSES = new Set(['blocked', ...TERMINAL_MISSION_STATUSES]);
@@ -67,6 +75,13 @@ const MAX_RESEARCH_SOURCE_CHARS = 6_000;
 const MAX_RESEARCH_BUNDLE_CHARS = 16_000;
 const RESEARCH_CONTEXT_START = '[ATRIS_RESEARCH_CONTEXT_START]';
 const RESEARCH_CONTEXT_END = '[ATRIS_RESEARCH_CONTEXT_END]';
+const REVIEW_PACK_START = '[ATRIS_REVIEW_PACK_START]';
+const REVIEW_PACK_END = '[ATRIS_REVIEW_PACK_END]';
+const REVISION_ROUND_START = '[ATRIS_REVISION_ROUND_START]';
+const REVISION_ROUND_END = '[ATRIS_REVISION_ROUND_END]';
+const DEFAULT_MAX_BUILDER_REVISIONS = 2;
+const DEFAULT_MAX_ENV_RECOVERY_RETRIES = 1;
+const DEFAULT_MAX_SUPERVISOR_REENTRIES = 3;
 
 interface QualityEmissionResult {
   verdict: QualityVerdict;
@@ -98,6 +113,8 @@ interface StartMissionOptionsV2 {
   attachments?: ProviderAttachment[];
   workMode?: WorkMode;
   teamLaunch?: TeamLaunch;
+  orchestrationMode?: OrchestrationMode;
+  directSingleAgent?: boolean;
   modelCatalogId?: string;
   reasoningLevel?: string;
   routingDefaults?: OrchestratorRoutingDefaults;
@@ -133,6 +150,14 @@ export class OrchestratorV2 extends LegacyOrchestrator {
   private readonly v2PostApplyVerification?: OrchestratorConfig['postApplyVerification'];
   private readonly v2ExecuteApplyVerificationOperation?: OrchestratorConfig['executeApplyVerificationOperation'];
   private readonly v2GetRoutingDefaults?: OrchestratorConfig['getRoutingDefaults'];
+  private readonly maxBuilderRevisions: number;
+  private readonly maxEnvRecoveryRetries: number;
+  private readonly maxSupervisorReentries: number;
+  private readonly builderRevisionCounts = new Map<string, number>();
+  private readonly qualityEnvRetryCounts = new Map<string, number>();
+  private readonly planReentryCounts = new Map<string, number>();
+  private readonly missionSupervisorEpochs = new Map<string, number>();
+  private readonly builderReviewPackHashes = new Map<string, string>();
   private readonly missionQueues = new Map<string, Promise<void>>();
   private readonly planActions = new Map<string, OrchestratorTurnAction>();
   private readonly planRequestOptions = new Map<string, StartMissionOptionsV2>();
@@ -165,6 +190,9 @@ export class OrchestratorV2 extends LegacyOrchestrator {
     this.v2PostApplyVerification = config.postApplyVerification;
     this.v2ExecuteApplyVerificationOperation = config.executeApplyVerificationOperation;
     this.v2GetRoutingDefaults = config.getRoutingDefaults;
+    this.maxBuilderRevisions = Math.max(0, Math.floor(config.maxBuilderRevisions ?? DEFAULT_MAX_BUILDER_REVISIONS));
+    this.maxEnvRecoveryRetries = Math.max(0, Math.floor(config.maxEnvRecoveryRetries ?? DEFAULT_MAX_ENV_RECOVERY_RETRIES));
+    this.maxSupervisorReentries = Math.max(0, Math.floor(config.maxSupervisorReentries ?? DEFAULT_MAX_SUPERVISOR_REENTRIES));
     this.v2WorkspaceManager = workspaceManager
       ?? config.workspaceManager
       ?? (this.v2Db ? new WorkspaceManager(this.v2Db, this.v2EventBus) : undefined);
@@ -272,6 +300,61 @@ export class OrchestratorV2 extends LegacyOrchestrator {
     if (this.lifecycleByMission.size === 0) this.stopMaintenanceTimer();
     this.deferredCompletions.delete(missionId);
     this.deferredCompletionMissions.delete(missionId);
+    this.missionSupervisorEpochs.delete(missionId);
+  }
+
+  private nextSupervisorEpoch(missionId: string): number {
+    const next = (this.missionSupervisorEpochs.get(missionId) ?? 0) + 1;
+    this.missionSupervisorEpochs.set(missionId, next);
+    return next;
+  }
+
+  private emitSupervisorDecision(params: {
+    missionId: string;
+    kind: 'plan' | 'spawn' | 'steer' | 'revise' | 'recover_env' | 'replan' | 'synthesize' | 'escalate';
+    summary: string;
+    affectedTaskIds?: string[];
+    artifactIds?: string[];
+  }): void {
+    const lifecycle = this.lifecycleByMission.get(params.missionId);
+    this.emitEvent({
+      id: crypto.randomUUID(),
+      type: 'supervisor_decision',
+      missionId: params.missionId,
+      turnId: lifecycle?.turnId,
+      runId: lifecycle?.runId,
+      decisionId: crypto.randomUUID(),
+      epoch: this.nextSupervisorEpoch(params.missionId),
+      kind: params.kind,
+      summary: String(redactSensitiveValue(params.summary)).trim().slice(0, 1_500),
+      ...(params.affectedTaskIds?.length ? { affectedTaskIds: params.affectedTaskIds } : {}),
+      ...(params.artifactIds?.length ? { artifactIds: params.artifactIds } : {}),
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  private emitTaskOutcome(
+    event: TaskCompleted,
+    task: TaskSelect,
+    verdict: QualityVerdict,
+  ): void {
+    const lifecycle = this.lifecycleByMission.get(event.missionId);
+    this.emitEvent({
+      id: crypto.randomUUID(),
+      type: 'task_outcome_recorded',
+      missionId: event.missionId,
+      turnId: event.turnId || lifecycle?.turnId,
+      runId: event.runId || lifecycle?.runId,
+      taskId: task.id,
+      agentInstanceId: event.agentInstanceId || task.assignedAgentId || null,
+      role: task.assignedRole || null,
+      execution: verdict.envBlocked ? 'policy_denied' : 'completed',
+      verdict: verdict.verdictKind,
+      summary: verdict.summary,
+      findingCount: verdict.findingCount,
+      retryable: verdict.envBlocked || verdict.verdictKind === 'fail' || verdict.verdictKind === 'inconclusive',
+      timestamp: new Date().toISOString(),
+    });
   }
 
   private setMissionLifecycle(missionId: string, lifecycle: { turnId?: string; runId?: string }): void {
@@ -329,7 +412,13 @@ export class OrchestratorV2 extends LegacyOrchestrator {
   override emitEvent(event: AgentEvent): void {
     if (event.type === 'plan_generated') {
       const requestOptions = this.planRequestOptions.get(event.planId);
-      if (requestOptions) Object.assign(event, { requestOptions });
+      if (requestOptions) {
+        Object.assign(event, {
+          requestOptions,
+          ...(requestOptions.orchestrationMode ? { orchestrationMode: requestOptions.orchestrationMode } : {}),
+          ...(requestOptions.directSingleAgent !== undefined ? { directSingleAgent: requestOptions.directSingleAgent } : {}),
+        });
+      }
     }
     if (event.type === 'task_created') {
       const persona = this.taskPersonas.get(event.taskId);
@@ -1153,8 +1242,8 @@ export class OrchestratorV2 extends LegacyOrchestrator {
       });
       planningResources = { models: [], specialists: [] };
     }
-    let routingDefaults = options?.routingDefaults;
-    if (!routingDefaults && this.v2GetRoutingDefaults) {
+    let routingDefaults = options?.orchestrationMode === 'prompt_driven' ? undefined : options?.routingDefaults;
+    if (options?.orchestrationMode !== 'prompt_driven' && !routingDefaults && this.v2GetRoutingDefaults) {
       try {
         routingDefaults = await this.v2GetRoutingDefaults();
       } catch (error) {
@@ -1175,6 +1264,7 @@ export class OrchestratorV2 extends LegacyOrchestrator {
       routingDefaults,
       workMode: options?.workMode,
       teamLaunch: options?.teamLaunch,
+      orchestrationMode: options?.orchestrationMode,
       attachments: options?.attachments,
     };
     const reusableResearchBundle = loaded.priorResearchBundle && isPriorResearchImplementationFollowUp(context)
@@ -1197,6 +1287,8 @@ export class OrchestratorV2 extends LegacyOrchestrator {
           modelCatalogId: options?.modelCatalogId,
           reasoningLevel: options?.reasoningLevel,
           agentProfileId: supervisorProfileId,
+          enableCoordinationMcp: options?.workMode !== 'plan',
+          phase: 'decision',
         });
         const parsed = parseSupervisorDecision(raw, turnId, planningResources);
         if (parsed) {
@@ -1301,8 +1393,10 @@ export class OrchestratorV2 extends LegacyOrchestrator {
     tasks: TaskSelect[];
     structuredPlan: StructuredPlan;
   }> {
-    const routingDefaults = params.options?.routingDefaults
-      ?? (this.v2GetRoutingDefaults ? await Promise.resolve(this.v2GetRoutingDefaults()).catch(() => undefined) : undefined);
+    const routingDefaults = params.options?.orchestrationMode === 'prompt_driven'
+      ? undefined
+      : (params.options?.routingDefaults
+        ?? (this.v2GetRoutingDefaults ? await Promise.resolve(this.v2GetRoutingDefaults()).catch(() => undefined) : undefined));
     const planningResources = params.planningResources
       ?? await getSupervisorPlanningResources(params.missionId, params.agentProfileIds).catch(() => undefined);
     const manager = this.v2WorkspaceManager;
@@ -1311,7 +1405,11 @@ export class OrchestratorV2 extends LegacyOrchestrator {
         command: 'plan',
         agentProfileIds: params.agentProfileIds,
         rawModelPlanOutput: JSON.stringify({
-          tasks: decisionToTaskPlan(params.decision, { routingDefaults, planningResources }),
+          tasks: decisionToTaskPlan(params.decision, {
+            routingDefaults,
+            planningResources,
+            orchestrationMode: params.options?.orchestrationMode,
+          }),
         }),
       });
     }
@@ -1323,7 +1421,11 @@ export class OrchestratorV2 extends LegacyOrchestrator {
     }
     this.trackMissionPlan(params.missionId, planId);
     const fileContext = attachmentContext(params.options?.attachments);
-    const taskSpecs = decisionToTaskPlan(params.decision, { routingDefaults, planningResources }).map((task) => ({ ...task,
+    const taskSpecs = decisionToTaskPlan(params.decision, {
+      routingDefaults,
+      planningResources,
+      orchestrationMode: params.options?.orchestrationMode,
+    }).map((task) => ({ ...task,
       description: [task.description, fileContext].filter(Boolean).join('\n\n'),
     }));
     const structuredPlan: StructuredPlan = {
@@ -1510,6 +1612,114 @@ export class OrchestratorV2 extends LegacyOrchestrator {
       throw new Error('The current conversation turn is still executing. Finish or stop it before starting another turn.');
     }
 
+    // Prompt-driven mode: when the prompt does not request orchestration, subagents,
+    // or a multi-role team, bypass the supervisor and dispatch a single autonomous agent
+    // directly to handle the entire request end-to-end.
+    const shouldDirectSingleAgent = options.orchestrationMode === 'prompt_driven'
+      && options.workMode !== 'plan'
+      && !promptRequestsOrchestration(request, {
+        workMode: options.workMode,
+        command: options.command,
+        targetRole: options.targetRole,
+      });
+
+    if (shouldDirectSingleAgent) {
+      const wantsImplementation = options.workMode === 'execute'
+        || (options.workMode !== 'research' && hasExplicitImplementationIntent({
+          userMessage: request,
+          explicitCommand: options.command,
+          explicitTargetRole: options.targetRole,
+        }));
+      const singleRole: 'researcher' | 'builder' = wantsImplementation ? 'builder' : 'researcher';
+      let planningResources: SupervisorPlanningResources | undefined;
+      try {
+        planningResources = await getSupervisorPlanningResources(missionId, options?.agentProfileIds);
+      } catch {
+        planningResources = undefined;
+      }
+      const promptRoute = planningResources?.models.length
+        ? extractPromptDirectModelRoute(
+            request,
+            planningResources.models.map((model) => ({
+              catalogId: model.catalogId,
+              accountProfileId: model.accountProfileId,
+              runtimeId: model.runtimeId,
+              runtimeModelId: model.runtimeModelId,
+              displayName: model.displayName,
+              routeLabel: model.routeLabel,
+              availability: 'available',
+              supportedReasoning: model.supportedReasoning,
+              defaultReasoning: model.defaultReasoning,
+              supportedRoles: model.supportedRoles,
+            })),
+            singleRole,
+          )
+        : undefined;
+      const directPlanId = crypto.randomUUID();
+      const directOptions: StartMissionOptionsV2 = { ...options, directSingleAgent: true };
+      this.planRequestOptions.set(directPlanId, directOptions);
+      this.trackMissionPlan(missionId, directPlanId);
+      const directDescription = [
+        request,
+        singleRole === 'researcher'
+          ? 'This turn is read-only research executed by a single direct agent. Inspect the codebase, report clear findings directly, and do not modify files.'
+          : 'You are executing this request directly as a single autonomous agent (no separate orchestrator or downstream reviewer/QA agents). Inspect the codebase, perform the requested work, verify your changes with relevant checks, and present a clear final answer.',
+        attachmentContext(options?.attachments),
+      ].filter(Boolean).join('\n\n');
+      const directTaskPlan: StructuredTaskPlan[] = [
+        {
+          title: `${singleRole === 'researcher' ? 'Direct Researcher' : 'Direct Agent'}: ${request.slice(0, 120)}`,
+          description: directDescription,
+          role: singleRole,
+          priority: 'high',
+          requiredCapabilities: singleRole === 'researcher'
+            ? ['read_file', 'grep_search', 'view_file']
+            : ['write_to_file', 'replace_file_content', 'run_command'],
+          dependsOnIndices: [],
+          displayName: singleRole === 'researcher' ? 'Direct Researcher' : 'Direct Agent',
+          sandboxTier: singleRole === 'researcher' ? 'inspect' : 'implement',
+          ...(promptRoute ? { routePreference: promptRoute } : {}),
+        },
+      ];
+      const rawModelPlanOutput = JSON.stringify({
+        planId: directPlanId,
+        assumptions: ['Prompt-driven direct single-agent execution: no orchestration or subagents requested in prompt.'],
+        questions: [],
+        tasks: directTaskPlan,
+      });
+      this.trace('turn-decision', {
+        missionId,
+        turnId,
+        action: singleRole === 'researcher' ? 'delegate' : 'execute',
+        directSingleAgent: true,
+        delegationCount: 1,
+      });
+      let directResult;
+      try {
+        await this.ensureRunIsCurrent(missionId, options?.runId);
+        directResult = await super.startMission(missionId, request, {
+          ...directOptions,
+          targetRole: undefined,
+          command: undefined,
+          rawModelPlanOutput,
+        });
+        await this.ensureRunIsCurrent(missionId, options?.runId);
+      } catch (error) {
+        await this.preserveCancelledRunFence(missionId, options?.runId);
+        if (!this.isRunFenceError(error)) {
+          await this.transitionMissionDiagnostic({
+            missionId,
+            status: 'failed',
+            reason: `Direct single-agent pre-dispatch failed: ${error instanceof Error ? error.message : String(error)}`,
+          });
+        }
+        throw error;
+      }
+      this.planActions.set(directResult.planId, singleRole === 'researcher' ? 'delegate' : 'execute');
+      this.trackMissionPlan(missionId, directResult.planId);
+      return directResult;
+    }
+
     let decision: OrchestratorDecision;
     let turnContext: SupervisorTurnContext;
     let hasPriorConversation: boolean;
@@ -1580,6 +1790,7 @@ export class OrchestratorV2 extends LegacyOrchestrator {
       taskPlan = decisionToTaskPlan(decision, {
         routingDefaults: turnContext.routingDefaults,
         planningResources: turnContext.planningResources,
+        orchestrationMode: options.orchestrationMode,
       }).map((task) => ({ ...task,
         description: [task.description, attachmentContext(options?.attachments),
           options?.workMode === 'research' ? 'This turn is research-only. Do not write files, install packages, execute mutating commands, or implement changes. Return findings and wait for a new user turn.' : '',
@@ -1835,6 +2046,10 @@ export class OrchestratorV2 extends LegacyOrchestrator {
   }
 
   private async synthesizePlanResult(missionId: string, planId: string, currentResult?: string): Promise<string> {
+    const planPolicy = await this.requestPolicyForPlan(missionId, planId);
+    if (planPolicy?.directSingleAgent && currentResult?.trim()) {
+      return currentResult.trim();
+    }
     const manager = this.v2WorkspaceManager;
     const runner = getSupervisorTurnRunner();
     const loaded = await this.loadConversationContext(missionId);
@@ -1855,10 +2070,12 @@ export class OrchestratorV2 extends LegacyOrchestrator {
     if (!runner) return fallback || 'Delegated work completed.';
 
     try {
-      return (await runner({
+        const raw = await runner({
         missionId,
         turnId: `synthesis-${crypto.randomUUID()}`,
         workspacePath: this.v2WorkspacePath,
+        enableCoordinationMcp: false,
+        phase: 'synthesis',
         prompt: [
           'You are the persistent AtrisAgent Orchestrator returning control to the user after delegated workers completed.',
           'Synthesize the evidence into one concise, useful user-facing response in the language used by the user.',
@@ -1873,7 +2090,8 @@ export class OrchestratorV2 extends LegacyOrchestrator {
           steering.length ? `\nUser steering received during execution:\n${steering.join('\n')}` : '',
           currentResult ? `\nLatest worker result:\n${currentResult}` : '',
         ].join('\n'),
-      })).trim() || fallback;
+      });
+      return raw.trim() || fallback;
     } catch (error) {
       this.trace('synthesis-runtime-fallback', {
         missionId,
@@ -2045,13 +2263,26 @@ export class OrchestratorV2 extends LegacyOrchestrator {
       });
       if (task.assignedRole === 'researcher') {
         task.status = 'done';
+        const inPlan = planTasks.find((item) => item.id === task.id);
+        if (inPlan) inPlan.status = 'done';
         await this.refreshResearchBundle(event.missionId, task.planId, planTasks, { taskId: task.id, result: event.result || '' });
       }
       await this.assertTaskCompletionCurrent(event);
       const emittedVerdict = await this.emitQualityTaskCompleted(event, task, false, verdict);
+      if (emittedVerdict) {
+        this.emitTaskOutcome(event, task, emittedVerdict);
+      }
       if (emittedVerdict && !emittedVerdict.passed) {
+        const recovered = await this.handleQualityGateFailure(event, task, emittedVerdict, planTasks);
+        if (recovered) return;
         await this.stopAfterQualityFailure(event, task, emittedVerdict);
         return;
+      }
+      if (task.assignedRole === 'builder') {
+        await this.prepareReviewPackForBuilder(event.missionId, task.planId, task, planTasks, event.result || '');
+      }
+      if (task.assignedRole === 'researcher') {
+        await this.reenterSupervisorAfterResearch(event.missionId, task.planId, planTasks);
       }
 
       let legacyError: unknown;
@@ -2307,7 +2538,7 @@ export class OrchestratorV2 extends LegacyOrchestrator {
     // Already inside the mission queue. Do not enqueue an approval recursively.
     await this.assertTaskCompletionCurrent(event);
     try {
-      await this.applyApprovedChanges(event.missionId);
+      await this.applyApprovedChanges(event.missionId, undefined, event.result);
     } catch (error) {
       const mission = await this.v2WorkspaceManager.getMission(event.missionId);
       if (!mission || TERMINAL_MISSION_STATUSES.has(String(mission.status))
@@ -2327,6 +2558,7 @@ export class OrchestratorV2 extends LegacyOrchestrator {
   private async applyApprovedChanges(
     missionId: string,
     options?: { operationId?: string; idempotencyKey?: string },
+    directAgentResult?: string,
   ): Promise<void> {
     const manager = this.v2WorkspaceManager;
     const applyTaskChanges = this.v2ApplyTaskChanges;
@@ -2341,7 +2573,11 @@ export class OrchestratorV2 extends LegacyOrchestrator {
     const resumingVerification = mission.status === 'verifying';
     const incomplete = tasks.filter((task) => task.status !== 'done');
     if (incomplete.length > 0) throw new Error('Changes cannot be applied while mission tasks are incomplete.');
-    const reviewerDone = tasks.some((task) => task.assignedRole === 'reviewer' && task.status === 'done');
+    const directExecution = await this.isDirectExecutionPlan(missionId, mission.planId);
+    const hasReviewerTask = tasks.some((task) => task.assignedRole === 'reviewer');
+    const reviewerDone = hasReviewerTask
+      ? tasks.some((task) => task.assignedRole === 'reviewer' && task.status === 'done')
+      : directExecution;
     const qaTasks = tasks.filter((task) => task.assignedRole === 'qa');
     if (!reviewerDone || !qaTasks.every((task) => task.status === 'done')) {
       throw new Error('Reviewer and configured QA quality gates must pass before apply.');
@@ -2418,12 +2654,16 @@ export class OrchestratorV2 extends LegacyOrchestrator {
       await manager.updateMission(missionId, { status: 'blocked', completedAt: null });
       throw new Error(verificationSummary || 'Post-apply verification failed or returned no evidence.');
     }
+    const planPolicy = await this.requestPolicyForPlan(missionId, mission.planId);
+    const completionResult = planPolicy?.directSingleAgent && directAgentResult?.trim()
+      ? directAgentResult.trim()
+      : `Post-apply verification passed against the base workspace.\n${verificationSummary}`;
     await this.completeWithSynthesis({
       missionId,
       planId: mission.planId,
       tasksCompleted: tasks.length,
       totalTasks: tasks.length,
-      latestResult: `Post-apply verification passed against the base workspace.\n${verificationSummary}`,
+      latestResult: completionResult,
     }, async () => {
       await this.assertMissionActionCurrent(missionId, runId);
       await manager.updateMission(missionId, { status: 'completed', completedAt: new Date().toISOString() });
@@ -2506,6 +2746,452 @@ export class OrchestratorV2 extends LegacyOrchestrator {
     }
 
     await this.enqueueMission(missionId, () => this.applyApprovedChanges(missionId, options));
+  }
+
+  protected override async isDirectExecutionPlan(missionId: string, planId: string | null | undefined): Promise<boolean> {
+    const policy = await this.requestPolicyForPlan(missionId, planId);
+    return Boolean(policy?.directSingleAgent);
+  }
+
+  private findUpstreamBuilderForQualityTask(
+    qualityTask: TaskSelect,
+    planTasks: TaskSelect[],
+  ): TaskSelect | null {
+    const byId = new Map(planTasks.map((item) => [item.id, item]));
+    const visited = new Set<string>();
+    const queue = [...((qualityTask.dependsOn as string[] | undefined) || [])];
+    while (queue.length > 0) {
+      const depId = queue.shift()!;
+      if (visited.has(depId)) continue;
+      visited.add(depId);
+      const dep = byId.get(depId);
+      if (!dep) continue;
+      if (dep.assignedRole === 'builder') return dep;
+      for (const parentId of (dep.dependsOn as string[] | undefined) || []) {
+        queue.push(parentId);
+      }
+    }
+    return null;
+  }
+
+  private findDownstreamLaneTasks(rootTaskId: string, planTasks: TaskSelect[]): TaskSelect[] {
+    const downstream = new Set<string>();
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const candidate of planTasks) {
+        if (downstream.has(candidate.id) || candidate.id === rootTaskId) continue;
+        const deps = (candidate.dependsOn as string[] | undefined) || [];
+        if (deps.includes(rootTaskId) || deps.some((dep) => downstream.has(dep))) {
+          downstream.add(candidate.id);
+          changed = true;
+        }
+      }
+    }
+    return planTasks.filter((task) => downstream.has(task.id));
+  }
+
+  private async prepareReviewPackForBuilder(
+    missionId: string,
+    planId: string,
+    builderTask: TaskSelect,
+    planTasks: TaskSelect[],
+    builderSummary: string,
+  ): Promise<string | null> {
+    const manager = this.v2WorkspaceManager as (WorkspaceManager & {
+      buildTaskReviewPack?: (taskId: string) => Promise<{
+        taskId: string;
+        worktreePath: string | null;
+        changedFiles: Array<{ path: string; status: string; additions?: number; deletions?: number }>;
+        diffStat: string | { summary?: string; filesChanged?: number; additions?: number; deletions?: number };
+        unifiedDiff: string;
+        contentHash: string;
+      } | null>;
+      createArtifact?: (input: {
+        missionId: string;
+        taskId?: string | null;
+        runId?: string | null;
+        agentInstanceId?: string | null;
+        type: any;
+        name: string;
+        path?: string | null;
+        content?: string | null;
+        contentHash?: string | null;
+        metadataJson?: Record<string, unknown> | null;
+      }) => Promise<{ id: string }>;
+    }) | undefined;
+    if (!manager) return null;
+
+    let pack: {
+      taskId: string;
+      worktreePath: string | null;
+      changedFiles: Array<{ path: string; status: string; additions?: number; deletions?: number }>;
+      diffStat: string | { summary?: string; filesChanged?: number; additions?: number; deletions?: number };
+      unifiedDiff: string;
+      contentHash: string;
+    } | null = null;
+    try {
+      if (typeof manager.buildTaskReviewPack === 'function') {
+        pack = await manager.buildTaskReviewPack(builderTask.id);
+      }
+    } catch (error) {
+      this.trace('review-pack-build-failed', {
+        missionId,
+        taskId: builderTask.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    if (!pack) return null;
+
+    this.builderReviewPackHashes.set(builderTask.id, pack.contentHash);
+    const lifecycle = this.lifecycleByMission.get(missionId);
+    let artifactId: string | undefined;
+    try {
+      if (typeof manager.createArtifact === 'function') {
+        const artifact = await manager.createArtifact({
+          missionId,
+          taskId: builderTask.id,
+          runId: lifecycle?.runId || null,
+          agentInstanceId: builderTask.assignedAgentId || null,
+          type: 'diff',
+          name: `Review Pack: ${builderTask.title.slice(0, 80)}`,
+          path: pack.worktreePath,
+          content: JSON.stringify({
+            taskId: pack.taskId,
+            contentHash: pack.contentHash,
+            changedFiles: pack.changedFiles,
+            diffStat: pack.diffStat,
+            unifiedDiff: pack.unifiedDiff.slice(0, 24_000),
+            builderSummary: String(redactSensitiveValue(builderSummary)).slice(0, 3_000),
+          }),
+          contentHash: pack.contentHash,
+          metadataJson: {
+            kind: 'review_pack',
+            changedFileCount: pack.changedFiles.length,
+            contentHash: pack.contentHash,
+          },
+        });
+        artifactId = artifact.id;
+      }
+    } catch (error) {
+      this.trace('review-pack-persist-failed', {
+        missionId,
+        taskId: builderTask.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+
+    const diffStatText = typeof pack.diffStat === 'string'
+      ? pack.diffStat
+      : pack.diffStat?.summary || `${pack.diffStat?.filesChanged ?? pack.changedFiles.length} file(s), +${pack.diffStat?.additions ?? 0}/-${pack.diffStat?.deletions ?? 0}`;
+    const packBlock = [
+      REVIEW_PACK_START,
+      `Pre-computed trusted Review Pack for Builder task "${builderTask.title}" (${builderTask.id}):`,
+      `Content hash: ${pack.contentHash}${artifactId ? ` | Artifact ID: ${artifactId}` : ''}`,
+      `Changed files (${pack.changedFiles.length}):`,
+      ...pack.changedFiles.slice(0, 40).map((file) => `- [${file.status}] ${file.path}`),
+      diffStatText ? `\nDiff stat:\n${diffStatText.slice(0, 2_000)}` : '',
+      pack.unifiedDiff ? `\nUnified diff preview:\n${pack.unifiedDiff.slice(0, 12_000)}` : '',
+      '\nYou can inspect full diffs and files via read-only Atris MCP tools (`task_get_changed_files`, `task_get_diff`, `artifact_read`) without shelling out to git.',
+      REVIEW_PACK_END,
+    ].filter(Boolean).join('\n');
+
+    const downstream = this.findDownstreamLaneTasks(builderTask.id, planTasks)
+      .filter((candidate) => (candidate.assignedRole === 'reviewer' || candidate.assignedRole === 'qa')
+        && (candidate.status === 'planned' || candidate.status === 'ready'));
+    for (const qualityTask of downstream) {
+      const base = qualityTask.description.split(REVIEW_PACK_START)[0].trimEnd();
+      const updatedDescription = `${base}\n\n${packBlock}`;
+      if (updatedDescription !== qualityTask.description) {
+        await manager.updateTask(qualityTask.id, { description: updatedDescription });
+        qualityTask.description = updatedDescription;
+      }
+    }
+    this.emitSupervisorDecision({
+      missionId,
+      kind: 'plan',
+      summary: `Prepared Review Pack (${pack.changedFiles.length} changed file(s), hash ${pack.contentHash.slice(0, 8)}) for ${downstream.length} verification task(s).`,
+      affectedTaskIds: [builderTask.id, ...downstream.map((t) => t.id)],
+      ...(artifactId ? { artifactIds: [artifactId] } : {}),
+    });
+    return packBlock;
+  }
+
+  private async handleQualityGateFailure(
+    event: TaskCompleted,
+    task: TaskSelect,
+    verdict: QualityVerdict,
+    planTasks: TaskSelect[],
+  ): Promise<boolean> {
+    const manager = this.v2WorkspaceManager;
+    if (!manager) return false;
+    const upstreamBuilder = this.findUpstreamBuilderForQualityTask(task, planTasks);
+
+    // 1. Environment / tooling / sandbox policy block: NEVER treat as a code defect.
+    if (verdict.envBlocked) {
+      const retries = this.qualityEnvRetryCounts.get(task.id) ?? 0;
+      if (retries < this.maxEnvRecoveryRetries) {
+        this.qualityEnvRetryCounts.set(task.id, retries + 1);
+        const packBlock = upstreamBuilder
+          ? await this.prepareReviewPackForBuilder(event.missionId, task.planId, upstreamBuilder, planTasks, '')
+          : null;
+        const recoveryNotice = [
+          '[ATRIS_ENV_RECOVERY]',
+          `Previous attempt was blocked by environment/sandbox policy (${verdict.summary}).`,
+          'Do NOT shell out to git if blocked. Inspect the pre-computed Review Pack below or use Atris read-only MCP tools (`task_get_changed_files`, `task_get_diff`, `artifact_read`).',
+          'If evidence is still genuinely inaccessible, return verdict "blocked_by_env" rather than "fail".',
+        ].join('\n');
+        const base = task.description.split('[ATRIS_ENV_RECOVERY]')[0].trimEnd();
+        const nextDesc = [base, recoveryNotice, packBlock && !base.includes(REVIEW_PACK_START) ? packBlock : '']
+          .filter(Boolean)
+          .join('\n\n');
+        await manager.updateTask(task.id, {
+          status: 'planned',
+          description: nextDesc,
+          assignedAgentId: null,
+          completedAt: null,
+        });
+        await manager.updateMission(event.missionId, { status: 'running', completedAt: null });
+        this.emitSupervisorDecision({
+          missionId: event.missionId,
+          kind: 'recover_env',
+          summary: `${task.assignedRole === 'qa' ? 'QA' : 'Reviewer'} hit a sandbox/policy block; retrying once with trusted Review Pack evidence.`,
+          affectedTaskIds: [task.id, ...(upstreamBuilder ? [upstreamBuilder.id] : [])],
+        });
+        await this.reconcileMissionPlanUnlocked(event.missionId, task.planId);
+        return true;
+      }
+
+      // Env retries exhausted: isolate this lane instead of cancelling unrelated sibling lanes.
+      const laneDownstream = this.findDownstreamLaneTasks(task.id, planTasks);
+      const laneIds = new Set([task.id, ...laneDownstream.map((t) => t.id)]);
+      const hasIndependentActiveLanes = planTasks.some((candidate) =>
+        !laneIds.has(candidate.id)
+        && ['planned', 'ready', 'claimed', 'running', 'review', 'revision_requested'].includes(String(candidate.status)));
+      await manager.updateTask(task.id, { status: 'blocked', completedAt: null });
+      this.emitSupervisorDecision({
+        missionId: event.missionId,
+        kind: 'escalate',
+        summary: `${task.assignedRole === 'qa' ? 'QA' : 'Reviewer'} remains blocked by environment policy after ${retries} recovery retry; isolated lane without cancelling independent work.`,
+        affectedTaskIds: [...laneIds],
+      });
+      if (hasIndependentActiveLanes) {
+        await this.reconcileMissionPlanUnlocked(event.missionId, task.planId);
+        return true;
+      }
+      return false;
+    }
+
+    // 2. Real code/test defect: trigger bounded per-lane Builder revision in the same worktree.
+    if (upstreamBuilder) {
+      const currentRevisions = this.builderRevisionCounts.get(upstreamBuilder.id) ?? 0;
+      if (currentRevisions < this.maxBuilderRevisions) {
+        const nextRound = currentRevisions + 1;
+        this.builderRevisionCounts.set(upstreamBuilder.id, nextRound);
+        this.builderReviewPackHashes.delete(upstreamBuilder.id);
+
+        const findingsText = verdict.findings.length
+          ? verdict.findings.map((finding, idx) => `${idx + 1}. ${finding}`).join('\n')
+          : verdict.summary;
+        const revisionBrief = [
+          REVISION_ROUND_START,
+          `Revision Round #${nextRound}/${this.maxBuilderRevisions} requested by ${task.assignedRole === 'qa' ? 'QA' : 'Reviewer'} (${task.title}):`,
+          `Summary: ${verdict.summary}`,
+          `Unresolved findings to fix in your existing worktree:\n${findingsText}`,
+          'Fix every blocking finding cleanly, re-run relevant verification checks, and report exact evidence.',
+          REVISION_ROUND_END,
+        ].join('\n');
+
+        const builderBase = upstreamBuilder.description.split(REVISION_ROUND_START)[0].trimEnd();
+        await manager.updateTask(upstreamBuilder.id, {
+          status: 'ready',
+          description: `${builderBase}\n\n${revisionBrief}`,
+          assignedAgentId: null,
+          completedAt: null,
+        });
+
+        // Reset ONLY this builder lane's downstream quality tasks back to 'planned' (stale review invalidated).
+        const laneDownstream = this.findDownstreamLaneTasks(upstreamBuilder.id, planTasks);
+        for (const depTask of laneDownstream) {
+          if (depTask.assignedRole === 'reviewer' || depTask.assignedRole === 'qa') {
+            await manager.updateTask(depTask.id, {
+              status: 'planned',
+              assignedAgentId: null,
+              completedAt: null,
+            });
+          }
+        }
+        await manager.updateMission(event.missionId, { status: 'revising', completedAt: null });
+
+        const lifecycle = this.lifecycleByMission.get(event.missionId);
+        this.emitEvent({
+          id: crypto.randomUUID(),
+          type: 'revision_requested',
+          missionId: event.missionId,
+          turnId: event.turnId || lifecycle?.turnId,
+          runId: event.runId || lifecycle?.runId,
+          taskId: upstreamBuilder.id,
+          reason: verdict.summary,
+          builderAgentId: upstreamBuilder.assignedAgentId || upstreamBuilder.id,
+          timestamp: new Date().toISOString(),
+        });
+        this.emitSupervisorDecision({
+          missionId: event.missionId,
+          kind: 'revise',
+          summary: `${task.assignedRole === 'qa' ? 'QA' : 'Reviewer'} found issues (${verdict.findingCount}); starting Builder revision round #${nextRound}/${this.maxBuilderRevisions} in the same worktree.`,
+          affectedTaskIds: [upstreamBuilder.id, task.id],
+        });
+        await this.reconcileMissionPlanUnlocked(event.missionId, task.planId);
+        return true;
+      }
+    }
+
+    // 3. Revision budget exhausted or unlinked quality gate: isolate ONLY when
+    // this task belongs to a specific Builder lane AND another independent Builder
+    // lane is still actively progressing in the same plan.
+    if (upstreamBuilder) {
+      const laneDownstream = this.findDownstreamLaneTasks(upstreamBuilder.id, planTasks);
+      const laneIds = new Set([upstreamBuilder.id, task.id, ...laneDownstream.map((t) => t.id)]);
+      const hasOtherBuilderLane = planTasks.some((candidate) =>
+        !laneIds.has(candidate.id)
+        && candidate.assignedRole === 'builder');
+      const hasIndependentActiveLanes = hasOtherBuilderLane && planTasks.some((candidate) =>
+        !laneIds.has(candidate.id)
+        && ['planned', 'ready', 'claimed', 'running', 'review', 'revision_requested'].includes(String(candidate.status)));
+      if (hasIndependentActiveLanes) {
+        const now = new Date().toISOString();
+        for (const depTask of laneDownstream) {
+          if (depTask.id === task.id || TASK_COMPLETION_FENCE_STATUSES.has(String(depTask.status))) continue;
+          await manager.updateTask(depTask.id, { status: 'cancelled', completedAt: now });
+        }
+        this.emitSupervisorDecision({
+          missionId: event.missionId,
+          kind: 'escalate',
+          summary: `Lane quality gate failed after exhausting revisions (${verdict.summary}); cancelling only this lane while independent sibling lanes continue.`,
+          affectedTaskIds: [...laneIds],
+        });
+        await this.reconcileMissionPlanUnlocked(event.missionId, task.planId);
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  private async reenterSupervisorAfterResearch(
+    missionId: string,
+    planId: string,
+    planTasks: TaskSelect[],
+  ): Promise<void> {
+    const manager = this.v2WorkspaceManager;
+    const runner = getSupervisorTurnRunner();
+    if (!manager || !runner || this.maxSupervisorReentries <= 0) return;
+
+    const currentReentries = this.planReentryCounts.get(planId) ?? 0;
+    if (currentReentries >= this.maxSupervisorReentries) return;
+
+    const freshTasks = (await manager.listTasks(missionId)).filter((t) => t.planId === planId);
+    const activeTasks = freshTasks.length > 0 ? freshTasks : planTasks;
+
+    const plannedBuilders = activeTasks.filter((candidate) =>
+      candidate.assignedRole === 'builder' && candidate.status === 'planned');
+    if (plannedBuilders.length === 0) return;
+
+    const byId = new Map(activeTasks.map((t) => [t.id, t]));
+    const readyBuilders = plannedBuilders.filter((builder) => {
+      const deps = (builder.dependsOn as string[] | undefined) || [];
+      if (deps.length === 0) return false;
+      const depTasks = deps.map((id) => byId.get(id)).filter((t): t is TaskSelect => Boolean(t));
+      return depTasks.some((t) => t.assignedRole === 'researcher')
+        && depTasks.every((t) => t.status === 'done');
+    });
+    if (readyBuilders.length === 0) return;
+
+    const bundle = await this.getResearchBundle(missionId, planId);
+    if (!bundle || bundle.sources.length === 0) return;
+
+    this.planReentryCounts.set(planId, currentReentries + 1);
+    const reentryPrompt = [
+      'You are the persistent AtrisAgent Orchestrator re-entering after upstream Researcher wave completed.',
+      'Refine each planned Builder task below into a sharp, scoped TaskBrief grounded in the actual research findings (exact files, non-goals, deliverables, acceptance criteria).',
+      'Return STRICT JSON ONLY: { "decisionSummary": "...", "refinements": [ { "taskId": "...", "objective": "...", "allowedPaths": ["..."], "nonGoals": ["..."], "relevantFiles": ["..."], "deliverables": ["..."], "acceptanceCriteria": ["..."] } ] }',
+      '',
+      'Completed research findings:',
+      JSON.stringify(bundle.sources.map((s) => ({ taskId: s.taskId, summary: s.result.slice(0, 2_500) }))),
+      '',
+      'Planned Builder tasks awaiting dispatch:',
+      JSON.stringify(readyBuilders.map((b) => ({ taskId: b.id, title: b.title, currentDescription: b.description.slice(0, 1_500) }))),
+    ].join('\n');
+
+    try {
+      const raw = await runner({
+        missionId,
+        turnId: `reentry-${crypto.randomUUID()}`,
+        workspacePath: this.v2WorkspacePath,
+        prompt: reentryPrompt,
+        enableCoordinationMcp: false,
+        phase: 'reentry',
+      });
+      const trimmed = raw.trim();
+      const first = trimmed.indexOf('{');
+      const last = trimmed.lastIndexOf('}');
+      if (first < 0 || last <= first) return;
+      const parsed = JSON.parse(trimmed.slice(first, last + 1)) as {
+        decisionSummary?: string;
+        refinements?: Array<{
+          taskId?: string;
+          objective?: string;
+          allowedPaths?: string[];
+          forbiddenPaths?: string[];
+          nonGoals?: string[];
+          relevantFiles?: string[];
+          deliverables?: string[];
+          acceptanceCriteria?: string[];
+        }>;
+      };
+      if (!Array.isArray(parsed.refinements) || parsed.refinements.length === 0) return;
+      const refinedIds: string[] = [];
+      for (const refinement of parsed.refinements) {
+        const target = readyBuilders.find((b) => b.id === refinement.taskId);
+        if (!target || !refinement.objective?.trim()) continue;
+        const compiled = compileTaskBrief({
+          objective: refinement.objective.trim(),
+          role: 'builder',
+          scope: {
+            allowedPaths: refinement.allowedPaths,
+            forbiddenPaths: refinement.forbiddenPaths,
+            nonGoals: refinement.nonGoals,
+          },
+          context: {
+            relevantFiles: refinement.relevantFiles,
+            artifactRefs: [this.researchArtifactId(planId)],
+          },
+          deliverables: refinement.deliverables,
+          acceptanceCriteria: refinement.acceptanceCriteria,
+          accessMode: 'workspace-write',
+        });
+        const researchPartIndex = target.description.indexOf(RESEARCH_CONTEXT_START);
+        const researchTail = researchPartIndex >= 0 ? `\n\n${target.description.slice(researchPartIndex)}` : '';
+        const nextDescription = `${compiled}${researchTail}`;
+        await manager.updateTask(target.id, { description: nextDescription });
+        target.description = nextDescription;
+        refinedIds.push(target.id);
+      }
+      if (refinedIds.length > 0) {
+        this.emitSupervisorDecision({
+          missionId,
+          kind: 'replan',
+          summary: parsed.decisionSummary?.trim() || `Refined ${refinedIds.length} Builder brief(s) using completed research evidence before dispatch.`,
+          affectedTaskIds: refinedIds,
+        });
+      }
+    } catch (error) {
+      this.trace('supervisor-reentry-skipped', {
+        missionId,
+        planId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   /** Plan events retain the accepted request policy across restart and retries. */

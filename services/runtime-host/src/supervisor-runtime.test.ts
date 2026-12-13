@@ -1,3 +1,4 @@
+import { LocalEventBus } from '@atris-agent-code/event-bus';
 import {
   configureRuntimeControlPlaneBridge,
   prepareControlPlaneSession,
@@ -326,6 +327,35 @@ async function runTests() {
       && shutdowns.includes('failed') && shutdowns.includes('independent')
       && host.supervisorSessions.has('stop-all-failure'),
       'RuntimeHostV2 reports supervisor cleanup failures after attempting every independent shutdown and retains failed ownership');
+  }
+
+  // Phase 1: RuntimeHostV2 honors enableCoordinationMcp === true with real missionId & custom phase while keeping turnBus isolated.
+  {
+    const obsBus = new LocalEventBus();
+    const observed: any[] = [];
+    obsBus.on('*', (event) => { observed.push(event); });
+    const manager = makeManager();
+    const adapter = makeAdapter({ reuseWhileAlive: false, resumeAfterRestart: false });
+    const host: any = new RuntimeHostV2(obsBus, { workspaceManager: manager as any, watchdogInterval: 0 });
+    configureHost(host, () => adapter);
+    const result = await host.runSupervisorTurn({
+      missionId: 'real-mission-42',
+      turnId: 'turn-coord-1',
+      workspacePath: process.cwd(),
+      prompt: 'Coordinate specialists live',
+      enableCoordinationMcp: true,
+      phase: 'decision',
+    });
+    assert(result === 'ok', 'supervisor turn with enableCoordinationMcp completes cleanly');
+    assert(
+      adapter.state.spawns[0]?.missionId === 'real-mission-42' && adapter.state.spawns[0]?.enableCoordinationMcp === true,
+      'enableCoordinationMcp passes real missionId and enableCoordinationMcp=true to spawnAgent',
+    );
+    const startedObs = observed.find((e) => e.type === 'process_started');
+    assert(startedObs?.phase === 'decision', 'process_started observation carries request.phase');
+    assert(!observed.some((e) => e.type === 'task_completed'), 'isolated turnBus prevents supervisor task_completed from leaking onto main event bus');
+    assert(observed.some((e) => e.type === 'process_completed' && e.missionId === 'real-mission-42'), 'supervisor emits process_completed on main observation bus');
+    await host.stopAll();
   }
 
   configureRuntimeControlPlaneBridge(undefined);

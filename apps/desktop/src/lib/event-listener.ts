@@ -487,7 +487,12 @@ export function handleIncomingEvent(eventData: any): void {
       const from = agents.agents.find((agent) => agent.id === eventData.fromAgentId);
       const to = agents.agents.find((agent) => agent.id === eventData.toAgentId);
       append(eventData, `${from?.displayName || from?.role || shortAgent(eventData.fromAgentId)} → ${to?.displayName || to?.role || shortAgent(eventData.toAgentId)}: ${eventData.content}`, {
-        agentRole: from?.role || 'agent', metadata: { kind: eventData.kind },
+        agentRole: from?.role || 'agent',
+        metadata: {
+          kind: eventData.kind,
+          taskId: eventData.taskId,
+          deliveryMode: eventData.deliveryMode,
+        },
       });
       if (to) agents.patchAgent(to.id, {
         unreadMessages: (to.unreadMessages || 0) + 1,
@@ -544,7 +549,15 @@ export function handleIncomingEvent(eventData: any): void {
     case 'tool_call_started':
       if (isCancelledExecution()) break;
       append(eventData, `Tool started: ${eventData.toolName || 'tool'}`, {
-        agentRole: eventData.agentRole || 'agent', metadata: { toolCallId: eventData.toolCallId, toolName: eventData.toolName, args: eventData.args },
+        agentRole: eventData.agentRole || 'agent',
+        metadata: {
+          toolCallId: eventData.toolCallId,
+          toolName: eventData.toolName,
+          args: eventData.args,
+          ...(eventData.mcpServer ? { mcpServer: eventData.mcpServer } : {}),
+          ...(eventData.mcpTool ? { mcpTool: eventData.mcpTool } : {}),
+          ...(eventData.toolCategory ? { toolCategory: eventData.toolCategory } : {}),
+        },
       });
       if (eventData.agentInstanceId) agents.patchAgent(eventData.agentInstanceId, {
         statusMessage: `Using ${eventData.toolName || 'tool'}`, lastActivityAt: eventData.timestamp,
@@ -554,7 +567,16 @@ export function handleIncomingEvent(eventData: any): void {
     case 'tool_call_completed':
       if (isCancelledExecution()) break;
       append(eventData, `${eventData.toolName || 'Tool'} ${eventData.success ? 'completed' : 'failed'}.`, {
-        agentRole: eventData.agentRole || 'agent', metadata: { toolCallId: eventData.toolCallId, toolName: eventData.toolName, result: eventData.result, success: eventData.success },
+        agentRole: eventData.agentRole || 'agent',
+        metadata: {
+          toolCallId: eventData.toolCallId,
+          toolName: eventData.toolName,
+          result: eventData.result,
+          success: eventData.success,
+          ...(eventData.mcpServer ? { mcpServer: eventData.mcpServer } : {}),
+          ...(eventData.mcpTool ? { mcpTool: eventData.mcpTool } : {}),
+          ...(eventData.toolCategory ? { toolCategory: eventData.toolCategory } : {}),
+        },
       });
       if (eventData.agentInstanceId) agents.patchAgent(eventData.agentInstanceId, {
         statusMessage: `${eventData.toolName || 'Tool'} ${eventData.success ? 'completed' : 'failed'}`,
@@ -620,6 +642,28 @@ export function handleIncomingEvent(eventData: any): void {
 
     case 'check_completed':
       append(eventData, `${eventData.checkName || 'Check'}: ${eventData.passed ? 'passed' : 'failed'} — ${eventData.summary || ''}`, { agentRole: 'qa' });
+      break;
+
+    case 'artifact_created':
+      append(eventData, `Artifact created: ${eventData.name || eventData.artifactId}`, {
+        agentRole: eventData.agentRole || 'agent',
+      });
+      break;
+
+    case 'supervisor_decision':
+      append(eventData, eventData.summary || `Supervisor decision (${eventData.kind || 'plan'})`, {
+        agentRole: 'orchestrator',
+      });
+      break;
+
+    case 'task_outcome_recorded':
+      append(
+        eventData,
+        eventData.verdict === 'blocked_by_env'
+          ? `Environment blocked: ${eventData.summary || eventData.taskId}`
+          : eventData.summary || `Outcome recorded (${eventData.verdict || eventData.execution})`,
+        { agentRole: eventData.role || 'agent' },
+      );
       break;
 
     case 'changes_applied':

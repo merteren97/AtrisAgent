@@ -471,6 +471,7 @@ const shutdownCoordinator = createRuntimeShutdownCoordinator({
     await planningChat.close();
     await manualConversationStore.codexSessions.closeAll();
     await manualConversationStore.openCodeSessions.closeAll();
+    await manualConversationStore.subagents.closeAll();
     await runtimeHost.stopAll();
     await liveProjectChanges.close();
     await manualConversationStore.projectReview.close();
@@ -2021,7 +2022,7 @@ app.post('/api/missions/:id/messages', async (req: Request, res: Response) => {
       || turnOptions.routeScope,
     );
     const queuedRequestOptions = active && delivery === 'steer' && Boolean(turnOptions.attachmentIds.length
-      || requestedOptions.workMode !== undefined || requestedOptions.teamLaunch !== undefined);
+      || requestedOptions.workMode !== undefined || requestedOptions.teamLaunch !== undefined || requestedOptions.orchestrationMode !== undefined);
     let deliveryDowngradeReason: string | undefined;
     if (queuedImplementationFollowUp) {
       delivery = 'queue';

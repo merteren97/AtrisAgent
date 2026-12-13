@@ -29,6 +29,11 @@ export interface ManualSwarmMember {
   workspaceMode?: 'inherit' | 'share' | 'branch';
   state: 'working' | 'waiting' | 'stopped' | 'killed';
   completedSignaled?: boolean;
+  failed?: boolean;
+  error?: string;
+  statusMessage?: string;
+  runtimeType?: string;
+  accessMode?: 'read-only' | 'workspace-write';
   task?: string;
   threadTitle?: string;
 }
@@ -59,6 +64,8 @@ export interface ManualSwarmSummary {
 }
 
 export interface ManualSwarmBoardMessage {
+  id?: string;
+  source?: 'native' | 'managed';
   seq: number;
   agent: string;
   text: string;
@@ -74,6 +81,8 @@ export interface ManualSwarmBoardResponse {
   latestSeq?: number;
 }
 
+export type ManualToolCategory = 'coordination' | 'subagent' | 'artifact' | 'standard';
+
 export interface ManualToolItem {
   id: string;
   name: string;
@@ -83,6 +92,9 @@ export interface ManualToolItem {
   status: 'running' | 'completed' | 'failed';
   subagent?: ManualToolSubagent;
   artifact?: ManualToolArtifact;
+  mcpServer?: string;
+  mcpTool?: string;
+  toolCategory?: ManualToolCategory;
 }
 
 const UUID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
@@ -248,6 +260,49 @@ function parseGenericResultJson(content: string): Record<string, any> | undefine
   return undefined;
 }
 
+function parseMcpToolResultJson(
+  resultJson: Record<string, any> | undefined,
+  rawOutput: string | undefined,
+): Record<string, any> | undefined {
+  if (resultJson && typeof resultJson === 'object') {
+    if (Array.isArray(resultJson.content) && typeof resultJson.content[0]?.text === 'string') {
+      const inner = parseGenericResultJson(resultJson.content[0].text);
+      if (inner) return inner;
+    }
+    if (resultJson.result && typeof resultJson.result === 'object' && !Array.isArray(resultJson.result)) {
+      return resultJson.result as Record<string, any>;
+    }
+    return resultJson;
+  }
+  if (typeof rawOutput === 'string' && rawOutput.trim()) {
+    const parsed = parseGenericResultJson(rawOutput);
+    if (parsed) return parseMcpToolResultJson(parsed, undefined);
+  }
+  return undefined;
+}
+
+function extractMcpSubagentConversationId(
+  parsedResult: Record<string, any> | undefined,
+  rawOutput: string | undefined,
+): string | undefined {
+  const candidates = [
+    parsedResult?.conversationId,
+    parsedResult?.conversation_id,
+    parsedResult?.id,
+    parsedResult?.result?.conversationId,
+    parsedResult?.result?.conversation_id,
+    parsedResult?.result?.id,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+  }
+  if (typeof rawOutput === 'string') {
+    const match = UUID_FINDER.exec(rawOutput);
+    if (match?.[1]) return match[1];
+  }
+  return undefined;
+}
+
 function userRequestText(content: string): string {
   // The CLI records a prompt envelope, not just what was typed. Only unwrap a
   // complete envelope with recognized trailing metadata; never strip arbitrary
@@ -340,9 +395,13 @@ export function buildAntigravityToolItem(
   let detail: string | undefined;
   let subagent: ManualToolSubagent | undefined;
   let artifact: ManualToolArtifact | undefined;
+  let mcpServer: string | undefined;
+  let mcpTool: string | undefined;
+  let toolCategory: ManualToolCategory = 'standard';
   const resultJson = options.output ? parseGenericResultJson(options.output) : undefined;
 
   if (toolName === 'invoke_subagent') {
+    toolCategory = 'subagent';
     const rawModel = typeof args.Model === 'string' && args.Model.trim()
       ? args.Model.trim()
       : typeof args.model === 'string' && args.model.trim()
@@ -390,6 +449,7 @@ export function buildAntigravityToolItem(
       : undefined;
     const isArtifact = Boolean(artifactMeta) || (filePath.toLowerCase().endsWith('.md') && /(?:^|[\\/])brain[\\/]/i.test(filePath));
     if (isArtifact) {
+      toolCategory = 'artifact';
       artifact = {
         path: filePath,
         title: basenameAny(filePath || 'artifact.md'),
@@ -403,12 +463,14 @@ export function buildAntigravityToolItem(
       ? `Asked ${options.question.questions.length} question${options.question.questions.length === 1 ? '' : 's'}`
       : 'Asked question';
   } else if (toolName === 'send_message') {
+    toolCategory = 'subagent';
     summary = args.Recipient ? `Message ${String(args.Recipient).slice(0, 36)}` : 'Send message';
     detail = typeof args.Message === 'string' && args.Message.trim() ? args.Message.trim().slice(0, 240) : undefined;
   } else if (toolName === 'search_web') {
     summary = args.query ? `Search "${String(args.query).slice(0, 120)}"` : 'Search web';
   } else if (toolName === 'swarm') {
     const action = typeof args.action === 'string' ? args.action.trim().toLowerCase() : '';
+    toolCategory = action === 'add' ? 'subagent' : 'coordination';
     if (action === 'add') {
       const baseName = String(resultJson?.name || args.name || 'Swarm worker').trim();
       const count = Array.isArray(args.tasks) && args.tasks.length > 1
@@ -455,6 +517,8 @@ export function buildAntigravityToolItem(
   } else if (toolName === 'call_mcp_tool') {
     const server = String(args.ServerName ?? args.serverName ?? args.server_name ?? '').trim();
     const tool = String(args.ToolName ?? args.toolName ?? args.tool_name ?? '').trim();
+    if (server) mcpServer = server;
+    if (tool) mcpTool = tool;
     summary = server && tool
       ? `${server}: ${tool}`
       : tool
@@ -463,15 +527,77 @@ export function buildAntigravityToolItem(
           ? `MCP: ${server}`
           : 'Call MCP tool';
     const rawMcpArgs = unwrapAntigravityArg(args.Arguments ?? args.arguments);
+    const mcpArgs = rawMcpArgs && typeof rawMcpArgs === 'object' && !Array.isArray(rawMcpArgs)
+      ? rawMcpArgs as Record<string, any>
+      : undefined;
     // Only display known chat text; arbitrary tool arguments may contain credentials.
-    if (server === 'atris_workspace' && tool === 'workspace_send_message' && rawMcpArgs && typeof rawMcpArgs === 'object' && !Array.isArray(rawMcpArgs)) {
-      const mcpArgs = rawMcpArgs as Record<string, any>;
-      const preview = mcpArgs.body;
-      if (typeof preview === 'string' && preview.trim()) {
-        detail = preview.trim().slice(0, 240);
+    if (server === 'atris_workspace') {
+      if (
+        tool === 'agent_spawn'
+        || tool === 'agent_send_message'
+        || tool === 'agent_await'
+        || tool === 'agent_read_messages'
+        || tool === 'agent_list'
+        || tool === 'agent_list_models'
+        || tool === 'agent_stop'
+      ) {
+        toolCategory = 'subagent';
+      } else if (tool.startsWith('workspace_') || tool.startsWith('plan_') || tool.startsWith('board_')) {
+        toolCategory = 'coordination';
+      }
+      if (tool === 'workspace_send_message' && mcpArgs) {
+        const preview = mcpArgs.body;
+        if (typeof preview === 'string' && preview.trim()) {
+          detail = preview.trim().slice(0, 240);
+        }
+      } else if (tool === 'agent_spawn') {
+        const parsedResult = parseMcpToolResultJson(resultJson, options.output);
+        const workerName = String(
+          parsedResult?.name || mcpArgs?.displayName || mcpArgs?.name || mcpArgs?.role || 'Subagent',
+        ).trim();
+        const cliLabel = String(
+          parsedResult?.cliLabel || parsedResult?.runtimeType || mcpArgs?.cli || mcpArgs?.runtimeType || '',
+        ).trim();
+        const modelDisplay = String(
+          parsedResult?.model || parsedResult?.modelDisplayName || mcpArgs?.model || mcpArgs?.modelCatalogId || 'default',
+        ).trim();
+        const conversationId = options.subagentId
+          || extractMcpSubagentConversationId(parsedResult, options.output);
+        summary = `${workerName} (${modelDisplay})`;
+        const instruction = mcpArgs?.instruction ?? mcpArgs?.prompt ?? mcpArgs?.task;
+        if (typeof instruction === 'string' && instruction.trim()) {
+          detail = instruction.trim().slice(0, 240);
+        }
+        subagent = {
+          ...(conversationId ? { conversationId } : {}),
+          role: workerName,
+          typeName: cliLabel || 'subagent',
+          model: modelDisplay,
+        };
+      } else if (tool === 'agent_send_message' && mcpArgs) {
+        const target = String(mcpArgs.toAgentId || mcpArgs.agentId || mcpArgs.name || '').trim();
+        summary = target ? `Message @${target}` : 'Message subagent';
+        const preview = mcpArgs.content ?? mcpArgs.message ?? mcpArgs.body;
+        if (typeof preview === 'string' && preview.trim()) {
+          detail = preview.trim().slice(0, 240);
+        }
+      } else if (tool === 'agent_await') {
+        const ids = Array.isArray(mcpArgs?.agentIds)
+          ? mcpArgs.agentIds.map(String)
+          : mcpArgs?.agentId ? [String(mcpArgs.agentId)] : [];
+        summary = ids.length ? `Await ${ids.join(', ')}` : 'Await subagents';
+      } else if (tool === 'agent_read_messages') {
+        summary = 'Read subagent messages';
+      } else if (tool === 'agent_list') {
+        summary = 'List subagents';
+      } else if (tool === 'agent_list_models') {
+        summary = mcpArgs?.cli ? `List models (${String(mcpArgs.cli)})` : 'List available models';
+      } else if (tool === 'agent_stop') {
+        summary = mcpArgs?.agentId ? `Stop ${String(mcpArgs.agentId)}` : 'Stop subagents';
       }
     }
   } else if (toolName === 'read_board') {
+    toolCategory = 'coordination';
     if (args.status) {
       summary = 'Read swarm status';
     } else if (Array.isArray(args.seqs) && args.seqs.length > 0) {
@@ -482,11 +608,13 @@ export function buildAntigravityToolItem(
       summary = 'Read swarm board';
     }
   } else if (toolName === 'post_message') {
+    toolCategory = 'coordination';
     const text = typeof args.text === 'string' ? args.text.trim() : '';
     const mention = /^(@[a-z0-9_-]+)/i.exec(text)?.[1];
     summary = mention ? `Post to ${mention}` : 'Post to swarm board';
     detail = text ? text.slice(0, 240) : undefined;
   } else if (toolName === 'swarm_wait') {
+    toolCategory = 'coordination';
     summary = `Wait for board${args.since !== undefined ? ` (after #${String(args.since)})` : ''}`;
     detail = args.mentions_only === false ? 'All board messages' : 'Waiting for @mention or @all';
   } else if (toolName === 'run_workflow') {
@@ -508,10 +636,12 @@ export function buildAntigravityToolItem(
         : 'Read MCP resource';
     detail = typeof args.Uri === 'string' && args.Uri.trim() ? args.Uri.trim() : undefined;
   } else if (toolName === 'manage_subagents') {
+    toolCategory = 'subagent';
     summary = args.Action ? `Subagents: ${String(args.Action)}` : 'Manage subagents';
   } else if (toolName === 'manage_task') {
     summary = args.Action ? `Task: ${String(args.Action)}` : 'Manage task';
   } else if (toolName === 'define_subagent') {
+    toolCategory = 'subagent';
     summary = args.Name ? `Define subagent ${String(args.Name)}` : 'Define subagent';
   } else if (toolName === 'schedule') {
     summary = args.CronExpression
@@ -530,6 +660,9 @@ export function buildAntigravityToolItem(
     status: options.status,
     ...(subagent ? { subagent } : {}),
     ...(artifact ? { artifact } : {}),
+    ...(mcpServer ? { mcpServer } : {}),
+    ...(mcpTool ? { mcpTool } : {}),
+    toolCategory,
   };
 }
 
@@ -663,6 +796,9 @@ function parseTranscriptInternal(source: string, sessionId: string): ParsedTrans
         const cleanedResultContent = stripAntigravityResultHeaders(resultContent);
         const resultJson = cleanedResultContent ? parseGenericResultJson(cleanedResultContent) : undefined;
         const isSwarmAdd = toolName === 'swarm' && typeof args.action === 'string' && args.action.trim().toLowerCase() === 'add';
+        const isMcpAgentSpawn = toolName === 'call_mcp_tool'
+          && String(args.ServerName ?? args.serverName ?? args.server_name ?? '').trim() === 'atris_workspace'
+          && String(args.ToolName ?? args.toolName ?? args.tool_name ?? '').trim() === 'agent_spawn';
         const jsonConversationId = typeof resultJson?.conversation_id === 'string'
           ? resultJson.conversation_id
           : typeof resultJson?.conversationId === 'string'
@@ -674,7 +810,9 @@ function parseTranscriptInternal(source: string, sessionId: string): ParsedTrans
           ? (typeof args.conversationId === 'string' && UUID.test(args.conversationId)
             ? args.conversationId
             : (jsonConversationId && UUID.test(jsonConversationId) ? jsonConversationId : UUID_FINDER.exec(cleanedResultContent)?.[1]))
-          : undefined;
+          : isMcpAgentSpawn
+            ? extractMcpSubagentConversationId(parseMcpToolResultJson(resultJson, cleanedResultContent), cleanedResultContent)
+            : undefined;
 
         let status: ManualToolItem['status'];
         if (resultStep?.status === 'ERROR') {

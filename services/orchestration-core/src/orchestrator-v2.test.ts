@@ -108,9 +108,15 @@ function task(params: {
   role: TaskSelect['assignedRole'];
   status: TaskSelect['status'];
   title?: string;
+  description?: string;
   dependsOn?: string[];
+  worktreeId?: string | null;
   assignedAgentId?: string | null;
   agentProfileId?: string | null;
+  parentTaskId?: string | null;
+  accessMode?: 'read-only' | 'workspace-write' | null;
+  taskBriefJson?: TaskSelect['taskBriefJson'];
+  revisionOfTaskId?: string | null;
 }): TaskSelect {
   const now = new Date().toISOString();
   return {
@@ -118,7 +124,7 @@ function task(params: {
     missionId: params.missionId,
     planId: params.planId,
     title: params.title || params.id,
-    description: params.id,
+    description: params.description ?? params.id,
     status: params.status,
     priority: 'medium',
     assignedAgentId: params.assignedAgentId ?? null,
@@ -128,8 +134,12 @@ function task(params: {
     assignedRole: params.role,
     requiredCapabilities: [],
     dependsOn: params.dependsOn || [],
-    worktreeId: null,
+    worktreeId: params.worktreeId ?? null,
     targetDescriptor: null,
+    parentTaskId: params.parentTaskId ?? null,
+    accessMode: params.accessMode ?? null,
+    taskBriefJson: params.taskBriefJson ?? null,
+    revisionOfTaskId: params.revisionOfTaskId ?? null,
     createdAt: now,
     updatedAt: now,
     completedAt: params.status === 'done' ? now : null,

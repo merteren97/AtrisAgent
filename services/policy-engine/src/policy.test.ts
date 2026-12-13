@@ -67,6 +67,39 @@ async function runPolicyTests() {
   assert(trustProfileForExecutionMode('balanced') === undefined && trustProfileForExecutionMode('candidate') === undefined,
     'balanced and candidate modes do not infer permissions when a policy snapshot is absent');
 
+  // Test 5: Shell marker hardening ('bash') + read-only inspection for reviewer/researcher
+  assert(!engine.canExecuteTool('reviewer', 'shell'), 'Reviewer cannot execute unrestricted shell without a safe command');
+  assert(!engine.canExecuteTool('reviewer', 'bash'), 'Reviewer cannot execute unrestricted bash without a safe command');
+  assert(!engine.canExecuteTool('researcher', 'bash'), 'Researcher cannot execute unrestricted bash without a safe command');
+  assert(!engine.canExecuteTool('orchestrator', 'bash'), 'Orchestrator cannot execute bash');
+  assert(engine.canExecuteTool('reviewer', 'bash', 'git diff --stat'), 'Reviewer can execute validated read-only git diff');
+  assert(engine.canExecuteTool('reviewer', 'shell', 'git status --short'), 'Reviewer can execute validated read-only git status');
+  assert(engine.canExecuteTool('researcher', 'shell', 'git log -n 5 --oneline'), 'Researcher can execute validated read-only git log');
+  assert(engine.canExecuteTool('researcher', 'shell', 'git show HEAD:package.json'), 'Researcher can execute validated read-only git show');
+  assert(engine.canExecuteTool('researcher', 'shell', 'git rev-parse --git-common-dir'), 'Researcher can execute validated read-only git rev-parse');
+  assert(engine.canExecuteTool('researcher', 'shell', 'rg "PolicyEngine" services/'), 'Researcher can execute validated read-only rg');
+  assert(engine.canExecuteTool('reviewer', 'shell', 'dir /b'), 'Reviewer can execute validated read-only dir');
+  assert(engine.canExecuteTool('reviewer', 'shell', 'ls -la'), 'Reviewer can execute validated read-only ls');
+  assert(engine.canExecuteTool('reviewer', 'shell', 'powershell.exe -NoProfile -Command "git diff"'), 'Reviewer can execute Windows-wrapped read-only git diff');
+  assert(!engine.canExecuteTool('reviewer', 'shell', 'git commit -m "nope"'), 'Reviewer cannot execute mutating git commit');
+  assert(!engine.canExecuteTool('reviewer', 'shell', 'git diff --output=leak.txt'), 'Reviewer cannot write files via git diff --output');
+  assert(!engine.canExecuteTool('reviewer', 'shell', 'git status > out.txt'), 'Reviewer cannot redirect read-only command output');
+  assert(!engine.canExecuteTool('researcher', 'shell', 'rm -rf /'), 'Researcher cannot execute destructive commands');
+  assert(!engine.canExecuteTool('reviewer', 'write_file', 'git status'), 'Reviewer cannot bypass write_file block with a read-only command');
+
+  // Test 6: Windows shell wrapper unwrapping in validateCommand
+  assert(engine.validateCommand('powershell.exe -NoProfile -Command "git status"').allowed, 'Unwraps powershell.exe -NoProfile -Command for safe inner command');
+  assert(engine.validateCommand('pwsh -Command "git diff --stat"').allowed, 'Unwraps pwsh -Command for safe inner command');
+  assert(engine.validateCommand('cmd.exe /c "dir /b"').allowed, 'Unwraps cmd.exe /c for safe inner command');
+  assert(!engine.validateCommand('powershell.exe -NoProfile -Command "rm -rf /"').allowed, 'Rejects destructive inner command inside powershell wrapper');
+  assert(!engine.validateCommand('cmd.exe /c "git status && rm -rf /"').allowed, 'Rejects shell chaining inside cmd.exe wrapper');
+  assert(!engine.validateCommand('pwsh -Command "git status; whoami"').allowed, 'Rejects semicolon chaining inside pwsh wrapper');
+  assert(!engine.validateCommand('powershell.exe -NoProfile -Command "echo $(whoami)"').allowed, 'Rejects command substitution inside powershell wrapper');
+  assert(!engine.validateCommand('powershell.exe -NoProfile -Command "git status `whoami`"').allowed, 'Rejects backtick substitution inside powershell wrapper');
+  assert(!engine.validateCommand('powershell.exe -EncodedCommand ZQBjAGgAbwA=').allowed, 'Still blocks opaque PowerShell -EncodedCommand');
+  assert(!engine.validateCommand('powershell.exe -NoProfile -Command "cmd.exe /c git status"').allowed, 'Still blocks nested subshell inside unwrapped Windows wrapper');
+  assert(!engine.validateCommand('bash -c "git status"').allowed, 'Still blocks POSIX bash -c subshell');
+
   console.log(`\nPolicy Test Results: ${passed} passed, ${failed} failed.`);
   if (failed > 0) {
     process.exit(1);

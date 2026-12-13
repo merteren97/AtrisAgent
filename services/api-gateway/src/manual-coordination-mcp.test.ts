@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -18,7 +19,7 @@ async function run() {
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Missing server address');
   const endpoint = `http://127.0.0.1:${address.port}`;
-  const script = path.resolve(process.cwd(),'../coordination-mcp/src/control-plane-bridge.mjs');
+  const script = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../coordination-mcp/src/control-plane-bridge.mjs');
   const scopes = new Map<string,any>();
   const integration = new ManualIntegrationGateway({
     openGithub: async scope => { const key = `fixture-${scope.agentId}`; scopes.set(key,scope); return key; },
@@ -68,7 +69,10 @@ async function run() {
     assert.match(JSON.stringify(secondGithub.content),/github__list_issues:b/);
     const unknown = await fetch(`${endpoint}/api/internal/manual-coordination/call`,{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${a.token}`},body:JSON.stringify({tool:'integration_call',arguments:{name:'github__delete_repository',arguments:{}}})});
     assert.equal(unknown.status,400);
-    assert(!tools.tools.some(tool => tool.name === 'agent_spawn'));
+    assert(tools.tools.some(tool => tool.name === 'agent_spawn'));
+    assert(tools.tools.some(tool => tool.name === 'agent_list_models'));
+    assert(tools.tools.some(tool => tool.name === 'agent_send_message'));
+    assert(tools.tools.some(tool => tool.name === 'agent_await'));
     assert.equal((await first.callTool({name:'workspace_claim_paths',arguments:{paths:['x.ts'],intent:'edit'}})).isError,undefined);
     assert.equal((await second.callTool({name:'workspace_claim_paths',arguments:{paths:['x.ts'],intent:'edit'}})).isError,true);
     await first.callTool({name:'workspace_send_message',arguments:{toAgentId:'b',body:'hello'}});
@@ -76,6 +80,16 @@ async function run() {
     assert.match(JSON.stringify(result.content),/hello/);
     const forbidden = await fetch(`${endpoint}/api/internal/manual-coordination/call`,{method:'POST',headers:{Origin:'https://example.com','Content-Type':'application/json',Authorization:`Bearer ${a.token}`},body:'{"tool":"heartbeat"}'});
     assert.equal(forbidden.status,403);
+
+    // Verify access control propagation on coordination grants -> subagentParent()
+    const roGrant = manualCoordination.issue({ id: 'ro-agent', cwd: root, name: 'ReadOnly', runtimeType: 'codex', mcpAccess: 'read' });
+    const roParent = manualCoordination.subagentParent(`Bearer ${roGrant.token}`);
+    assert.equal(roParent.maxAccessMode, 'read-only');
+    assert.equal(roParent.allowDelegation, true);
+    const rwParent = manualCoordination.subagentParent(`Bearer ${a.token}`);
+    assert.equal(rwParent.maxAccessMode, 'workspace-write');
+    manualCoordination.revokeToken(roGrant.token);
+
     console.log('Manual coordination MCP transport passed');
   } finally {
     await Promise.all(clients.map(client => client.close()));

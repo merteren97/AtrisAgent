@@ -4,6 +4,7 @@ import path from 'path';
 import { spawn, type ChildProcess } from 'child_process';
 import { fileURLToPath } from 'node:url';
 import {
+  ATRIS_MCP_ALLOWED_TOOLS,
   appendControlPlaneInstructions,
   claudeAllowedMcpTools,
   codexControlPlaneArgs,
@@ -52,7 +53,18 @@ async function runTests() {
   assert(session.token === secretToken && session.serverName === 'atris' && session.runtimeToken === runtimeToken, 'Runtime grant and sidecar token are attached to the exact Atris agent session');
 
   const codexArgs = codexControlPlaneArgs(session);
+  assert(ATRIS_MCP_ALLOWED_TOOLS.length === 20, 'ATRIS_MCP_ALLOWED_TOOLS exposes all 20 control-plane tools');
+  assert(
+    ['agent_list_models', 'agent_steer', 'agent_stop', 'task_revise', 'plan_mutate', 'artifact_list', 'artifact_read', 'task_get_changed_files', 'task_get_diff']
+      .every((tool) => (ATRIS_MCP_ALLOWED_TOOLS as readonly string[]).includes(tool)),
+    'ATRIS_MCP_ALLOWED_TOOLS includes the Phase 1 control-plane inspection and steering tools',
+  );
   assert(codexArgs.some((value) => value.includes('mcp_servers.atris.command')), 'Codex receives an Atris MCP server through normal config overrides');
+  assert(
+    codexArgs.includes('mcp_servers.atris.tools.task_get_diff.approval_mode="approve"')
+      && codexArgs.includes('mcp_servers.atris.tools.agent_spawn.approval_mode="approve"'),
+    'Codex config pre-approves Atris control-plane MCP tools under approval_policy="never"',
+  );
   assert(!codexArgs.join(' ').includes(secretToken), 'Codex command-line arguments never contain the control-plane token');
   assert(!codexArgs.join(' ').includes(runtimeToken), 'Codex arguments never contain the runtime token');
   assert(codexArgs.includes('mcp_servers.atris.env_vars=["ATRIS_CONTROL_PLANE_URL","ATRIS_CONTROL_PLANE_TOKEN","ATRIS_RUNTIME_TOKEN"]'), 'Codex explicitly forwards required environment names to the filtered MCP child');
@@ -118,6 +130,7 @@ async function runTests() {
   const openCodeV2 = JSON.parse(opencodeControlPlaneConfig(session, '2.0.0')!);
   assert(Boolean(openCodeV1.mcp?.atris?.command), 'OpenCode stable config receives a local Atris MCP server');
   assert(Boolean(openCodeV2.mcp?.servers?.atris?.command), 'OpenCode v2 config receives the v2 local MCP server shape');
+  assert(openCodeV1.permission?.['atris_*'] === 'allow' && openCodeV2.permission?.['atris_*'] === 'allow', 'OpenCode configs auto-allow atris_* MCP tools');
   assert(!JSON.stringify(openCodeV1).includes(secretToken) && !JSON.stringify(openCodeV2).includes(secretToken), 'OpenCode inline config never contains the bearer token');
 
   const overlay = createAntigravityMcpOverlay(session, options.sessionId, process.cwd())!;
@@ -170,7 +183,9 @@ async function runTests() {
     }, 'planning-agent-1')!;
     assert(Boolean(planningSession) && planningSession.serverName === 'atris_workspace', 'Planning scope prepares an atris_workspace MCP session even when enableCoordinationMcp is false');
     assert((issuedPlanningScope as any)?.planId === 'plan-1' && (issuedPlanningScope as any)?.mode === 'planning_only', 'Planning scope is forwarded to the server-side grant issuer');
-    assert(codexControlPlaneArgs(planningSession).some((arg) => arg.includes('mcp_servers.atris_workspace.command')), 'Codex uses atris_workspace server name for planning sessions');
+    const codexPlanningArgs = codexControlPlaneArgs(planningSession);
+    assert(codexPlanningArgs.some((arg) => arg.includes('mcp_servers.atris_workspace.command')), 'Codex uses atris_workspace server name for planning sessions');
+    assert(codexPlanningArgs.includes('mcp_servers.atris_workspace.tools.plan_patch.approval_mode="approve"'), 'Codex pre-approves planning MCP tools under atris_workspace');
     const planningClaude = createClaudeMcpConfig(planningSession);
     try {
       const text = fs.readFileSync(planningClaude.path!, 'utf8');
@@ -183,6 +198,7 @@ async function runTests() {
     assert(!allowed.some((t) => t.includes('agent_spawn')), 'Claude planning allowlist excludes agent_spawn');
     const ocPlanning = JSON.parse(opencodeControlPlaneConfig(planningSession, '2.0.0')!);
     assert(Boolean(ocPlanning.mcp?.servers?.atris_workspace?.command), 'OpenCode v2 config uses atris_workspace for planning sessions');
+    assert(ocPlanning.permission?.['atris_workspace_*'] === 'allow' && ocPlanning.permission?.['atris_*'] === 'allow', 'OpenCode planning config auto-allows atris_workspace_* MCP tools');
     const agOverlay = createAntigravityMcpOverlay(planningSession, 'planning-agent-1', process.cwd())!;
     try {
       const text = fs.readFileSync(path.join(agOverlay.cwd, '.agents', 'mcp_config.json'), 'utf8');

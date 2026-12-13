@@ -1,15 +1,18 @@
-import { useMemo, useState, type KeyboardEvent } from 'react';
+import { useEffect, useMemo, useState, type KeyboardEvent } from 'react';
 import type { RuntimeType } from '@atris-agent-code/domain';
 import {
   AlertCircle,
   ArrowLeft,
   Bot,
   Check,
+  ChevronRight,
   Clock3,
   FileCode2,
+  FileText,
   FolderGit2,
   Loader2,
   MessageSquare,
+  MessageSquareText,
   Package,
   Send,
   ShieldAlert,
@@ -38,15 +41,186 @@ import { cn } from '@/lib/utils';
 import { useAccountStore } from '@/stores/account-store';
 import { useAgentStore } from '@/stores/agent-store';
 import { useMissionStore, type TimelineItem } from '@/stores/mission-store';
-import { findAgentForTask, useOrchestrationGraphStore } from '@/stores/orchestration-graph-store';
+import {
+  findAgentForTask,
+  useOrchestrationGraphStore,
+  type GraphAgent,
+  type GraphSupervisorDecision,
+  type GraphTaskBrief,
+} from '@/stores/orchestration-graph-store';
 import { useWorkspaceStore } from '@/stores/workspace-store';
 
 export type ScopedInspectorSubTab = 'chat' | 'diff' | 'artifacts' | 'console';
 
-const KNOWN_RUNTIMES = new Set<string>(['codex', 'claude_code', 'antigravity', 'opencode']);
+const KNOWN_RUNTIMES = new Set<string>([
+  'codex',
+  'claude_code',
+  'antigravity',
+  'opencode',
+  'openai_compatible',
+]);
 
 function asRuntimeType(value?: string | null): RuntimeType | null {
   return value && KNOWN_RUNTIMES.has(value) ? (value as RuntimeType) : null;
+}
+
+function formatAgentLabel(id: string, agents: GraphAgent[]): string {
+  if (!id) return 'Unknown';
+  const found = agents.find((a) => a.id === id);
+  if (found) return found.displayName || found.role || id;
+  if (id.startsWith('orchestrator')) return 'Orchestrator';
+  return id;
+}
+
+function SupervisorDecisionFeed({ decisions }: { decisions: GraphSupervisorDecision[] }) {
+  if (!decisions.length) return null;
+  const ordered = [...decisions].reverse();
+  const latest = ordered[0];
+  return (
+    <details className="group shrink-0 border-b border-border/70 bg-muted/20 px-3.5 py-2 text-xs">
+      <summary className="flex cursor-pointer list-none items-center gap-2 select-none text-muted-foreground hover:text-foreground">
+        <ChevronRight className="h-3.5 w-3.5 shrink-0 transition-transform group-open:rotate-90" />
+        <Sparkles className="h-3.5 w-3.5 shrink-0 text-primary" />
+        <span className="shrink-0 font-medium text-foreground">
+          Supervisor Decisions ({decisions.length})
+        </span>
+        {latest && (
+          <span className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground group-open:hidden">
+            [{latest.kind.replace(/_/g, ' ')}] {latest.summary}
+          </span>
+        )}
+      </summary>
+      <div className="mt-2 max-h-48 space-y-1.5 overflow-y-auto border-l-2 border-primary/25 pl-3">
+        {ordered.map((decision) => (
+          <div
+            key={decision.id || decision.decisionId}
+            className="rounded-lg border border-border/60 bg-card/70 px-2.5 py-1.5 text-[11px]"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <Badge variant="outline" className="h-4 px-1.5 text-[9px] uppercase">
+                  {decision.kind.replace(/_/g, ' ')}
+                </Badge>
+                <span className="text-[10px] text-muted-foreground">Epoch {decision.epoch}</span>
+              </div>
+              <span className="text-[10px] text-muted-foreground">
+                {new Date(decision.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+              </span>
+            </div>
+            {decision.summary && (
+              <p className="mt-1 whitespace-pre-wrap text-foreground/90">{decision.summary}</p>
+            )}
+          </div>
+        ))}
+      </div>
+    </details>
+  );
+}
+
+function TaskBriefSection({ brief }: { brief: GraphTaskBrief }) {
+  return (
+    <details className="group rounded-xl border border-border/70 bg-card/60 px-3 py-2 text-xs">
+      <summary className="flex cursor-pointer list-none items-center gap-2 select-none text-muted-foreground hover:text-foreground">
+        <ChevronRight className="h-3.5 w-3.5 shrink-0 transition-transform group-open:rotate-90" />
+        <FileText className="h-3.5 w-3.5 shrink-0 text-primary" />
+        <span className="font-semibold uppercase tracking-wider text-[10px] text-foreground">
+          Task Brief
+        </span>
+        {brief.accessMode && (
+          <Badge variant="outline" className="h-4 px-1.5 text-[9px]">
+            {brief.accessMode}
+          </Badge>
+        )}
+        {typeof brief.revisionRound === 'number' && brief.revisionRound > 0 && (
+          <Badge variant="secondary" className="h-4 px-1.5 text-[9px]">
+            Rev {brief.revisionRound}
+          </Badge>
+        )}
+        {brief.objective && (
+          <span className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground group-open:hidden">
+            {brief.objective}
+          </span>
+        )}
+      </summary>
+      <div className="mt-2.5 space-y-2 border-t border-border/50 pt-2 text-[11px]">
+        {brief.objective && (
+          <div>
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Objective</div>
+            <p className="mt-0.5 whitespace-pre-wrap text-foreground/90">{brief.objective}</p>
+          </div>
+        )}
+        {brief.rationale && (
+          <div>
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Rationale</div>
+            <p className="mt-0.5 whitespace-pre-wrap text-muted-foreground">{brief.rationale}</p>
+          </div>
+        )}
+        {brief.scope && (brief.scope.allowedPaths?.length || brief.scope.forbiddenPaths?.length || brief.scope.nonGoals?.length) ? (
+          <div className="space-y-1">
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Scope</div>
+            {brief.scope.allowedPaths?.length ? (
+              <p className="text-muted-foreground">
+                <span className="font-medium text-foreground/80">Allowed: </span>
+                <span className="font-mono text-[10px]">{brief.scope.allowedPaths.join(', ')}</span>
+              </p>
+            ) : null}
+            {brief.scope.forbiddenPaths?.length ? (
+              <p className="text-muted-foreground">
+                <span className="font-medium text-foreground/80">Forbidden: </span>
+                <span className="font-mono text-[10px]">{brief.scope.forbiddenPaths.join(', ')}</span>
+              </p>
+            ) : null}
+            {brief.scope.nonGoals?.length ? (
+              <p className="text-muted-foreground">
+                <span className="font-medium text-foreground/80">Non-goals: </span>
+                {brief.scope.nonGoals.join('; ')}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
+        {brief.deliverables?.length ? (
+          <div>
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Deliverables</div>
+            <ul className="mt-0.5 list-disc space-y-0.5 pl-4 text-foreground/90">
+              {brief.deliverables.map((item, idx) => <li key={idx}>{item}</li>)}
+            </ul>
+          </div>
+        ) : null}
+        {brief.acceptanceCriteria?.length ? (
+          <div>
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Acceptance Criteria</div>
+            <ul className="mt-0.5 list-disc space-y-0.5 pl-4 text-foreground/90">
+              {brief.acceptanceCriteria.map((item, idx) => <li key={idx}>{item}</li>)}
+            </ul>
+          </div>
+        ) : null}
+        {brief.context?.relevantFiles?.length ? (
+          <div>
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Relevant Files</div>
+            <p className="mt-0.5 font-mono text-[10px] text-muted-foreground">
+              {brief.context.relevantFiles.join(', ')}
+            </p>
+          </div>
+        ) : null}
+        {brief.context?.establishedFacts?.length ? (
+          <div>
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Established Facts</div>
+            <ul className="mt-0.5 list-disc space-y-0.5 pl-4 text-muted-foreground">
+              {brief.context.establishedFacts.map((item, idx) => <li key={idx}>{item}</li>)}
+            </ul>
+          </div>
+        ) : null}
+        {brief.escalationConditions?.length ? (
+          <div>
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Escalation Conditions</div>
+            <ul className="mt-0.5 list-disc space-y-0.5 pl-4 text-muted-foreground">
+              {brief.escalationConditions.map((item, idx) => <li key={idx}>{item}</li>)}
+            </ul>
+          </div>
+        ) : null}
+      </div>
+    </details>
+  );
 }
 
 function statusBadgeVariant(status?: string | null): 'default' | 'secondary' | 'destructive' | 'outline' {
@@ -79,6 +253,11 @@ function WorkerScopedChat({
   const [deliveryNotice, setDeliveryNotice] = useState<{ effective: string; reason?: string } | null>(null);
   const [approvalBusy, setApprovalBusy] = useState<string | null>(null);
   const [approvalError, setApprovalError] = useState<string | null>(null);
+  const [selectedAttemptId, setSelectedAttemptId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSelectedAttemptId(null);
+  }, [taskId, agentId]);
 
   const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId);
   const requestedTask = taskId ? snapshot?.tasks.find((t) => t.id === taskId) : undefined;
@@ -90,17 +269,28 @@ function WorkerScopedChat({
     : undefined;
   const storeAgent = storeAgents.find((a) => a.id === (graphAgent?.id || agentId));
   const graphTask = requestedTask || snapshot?.tasks.find((t) => t.id === graphAgent?.taskId);
-  const latestAttempt = useMemo(() => {
+  const taskAttempts = useMemo(() => {
     const targetAgentId = graphAgent?.id || agentId;
     const targetTaskId = graphTask?.id || taskId;
-    const matching = (snapshot?.attempts || []).filter(
-      (att) => (targetAgentId && att.agentInstanceId === targetAgentId) || (targetTaskId && att.taskId === targetTaskId),
-    );
-    return matching.sort((a, b) => b.attemptNumber - a.attemptNumber)[0];
+    return (snapshot?.attempts || [])
+      .filter((att) =>
+        targetTaskId
+          ? att.taskId === targetTaskId
+          : Boolean(targetAgentId && att.agentInstanceId === targetAgentId),
+      )
+      .sort((a, b) => a.attemptNumber - b.attemptNumber);
   }, [snapshot?.attempts, graphAgent?.id, agentId, graphTask?.id, taskId]);
+  const latestAttempt = taskAttempts[taskAttempts.length - 1];
+  const displayedAttempt =
+    (selectedAttemptId ? taskAttempts.find((att) => att.id === selectedAttemptId) : undefined) ||
+    latestAttempt;
 
   const effectiveAgentId = graphAgent?.id || agentId || null;
-  const runtimeId = graphAgent?.runtimeAdapterId || latestAttempt?.routeAdapterId || '';
+  const runtimeId =
+    displayedAttempt?.routeAdapterId ||
+    graphAgent?.runtimeAdapterId ||
+    latestAttempt?.routeAdapterId ||
+    '';
   const caps = snapshot?.runtimeCapabilities?.[runtimeId]
     || runtimes.find((r) => r.runtimeType === runtimeId)?.adapterCapabilities;
   const agentStatus = graphAgent?.status || storeAgent?.status || 'idle';
@@ -115,17 +305,32 @@ function WorkerScopedChat({
   }, [snapshot?.approvals, graphTask?.id, taskId]);
 
   const workerTimeline = useMemo(() => {
-    const targetAgentId = effectiveAgentId;
+    const targetAgentId = displayedAttempt?.agentInstanceId || effectiveAgentId;
     const targetTaskId = graphTask?.id || taskId;
+    const hasAttemptScopedItems = Boolean(
+      displayedAttempt &&
+      timeline.some((item) => item.metadata?.attemptId === displayedAttempt.id),
+    );
     return timeline.filter((item: TimelineItem) => {
       if (item.eventType?.startsWith('process_')) return false;
+      if (hasAttemptScopedItems && displayedAttempt) {
+        if (typeof item.metadata?.attemptId === 'string') {
+          return item.metadata.attemptId === displayedAttempt.id;
+        }
+      }
       const metaAgentId = typeof item.metadata?.agentInstanceId === 'string' ? item.metadata.agentInstanceId : undefined;
       const metaTaskId = typeof item.metadata?.taskId === 'string' ? item.metadata.taskId : undefined;
       if (targetAgentId && metaAgentId === targetAgentId) return true;
-      if (targetTaskId && metaTaskId === targetTaskId) return true;
+      if (
+        (!selectedAttemptId || !displayedAttempt || displayedAttempt.id === latestAttempt?.id) &&
+        targetTaskId &&
+        metaTaskId === targetTaskId
+      ) {
+        return true;
+      }
       return false;
     });
-  }, [timeline, effectiveAgentId, graphTask?.id, taskId]);
+  }, [timeline, effectiveAgentId, graphTask?.id, taskId, displayedAttempt, selectedAttemptId, latestAttempt?.id]);
 
   const coalescedWorkerItems = useMemo(() => {
     type CoalescedWorkerEntry =
@@ -161,6 +366,17 @@ function WorkerScopedChat({
     if (!effectiveAgentId || !snapshot?.directives?.length) return [];
     return snapshot.directives.filter((d) => d.targetAgentId === effectiveAgentId);
   }, [snapshot?.directives, effectiveAgentId]);
+
+  const workerMessages = useMemo(() => {
+    if (!effectiveAgentId || !snapshot?.messages?.length) return [];
+    const targetIds = new Set<string>([effectiveAgentId]);
+    if (displayedAttempt?.agentInstanceId) targetIds.add(displayedAttempt.agentInstanceId);
+    return snapshot.messages.filter(
+      (msg) => targetIds.has(msg.fromAgentId) || targetIds.has(msg.toAgentId),
+    );
+  }, [snapshot?.messages, effectiveAgentId, displayedAttempt?.agentInstanceId]);
+
+  const taskBrief = graphTask?.taskBrief || graphTask?.taskBriefJson || null;
 
   const decideApproval = async (approvalId: string, decision: 'approved' | 'rejected') => {
     setApprovalBusy(approvalId);
@@ -215,19 +431,50 @@ function WorkerScopedChat({
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {/* Worker metadata bar */}
-      {(latestAttempt || graphTask) && (
-        <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-b border-border/70 bg-muted/20 px-4 py-2 text-[11px] text-muted-foreground">
-          {latestAttempt && (
-            <span>Attempt #{latestAttempt.attemptNumber} · <span className="capitalize text-foreground/80">{latestAttempt.status}</span></span>
-          )}
-          {latestAttempt?.worktreePath && (
-            <span className="flex min-w-0 items-center gap-1 truncate font-mono text-[10px]" title={latestAttempt.worktreePath}>
-              <FolderGit2 className="h-3 w-3 shrink-0" />
-              <span className="truncate">{latestAttempt.worktreePath}</span>
-            </span>
-          )}
-          {latestAttempt?.routeReasoningLevel && (
-            <span>Reasoning: <strong className="font-medium text-foreground/80">{latestAttempt.routeReasoningLevel}</strong></span>
+      {(displayedAttempt || graphTask) && (
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-1.5 border-b border-border/70 bg-muted/20 px-4 py-2 text-[11px] text-muted-foreground">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 min-w-0">
+            {displayedAttempt && (
+              <span>
+                Attempt #{displayedAttempt.attemptNumber} ·{' '}
+                <span className="capitalize text-foreground/80">{displayedAttempt.status}</span>
+              </span>
+            )}
+            {displayedAttempt?.worktreePath && (
+              <span className="flex min-w-0 items-center gap-1 truncate font-mono text-[10px]" title={displayedAttempt.worktreePath}>
+                <FolderGit2 className="h-3 w-3 shrink-0" />
+                <span className="truncate">{displayedAttempt.worktreePath}</span>
+              </span>
+            )}
+            {displayedAttempt?.routeReasoningLevel && (
+              <span>Reasoning: <strong className="font-medium text-foreground/80">{displayedAttempt.routeReasoningLevel}</strong></span>
+            )}
+          </div>
+          {taskAttempts.length > 1 && (
+            <div className="flex items-center gap-1 shrink-0" role="group" aria-label="Switch attempt">
+              {taskAttempts.map((att) => {
+                const active = displayedAttempt?.id === att.id;
+                const isFailed = ['failed', 'error', 'cancelled'].includes((att.status || '').toLowerCase());
+                return (
+                  <button
+                    key={att.id}
+                    type="button"
+                    onClick={() => setSelectedAttemptId(att.id)}
+                    title={`Attempt #${att.attemptNumber} (${att.status})`}
+                    className={cn(
+                      'rounded border px-1.5 py-0.5 text-[10px] font-medium transition-colors',
+                      active
+                        ? 'border-primary bg-primary/15 text-primary'
+                        : isFailed
+                          ? 'border-destructive/40 bg-destructive/5 text-destructive hover:bg-destructive/10'
+                          : 'border-border bg-background text-muted-foreground hover:text-foreground',
+                    )}
+                  >
+                    #{att.attemptNumber}
+                  </button>
+                );
+              })}
+            </div>
           )}
         </div>
       )}
@@ -282,6 +529,41 @@ function WorkerScopedChat({
               </div>
               <p className="font-medium text-foreground">{graphTask.title}</p>
               <p className="mt-1 whitespace-pre-wrap text-muted-foreground">{graphTask.description}</p>
+            </div>
+          )}
+
+          {taskBrief && <TaskBriefSection brief={taskBrief} />}
+
+          {workerMessages.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                <MessageSquareText className="h-3 w-3" />
+                Agent Messages ({workerMessages.length})
+              </div>
+              {workerMessages.map((msg) => {
+                const fromLabel = formatAgentLabel(msg.fromAgentId, snapshot?.agents || []);
+                const toLabel = formatAgentLabel(msg.toAgentId, snapshot?.agents || []);
+                return (
+                  <div key={msg.id} className="rounded-lg border border-border/70 bg-muted/30 px-3 py-2 text-xs">
+                    <div className="flex items-center justify-between gap-2 text-[10px] text-muted-foreground">
+                      <span className="font-medium text-foreground">
+                        {fromLabel} → {toLabel}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        {msg.kind && (
+                          <Badge variant="outline" className="h-4 px-1.5 text-[9px] capitalize">
+                            {msg.kind.replace(/_/g, ' ')}
+                          </Badge>
+                        )}
+                        <span>
+                          {new Date(msg.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                        </span>
+                      </div>
+                    </div>
+                    <p className="mt-1 whitespace-pre-wrap text-foreground/90">{msg.content}</p>
+                  </div>
+                );
+              })}
             </div>
           )}
 
@@ -365,24 +647,25 @@ function WorkerScopedChat({
             })
           )}
 
-          {latestAttempt?.resultSummary && (
+          {displayedAttempt?.resultSummary && (
             <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3 text-xs">
               <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-emerald-400">
-                Attempt Summary
+                Attempt #{displayedAttempt.attemptNumber} Summary
               </div>
-              <MarkdownContent content={latestAttempt.resultSummary} cwd={activeWorkspace?.path} />
+              <MarkdownContent content={displayedAttempt.resultSummary} cwd={activeWorkspace?.path} />
             </div>
           )}
 
-          {latestAttempt?.error &&
-            !['completed', 'done', 'running'].includes((latestAttempt.status || '').toLowerCase()) &&
-            !['completed', 'done', 'running'].includes((graphTask?.status || '').toLowerCase()) && (
+          {displayedAttempt?.error &&
+            !['completed', 'done', 'running'].includes((displayedAttempt.status || '').toLowerCase()) &&
+            (displayedAttempt.id !== latestAttempt?.id ||
+              !['completed', 'done', 'running'].includes((graphTask?.status || '').toLowerCase())) && (
             <div className="rounded-xl border border-destructive/30 bg-destructive/5 p-3 text-xs text-destructive">
               <div className="mb-1 flex items-center gap-1.5 font-semibold">
                 <AlertCircle className="h-3.5 w-3.5" />
-                Attempt Error
+                Attempt #{displayedAttempt.attemptNumber} Error
               </div>
-              <p className="whitespace-pre-wrap">{latestAttempt.error}</p>
+              <p className="whitespace-pre-wrap">{displayedAttempt.error}</p>
             </div>
           )}
         </div>
@@ -487,13 +770,31 @@ export function ScopedChatInspector({
     ? storeAgents.find((a) => a.id === (selectedGraphAgent?.id || selectedAgentId))
     : undefined;
 
+  const selectedLatestAttempt = isWorkerScoped && snapshot
+    ? snapshot.attempts
+        .filter(
+          (att) =>
+            (selectedTask && att.taskId === selectedTask.id) ||
+            (selectedGraphAgent && att.agentInstanceId === selectedGraphAgent.id),
+        )
+        .sort((a, b) => b.attemptNumber - a.attemptNumber)[0]
+    : undefined;
+
   const workerDisplayName = selectedGraphAgent?.displayName
     || selectedStoreAgent?.displayName
     || selectedTask?.title
     || (selectedGraphAgent?.role ? `${selectedGraphAgent.role} worker` : 'Worker');
-  const workerRuntime = asRuntimeType(selectedGraphAgent?.runtimeAdapterId);
+  const workerRuntime = asRuntimeType(
+    selectedLatestAttempt?.routeAdapterId || selectedGraphAgent?.runtimeAdapterId,
+  );
   const workerStatus = selectedGraphAgent?.status || selectedStoreAgent?.status || selectedTask?.status;
-  const workerModel = selectedGraphAgent?.runtimeAdapterId === 'external_mcp' ? 'External MCP' : selectedGraphAgent?.modelProfileId || selectedStoreAgent?.model || selectedTask?.routePreference?.modelDisplayName;
+  const workerModel = (selectedLatestAttempt?.routeAdapterId || selectedGraphAgent?.runtimeAdapterId) === 'external_mcp'
+    ? 'External MCP'
+    : selectedLatestAttempt?.routeRuntimeModelId
+      || selectedLatestAttempt?.routeModelCatalogId
+      || selectedGraphAgent?.modelProfileId
+      || selectedStoreAgent?.model
+      || selectedTask?.routePreference?.modelDisplayName;
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border bg-card/60 shadow-sm">
@@ -596,6 +897,9 @@ export function ScopedChatInspector({
         ) : (
           <div className="flex min-h-0 flex-1 flex-col">
             <CoordinatorChat>
+            {snapshot?.decisions && snapshot.decisions.length > 0 && (
+              <SupervisorDecisionFeed decisions={snapshot.decisions} />
+            )}
             <ChatTimeline />
             {missionId && <ChatChangeSummary endpoint={`/missions/${encodeURIComponent(missionId)}/changes`} />}
             <ChatComposer />

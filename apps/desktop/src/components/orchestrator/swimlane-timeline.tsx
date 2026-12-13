@@ -10,6 +10,8 @@ import {
 import {
   findAgentForTask,
   selectActivePlanTasks,
+  useOrchestrationGraphStore,
+  type GraphAttempt,
   type MissionGraphSnapshot,
 } from '@/stores/orchestration-graph-store';
 import { cn } from '@/lib/utils';
@@ -24,16 +26,34 @@ const BAR_COLORS: Record<NodeVisualStatus, string> = {
   idle: 'bg-muted-foreground/35 border-muted-foreground/40',
   running: 'bg-primary/80 border-primary animate-pulse',
   waiting_approval: 'bg-amber-500/80 border-amber-500',
+  revising: 'bg-purple-500/80 border-purple-500',
+  env_blocked: 'bg-orange-500/80 border-orange-500',
   completed: 'bg-emerald-500/75 border-emerald-500',
   failed: 'bg-destructive/80 border-destructive',
 };
+
+const DONE_TASK_STATUSES = new Set(['done', 'completed', 'verified', 'applied']);
+
+function resolveAttemptSegmentStatus(
+  attempt: GraphAttempt,
+  isLatest: boolean,
+  taskVisualStatus: NodeVisualStatus,
+): NodeVisualStatus {
+  if (isLatest) return taskVisualStatus;
+  const status = (attempt.status || '').toLowerCase();
+  if (status === 'running' || status === 'in_progress') return 'running';
+  if (status === 'completed' || status === 'done') return 'completed';
+  if (status === 'failed' || status === 'error' || status === 'cancelled') return 'failed';
+  return 'idle';
+}
 
 export function SwimlaneTimeline({
   snapshot,
   selectedNodeId,
   onSelectScope,
 }: SwimlaneTimelineProps) {
-  const { agents, attempts, approvals } = snapshot;
+  const { agents, attempts, approvals, dependencies } = snapshot;
+  const outcomeByTaskId = useOrchestrationGraphStore((s) => s.outcomeByTaskId);
   const tasks = selectActivePlanTasks(snapshot);
 
   if (tasks.length === 0) {
@@ -44,6 +64,7 @@ export function SwimlaneTimeline({
     );
   }
 
+  const taskById = new Map(tasks.map((t) => [t.id, t]));
   const timestamps: number[] = [];
   for (const task of tasks) {
     const tCreated = Date.parse(task.createdAt);
@@ -78,27 +99,39 @@ export function SwimlaneTimeline({
 
       {tasks.map((task) => {
         const agent = findAgentForTask(agents, task.id, task.assignedAgentId);
-        const taskAttempts = attempts.filter((a) => a.taskId === task.id);
+        const taskAttempts = attempts
+          .filter((a) => a.taskId === task.id)
+          .sort((a, b) => a.attemptNumber - b.attemptNumber);
         const latestAttempt = taskAttempts[taskAttempts.length - 1];
         const pendingApproval = approvals.find(
           (ap) => ap.taskId === task.id && ap.status === 'pending',
         );
-        const visualStatus = resolveTaskVisualState(task, agent, pendingApproval, latestAttempt);
-        const startMs = Date.parse(
-          latestAttempt?.startedAt || agent?.startedAt || task.createdAt,
-        );
-        const endMs = latestAttempt?.completedAt || agent?.completedAt || task.completedAt
-          ? Date.parse((latestAttempt?.completedAt || agent?.completedAt || task.completedAt)!)
-          : maxTime;
+        const outcome = outcomeByTaskId[task.id] || snapshot.taskOutcomes?.[task.id];
+        const visualStatus = resolveTaskVisualState(task, agent, pendingApproval, latestAttempt, outcome);
 
-        const safeStart = Number.isNaN(startMs) ? minTime : Math.max(minTime, startMs);
-        const safeEnd = Number.isNaN(endMs) ? maxTime : Math.max(safeStart + 200, endMs);
+        const upstreamIds = new Set<string>([
+          ...(Array.isArray(task.dependsOn) ? task.dependsOn : []),
+          ...dependencies.filter((d) => d.taskId === task.id).map((d) => d.dependsOnTaskId),
+        ]);
+        const hasUnmetDependency = Array.from(upstreamIds).some((depId) => {
+          const depTask = taskById.get(depId);
+          return depTask && !DONE_TASK_STATUSES.has((depTask.status || '').toLowerCase());
+        });
 
-        const leftPct = Math.min(92, Math.max(0, ((safeStart - minTime) / totalSpan) * 100));
-        const widthPct = Math.max(6, Math.min(100 - leftPct, ((safeEnd - safeStart) / totalSpan) * 100));
+        const waitStateLabel =
+          visualStatus === 'waiting_approval'
+            ? 'Awaiting approval'
+            : visualStatus === 'env_blocked'
+              ? 'Env blocked'
+              : visualStatus === 'revising'
+                ? 'Revising'
+                : visualStatus === 'idle' && hasUnmetDependency
+                  ? 'Waiting for dependency'
+                  : null;
 
         const modelName =
           (task.routePreference?.modelDisplayName as string | undefined) ||
+          latestAttempt?.routeRuntimeModelId ||
           latestAttempt?.routeModelCatalogId ||
           agent?.modelProfileId ||
           'Auto';
@@ -106,12 +139,21 @@ export function SwimlaneTimeline({
           latestAttempt?.routeAdapterId || agent?.runtimeAdapterId,
           modelName,
         );
-        const duration = formatDurationMs(
-          latestAttempt?.startedAt || agent?.startedAt || task.createdAt,
-          latestAttempt?.completedAt || agent?.completedAt || task.completedAt,
-        );
 
         const isSelected = selectedNodeId === task.id;
+
+        const fallbackStartMs = Date.parse(agent?.startedAt || task.createdAt);
+        const fallbackEndMs = agent?.completedAt || task.completedAt
+          ? Date.parse((agent?.completedAt || task.completedAt)!)
+          : maxTime;
+        const safeFallbackStart = Number.isNaN(fallbackStartMs) ? minTime : Math.max(minTime, fallbackStartMs);
+        const safeFallbackEnd = Number.isNaN(fallbackEndMs) ? maxTime : Math.max(safeFallbackStart + 200, fallbackEndMs);
+        const fallbackLeftPct = Math.min(92, Math.max(0, ((safeFallbackStart - minTime) / totalSpan) * 100));
+        const fallbackWidthPct = Math.max(6, Math.min(100 - fallbackLeftPct, ((safeFallbackEnd - safeFallbackStart) / totalSpan) * 100));
+        const fallbackDuration = formatDurationMs(
+          agent?.startedAt || task.createdAt,
+          agent?.completedAt || task.completedAt,
+        );
 
         return (
           <button
@@ -130,26 +172,93 @@ export function SwimlaneTimeline({
                   {agent?.displayName || task.title}
                 </span>
               </div>
-              <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-muted-foreground">
+              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-muted-foreground">
                 <span className="truncate">{shortModelLabel(modelName)}</span>
+                {taskAttempts.length > 1 && (
+                  <span className="rounded bg-muted px-1 text-[9px] font-medium">
+                    {taskAttempts.length} attempts
+                  </span>
+                )}
                 {(task.worktreeId || agent?.worktreeId) && (
                   <span className="inline-flex items-center gap-0.5 rounded bg-secondary px-1 py-0.2 text-[9px] text-secondary-foreground">
                     <GitBranch className="h-2.5 w-2.5" /> wt
                   </span>
                 )}
               </div>
+              {waitStateLabel && (
+                <div
+                  className={cn(
+                    'mt-0.5 truncate text-[10px] font-medium',
+                    visualStatus === 'waiting_approval'
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : visualStatus === 'env_blocked'
+                        ? 'text-orange-600 dark:text-orange-400'
+                        : visualStatus === 'revising'
+                          ? 'text-purple-600 dark:text-purple-400'
+                          : 'text-muted-foreground',
+                  )}
+                >
+                  {waitStateLabel}
+                </div>
+              )}
             </div>
 
             <div className="relative h-6 flex-1 rounded-md bg-muted/60 overflow-hidden border border-border/50">
-              <div
-                style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-                className={cn(
-                  'absolute top-1 bottom-1 rounded border transition-all flex items-center px-1.5 text-[10px] font-medium text-white',
-                  BAR_COLORS[visualStatus],
-                )}
-              >
-                <span className="truncate">{duration || visualStatus.replace(/_/g, ' ')}</span>
-              </div>
+              {taskAttempts.length === 0 ? (
+                <div
+                  style={{ left: `${fallbackLeftPct}%`, width: `${fallbackWidthPct}%` }}
+                  className={cn(
+                    'absolute top-1 bottom-1 rounded border transition-all flex items-center px-1.5 text-[10px] font-medium text-white',
+                    BAR_COLORS[visualStatus],
+                  )}
+                >
+                  <span className="truncate">
+                    {waitStateLabel || fallbackDuration || visualStatus.replace(/_/g, ' ')}
+                  </span>
+                </div>
+              ) : (
+                taskAttempts.map((attempt, idx) => {
+                  const isLatest = idx === taskAttempts.length - 1;
+                  const segStatus = resolveAttemptSegmentStatus(attempt, isLatest, visualStatus);
+                  const aStart = Date.parse(attempt.startedAt || task.createdAt);
+                  const aEnd = attempt.completedAt
+                    ? Date.parse(attempt.completedAt)
+                    : isLatest && (agent?.completedAt || task.completedAt)
+                      ? Date.parse((agent?.completedAt || task.completedAt)!)
+                      : maxTime;
+                  const safeStart = Number.isNaN(aStart) ? minTime : Math.max(minTime, aStart);
+                  const safeEnd = Number.isNaN(aEnd) ? maxTime : Math.max(safeStart + 200, aEnd);
+                  const leftPct = Math.min(95, Math.max(0, ((safeStart - minTime) / totalSpan) * 100));
+                  const widthPct = Math.max(4, Math.min(100 - leftPct, ((safeEnd - safeStart) / totalSpan) * 100));
+                  const attemptDuration = formatDurationMs(attempt.startedAt, attempt.completedAt);
+                  const segLabel =
+                    isLatest && waitStateLabel
+                      ? `#${attempt.attemptNumber} · ${waitStateLabel}`
+                      : attemptDuration
+                        ? `#${attempt.attemptNumber} · ${attemptDuration}`
+                        : `#${attempt.attemptNumber}`;
+                  return (
+                    <div
+                      key={attempt.id}
+                      style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                      title={[
+                        `Attempt #${attempt.attemptNumber}`,
+                        attempt.status,
+                        attemptDuration,
+                        attempt.error,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                      className={cn(
+                        'absolute top-1 bottom-1 rounded border transition-all flex items-center px-1 text-[10px] font-medium text-white',
+                        BAR_COLORS[segStatus],
+                      )}
+                    >
+                      <span className="truncate">{segLabel}</span>
+                    </div>
+                  );
+                })
+              )}
             </div>
           </button>
         );

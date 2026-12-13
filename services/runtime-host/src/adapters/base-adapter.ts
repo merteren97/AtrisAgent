@@ -1,4 +1,5 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import type { ChildProcess } from 'child_process';
 import type { LocalEventBus } from '@atris-agent-code/event-bus';
@@ -42,6 +43,8 @@ export interface SpawnAgentOptions {
   isolated?: boolean;
   worktreePath?: string;
   cwd?: string;
+  readableRoots?: string[];
+  trustProfile?: 'ask' | 'review' | 'auto';
   command?: string;
   args?: string[];
   env?: Record<string, string>;
@@ -101,27 +104,43 @@ function sanitizeAttachmentFilename(rawName: string | undefined, fallbackId: str
 
 export interface StagedWorkspaceAttachments {
   staged: StagedWorkspaceAttachment[];
+  stageDir?: string;
   cleanup: () => void;
 }
 
 /**
  * Safely copies validated attachments into `<workspacePath>/.atris-attachments/`
- * with strict path-traversal guards so CLI runtimes without native file parts
- * can inspect them inside their assigned workspace, and returns an idempotent
- * `cleanup()` handle so staged files never pollute Git repos/worktrees.
+ * (or `%TEMP%/AtrisAgent/attachments/<sessionId>` when `options.readOnly` is
+ * true, so read-only roles never dirty Git worktrees) with strict path-traversal
+ * guards and returns an idempotent `cleanup()` handle.
  */
 export function stageWorkspaceAttachments(
   workspacePath: string,
   attachments?: ProviderAttachment[],
+  options?: { readOnly?: boolean; sessionId?: string },
 ): StagedWorkspaceAttachments {
   const valid = validateLocalAttachments(attachments);
   if (!valid.length) return { staged: [], cleanup: () => undefined };
-  const workspaceRoot = path.resolve(workspacePath);
-  const stageDir = path.resolve(workspaceRoot, '.atris-attachments');
-  const stageRel = path.relative(workspaceRoot, stageDir);
-  if (!stageRel || stageRel.startsWith('..') || path.isAbsolute(stageRel)) {
-    throw new Error('Invalid attachment staging directory.');
+
+  const useTempDir = Boolean(options?.readOnly);
+  let stageDir: string;
+  if (useTempDir) {
+    const safeSessionId = sanitizeAttachmentFilename(options?.sessionId, crypto.randomUUID());
+    const tempBase = path.resolve(os.tmpdir(), 'AtrisAgent', 'attachments');
+    stageDir = path.resolve(tempBase, safeSessionId);
+    const stageRel = path.relative(tempBase, stageDir);
+    if (!stageRel || stageRel.startsWith('..') || path.isAbsolute(stageRel)) {
+      throw new Error('Invalid temporary attachment staging directory.');
+    }
+  } else {
+    const workspaceRoot = path.resolve(workspacePath);
+    stageDir = path.resolve(workspaceRoot, '.atris-attachments');
+    const stageRel = path.relative(workspaceRoot, stageDir);
+    if (!stageRel || stageRel.startsWith('..') || path.isAbsolute(stageRel)) {
+      throw new Error('Invalid attachment staging directory.');
+    }
   }
+
   fs.mkdirSync(stageDir, { recursive: true });
   const usedNames = new Set<string>();
   const staged: StagedWorkspaceAttachment[] = [];
@@ -140,13 +159,14 @@ export function stageWorkspaceAttachments(
     fs.copyFileSync(attachment.providerPath, targetPath);
     staged.push({
       attachment,
-      relativePath: `.atris-attachments/${fileName}`,
+      relativePath: useTempDir ? targetPath : `.atris-attachments/${fileName}`,
       stagedPath: targetPath,
     });
   }
   let cleaned = false;
   return {
     staged,
+    stageDir,
     cleanup: () => {
       if (cleaned) return;
       cleaned = true;
@@ -158,7 +178,9 @@ export function stageWorkspaceAttachments(
         }
       }
       try {
-        if (fs.existsSync(stageDir) && fs.readdirSync(stageDir).length === 0) {
+        if (useTempDir) {
+          fs.rmSync(stageDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 30 });
+        } else if (fs.existsSync(stageDir) && fs.readdirSync(stageDir).length === 0) {
           fs.rmdirSync(stageDir);
         }
       } catch {

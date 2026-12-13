@@ -56,6 +56,7 @@ interface SupervisorSession {
   profileId?: string;
   agentProfileId?: string;
   cwd: string;
+  enableCoordinationMcp?: boolean;
   busy: boolean;
   discarded?: boolean;
   lastUsedAt: number;
@@ -500,11 +501,13 @@ export class RuntimeHostV2 extends LegacyRuntimeHost {
     }
     const turnBus = new LocalEventBus();
     const cwd = request.workspacePath || this.v2WorkspacePath;
+    const enableCoordinationMcp = request.enableCoordinationMcp === true;
     let continuity = this.supervisorSessions.get(request.missionId);
     let continuityRejected = false;
     if (continuity?.busy) throw new Error('A supervisor turn is already in flight for this conversation.');
     if (continuity && (continuity.adapterId !== route.adapterId || continuity.profileId !== route.profile?.id
       || continuity.agentProfileId !== agentProfile.profile.id
+      || Boolean(continuity.enableCoordinationMcp) !== enableCoordinationMcp
       || !(await continuity.adapter.probeProviderSession(continuity.providerSessionId, { profileId: continuity.profileId, cwd: continuity.cwd })))) {
       await this.discardSupervisorSession(request.missionId);
       continuity = undefined;
@@ -523,7 +526,7 @@ export class RuntimeHostV2 extends LegacyRuntimeHost {
         && await adapter.probeProviderSession(persisted.providerSessionId, { profileId: route.profile?.id, cwd })) {
         continuity = {
           adapter, adapterId: route.adapterId as RuntimeType, providerSessionId: persisted.providerSessionId,
-          profileId: route.profile?.id, agentProfileId: agentProfile.profile.id, cwd, busy: false, lastUsedAt: Date.now(),
+          profileId: route.profile?.id, agentProfileId: agentProfile.profile.id, cwd, enableCoordinationMcp, busy: false, lastUsedAt: Date.now(),
         };
         this.supervisorSessions.set(request.missionId, continuity);
       }
@@ -532,6 +535,7 @@ export class RuntimeHostV2 extends LegacyRuntimeHost {
 
     const sessionId = `orchestrator-${request.turnId}`;
     const syntheticMissionId = `supervisor-${request.missionId}`;
+    const effectiveMissionId = enableCoordinationMcp ? request.missionId : syntheticMissionId;
     const syntheticTaskId = `turn-${request.turnId}`;
     const supervisorAttemptId = crypto.randomUUID();
     const unregisterQuestions = this.registerQuestionSessionAdapter(sessionId, adapter, request.missionId);
@@ -645,7 +649,7 @@ export class RuntimeHostV2 extends LegacyRuntimeHost {
     let outcome: 'completed' | 'failed' = 'failed';
     try {
       try {
-        emitObservation({ type: 'process_started', model: route.model?.displayName || route.model?.runtimeModelId, phase: 'turn', agentProfileId: agentProfile.profile.id, agentProfileName: agentProfile.profile.name });
+        emitObservation({ type: 'process_started', model: route.model?.displayName || route.model?.runtimeModelId, phase: request.phase || 'turn', agentProfileId: agentProfile.profile.id, agentProfileName: agentProfile.profile.name });
         const requestAttachments = Array.isArray((request as SupervisorTurnRuntimeRequest & { attachments?: unknown[] }).attachments)
           ? (request as SupervisorTurnRuntimeRequest & { attachments?: any[] }).attachments
           : undefined;
@@ -653,7 +657,7 @@ export class RuntimeHostV2 extends LegacyRuntimeHost {
           sessionId,
           attemptId: supervisorAttemptId,
           taskId: syntheticTaskId,
-          missionId: syntheticMissionId,
+          missionId: effectiveMissionId,
           prompt: [
             `Agent profile: ${agentProfile.profile.name}${agentProfile.profile.specialty ? ` (${agentProfile.profile.specialty})` : ''}`,
             agentProfile.profile.instructions ? `Profile instructions:\n${agentProfile.profile.instructions}` : undefined,
@@ -672,14 +676,14 @@ export class RuntimeHostV2 extends LegacyRuntimeHost {
           isolated: false,
           cwd,
           attachments: requestAttachments,
-          enableCoordinationMcp: false,
+          enableCoordinationMcp,
           providerSessionId: continuity?.providerSessionId,
           preserveProviderSession: capabilities.reuseWhileAlive,
         });
         if (capabilities.reuseWhileAlive) {
           const reusable = continuity || {
             adapter, adapterId: route.adapterId as RuntimeType, providerSessionId: spawned.runtimeSessionId || spawned.id,
-            profileId: route.profile?.id, agentProfileId: agentProfile.profile.id, cwd, busy: true, lastUsedAt: Date.now(),
+            profileId: route.profile?.id, agentProfileId: agentProfile.profile.id, cwd, enableCoordinationMcp, busy: true, lastUsedAt: Date.now(),
           };
           this.supervisorSessions.set(request.missionId, reusable);
           continuity = reusable;

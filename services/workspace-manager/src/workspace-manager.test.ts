@@ -6,6 +6,7 @@ import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import * as schema from '@atris-agent-code/database';
 import type { AtrisDatabase } from '@atris-agent-code/database';
+import { LocalEventBus } from '@atris-agent-code/event-bus';
 import { WorktreeManager } from './worktree-manager';
 import { CheckpointManager, isSafeCheckpointId, isValidGitCommitSha } from './checkpoint-manager';
 import { WorkspaceManager } from './workspace-manager';
@@ -59,7 +60,8 @@ async function runTests() {
       PRAGMA foreign_keys = ON;
       CREATE TABLE workspaces (id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL, git_initialized INTEGER NOT NULL DEFAULT 0, last_opened_at TEXT, last_team_template_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
       CREATE TABLE missions (id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'draft', team_template_id TEXT NOT NULL DEFAULT '', plan_id TEXT, execution_mode TEXT NOT NULL DEFAULT 'balanced', automation_policy TEXT, active_run_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, completed_at TEXT);
-      CREATE TABLE tasks (id TEXT PRIMARY KEY, mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE, plan_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'planned', priority TEXT NOT NULL DEFAULT 'medium', assigned_agent_id TEXT, assigned_role TEXT, agent_profile_id TEXT, specialty TEXT, route_preference TEXT, required_capabilities TEXT NOT NULL, depends_on TEXT NOT NULL, worktree_id TEXT, target_descriptor TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, completed_at TEXT);
+      CREATE TABLE tasks (id TEXT PRIMARY KEY, mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE, plan_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'planned', priority TEXT NOT NULL DEFAULT 'medium', assigned_agent_id TEXT, assigned_role TEXT, agent_profile_id TEXT, specialty TEXT, route_preference TEXT, required_capabilities TEXT NOT NULL, depends_on TEXT NOT NULL, worktree_id TEXT, target_descriptor TEXT, parent_task_id TEXT, access_mode TEXT, task_brief_json TEXT, revision_of_task_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, completed_at TEXT);
+      CREATE TABLE artifacts (id TEXT PRIMARY KEY, mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE, task_id TEXT, run_id TEXT, agent_instance_id TEXT, type TEXT NOT NULL, name TEXT NOT NULL, path TEXT, content TEXT, content_hash TEXT, metadata_json TEXT, size_bytes INTEGER, created_at TEXT NOT NULL);
       CREATE TABLE task_attempts (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE, agent_instance_id TEXT NOT NULL, agent_profile_id TEXT, attempt_number INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'running', worktree_path TEXT, runtime_session_id TEXT, route_adapter_id TEXT, route_provider TEXT, route_account_profile_id TEXT, route_model_catalog_id TEXT, route_runtime_model_id TEXT, route_reasoning_level TEXT, route_source TEXT, route_selection_mode TEXT, provider_session_id TEXT, heartbeat_at TEXT, lease_expires_at TEXT, retryable INTEGER NOT NULL DEFAULT 0, claimed_at TEXT NOT NULL, started_at TEXT NOT NULL, completed_at TEXT, error TEXT, result_summary TEXT, review_pack TEXT);
       CREATE UNIQUE INDEX idx_task_attempts_task_number ON task_attempts(task_id, attempt_number);
       CREATE TABLE team_templates (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', max_parallel_agents INTEGER, worker_pools TEXT, is_default INTEGER DEFAULT 0, created_at TEXT NOT NULL);
@@ -72,9 +74,10 @@ async function runTests() {
       CREATE TRIGGER trg_agent_profile_bindings_profile_role BEFORE INSERT ON agent_profile_bindings WHEN (SELECT role FROM agent_profiles WHERE id = NEW.profile_id) IS NULL OR (SELECT role FROM agent_profiles WHERE id = NEW.profile_id) <> NEW.role BEGIN SELECT RAISE(ABORT, 'Agent profile binding role must match profile role'); END;
       CREATE TABLE execution_policies (id TEXT PRIMARY KEY, scope_type TEXT NOT NULL, scope_id TEXT NOT NULL, role TEXT NOT NULL, model_catalog_id TEXT, account_profile_id TEXT, reasoning_level TEXT, fallback_catalog_ids TEXT NOT NULL, selection_mode TEXT NOT NULL, source TEXT NOT NULL, updated_at TEXT NOT NULL);
       CREATE TABLE conversation_turns (id TEXT PRIMARY KEY, mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE, content TEXT NOT NULL, delivery TEXT NOT NULL, options TEXT, status TEXT NOT NULL DEFAULT 'queued', idempotency_key TEXT, request_hash TEXT, command_id TEXT, created_at TEXT NOT NULL, started_at TEXT, completed_at TEXT);
-      CREATE TABLE agent_instances (id TEXT PRIMARY KEY, mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE, role TEXT NOT NULL, profile_id TEXT, agent_profile_id TEXT, model_profile_id TEXT DEFAULT '', account_profile_id TEXT DEFAULT '', runtime_adapter_id TEXT DEFAULT '', session_id TEXT, status TEXT DEFAULT 'idle', task_id TEXT, parent_agent_id TEXT, display_name TEXT, specialty TEXT, spawn_reason TEXT, status_message TEXT, progress INTEGER, workspace_mode TEXT, started_at TEXT, completed_at TEXT, created_at TEXT NOT NULL);
+      CREATE TABLE agent_instances (id TEXT PRIMARY KEY, mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE, role TEXT NOT NULL, profile_id TEXT, agent_profile_id TEXT, model_profile_id TEXT DEFAULT '', model_catalog_id TEXT, reasoning_level TEXT, provider_session_id TEXT, access_mode TEXT, account_profile_id TEXT DEFAULT '', runtime_adapter_id TEXT DEFAULT '', session_id TEXT, status TEXT DEFAULT 'idle', task_id TEXT, parent_agent_id TEXT, display_name TEXT, specialty TEXT, spawn_reason TEXT, status_message TEXT, progress INTEGER, workspace_mode TEXT, started_at TEXT, completed_at TEXT, created_at TEXT NOT NULL);
     `);
-    const attemptManager = new WorkspaceManager(drizzle(sqlite, { schema }) as unknown as AtrisDatabase);
+    const wmEventBus = new LocalEventBus();
+    const attemptManager = new WorkspaceManager(drizzle(sqlite, { schema }) as unknown as AtrisDatabase, wmEventBus);
 
     const globalBuilder = await attemptManager.createAgentProfile({
       id: 'profile-global-builder',
@@ -335,6 +338,79 @@ async function runTests() {
     const persistedOptions = JSON.parse(persistedTurn.options);
     assert(supervisorMetadata?.providerSessionId === 'opencode-provider-session' && supervisorMetadata.route.modelCatalogId === 'catalog-explicit', 'supervisor provider session capability and explicit route survive manager restart reads');
     assert(persistedOptions.clientOption === true && !JSON.stringify(persistedOptions).includes('password'), 'supervisor metadata preserves existing turn options and contains no server credentials');
+
+    // v30 task columns, durable artifacts + artifact_created emission, and review pack
+    const v30Task = await attemptManager.createTask({
+      missionId: attemptMission.id,
+      planId: 'plan-v30',
+      title: 'Implement auth guard',
+      assignedRole: 'builder',
+      parentTaskId: routedTask.id,
+      accessMode: 'workspace-write',
+      revisionOfTaskId: attemptTasks[0].id,
+      taskBrief: {
+        objective: 'Implement auth guard',
+        role: 'builder',
+        deliverables: ['Updated middleware'],
+        acceptanceCriteria: ['Rejects non-orchestrator override'],
+        scope: { allowedPaths: ['src/auth.ts'] },
+      },
+    });
+    const reloadedV30Task = await attemptManager.getTask(v30Task.id);
+    assert(
+      reloadedV30Task?.parentTaskId === routedTask.id
+        && reloadedV30Task?.accessMode === 'workspace-write'
+        && reloadedV30Task?.revisionOfTaskId === attemptTasks[0].id
+        && reloadedV30Task?.taskBriefJson?.objective === 'Implement auth guard'
+        && reloadedV30Task?.taskBriefJson?.deliverables?.[0] === 'Updated middleware',
+      'createTask persists v30 parentTaskId, accessMode, revisionOfTaskId, and taskBriefJson',
+    );
+
+    const artifactEvents: any[] = [];
+    const unsubArtifact = wmEventBus.on('artifact_created', (evt) => { artifactEvents.push(evt); });
+    const createdArtifact = await attemptManager.createArtifact({
+      missionId: attemptMission.id,
+      taskId: v30Task.id,
+      agentInstanceId: 'builder-v30',
+      type: 'review_pack',
+      name: 'diff-summary.md',
+      content: '# Diff summary\nAll checks passed.',
+      metadataJson: { revision: 1, verified: true },
+    });
+    unsubArtifact();
+    assert(
+      Boolean(createdArtifact.id)
+        && createdArtifact.agentInstanceId === 'builder-v30'
+        && typeof createdArtifact.contentHash === 'string' && createdArtifact.contentHash.length === 64
+        && (createdArtifact.metadataJson as any)?.verified === true
+        && createdArtifact.sizeBytes === Buffer.byteLength('# Diff summary\nAll checks passed.', 'utf8'),
+      'createArtifact persists agentInstanceId, SHA-256 contentHash, sizeBytes, and metadataJson',
+    );
+    assert(
+      artifactEvents.length === 1 && artifactEvents[0].artifactId === createdArtifact.id && artifactEvents[0].artifactType === 'review_pack',
+      'createArtifact emits artifact_created on eventBus',
+    );
+    const listedArtifacts = await attemptManager.listArtifacts(attemptMission.id, { taskId: v30Task.id, type: 'review_pack' });
+    const fetchedArtifact = await attemptManager.getArtifact(createdArtifact.id, attemptMission.id);
+    assert(listedArtifacts.length === 1 && fetchedArtifact?.id === createdArtifact.id, 'listArtifacts and getArtifact retrieve mission-scoped artifacts');
+
+    const reviewPackWt = await worktreeManager.createWorktree(wsPath, 'atris/mission-v30/task-review-pack');
+    fs.writeFileSync(path.join(reviewPackWt, 'index.ts'), 'console.log("review pack updated");\n');
+    fs.writeFileSync(path.join(reviewPackWt, 'extra.ts'), 'export const extra = 1;\n');
+    await attemptManager.updateTask(v30Task.id, { worktreeId: reviewPackWt });
+    const reviewPack = await attemptManager.buildTaskReviewPack(v30Task.id);
+    assert(
+      reviewPack.taskId === v30Task.id
+        && reviewPack.worktreePath === reviewPackWt
+        && reviewPack.changedFiles.length === 2
+        && reviewPack.diffStat.filesChanged === 2
+        && reviewPack.diffStat.added === 1
+        && reviewPack.diffStat.modified === 1
+        && reviewPack.unifiedDiff.includes('export const extra = 1;')
+        && reviewPack.contentHash.length === 64,
+      'buildTaskReviewPack returns changedFiles, diffStat, unifiedDiff, and contentHash for task worktree',
+    );
+    await worktreeManager.removeWorktree(reviewPackWt);
     sqlite.close();
 
     assert(isValidGitCommitSha('0123456789abcdef0123456789abcdef01234567'), '40-character Git commit SHA is accepted');

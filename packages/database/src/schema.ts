@@ -149,6 +149,10 @@ export const tasks = sqliteTable('tasks', {
   dependsOn: text('depends_on', { mode: 'json' }).$type<string[]>().notNull(),
   worktreeId: text('worktree_id'),
   targetDescriptor: text('target_descriptor', { mode: 'json' }).$type<import('@atris-agent-code/domain').BuilderTargetDescriptor>(),
+  parentTaskId: text('parent_task_id'),
+  accessMode: text('access_mode').$type<'read-only' | 'workspace-write'>(),
+  taskBriefJson: text('task_brief_json', { mode: 'json' }).$type<import('@atris-agent-code/domain').TaskBrief>(),
+  revisionOfTaskId: text('revision_of_task_id'),
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),
   completedAt: text('completed_at'),
@@ -267,6 +271,10 @@ export const agentInstances = sqliteTable('agent_instances', {
   /** Canonical named profile identity; profileId is retained for legacy rows. */
   agentProfileId: text('agent_profile_id'),
   modelProfileId: text('model_profile_id').default(''),
+  modelCatalogId: text('model_catalog_id'),
+  reasoningLevel: text('reasoning_level'),
+  providerSessionId: text('provider_session_id'),
+  accessMode: text('access_mode').$type<'read-only' | 'workspace-write'>(),
   accountProfileId: text('account_profile_id').default(''),
   runtimeAdapterId: text('runtime_adapter_id').default(''),
   sessionId: text('session_id'),
@@ -294,8 +302,11 @@ export const agentMessages = sqliteTable('agent_messages', {
   content: text('content').notNull(),
   createdAt: text('created_at').notNull(),
   readAt: text('read_at'),
-  kind: text('kind').$type<'message' | 'handoff' | 'review_request' | 'summary'>().notNull().default('message'),
+  kind: text('kind').$type<'message' | 'handoff' | 'review_request' | 'summary' | 'status' | 'error'>().notNull().default('message'),
   replyToMessageId: text('reply_to_message_id'),
+  taskId: text('task_id'),
+  deliveryMode: text('delivery_mode').$type<'mailbox' | 'live_steer' | 'queued_follow_up'>(),
+  status: text('status').$type<'pending' | 'delivered' | 'read' | 'failed'>().notNull().default('delivered'),
 });
 
 export const teamTemplates = sqliteTable('team_templates', {
@@ -419,10 +430,13 @@ export const artifacts = sqliteTable('artifacts', {
     .references(() => missions.id, { onDelete: 'cascade' }),
   taskId: text('task_id'),
   runId: text('run_id'),
+  agentInstanceId: text('agent_instance_id'),
   type: text('type').$type<ArtifactType>().notNull(),
   name: text('name').notNull(),
   path: text('path'),
   content: text('content'),
+  contentHash: text('content_hash'),
+  metadataJson: text('metadata_json', { mode: 'json' }).$type<Record<string, unknown>>(),
   sizeBytes: integer('size_bytes'),
   createdAt: text('created_at').notNull(),
 });

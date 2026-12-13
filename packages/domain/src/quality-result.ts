@@ -1,14 +1,48 @@
 export type QualityResultRole = 'reviewer' | 'qa';
 
+export type QualityResultVerdict = 'pass' | 'fail' | 'blocked_by_env' | 'inconclusive';
+
+export type TaskExecutionStatus =
+  | 'completed'
+  | 'interrupted'
+  | 'timed_out'
+  | 'provider_error'
+  | 'policy_denied'
+  | 'cancelled';
+
+export interface StructuredQualityFinding {
+  id?: string;
+  severity: 'critical' | 'major' | 'minor' | 'suggestion';
+  category?: 'correctness' | 'regression' | 'performance' | 'security' | 'missing_evidence' | 'environment';
+  file?: string;
+  line?: number;
+  problem: string;
+  evidence?: string;
+  expectedBehavior?: string;
+  blocking: boolean;
+}
+
+export interface TaskOutcome {
+  execution: TaskExecutionStatus;
+  verdict?: QualityResultVerdict;
+  summary: string;
+  findings: StructuredQualityFinding[];
+  evidence: string[];
+  retryable: boolean;
+  reviewPackHash?: string;
+}
+
 /** Required machine-readable Reviewer/QA result for the normal production path. */
 export interface QualityResultEnvelope {
   type: 'quality_result';
   version: 1;
   role: QualityResultRole;
-  verdict: 'pass' | 'fail';
+  verdict: QualityResultVerdict;
   summary: string;
   findings?: string[];
+  structuredFindings?: StructuredQualityFinding[];
   evidence?: string[];
+  reviewPackHash?: string;
 }
 
 /**
@@ -76,7 +110,10 @@ export function parseQualityResultEnvelope(rawResult: unknown): QualityResultEnv
     qualityEnvelopeCount += 1;
     if (envelope.version !== 1
       || (envelope.role !== 'reviewer' && envelope.role !== 'qa')
-      || (envelope.verdict !== 'pass' && envelope.verdict !== 'fail')
+      || (envelope.verdict !== 'pass'
+        && envelope.verdict !== 'fail'
+        && envelope.verdict !== 'blocked_by_env'
+        && envelope.verdict !== 'inconclusive')
       || typeof envelope.summary !== 'string' || !envelope.summary.trim()
       || (envelope.findings !== undefined && (!Array.isArray(envelope.findings) || envelope.findings.some((item) => typeof item !== 'string')))
       || (envelope.evidence !== undefined && (!Array.isArray(envelope.evidence) || envelope.evidence.some((item) => typeof item !== 'string')))) {

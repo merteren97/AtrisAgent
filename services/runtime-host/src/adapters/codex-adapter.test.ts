@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import assert from 'node:assert/strict';
 import type { CodexPermissionMode } from '@atris-agent-code/domain';
-import { CodexAdapter, buildCodexExecArgs } from './codex-adapter';
+import { CodexAdapter, buildCodexAppServerArgs, buildCodexExecArgs } from './codex-adapter';
 import type { SpawnAgentOptions } from './base-adapter';
 
 function assertEqual(actual: unknown, expected: unknown, message: string): void {
@@ -164,3 +164,73 @@ resumed.probeCapabilities = adapter.probeCapabilities;
 await resumed.spawnAgent({...spawnOptions, enableCoordinationMcp: false, providerSessionId: 'thread-?'});
 assert.deepEqual(requests, ['initialize', 'initialized', 'thread/resume', 'turn/start']);
 child.emit('close', 0, null);
+
+// Phase 1 hardening: Codex app-server trusts worktree + parent readableRoots, maps trustProfile,
+// classifies MCP tool approval requests, and replies explicitly to non-approval server RPCs.
+{
+  const appArgs = buildCodexAppServerArgs(
+    {
+      role: 'builder',
+      accessMode: 'workspace-write',
+      readableRoots: ['D:\\repo', 'D:\\repo\\.git'],
+      trustProfile: 'ask',
+    },
+    'D:\\repo\\.atris-worktrees\\wt-1',
+    ['-c', 'mcp_servers.atris.tools.task_get_diff.approval_mode="approve"'],
+  );
+  assert.ok(appArgs.includes('projects."D:\\\\repo\\\\.atris-worktrees\\\\wt-1".trust_level="trusted"'), 'trusts worktree cwd');
+  assert.ok(appArgs.includes('projects."D:\\\\repo".trust_level="trusted"'), 'trusts parent repo root from readableRoots');
+  assert.ok(appArgs.includes('projects."D:\\\\repo\\\\.git".trust_level="trusted"'), 'trusts git common dir from readableRoots');
+  assert.ok(appArgs.includes('approval_policy="on-request"'), 'maps trustProfile ask to approval_policy=on-request');
+
+  const reviewArgs = buildCodexAppServerArgs(
+    { role: 'reviewer', accessMode: 'read-only', trustProfile: 'review' },
+    'D:\\repo\\.atris-worktrees\\wt-1',
+  );
+  assert.ok(reviewArgs.includes('sandbox_mode="read-only"') && reviewArgs.includes('approval_policy="never"'), 'read-only review profile uses read-only sandbox + never approval policy');
+
+  const rpcAdapter = new CodexAdapter() as any;
+  const emitted: any[] = [];
+  const written: any[] = [];
+  rpcAdapter.emitEvent = (ev: unknown) => emitted.push(ev);
+  rpcAdapter.sessionContext.set('rpc-s1', { missionId: 'm-rpc', taskId: 't-rpc' });
+  const rpcState = {
+    sessionId: 'rpc-s1',
+    threadId: 'thr-rpc',
+    closed: false,
+    pendingRpc: new Map(),
+    pendingApprovals: new Map(),
+    child: {
+      stdin: {
+        destroyed: false,
+        write: (chunk: string) => {
+          written.push(JSON.parse(chunk));
+          return true;
+        },
+      },
+    },
+  };
+  rpcAdapter.handleAppServerMessage(rpcState, {
+    id: 'mcp-req-1',
+    method: 'mcpServer/toolCall/requestApproval',
+    params: { serverName: 'atris', toolName: 'agent_spawn', reason: 'Spawn specialist' },
+  });
+  const mcpApproval = emitted.find((e) => e.type === 'approval_requested');
+  assert.equal(mcpApproval?.approvalType, 'mcp_tool');
+  assert.equal(mcpApproval?.toolName, 'agent_spawn');
+
+  rpcAdapter.handleAppServerMessage(rpcState, {
+    id: 'elicit-1',
+    method: 'mcpServer/elicitation/request',
+    params: { message: 'Need input' },
+  });
+  assert.deepEqual(written.find((m) => m.id === 'elicit-1'), { id: 'elicit-1', result: { action: 'decline' } });
+
+  rpcAdapter.handleAppServerMessage(rpcState, {
+    id: 'unknown-1',
+    method: 'custom/unknownRequest',
+    params: {},
+  });
+  assert.equal(written.find((m) => m.id === 'unknown-1')?.error?.code, -32601);
+  console.log('[PASS] Codex app-server readableRoots trust, trustProfile mapping, MCP approval classification, and server RPC handling');
+}
