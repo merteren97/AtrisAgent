@@ -1,9 +1,10 @@
 # AtrisAgent Mobile
 
-React/Tauri companion for existing desktop manual-agent conversations. Agents,
-CLI accounts and project files remain on the computer. Both devices sign in to
-the same AtrisHub account. They connect over the internet through a separately
-deployed relay, without exposing the desktop loopback gateway.
+React/Tauri companion for AtrisAgent desktop workspaces (Manual, Orchestrator
+Mission, and Planning workflows). Agents, CLI accounts and project files remain
+on the computer. Both devices sign in to the same AtrisHub account. They connect
+over the internet through a separately deployed relay, without exposing the
+desktop loopback gateway.
 
 ## Required rollout
 
@@ -26,7 +27,10 @@ its tray option) and prevent the computer from sleeping during remote work.
 
 ## Implemented
 
-- Workspace/manual-agent listing, current status and recent conversation history.
+- Workspace/agent listing, activity recency/status (`ActivityView`), and recent
+  conversation history.
+- Creating new Manual, Orchestrator Mission, and Planning conversations from
+  mobile (`NewConversationScreen`).
 - Sending messages into an existing open native terminal; duplicate command IDs
   do not write twice within the desktop process. Uncertain delivery is never
   retried automatically. Receipts are in memory, not a cross-restart guarantee.
@@ -34,15 +38,17 @@ its tray option) and prevent the computer from sleeping during remote work.
   other CLIs restart only when not working/waiting, using desktop launch paths.
 - Runtime-supported questions, OpenCode auto-approve, live Codex permissions,
   and reading conversation-scoped memory.
-- Read-only plan documents and orchestrator mission descriptions and tasks.
+- Planning board, chat, and handoff (`PlanningView` / `PlanningBoardView`),
+  Orchestrator Mission graph and tasks (`MissionView`), plus `SwarmSheet` and
+  `ChangesSheet` inspection.
+- Full English and Turkish (`EN/TR`) localization and Dark/Light theme support.
 - Hub token storage through native iOS Keychain/Android Keystore. Browser previews
   stay memory-only. If native storage is unavailable (including some sideloading
   setups), sign-in still works in memory and account settings report it.
 
-Cross-runtime/account agent creation, mobile attachments, plan editing and Mission/Orchestrator
-controls, durable device registration and background push notifications are not
-implemented in this first remote-control increment. Native iOS/Android behavior
-and LiveContainer compatibility must still be checked on actual devices.
+Mobile attachments, durable cross-restart device registration, and background
+push notifications remain unimplemented. Native iOS/Android behavior and
+LiveContainer compatibility must still be checked on actual devices.
 
 ## Development and verification
 

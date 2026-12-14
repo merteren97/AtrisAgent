@@ -1,13 +1,13 @@
 export const COLOR_PALETTES = [
   {
-    id: 'iris', label: 'Iris', description: 'The AtrisAgent original',
-    light: { canvas: '#fafafa', surface: '#ffffff', text: '#101827', accent: '#6745ef' },
-    dark: { canvas: '#101116', surface: '#191a21', text: '#e7eaf0', accent: '#8062f4' },
-  },
-  {
     id: 'graphite', label: 'Graphite', description: 'Quiet monochrome',
     light: { canvas: '#f7f8f9', surface: '#ffffff', text: '#202731', accent: '#4a5b6e' },
     dark: { canvas: '#15181c', surface: '#1d2227', text: '#e3e8ed', accent: '#b5c4d0' },
+  },
+  {
+    id: 'iris', label: 'Iris', description: 'The AtrisAgent original',
+    light: { canvas: '#fafafa', surface: '#ffffff', text: '#101827', accent: '#6745ef' },
+    dark: { canvas: '#101116', surface: '#191a21', text: '#e7eaf0', accent: '#8062f4' },
   },
   {
     id: 'ocean', label: 'Ocean', description: 'Cool blue workspace',
@@ -29,5 +29,5 @@ export const COLOR_PALETTES = [
 export type ColorPalette = (typeof COLOR_PALETTES)[number]['id'];
 
 export function normalizeColorPalette(value: unknown): ColorPalette {
-  return COLOR_PALETTES.find((palette) => palette.id === value)?.id || 'iris';
+  return COLOR_PALETTES.find((palette) => palette.id === value)?.id || 'graphite';
 }

@@ -10,8 +10,8 @@ export interface PaletteOption {
 }
 
 export const PALETTE_OPTIONS: readonly PaletteOption[] = [
-  { id: 'default', label: 'Atris', swatch: '#7c5cff' },
   { id: 'graphite', label: 'Graphite', swatch: '#8b9eb2' },
+  { id: 'default', label: 'Atris', swatch: '#7c5cff' },
   { id: 'ocean', label: 'Ocean', swatch: '#38bdf8' },
   { id: 'forest', label: 'Forest', swatch: '#34d399' },
   { id: 'copper', label: 'Copper', swatch: '#f59e0b' },
@@ -63,9 +63,9 @@ function readStoredTheme(): ThemeMode {
 function readStoredPalette(): PaletteId {
   try {
     const raw = window.localStorage.getItem(PALETTE_STORAGE_KEY);
-    return isValidPaletteId(raw) ? raw : 'default';
+    return isValidPaletteId(raw) ? raw : 'graphite';
   } catch {
-    return 'default';
+    return 'graphite';
   }
 }
 
@@ -101,7 +101,7 @@ interface ThemeState {
 
 let currentState: ThemeState = {
   theme: typeof window !== 'undefined' ? readStoredTheme() : 'dark',
-  palette: typeof window !== 'undefined' ? readStoredPalette() : 'default',
+  palette: typeof window !== 'undefined' ? readStoredPalette() : 'graphite',
   resolvedTheme: 'dark',
 };
 
