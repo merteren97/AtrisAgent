@@ -101,7 +101,7 @@ export const useSettingsStore = create<SettingsState>()(
         packageInstall: null,
       },
       sidebarCollapsed: true,
-      colorPalette: 'iris',
+      colorPalette: 'graphite',
       sidebarWidth: 272,
       inspectorCollapsed: true,
       inspectorWidth: 320,

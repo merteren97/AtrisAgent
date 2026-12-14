@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
+import { normalizeColorPalette } from '../lib/theme-palettes';
 import { normalizeAgentProfileSelections, useSettingsStore } from './settings-store';
+
+assert.equal(useSettingsStore.getState().colorPalette, 'graphite', 'default colorPalette is graphite');
+assert.equal(normalizeColorPalette(undefined), 'graphite', 'normalizeColorPalette(undefined) falls back to graphite');
 
 assert.deepEqual(
   normalizeAgentProfileSelections({ orchestrator: ' orch-profile ', builder: 'builder-profile', admin: 'ignored', qa: '' }),
