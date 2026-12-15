@@ -21,3 +21,9 @@ android-native-keyring-store = "1.0.0"
 
 [target.'cfg(target_os = "ios")'.dependencies]
 apple-native-keyring-store = { version = "1.0.1", default-features = false, features = ["protected"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

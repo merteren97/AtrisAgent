@@ -1,4 +1,4 @@
-import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -9,13 +9,22 @@ import { build as esbuild } from 'esbuild';
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(SCRIPT_DIR, '..');
 const DEFAULT_RUNTIME_DIR = join(REPO_ROOT, 'apps', 'desktop', 'src-tauri', 'target', 'runtime');
+const ROOT_PACKAGE_JSON = join(REPO_ROOT, 'package.json');
+const ROOT_PACKAGE_LOCK = join(REPO_ROOT, 'package-lock.json');
 const DESKTOP_PACKAGE_JSON = join(REPO_ROOT, 'apps', 'desktop', 'package.json');
+const ESBUILD_PACKAGE_JSON = join(REPO_ROOT, 'node_modules', 'esbuild', 'package.json');
 const RUNTIME_LICENSES_DIR = join(REPO_ROOT, 'scripts', 'runtime-licenses');
 const GATEWAY_ENTRY = join(REPO_ROOT, 'services', 'api-gateway', 'src', 'entry.ts');
 const BRIDGE_ENTRY = join(REPO_ROOT, 'services', 'coordination-mcp', 'src', 'control-plane-bridge.mjs');
 const SQLITE_ROOT = join(REPO_ROOT, 'node_modules', 'better-sqlite3');
 const BINDINGS_ROOT = join(REPO_ROOT, 'node_modules', 'bindings');
 const FILE_URI_ROOT = join(REPO_ROOT, 'node_modules', 'file-uri-to-path');
+const FINGERPRINT_SCHEMA_VERSION = 1;
+const IGNORED_TREE_NAMES = new Set(['node_modules', 'dist', 'target', 'out', '.git', '.next']);
+const LICENSE_CANDIDATE_FILES = [
+  'LICENSE', 'LICENSE.md', 'LICENSE.txt', 'LICENSE-MIT', 'LICENSE-MIT.txt',
+  'license', 'license.md', 'NOTICE', 'NOTICE.md', 'NOTICE.txt', 'Readme.md',
+];
 
 function assertInside(parent, candidate, label) {
   const parentPath = resolve(parent);
@@ -153,8 +162,229 @@ function bundledPackageRoots(...metafiles) {
   return [...roots.values()].sort();
 }
 
+function normalizeRelPath(baseDir, targetPath) {
+  return relative(baseDir, targetPath).replaceAll('\\', '/');
+}
+
+function compareStrings(left, right) {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function fingerprintPathFor(runtimeDir) {
+  return join(dirname(runtimeDir), `.${basename(runtimeDir)}-sidecar-fingerprint.json`);
+}
+
+async function mapWithConcurrency(items, limit, fn) {
+  if (items.length === 0) return [];
+  const results = new Array(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(limit, items.length);
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (nextIndex < items.length) {
+      const current = nextIndex;
+      nextIndex += 1;
+      results[current] = await fn(items[current], current);
+    }
+  }));
+  return results;
+}
+
+async function collectFiles(rootDir, { skipPublicStatic = false } = {}) {
+  if (!existsSync(rootDir)) return [];
+  const collected = [];
+  async function walk(currentDir) {
+    const entries = await readdir(currentDir, { withFileTypes: true });
+    entries.sort((left, right) => compareStrings(left.name, right.name));
+    for (const entry of entries) {
+      if (IGNORED_TREE_NAMES.has(entry.name)) continue;
+      const fullPath = join(currentDir, entry.name);
+      if (entry.isDirectory()) {
+        if (skipPublicStatic && normalizeRelPath(REPO_ROOT, fullPath) === 'services/public-server/public') {
+          continue;
+        }
+        await walk(fullPath);
+      } else if (entry.isFile()) {
+        if (entry.name.endsWith('.tsbuildinfo') || entry.name.endsWith('.log')) continue;
+        collected.push(fullPath);
+      }
+    }
+  }
+  await walk(rootDir);
+  return collected;
+}
+
+async function hashFilesInto(hash, filePaths) {
+  const uniqueSorted = [...new Set(filePaths.map((filePath) => resolve(filePath)))].sort((left, right) => (
+    compareStrings(normalizeRelPath(REPO_ROOT, left), normalizeRelPath(REPO_ROOT, right))
+  ));
+  const contents = await mapWithConcurrency(uniqueSorted, 32, async (filePath) => {
+    const relPath = normalizeRelPath(REPO_ROOT, filePath);
+    if (!existsSync(filePath)) return { relPath, data: null };
+    return { relPath, data: await readFile(filePath) };
+  });
+  for (const { relPath, data } of contents) {
+    if (data === null) {
+      hash.update(`MISSING:${relPath}\n`);
+    } else {
+      hash.update(`FILE:${relPath}:${data.byteLength}\0`);
+      hash.update(data);
+      hash.update('\n');
+    }
+  }
+}
+
+async function computeInputFingerprint({ nodeExecutable, nativeAddon, desktopVersion }) {
+  const [nodeStat, nativeStat, rootEntries] = await Promise.all([
+    stat(nodeExecutable),
+    stat(nativeAddon),
+    readdir(REPO_ROOT, { withFileTypes: true }),
+  ]);
+  const rootConfigs = rootEntries
+    .filter((entry) => entry.isFile() && /^tsconfig.*\.json$/i.test(entry.name))
+    .map((entry) => join(REPO_ROOT, entry.name));
+
+  const [licenseTree, sqliteLibTree, servicesTree, packagesTree] = await Promise.all([
+    collectFiles(RUNTIME_LICENSES_DIR),
+    collectFiles(join(SQLITE_ROOT, 'lib')),
+    collectFiles(join(REPO_ROOT, 'services'), { skipPublicStatic: true }),
+    collectFiles(join(REPO_ROOT, 'packages')),
+  ]);
+
+  const packageLicenseFiles = [];
+  for (const pkgRoot of [SQLITE_ROOT, BINDINGS_ROOT, FILE_URI_ROOT]) {
+    for (const candidate of LICENSE_CANDIDATE_FILES) {
+      const fullPath = join(pkgRoot, candidate);
+      if (existsSync(fullPath)) packageLicenseFiles.push(fullPath);
+    }
+  }
+
+  const hash = createHash('sha256');
+  hash.update(`schema:${FINGERPRINT_SCHEMA_VERSION}\n`);
+  hash.update(`target:${process.platform}:${process.arch}\n`);
+  hash.update(`desktopVersion:${desktopVersion}\n`);
+  hash.update(`node:${basename(nodeExecutable)}:${process.versions.node}:${nodeStat.size}:${nodeStat.mtimeMs}\n`);
+  hash.update(`nativeAddon:${nativeStat.size}:${nativeStat.mtimeMs}\n`);
+
+  await hashFilesInto(hash, [
+    fileURLToPath(import.meta.url),
+    ROOT_PACKAGE_JSON,
+    ROOT_PACKAGE_LOCK,
+    DESKTOP_PACKAGE_JSON,
+    ESBUILD_PACKAGE_JSON,
+    ...rootConfigs,
+    join(SQLITE_ROOT, 'package.json'),
+    join(BINDINGS_ROOT, 'package.json'),
+    join(BINDINGS_ROOT, 'bindings.js'),
+    join(FILE_URI_ROOT, 'package.json'),
+    join(FILE_URI_ROOT, 'index.js'),
+    ...packageLicenseFiles,
+    ...licenseTree,
+    ...sqliteLibTree,
+    ...servicesTree,
+    ...packagesTree,
+  ]);
+
+  return hash.digest('hex');
+}
+
+async function collectOutputRecords(runtimeDir, filePaths) {
+  const uniquePaths = [...new Set(filePaths.map((filePath) => resolve(filePath)))].sort((left, right) => (
+    compareStrings(normalizeRelPath(runtimeDir, left), normalizeRelPath(runtimeDir, right))
+  ));
+  return mapWithConcurrency(uniquePaths, 32, async (filePath) => {
+    const fileStat = await stat(filePath);
+    if (!fileStat.isFile()) {
+      throw new Error(`Expected staged runtime output to be a file: ${filePath}`);
+    }
+    return {
+      path: normalizeRelPath(runtimeDir, filePath),
+      size: fileStat.size,
+      mtimeMs: fileStat.mtimeMs,
+    };
+  });
+}
+
+async function verifyCachedSidecar({
+  runtimeDir,
+  fingerprintPath,
+  expectedFingerprint,
+  expectedVersion,
+  nodeName,
+  requiredRelativePaths,
+}) {
+  let record;
+  try {
+    record = JSON.parse(await readFile(fingerprintPath, 'utf8'));
+  } catch {
+    return null;
+  }
+  if (
+    !record
+    || record.version !== FINGERPRINT_SCHEMA_VERSION
+    || record.fingerprint !== expectedFingerprint
+    || !Array.isArray(record.outputs)
+    || record.outputs.length === 0
+  ) {
+    return null;
+  }
+
+  const outputMap = new Map();
+  for (const entry of record.outputs) {
+    if (
+      !entry
+      || typeof entry.path !== 'string'
+      || typeof entry.size !== 'number'
+      || typeof entry.mtimeMs !== 'number'
+    ) {
+      return null;
+    }
+    outputMap.set(entry.path, entry);
+  }
+
+  for (const relPath of requiredRelativePaths) {
+    if (!outputMap.has(relPath)) return null;
+  }
+
+  let manifest;
+  try {
+    manifest = JSON.parse(await readFile(join(runtimeDir, 'manifest.json'), 'utf8'));
+  } catch {
+    return null;
+  }
+  if (
+    !manifest
+    || manifest.version !== expectedVersion
+    || manifest.node !== nodeName
+    || manifest.gateway !== 'gateway.cjs'
+    || manifest.bridge !== 'control-plane-bridge.mjs'
+    || manifest.nativeAddon !== 'node_modules/better-sqlite3/build/Release/better_sqlite3.node'
+    || !Array.isArray(manifest.licenses)
+    || manifest.licenses.length === 0
+  ) {
+    return null;
+  }
+  for (const license of manifest.licenses) {
+    if (!license || typeof license.path !== 'string') return null;
+    if (!outputMap.has(license.path.replaceAll('\\', '/'))) return null;
+  }
+
+  try {
+    await mapWithConcurrency(record.outputs, 32, async (entry) => {
+      const targetPath = assertInside(runtimeDir, join(runtimeDir, entry.path), 'Cached runtime output');
+      const fileStat = await stat(targetPath);
+      if (!fileStat.isFile() || fileStat.size !== entry.size || fileStat.mtimeMs !== entry.mtimeMs) {
+        throw new Error('Stale cached output');
+      }
+    });
+  } catch {
+    return null;
+  }
+
+  return manifest;
+}
+
 function parseArguments(argv) {
-  const options = { outDir: DEFAULT_RUNTIME_DIR };
+  const options = { outDir: DEFAULT_RUNTIME_DIR, force: false };
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
     if (argument === '--out-dir') {
@@ -162,8 +392,10 @@ function parseArguments(argv) {
       if (!value) throw new Error('--out-dir requires a path.');
       options.outDir = resolve(value);
       index += 1;
+    } else if (argument === '--force' || argument === '-f') {
+      options.force = true;
     } else if (argument === '--help' || argument === '-h') {
-      console.log('Usage: node scripts/build-runtime-sidecar.mjs [--out-dir <directory>]');
+      console.log('Usage: node scripts/build-runtime-sidecar.mjs [--out-dir <directory>] [--force]');
       return null;
     } else {
       throw new Error(`Unknown argument: ${argument}`);
@@ -172,7 +404,7 @@ function parseArguments(argv) {
   return options;
 }
 
-export async function buildRuntimeSidecar({ outDir = DEFAULT_RUNTIME_DIR } = {}) {
+export async function buildRuntimeSidecar({ outDir = DEFAULT_RUNTIME_DIR, force = false } = {}) {
   const runtimeDir = assertInside(join(REPO_ROOT, 'apps', 'desktop', 'src-tauri', 'target'), outDir, 'Runtime output');
   const nodeExecutable = assertFile(process.execPath, 'Current Node executable');
   const expectedNodeName = process.platform === 'win32' ? 'node.exe' : basename(nodeExecutable);
@@ -188,6 +420,46 @@ export async function buildRuntimeSidecar({ outDir = DEFAULT_RUNTIME_DIR } = {})
   const nativeAddon = join(SQLITE_ROOT, 'build', 'Release', 'better_sqlite3.node');
   assertFile(nativeAddon, 'better-sqlite3 native addon');
 
+  const nodeName = process.platform === 'win32' ? 'node.exe' : basename(nodeExecutable);
+  const fingerprintPath = fingerprintPathFor(runtimeDir);
+  const inputFingerprint = await computeInputFingerprint({
+    nodeExecutable,
+    nativeAddon,
+    desktopVersion: desktopPackage.version,
+  });
+  const requiredRelativePaths = [
+    nodeName,
+    ...(basename(nodeExecutable) !== nodeName ? [basename(nodeExecutable)] : []),
+    'gateway.cjs',
+    'control-plane-bridge.mjs',
+    'manifest.json',
+    'THIRD_PARTY_NOTICES',
+    'THIRD_PARTY_NOTICES.sources.json',
+    'node_modules/better-sqlite3/package.json',
+    'node_modules/better-sqlite3/lib/index.js',
+    'node_modules/better-sqlite3/build/Release/better_sqlite3.node',
+    'node_modules/bindings/package.json',
+    'node_modules/bindings/bindings.js',
+    'node_modules/file-uri-to-path/package.json',
+    'node_modules/file-uri-to-path/index.js',
+  ];
+
+  if (!force) {
+    const cachedManifest = await verifyCachedSidecar({
+      runtimeDir,
+      fingerprintPath,
+      expectedFingerprint: inputFingerprint,
+      expectedVersion: desktopPackage.version,
+      nodeName,
+      requiredRelativePaths,
+    });
+    if (cachedManifest) {
+      console.log('[build-runtime-sidecar] Runtime sidecar is up to date; skipping rebuild.');
+      return { runtimeDir, manifest: cachedManifest, skipped: true };
+    }
+  }
+
+  await rm(fingerprintPath, { force: true });
   await rm(runtimeDir, { recursive: true, force: true });
   await mkdir(runtimeDir, { recursive: true });
 
@@ -220,7 +492,6 @@ export async function buildRuntimeSidecar({ outDir = DEFAULT_RUNTIME_DIR } = {})
   });
 
   await copyFileChecked(nodeExecutable, join(runtimeDir, basename(nodeExecutable)), 'Current Node executable');
-  const nodeName = process.platform === 'win32' ? 'node.exe' : basename(nodeExecutable);
   if (basename(nodeExecutable) !== nodeName) {
     await copyFileChecked(nodeExecutable, join(runtimeDir, nodeName), 'Packaged Node executable');
   }
@@ -317,27 +588,56 @@ export async function buildRuntimeSidecar({ outDir = DEFAULT_RUNTIME_DIR } = {})
     notices: ['THIRD_PARTY_NOTICES', 'THIRD_PARTY_NOTICES.sources.json'],
     nodeVersion,
   };
-  await writeFile(join(runtimeDir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  const manifestPath = join(runtimeDir, 'manifest.json');
+  await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
 
   const requiredFiles = [
     join(runtimeDir, nodeName),
     gatewayBundle,
     bridgeBundle,
+    manifestPath,
     nativeAddon.replace(SQLITE_ROOT, sqliteDestination),
+    join(sqliteDestination, 'package.json'),
+    join(sqliteDestination, 'lib', 'index.js'),
+    join(bindingsDestination, 'package.json'),
     join(bindingsDestination, 'bindings.js'),
+    join(fileUriDestination, 'package.json'),
     join(fileUriDestination, 'index.js'),
     noticesPath,
     noticesSourcesPath,
   ];
   requiredFiles.forEach((filePath) => assertFile(filePath, 'Staged runtime file'));
-  return { runtimeDir, manifest };
+
+  const sqliteStagedLibFiles = await collectFiles(join(sqliteDestination, 'lib'));
+  const outputs = await collectOutputRecords(runtimeDir, [
+    ...requiredFiles,
+    join(runtimeDir, basename(nodeExecutable)),
+    ...sqliteStagedLibFiles,
+    ...copiedLicenses.map(({ destination }) => destination),
+  ]);
+  await writeFile(
+    fingerprintPath,
+    `${JSON.stringify({
+      version: FINGERPRINT_SCHEMA_VERSION,
+      fingerprint: inputFingerprint,
+      nodeVersion,
+      platform: process.platform,
+      arch: process.arch,
+      outputs,
+    }, null, 2)}\n`,
+    'utf8',
+  );
+
+  return { runtimeDir, manifest, skipped: false };
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
   const options = parseArguments(process.argv.slice(2));
   if (options) {
     const result = await buildRuntimeSidecar(options);
-    console.log(`[AtrisAgent] Runtime sidecar staged at ${result.runtimeDir}`);
-    console.log(`[AtrisAgent] Runtime files: ${result.manifest.node}, ${result.manifest.gateway}, ${result.manifest.bridge}`);
+    if (!result.skipped) {
+      console.log(`[AtrisAgent] Runtime sidecar staged at ${result.runtimeDir}`);
+      console.log(`[AtrisAgent] Runtime files: ${result.manifest.node}, ${result.manifest.gateway}, ${result.manifest.bridge}`);
+    }
   }
 }

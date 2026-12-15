@@ -91,6 +91,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 50
 
+    env:
+      CARGO_INCREMENTAL: 0
+
     steps:
       - name: Validate and normalize requested release tag
         shell: bash
@@ -151,7 +154,8 @@ jobs:
             patchelf \
             libsecret-1-dev \
             libxdo-dev \
-            libxkbcommon-dev
+            libxkbcommon-dev \
+            lld
 
       - name: Install dependencies
         run: npm ci --include=dev --include=optional --prefer-offline --no-audit --no-fund
@@ -320,10 +324,6 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22.23.1
-          cache: npm
-
-      - name: Install locked Tauri verifier
-        run: npm ci --include=dev --include=optional --prefer-offline --no-audit --no-fund
 
       - name: Normalize downloaded release assets
         shell: bash
