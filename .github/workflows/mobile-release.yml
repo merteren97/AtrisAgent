@@ -63,7 +63,7 @@ jobs:
       CARGO_INCREMENTAL: 0
       ANDROID_NDK_VERSION: 27.2.12479018
       MOBILE_VERSION: ${{ needs.quality.outputs.version }}
-      GRADLE_OPTS: -Dorg.gradle.parallel=true -Dorg.gradle.caching=true -Dorg.gradle.workers.max=4 -Dorg.gradle.internal.http.connectionTimeout=60000 -Dorg.gradle.internal.http.socketTimeout=60000
+      GRADLE_OPTS: -Dorg.gradle.parallel=true -Dorg.gradle.caching=true -Dorg.gradle.workers.max=2 -Dorg.gradle.internal.http.connectionTimeout=60000 -Dorg.gradle.internal.http.socketTimeout=60000
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
