@@ -7,7 +7,7 @@
   "types": "src/index.ts",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "npx tsx src/merge-coordinator.test.ts"
+    "test": "tsx src/merge-coordinator.test.ts"
   },
   "dependencies": {
     "@atris-agent-code/database": "*",

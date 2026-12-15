@@ -14,8 +14,61 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.filter.outputs.docs_only }}
+    steps:
+      - name: Checkout
+        # v4.4.0 (reviewed immutable commit)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Classify changed files
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ] && git cat-file -e "$PR_BASE_SHA^{commit}" 2>/dev/null; then
+            changed="$(git diff --name-only "$PR_BASE_SHA" HEAD)"
+          elif [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$PUSH_BEFORE_SHA^{commit}" 2>/dev/null; then
+            changed="$(git diff --name-only "$PUSH_BEFORE_SHA" HEAD)"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            changed="$(git diff --name-only HEAD~1 HEAD)"
+          else
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -z "$changed" ]; then
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          while IFS= read -r file; do
+            [ -z "$file" ] && continue
+            if [[ ! "$file" =~ ^(docs/|\.github/assets/|.*\.(md|txt))$ ]]; then
+              echo "Non-docs file changed: $file"
+              echo "docs_only=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done <<< "$changed"
+
+          echo "All changed files are docs/assets only:"
+          echo "$changed"
+          echo "docs_only=true" >> "$GITHUB_OUTPUT"
+
   quality-gate:
     name: Typecheck, tests and web builds
+    needs: [changes]
     runs-on: ubuntu-22.04
     timeout-minutes: 20
 
@@ -31,25 +84,30 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22.23.1
-          cache: npm
+          cache: ${{ needs.changes.outputs.docs_only != 'true' && 'npm' || '' }}
 
       - name: Install dependencies
+        if: needs.changes.outputs.docs_only != 'true'
         run: npm ci --include=dev --include=optional --prefer-offline --no-audit --no-fund
 
       - name: Run repository quality gate
+        if: needs.changes.outputs.docs_only != 'true'
         run: npm run check
 
       - name: Typecheck landing and build public static site
+        if: needs.changes.outputs.docs_only != 'true'
         # `npm run check` already executes all workspace tests, including the
         # public-server regression suite. Keep this step to the missing landing
         # typecheck and static export/build-site contract instead of rerunning tests.
         run: npm run typecheck -w @atris-agent-code/landing && npm run build:landing
 
       - name: Validate release and workflow security contracts
-        run: node --test .github/scripts/workflow-security-contract.test.mjs .github/scripts/release-readiness.test.mjs .github/scripts/generate-updater-manifest.test.mjs .github/scripts/create-updater-build-config.test.mjs .github/scripts/validate-release-assets.test.mjs
+        run: node --test .github/scripts/*.test.mjs
 
   native-runtime-regression:
     name: Native runtime regression (${{ matrix.platform }})
+    needs: [changes]
+    if: needs.changes.outputs.docs_only != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -88,9 +146,11 @@ jobs:
         run: npm ci --include=dev --include=optional --prefer-offline --no-audit --no-fund
 
       - name: Typecheck runtime host
+        if: startsWith(matrix.os, 'windows')
         run: npm run typecheck -w @atris-agent-code/runtime-host
 
       - name: Run runtime host regressions
+        if: startsWith(matrix.os, 'windows')
         run: npm run test -w @atris-agent-code/runtime-host
 
       - name: Stage packaged runtime sidecar
@@ -118,10 +178,12 @@ jobs:
           targets: ${{ matrix.rustTarget }}
 
       - name: Cache Rust dependencies
-        # v2.7.7 (reviewed immutable commit)
-        uses: Swatinem/rust-cache@f0deed1e0edfc6a9be95417288c0e1099b1eeec3
+        # v2.9.2 (reviewed immutable commit)
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
         with:
-          workspaces: "apps/desktop/src-tauri -> apps/desktop/src-tauri/target"
+          workspaces: "./apps/desktop/src-tauri -> target"
+          shared-key: ci-${{ matrix.platform }}
+          cache-on-failure: true
 
       - name: Install Linux desktop dependencies
         if: startsWith(matrix.os, 'ubuntu')
@@ -136,7 +198,8 @@ jobs:
             patchelf \
             libsecret-1-dev \
             libxdo-dev \
-            libxkbcommon-dev
+            libxkbcommon-dev \
+            lld
 
       - name: Test Tauri runtime launcher
         run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --target "${{ matrix.rustTarget }}"

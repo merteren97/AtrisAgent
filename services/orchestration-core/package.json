@@ -6,7 +6,7 @@
   "main": "src/index.ts",
   "types": "src/index.ts",
   "scripts": {
-    "test": "npx tsx src/orchestrator.test.ts && npx tsx src/orchestration-reliability.test.ts && npx tsx src/orchestrator-v2.test.ts && npx tsx src/orchestrator-v2-phase2.test.ts && npx tsx src/supervisor-turn.test.ts && npx tsx src/request-policy.test.ts && npx tsx src/durable-steering.test.ts && npx tsx src/phase-b-routing-attachments.test.ts && npx tsx src/quality-gate.test.ts && npx tsx src/dynamic-orchestrator-v4.test.ts",
+    "test": "node ../../scripts/run-tests.mjs src/orchestrator.test.ts src/orchestration-reliability.test.ts src/orchestrator-v2.test.ts src/orchestrator-v2-phase2.test.ts src/supervisor-turn.test.ts src/request-policy.test.ts src/durable-steering.test.ts src/phase-b-routing-attachments.test.ts src/quality-gate.test.ts src/dynamic-orchestrator-v4.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

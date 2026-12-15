@@ -5,7 +5,7 @@ use tauri::{AppHandle, Manager, State};
 #[cfg(windows)]
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
 #[cfg(windows)]
-use windows::core::Interface;
+use windows_core::Interface;
 
 use app_lifecycle::{set_close_behavior, CloseBehaviorState};
 use app_updater::{check_for_updates, get_update_runtime_info, install_update};
