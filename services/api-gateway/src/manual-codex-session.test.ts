@@ -20,6 +20,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.pa
 if(m.method==='initialize')return send({id:m.id,result:{}});
 if(m.method==='fixture/startup')return send({id:m.id,result:{args:process.argv.slice(2),url:process.env.ATRIS_CONTROL_PLANE_URL,token:process.env.ATRIS_CONTROL_PLANE_TOKEN,manual:process.env.ATRIS_MANUAL_COORDINATION,runtimeToken:process.env.ATRIS_RUNTIME_TOKEN}});
 if(m.method==='thread/start'||m.method==='thread/resume') {if(!p.ephemeral)thread=p.threadId||'root';return send({id:m.id,result:{thread:{id:p.ephemeral?'title':thread},cwd:process.cwd(),approvalPolicy:'on-request',approvalsReviewer:'user',sandbox:{type:'workspaceWrite'}}});}
+if(m.method==='turn/steer')return send({id:m.id,result:{turnId:p.threadId==='root'&&p.input[0].text==='follow up'?p.expectedTurnId:null}});
 if(m.method==='fixture/event'){send(p.event);return send({id:m.id,result:{}});}
 if(m.method==='fixture/fault'){fault=p.value;return send({id:m.id,result:{}});}
 if(m.method==='fixture/large')return send({id:m.id,result:{payload:'ğ'.repeat(9*1024*1024)}});
@@ -92,6 +93,10 @@ try {
   }
   await assert.rejects(a.session.apply({...a.session.status(),runtimeId:b.endpoint.runtimeId,mode:'read-only'}), /changed/);
   await a.rpc('fixture/event',{event:{method:'turn/started',params:{threadId:'root',turn:{id:'turn'}}}});
+  assert.equal(a.session.activity().steerTurnId, 'turn');
+  await a.session.steer('follow up', 'turn');
+  await assert.rejects(a.session.steer('follow up', 'other'), /no longer/);
+  await assert.rejects(a.session.steer('unexpected', 'turn'), /confirm delivery/);
   await assert.rejects(a.session.apply({...a.session.status(),mode:'read-only'}), /active turn/);
   await a.rpc('fixture/event',{event:{method:'turn/completed',params:{threadId:'root',turn:{id:'turn'}}}});
   assert.equal(a.session.activity().state,'completed');
@@ -99,6 +104,38 @@ try {
   await assert.rejects(a.session.apply({...a.session.status(),mode:'read-only'}), /pending approval/);
   a.socket.send(JSON.stringify({id:'approval',result:{decision:'decline'}}));
   await a.rpc('fixture/event',{event:{method:'serverRequest/resolved',params:{threadId:'root',requestId:'approval'}}});
+  assert.equal(a.session.status().available,true);
+  // Multiple approvals stay in attention until all are answered; answering in Code clears attention and updates timestamp.
+  await a.rpc('fixture/event',{event:{method:'turn/started',params:{threadId:'root',turn:{id:'turn-2'}}}});
+  await a.rpc('fixture/event',{event:{id:'app-1',method:'item/commandExecution/requestApproval',params:{threadId:'root'}}});
+  assert.equal(a.session.activity().steerTurnId, undefined);
+  await assert.rejects(a.session.steer('follow up', 'turn-2'), /no longer/);
+  await a.rpc('fixture/event',{event:{id:'app-2',method:'item/fileChange/requestApproval',params:{threadId:'root'}}});
+  assert.equal(a.session.activity().state,'attention');
+  a.socket.send(JSON.stringify({id:'app-1',result:{decision:'accept'}}));
+  await a.rpc('fixture/ping');
+  assert.equal(a.session.activity().state,'attention','Remaining approval keeps attention');
+  a.socket.send(JSON.stringify({id:'app-2',result:{decision:'accept'}}));
+  await a.rpc('fixture/ping');
+  assert.equal(a.session.activity().state,'working','Answering final approval in Code returns to working');
+  // serverRequest/resolved without threadId still clears matching approval; another threadId does not.
+  await a.rpc('fixture/event',{event:{id:'app-3',method:'item/commandExecution/requestApproval',params:{threadId:'root'}}});
+  assert.equal(a.session.activity().state,'attention');
+  await a.rpc('fixture/event',{event:{method:'serverRequest/resolved',params:{threadId:'other',requestId:'app-3'}}});
+  assert.equal(a.session.activity().state,'attention');
+  await a.rpc('fixture/event',{event:{method:'serverRequest/resolved',params:{requestId:'app-3'}}});
+  assert.equal(a.session.activity().state,'working');
+  // thread/status/changed clears stale approval when waitingOnApproval is cleared or thread becomes idle.
+  await a.rpc('fixture/event',{event:{id:'app-4',method:'item/commandExecution/requestApproval',params:{threadId:'root'}}});
+  await a.rpc('fixture/event',{event:{method:'thread/status/changed',params:{threadId:'root',status:{type:'active',activeFlags:['waitingOnApproval']}}}});
+  assert.equal(a.session.activity().state,'attention');
+  await a.rpc('fixture/event',{event:{method:'thread/status/changed',params:{threadId:'root',status:{type:'active',activeFlags:[]}}}});
+  assert.equal(a.session.activity().state,'working');
+  // turn/completed clears any unacknowledged approval so attention never outlives the turn.
+  await a.rpc('fixture/event',{event:{id:'app-5',method:'item/commandExecution/requestApproval',params:{threadId:'root'}}});
+  assert.equal(a.session.activity().state,'attention');
+  await a.rpc('fixture/event',{event:{method:'turn/completed',params:{threadId:'root',turn:{id:'turn-2'}}}});
+  assert.equal(a.session.activity().state,'completed');
   assert.equal(a.session.status().available,true);
   await a.rpc('thread/start',{ephemeral:true,threadSource:'thread_title'});
   assert.equal(a.session.status().threadId,'root','Title helper cannot replace the user thread');

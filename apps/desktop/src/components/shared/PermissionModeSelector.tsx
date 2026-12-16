@@ -466,6 +466,7 @@ export function EffectiveProtectionPanel({
 export interface PermissionModeApplyContext {
   applyLive: boolean;
   fullAccessConfirmed: boolean;
+  fullAccessConfirmation?: FullAccessConfirmationScope;
   preference?: PermissionPreferenceResponse;
   effectivePolicy: EffectiveExecutionPolicy;
 }
@@ -577,6 +578,7 @@ export async function executePermissionModeTransition(params: PermissionTransiti
 
   let confirmation: FullAccessConfirmationScope | undefined;
   if (draftMode === 'full_access') {
+    if (!fullAccessConfirmed) throw new Error(t('Confirm Full access before applying.'));
     const resolvedUserId = await resolveUserId(userId);
     if (!resolvedUserId) {
       throw new Error(t('Sign in to confirm Full access for this session.'));
@@ -596,6 +598,7 @@ export async function executePermissionModeTransition(params: PermissionTransiti
   await onApplyMode?.(draftMode, {
     applyLive,
     fullAccessConfirmed: draftMode === 'full_access' && fullAccessConfirmed,
+    ...(confirmation ? { fullAccessConfirmation: confirmation } : {}),
     effectivePolicy: localEffective,
   });
 
@@ -962,7 +965,7 @@ export function PermissionModeSelector({
       { method: 'GET' },
     )
       .then((record) => {
-        if (cancelled || !record) return;
+        if (cancelled || !record || hydratedRevisionRef.current > record.revision) return;
         setRevision(record.revision || 0);
         if (record.revision > 0) {
           hydratedRevisionRef.current = record.revision;

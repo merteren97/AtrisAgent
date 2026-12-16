@@ -115,10 +115,10 @@ export function WebAgentButton({ manualWorkspace, onWorker, disabled, draft, onM
   return <>
     {onManualCreated ? <button type="button" disabled={disabled || !workspace}
       className="flex min-w-0 flex-col items-start rounded-2xl border border-border bg-card p-4 text-left hover:border-primary/40 hover:bg-accent/30 focus-visible:ring-2 focus-visible:ring-ring"
-      onClick={() => {setError(''); setGemini(true); setGeminiChoice('auto'); setOpen(true);}}>
+      onClick={() => {setError(''); setGemini(false); setGeminiChoice('auto'); setOpen(true);}}>
       <Globe2 className="mb-5 size-8 text-primary" />
-      <span className="text-sm font-semibold">Gemini Web</span>
-      <span className="mt-1 text-xs leading-5 text-muted-foreground">{t('Web agent')}</span>
+      <span className="text-sm font-semibold">{label}</span>
+      <span className="mt-1 text-xs leading-5 text-muted-foreground">ChatGPT &middot; Gemini Web</span>
     </button> : <Button type="button" variant="ghost" size="icon" className="size-8 shrink-0 text-muted-foreground"
       title={label} aria-label={label} disabled={disabled || !workspace} onClick={() => { setError(''); setPairing(undefined); setIncludeDraft(false); setOpen(true); }}>
       <Globe2 className="size-4" />
@@ -132,7 +132,7 @@ export function WebAgentButton({ manualWorkspace, onWorker, disabled, draft, onM
         {pairing ? <ExternalMcpChat compact key={pairing} id={pairing} mode="remote" title={t('Web worker for this turn')} /> : <>
         <div className="min-h-0 overflow-y-auto overscroll-contain px-1 py-1">
         <fieldset disabled={busy} className="grid min-w-0 gap-3">
-          {!onManualCreated && <div role="group" aria-label={t('Web provider')} className="grid grid-cols-2 gap-1 rounded-lg bg-muted p-1">
+          <div role="group" aria-label={t('Web provider')} className="grid grid-cols-2 gap-1 rounded-lg bg-muted p-1">
             {['MCP / ChatGPT','Gemini Web'].map((label,index) => (
               <Button key={label} type="button" size="sm" variant="ghost" aria-pressed={gemini === (index===1)}
                 className="h-8 text-xs aria-pressed:bg-primary/10 aria-pressed:text-primary aria-pressed:ring-1 aria-pressed:ring-primary/40"
@@ -140,7 +140,7 @@ export function WebAgentButton({ manualWorkspace, onWorker, disabled, draft, onM
                 {label}
               </Button>
             ))}
-          </div>}
+          </div>
           {onWorker && <label className="grid gap-2 text-xs font-medium">{t('Worker role')}
             <select className="h-9 w-full rounded-lg border border-input bg-background px-2 text-sm"
               value={role ?? ''} onChange={e => {
@@ -208,8 +208,8 @@ export function WebAgentButton({ manualWorkspace, onWorker, disabled, draft, onM
         </div>
         {error && <p className="break-words text-xs text-destructive" role="alert">{error}</p>}
         <div className="flex shrink-0 justify-end gap-2 border-t border-border pt-3">
-          <Button variant="ghost" disabled={busy} onClick={() => setOpen(false)}>{t('Cancel')}</Button>
-          <Button disabled={busy || (gemini ? needsChoice : mode === 'reuse' && !selected)} onClick={() => void connect()}>
+          <Button type="button" variant="ghost" disabled={busy} onClick={() => setOpen(false)}>{t('Cancel')}</Button>
+          <Button type="button" disabled={busy || (gemini ? needsChoice : mode === 'reuse' && !selected)} onClick={() => void connect()}>
             {busy && <Loader2 className="size-4 animate-spin" />}{gemini ? (geminiRoot ? t('Open Gemini Web') : t('Set up Gemini')) : t('Create & connect')}
           </Button>
         </div>

@@ -67,6 +67,7 @@ export class ManualCodexSession {
   private settings?: Json;
   private revision = 0;
   private active = false;
+  private activeTurnId?: string;
   private hasCompletedTurn = false;
   private activityAt = new Date().toISOString();
   private providerRetry = false;
@@ -164,7 +165,11 @@ export class ManualCodexSession {
       try {
         const message = JSON.parse(bytes.toString());
         const method = message.method;
-        if (!method && message.id !== undefined) this.approvals.delete(JSON.stringify(message.id));
+        if (!method && message.id !== undefined) {
+          if (this.approvals.delete(JSON.stringify(message.id)) && !this.approvals.size) {
+            this.activityAt = new Date().toISOString();
+          }
+        }
         const target = message.params?.threadId;
         if (this.threadId && target && target !== this.threadId && !this.helperThreads.has(target)) this.ambiguous = true;
         const user = ((method === 'thread/resume' || method === 'thread/fork') && !this.helperThreads.has(target)) ||
@@ -230,6 +235,7 @@ export class ManualCodexSession {
         const id = message.result.thread.id;
         if (this.threadId && this.threadId !== id) this.ambiguous = true;
         this.threadId = id; this.generation++; this.revision++;
+        this.activeTurnId = undefined; this.active = false; this.providerRetry = false; this.clearApprovals();
         const r = message.result;
         this.settings = {approvalPolicy:r.approvalPolicy, approvalsReviewer:r.approvalsReviewer, sandboxPolicy:r.sandbox, cwd:r.cwd};
         if (typeof r.thread.path === 'string') this.options.onThread(id, r.thread.path);
@@ -238,6 +244,12 @@ export class ManualCodexSession {
       }
     }
     const params = message.params;
+    if (message.method === 'serverRequest/resolved' && (!params?.threadId || params.threadId === this.threadId)) {
+      const requestId = params?.requestId ?? params?.id;
+      if (requestId !== undefined && this.approvals.delete(JSON.stringify(requestId)) && !this.approvals.size) {
+        this.activityAt = new Date().toISOString();
+      }
+    }
     if (params?.threadId === this.threadId) {
       if (message.method === 'thread/settings/updated') {
         this.settings = params.threadSettings; this.revision++;
@@ -248,15 +260,28 @@ export class ManualCodexSession {
           else verification.reject(unavailable('Codex reported a different effective policy. The preference was not changed.'));
         }
       }
-      if (message.method === 'turn/started') { this.active = true; this.providerRetry = false; this.activityAt = new Date().toISOString(); this.bindHistory(); }
-      if (message.method === 'turn/completed') { this.active = false; this.hasCompletedTurn = true; this.providerRetry = false; this.activityAt = new Date().toISOString(); this.bindHistory(); }
+      if (message.method === 'turn/started') { this.activeTurnId = params.turn?.id; this.active = true; this.providerRetry = false; this.clearApprovals(); this.activityAt = new Date().toISOString(); this.bindHistory(); }
+      if (message.method === 'turn/completed') { this.activeTurnId = undefined; this.active = false; this.hasCompletedTurn = true; this.providerRetry = false; this.clearApprovals(); this.activityAt = new Date().toISOString(); this.bindHistory(); }
       if (message.method === 'error' && params.willRetry) this.providerRetry = true;
-      if (message.method === 'thread/status/changed') this.active = params.status?.type === 'active';
-      if (message.method === 'thread/closed') { this.settings = undefined; this.generation++; }
-      if (message.id !== undefined && message.method?.includes('requestApproval')) this.approvals.add(JSON.stringify(message.id));
-      if (message.method === 'serverRequest/resolved') this.approvals.delete(JSON.stringify(params.requestId));
+      if (message.method === 'thread/status/changed') {
+        this.active = params.status?.type === 'active';
+        if (!this.active) {
+          this.activeTurnId = undefined;
+          this.providerRetry = false;
+          this.clearApprovals();
+        } else if (Array.isArray(params.status?.activeFlags) && !params.status.activeFlags.includes('waitingOnApproval')) {
+          this.clearApprovals();
+        }
+      }
+      if (message.method === 'thread/closed') { this.activeTurnId = undefined; this.settings = undefined; this.active = false; this.providerRetry = false; this.clearApprovals(); this.generation++; }
+      if (message.id !== undefined && message.method?.includes('requestApproval')) { this.approvals.add(JSON.stringify(message.id)); this.activityAt = new Date().toISOString(); }
     }
     this.sendClient(message, frame);
+  }
+  private clearApprovals(): void {
+    if (!this.approvals.size) return;
+    this.approvals.clear();
+    this.activityAt = new Date().toISOString();
   }
   private bindHistory(): void {
     if (!this.threadId || this.bindingPending || this.closed) return;
@@ -269,7 +294,7 @@ export class ManualCodexSession {
   private rpc(method: string, params: Json): Promise<any> {
     const id = `atris-${randomUUID()}`;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {this.pending.delete(id); reject(unavailable('Codex did not confirm the request before the timeout. Effective permissions are unknown.'));}, 8000);
+      const timer = setTimeout(() => {this.pending.delete(id); reject(unavailable(method === 'turn/steer' ? 'Codex did not confirm delivery. Check Code before retrying.' : 'Codex did not confirm the request before the timeout. Effective permissions are unknown.'));}, 8000);
       this.pending.set(id, {resolve, reject, timer});
       try {this.write({id, method, params});} catch (error) {clearTimeout(timer); this.pending.delete(id); reject(error);}
     });
@@ -282,11 +307,23 @@ export class ManualCodexSession {
       this.active || this.approvals.size ? 'Finish the active turn or pending approval before changing permissions.' : undefined;
     const transitioning = [...this.requests.values()].some(request => request.user || ['turn/start','turn/steer','thread/shellCommand'].includes(request.method));
     return {available:!reason && !transitioning, runtimeId:this.runtimeId, threadId:this.threadId, revision:this.revision,
-      mode:effectiveCodexMode(this.settings), applying:this.applying, reason:reason || (transitioning ? 'Wait for the current Codex operation to settle.' : undefined),
+      mode:this.ambiguous || this.closed || !this.connected ? undefined : effectiveCodexMode(this.settings), applying:this.applying, reason:reason || (transitioning ? 'Wait for the current Codex operation to settle.' : undefined),
       policy:this.settings ? {sandbox:this.settings.sandboxPolicy?.type, approval:this.settings.approvalPolicy, reviewer:this.settings.approvalsReviewer, cwd:this.settings.cwd} : undefined};
   }
-  activity(): {state: string; at: string} {
-    return {state:this.approvals.size ? 'attention' : this.active ? 'working' : this.hasCompletedTurn ? 'completed' : this.initialized ? 'ready' : 'unknown', at:this.activityAt};
+  activity(): {state: string; at: string; steerTurnId?: string} {
+    return {state:this.approvals.size ? 'attention' : this.active ? 'working' : this.hasCompletedTurn ? 'completed' : this.initialized ? 'ready' : 'unknown', at:this.activityAt,
+      ...(this.active && this.activeTurnId && !this.approvals.size && !this.ambiguous && !this.applying ? {steerTurnId:this.activeTurnId} : {})};
+  }
+  async steer(text: string, expectedTurnId: string): Promise<void> {
+    if (!this.active || !this.threadId || !this.activeTurnId || this.activeTurnId !== expectedTurnId ||
+        this.ambiguous || this.applying || this.approvals.size || this.closed || !this.connected) {
+      throw unavailable('Codex is no longer accepting messages for this turn. Check Code and retry.');
+    }
+    const result = await this.rpc('turn/steer', {
+      threadId: this.threadId, expectedTurnId,
+      input: [{ type: 'text', text, text_elements: [] }],
+    });
+    if (result?.turnId !== expectedTurnId) throw unavailable('Codex did not confirm delivery. Check Code before retrying.');
   }
   async apply(input: {
     mode: unknown;
@@ -353,6 +390,7 @@ export class ManualCodexSession {
   }
   private async stop(reason: string): Promise<void> {
     this.closed = true; clearTimeout(this.expiry); this.generation++; this.settings = undefined;
+    this.active = false; this.providerRetry = false; this.approvals.clear();
     const error = unavailable('Codex disconnected. Effective permissions are unknown.');
     this.verification?.reject(error); this.verification = undefined;
     for (const p of this.pending.values()) {clearTimeout(p.timer); p.reject(error);} this.pending.clear();

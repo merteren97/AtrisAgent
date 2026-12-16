@@ -27,6 +27,8 @@ import {
   extractReasoningFromModelSlug,
   formatCleanModelDisplayName,
   isFullAccessConfirmationValid,
+  codexModeToUnifiedPermissionMode,
+  unifiedPermissionModeToCodexMode,
   type CodexPermissionMode,
   type FullAccessConfirmationScope,
 } from '@atris-agent-code/domain';
@@ -744,6 +746,11 @@ export class ManualConversationStore {
       return updated;
     })();
   }
+  codexDefault(userId?: string): CodexPermissionMode | undefined {
+    if (!userId) return;
+    const pref = this.executionStore?.getPermissionPreference('manual:codex-default', userId);
+    if (pref?.runtimeType === 'codex') return unifiedPermissionModeToCodexMode(pref.requestedMode);
+  }
   updateCodexPermissions(
     id: string,
     mode: unknown,
@@ -775,20 +782,38 @@ export class ManualConversationStore {
           return fail('Scoped full_access confirmation is missing or invalid for this user, workspace, session, runtime, revision, and scope.');
         }
       }
+      if (options?.userId && this.executionStore) {
+        const requestedMode = codexModeToUnifiedPermissionMode(mode);
+        // The default is a preference only. A grant is never shared between agents.
+        this.executionStore.upsertPermissionPreference({
+          scopeKey: 'manual:codex-default', scopeType: 'manual_agent', userId: options.userId,
+          runtimeType: 'codex', requestedMode, fullAccessConfirmation: null,
+        });
+        this.executionStore.upsertPermissionPreference({
+          scopeKey: 'manual-launch:' + id, scopeType: 'manual_agent', userId: options.userId,
+          workspaceId: this.conversation(agent.conversationId).workspaceId, sessionId: id,
+          runtimeType: 'codex', requestedMode,
+          fullAccessConfirmation: mode === 'full-access' ? options.fullAccessConfirmation as FullAccessConfirmationScope : null,
+        });
+      }
       const updated: ManualAgent = { ...agent, codexPermissionMode: mode, policyRevision: nextRevision };
       this.sqlite.prepare('UPDATE manual_agent_sessions SET record = ? WHERE id = ?').run(JSON.stringify(updated), id);
       return updated;
     })();
   }
-  downgradePersistedCodexFullAccess(id: string): ManualAgent {
-    return this.sqlite.transaction(() => {
-      const agent = this.agent(id);
-      if (agent.codexPermissionMode !== 'full-access') return agent;
-      const nextRevision = (typeof agent.policyRevision === 'number' && agent.policyRevision >= 1 ? agent.policyRevision : 1) + 1;
-      const updated: ManualAgent = { ...agent, codexPermissionMode: 'ask-for-approval', policyRevision: nextRevision };
-      this.sqlite.prepare('UPDATE manual_agent_sessions SET record = ? WHERE id = ?').run(JSON.stringify(updated), id);
-      return updated;
-    })();
+  codexLaunchMode(agent: ManualAgent, userId?: string, confirmation?: unknown): CodexPermissionMode {
+    const mode = agent.codexPermissionMode ?? 'ask-for-approval';
+    if (mode !== 'full-access') return mode;
+    if (!userId) return 'ask-for-approval';
+    const saved = this.executionStore?.getPermissionPreference('manual-launch:' + agent.id, userId);
+    const valid = isFullAccessConfirmationValid(
+      (confirmation ?? saved?.fullAccessConfirmation) as Partial<FullAccessConfirmationScope> | undefined,
+      {
+        userId, workspaceId: this.conversation(agent.conversationId).workspaceId,
+        sessionId: agent.id, runtimeType: 'codex', policyRevision: agent.policyRevision ?? 1, scope: 'manual',
+      },
+    );
+    return valid ? mode : 'ask-for-approval';
   }
   saveBatch(agents: ManualAgent[]): ManualAgent[] {
     return this.sqlite.transaction(() => {
@@ -1548,6 +1573,7 @@ export function installManualConversations(app: Application, sqlite: Database.Da
     if (!inputs.length || inputs.length > 30) return fail('Choose between 1 and 30 agents.');
     const ids = new Set<string>();
     const agents: ManualAgent[] = [];
+    const codexDefault = store.codexDefault(resolveAuthenticatedUserId(req));
     for (const input of inputs) {
       if (!input || typeof input !== 'object') return fail('Invalid agent request.');
       const id = required(input.id, 'agent ID');
@@ -1567,6 +1593,7 @@ export function installManualConversations(app: Application, sqlite: Database.Da
       const cwd = store.hasChangeReview(conversation.id) ? store.changeReview.scope(conversation.id, workspace.path).work : fs.realpathSync(workspace.path);
       agents.push({ id, conversationId: conversation.id, name: input.name === undefined ? manualProviderName(profile.runtimeType) : required(input.name, 'agent name'), autoName: input.name === undefined,
         catalogId: descriptor.catalogId, runtimeType: profile.runtimeType, model: descriptor.runtimeModelId,
+        ...(profile.runtimeType === 'codex' && codexDefault ? { codexPermissionMode: codexDefault } : {}),
         reasoning: resolveReasoning(input.reasoning, descriptor),
         accountProfileId: profile.id, providerSessionId: randomUUID(), cwd, configDir: profile.configDir,
         sharedProfile: profile.profileMode === 'shared_cli', createdAt: new Date().toISOString() });
@@ -1616,25 +1643,8 @@ export function installManualConversations(app: Application, sqlite: Database.Da
       await verifyManualCodexCompatibility(installation.path);
       const authenticatedUserId = resolveAuthenticatedUserId(req);
       const currentPolicyRevision = typeof agent.policyRevision === 'number' && agent.policyRevision >= 1 ? agent.policyRevision : 1;
-      let launchAgent = agent;
-      let launchMode = agent.codexPermissionMode || 'ask-for-approval';
-      if (launchMode === 'full-access') {
-        const confirmed = isFullAccessConfirmationValid(
-          req.body?.fullAccessConfirmation as Partial<FullAccessConfirmationScope> | undefined,
-          {
-            userId: authenticatedUserId ?? '',
-            workspaceId: conversation.workspaceId,
-            sessionId: agent.id,
-            runtimeType: 'codex',
-            policyRevision: currentPolicyRevision,
-            scope: 'manual',
-          },
-        );
-        if (!confirmed) {
-          launchMode = 'ask-for-approval';
-          launchAgent = store.downgradePersistedCodexFullAccess(agent.id);
-        }
-      }
+      const launchMode = store.codexLaunchMode(agent, authenticatedUserId, req.body?.fullAccessConfirmation);
+      const launchAgent = { ...agent, codexPermissionMode: launchMode };
       args = bridge.prepareCodex(launchAgent, true);
       if (store.codexSessions.get(agent.id)) return fail('A Codex terminal is already open or starting for this agent.', 409);
       const { maxAccessMode, mcpAccess } = resolveParentAccess(launchAgent);
@@ -2078,6 +2088,13 @@ export function installManualConversations(app: Application, sqlite: Database.Da
       return fail('Invalid prompt delivery mode.');
     }
     const delivery = rawDelivery as 'auto' | 'queue' | 'steer' | undefined;
+    if (agent.runtimeType === 'codex' && delivery === 'steer') {
+      const session = store.codexSessions.get(agent.id);
+      if (!session) return fail('Open this Codex agent before sending prompts.', 409);
+      await session.steer(text, required(req.body?.expectedTurnId, 'turn ID'));
+      res.status(202).json({ accepted: true, queued: false, delivery });
+      return;
+    }
     const openCodeSession = store.openCodeSessions.get(agent.id);
     if (!openCodeSession) return fail('Open this OpenCode agent before sending prompts.', 409);
     store.markTurnStarted(agent.id);
