@@ -26,11 +26,12 @@ import type {
 } from '@atris-agent-code/domain';
 import {
   BaseRuntimeAdapter,
-  isReadOnlyAgentRole,
+  resolveAdapterAccessMode,
   validateLocalAttachments,
   type SessionContinuityCapabilities,
   type SpawnAgentOptions,
 } from './base-adapter';
+import { translatePermissionForRuntime } from '../permission-translator';
 import {
   appendControlPlaneInstructions,
   codexControlPlaneArgs,
@@ -73,6 +74,7 @@ interface AppServerSessionState {
   taskId: string;
   cwd: string;
   profileId?: string;
+  policyFingerprint?: string;
   preserveProviderSession: boolean;
   threadId?: string;
   activeTurnId?: string;
@@ -341,6 +343,12 @@ export class CodexAdapter extends BaseRuntimeAdapter {
     await runCommand('codex', ['logout'], { env: this.env(profileId), timeoutMs: 15_000 }).catch(() => undefined);
   }
 
+  getSessionTransport(sessionId: string): string | undefined {
+    if (this.appServerBySession.has(sessionId)) return 'persistent-rpc';
+    if (this.activeSessions.has(sessionId)) return 'exec';
+    return undefined;
+  }
+
   async discoverModels(profileId?: string): Promise<ModelDescriptor[]> {
     if ((await this.verifyAuthentication(profileId)) !== 'connected') return [];
     const models = await this.listModelsFromAppServer(profileId).catch(() => []);
@@ -537,12 +545,20 @@ export class CodexAdapter extends BaseRuntimeAdapter {
     const sessionId = options.sessionId || crypto.randomUUID();
     const cwd = options.worktreePath || options.cwd || process.cwd();
     const model = options.model || '';
+    const appServerTranslation = translateCodexPermission(options, 'app-server', sessionId);
 
     // 1. Reuse an already-live app-server process if providerSessionId matches
     // before minting a new control-plane session grant.
     if (options.providerSessionId) {
       const reusable = this.reusableAppServers.get(options.providerSessionId);
-      if (reusable && !reusable.closed && reusable.child.exitCode === null && !reusable.child.killed && reusable.threadId) {
+      if (
+        reusable
+        && !reusable.closed
+        && reusable.child.exitCode === null
+        && !reusable.child.killed
+        && reusable.threadId
+        && (!reusable.policyFingerprint || reusable.policyFingerprint === appServerTranslation.policyFingerprint)
+      ) {
         this.reusableAppServers.delete(options.providerSessionId);
         return await this.reuseAppServerSession(reusable, sessionId, options);
       }
@@ -550,7 +566,7 @@ export class CodexAdapter extends BaseRuntimeAdapter {
 
     // 2. Try persistent `codex app-server --stdio` JSON-RPC mode first.
     try {
-      return await this.spawnAppServerAgent(sessionId, options, cwd, model, permissionMode);
+      return await this.spawnAppServerAgent(sessionId, options, cwd, model, permissionMode, appServerTranslation.policyFingerprint);
     } catch (appServerError: any) {
       // Automatic fallback to one-shot `codex exec --json` ONLY when app-server
       // probe/startup fails before the session/turn has started.
@@ -619,10 +635,11 @@ export class CodexAdapter extends BaseRuntimeAdapter {
     cwd: string,
     model: string,
     permissionMode: CodexPermissionMode | undefined,
+    policyFingerprint?: string,
   ): Promise<AgentSession> {
     const controlPlane = prepareControlPlaneSession(options, sessionId);
     const prompt = appendControlPlaneInstructions(options.prompt, controlPlane, cwd);
-    const args = buildCodexAppServerArgs(options, cwd, codexControlPlaneArgs(controlPlane), permissionMode);
+    const args = buildCodexAppServerArgs({ ...options, sessionId }, cwd, codexControlPlaneArgs(controlPlane), permissionMode);
     let child: ChildProcess;
     try {
       child = this.spawnProcess('codex', args, {
@@ -649,6 +666,7 @@ export class CodexAdapter extends BaseRuntimeAdapter {
       taskId: options.taskId,
       cwd,
       profileId: options.profileId,
+      policyFingerprint,
       preserveProviderSession: Boolean(options.preserveProviderSession),
       rpcCounter: 0,
       closed: false,
@@ -759,8 +777,8 @@ export class CodexAdapter extends BaseRuntimeAdapter {
       });
       this.writeAppServerMessage(state, { method: 'initialized', params: {} });
 
-      const sandbox = resolveCodexSandboxMode(options, permissionMode);
-      const approvalPolicy = resolveCodexApprovalPolicy(options, permissionMode);
+      const sandbox = resolveCodexSandboxMode({ ...options, sessionId }, permissionMode);
+      const approvalPolicy = resolveCodexApprovalPolicy({ ...options, sessionId }, permissionMode);
       const threadResult = options.providerSessionId
         ? await this.sendAppServerRpc(state, 'thread/resume', {
           threadId: options.providerSessionId,
@@ -833,7 +851,7 @@ export class CodexAdapter extends BaseRuntimeAdapter {
   ): Promise<AgentSession> {
     const controlPlane = prepareControlPlaneSession(options, sessionId);
     const prompt = appendControlPlaneInstructions(options.prompt, controlPlane, cwd);
-    const args = buildCodexExecArgs(options, prompt, codexControlPlaneArgs(controlPlane));
+    const args = buildCodexExecArgs({ ...options, sessionId }, prompt, codexControlPlaneArgs(controlPlane));
     const session: AgentSession = {
       id: sessionId,
       agentInstanceId: sessionId,
@@ -1246,23 +1264,54 @@ export class CodexAdapter extends BaseRuntimeAdapter {
   }
 }
 
+function translateCodexPermission(
+  options: Pick<SpawnAgentOptions, 'accessMode' | 'role' | 'planningControls' | 'planningScope' | 'explicitWriteGrant' | 'trustProfile' | 'permissionMode' | 'fullAccessConfirmation' | 'expectedFullAccessScope' | 'policyRevision' | 'isolated' | 'worktreePath' | 'cwd' | 'sessionId' | 'enableCoordinationMcp'>,
+  transport: 'app-server' | 'exec',
+  sessionIdOverride?: string,
+  explicitMode?: CodexPermissionMode,
+) {
+  const planningControls = explicitMode !== undefined
+    ? { ...options.planningControls, codexPermissionMode: explicitMode }
+    : options.planningControls;
+  return translatePermissionForRuntime({
+    runtimeType: 'codex',
+    transport,
+    role: options.role,
+    permissionMode: options.permissionMode,
+    accessMode: options.accessMode,
+    explicitWriteGrant: options.explicitWriteGrant,
+    planningScope: options.planningScope,
+    planningControls,
+    trustProfile: options.trustProfile,
+    fullAccessConfirmation: options.fullAccessConfirmation,
+    expectedFullAccessScope: options.expectedFullAccessScope,
+    sessionId: sessionIdOverride ?? options.sessionId,
+    policyRevision: options.policyRevision,
+    isolated: options.isolated,
+    worktreePath: options.worktreePath,
+    cwd: options.cwd,
+    enableCoordinationMcp: options.enableCoordinationMcp,
+  });
+}
+
 export function resolveCodexSandboxMode(
-  options: Pick<SpawnAgentOptions, 'accessMode' | 'role' | 'planningControls'>,
+  options: Pick<SpawnAgentOptions, 'accessMode' | 'role' | 'planningControls' | 'planningScope' | 'explicitWriteGrant' | 'trustProfile' | 'permissionMode' | 'fullAccessConfirmation' | 'expectedFullAccessScope' | 'policyRevision' | 'isolated' | 'worktreePath' | 'cwd' | 'sessionId' | 'enableCoordinationMcp'>,
   explicitMode?: CodexPermissionMode,
 ): 'read-only' | 'workspace-write' | 'danger-full-access' {
   const mode = explicitMode ?? planningPermissionMode(options);
-  return mode === undefined
-    ? options.accessMode || (isReadOnlyAgentRole(options.role) ? 'read-only' : 'workspace-write')
-    : mode === 'read-only' ? 'read-only' : mode === 'full-access' ? 'danger-full-access' : 'workspace-write';
+  if (options.permissionMode !== undefined || mode !== undefined) {
+    return translateCodexPermission(options, 'app-server', undefined, mode).codex!.sandbox;
+  }
+  return resolveAdapterAccessMode(options);
 }
 
 export function resolveCodexApprovalPolicy(
-  options: Pick<SpawnAgentOptions, 'accessMode' | 'planningControls' | 'trustProfile'>,
+  options: Pick<SpawnAgentOptions, 'accessMode' | 'role' | 'planningControls' | 'planningScope' | 'explicitWriteGrant' | 'trustProfile' | 'permissionMode' | 'fullAccessConfirmation' | 'expectedFullAccessScope' | 'policyRevision' | 'isolated' | 'worktreePath' | 'cwd' | 'sessionId' | 'enableCoordinationMcp'>,
   explicitMode?: CodexPermissionMode,
 ): 'never' | 'on-request' {
   const mode = explicitMode ?? planningPermissionMode(options);
-  if (mode !== undefined) {
-    return mode === 'full-access' ? 'never' : 'on-request';
+  if (options.permissionMode !== undefined || mode !== undefined) {
+    return translateCodexPermission(options, 'app-server', undefined, mode).codex!.approvalPolicy;
   }
   if (options.trustProfile === 'ask') {
     return 'on-request';
@@ -1271,14 +1320,19 @@ export function resolveCodexApprovalPolicy(
 }
 
 export function buildCodexAppServerArgs(
-  options: Pick<SpawnAgentOptions, 'accessMode' | 'model' | 'reasoningLevel' | 'role' | 'planningControls' | 'readableRoots' | 'trustProfile'>,
+  options: Pick<SpawnAgentOptions, 'accessMode' | 'model' | 'reasoningLevel' | 'role' | 'planningControls' | 'planningScope' | 'explicitWriteGrant' | 'readableRoots' | 'trustProfile' | 'permissionMode' | 'fullAccessConfirmation' | 'expectedFullAccessScope' | 'policyRevision' | 'isolated' | 'worktreePath' | 'cwd' | 'sessionId' | 'enableCoordinationMcp'>,
   cwd: string,
   controlPlaneArgs: string[] = [],
   explicitMode?: CodexPermissionMode,
 ): string[] {
   const mode = explicitMode ?? planningPermissionMode(options);
-  const sandbox = resolveCodexSandboxMode(options, mode);
-  const approvalPolicy = resolveCodexApprovalPolicy(options, mode);
+  const hasExplicitPolicy = options.permissionMode !== undefined || mode !== undefined;
+  const translated = hasExplicitPolicy
+    ? translateCodexPermission({ ...options, cwd }, 'app-server', undefined, mode)
+    : undefined;
+  const sandbox = translated ? translated.codex!.sandbox : resolveCodexSandboxMode(options, mode);
+  const approvalPolicy = translated ? translated.codex!.approvalPolicy : resolveCodexApprovalPolicy(options, mode);
+  const approvalsReviewer = translated?.codex?.approvalsReviewer;
   const trustedDirs = [...new Set([cwd, ...(options.readableRoots || [])].filter(Boolean))];
   const trustArgs = trustedDirs.flatMap((dir) => [
     '-c', `projects.${JSON.stringify(dir)}.trust_level="trusted"`,
@@ -1292,7 +1346,7 @@ export function buildCodexAppServerArgs(
     ...trustArgs,
     '-c', `sandbox_mode=${JSON.stringify(sandbox)}`,
     '-c', `approval_policy=${JSON.stringify(approvalPolicy)}`,
-    ...(mode === undefined ? [] : ['-c', `approvals_reviewer=${JSON.stringify(mode === 'approve-for-me' ? 'auto_review' : 'user')}`]),
+    ...(approvalsReviewer === undefined ? [] : ['-c', `approvals_reviewer=${JSON.stringify(approvalsReviewer)}`]),
   ];
 }
 
@@ -1331,15 +1385,20 @@ function normalizeAppServerItem(item: Record<string, any>): Record<string, any> 
 }
 
 export function buildCodexExecArgs(
-  options: Pick<SpawnAgentOptions, 'accessMode' | 'model' | 'reasoningLevel' | 'role' | 'planningControls' | 'attachments' | 'trustProfile'>,
+  options: Pick<SpawnAgentOptions, 'accessMode' | 'model' | 'reasoningLevel' | 'role' | 'planningControls' | 'planningScope' | 'explicitWriteGrant' | 'attachments' | 'trustProfile' | 'permissionMode' | 'fullAccessConfirmation' | 'expectedFullAccessScope' | 'policyRevision' | 'isolated' | 'worktreePath' | 'cwd' | 'sessionId' | 'enableCoordinationMcp'>,
   prompt: string,
   controlPlaneArgs: string[] = [],
 ): string[] {
   const mode = planningPermissionMode(options);
-  // Planning's explicit sandbox preference overrides the role-derived default;
-  // the researcher's read-only content instructions remain in the prompt.
-  const accessMode = resolveCodexSandboxMode(options, mode);
-  const approvalPolicy = resolveCodexApprovalPolicy(options, mode);
+  const hasExplicitPolicy = options.permissionMode !== undefined || mode !== undefined;
+  const translated = hasExplicitPolicy
+    ? translateCodexPermission(options, 'exec', undefined, mode)
+    : undefined;
+  // Planning's sandbox preference applies only when the adapter's effective access mode permits writes;
+  // read-only roles and explicit read-only sessions stay clamped to read-only.
+  const accessMode = translated ? translated.codex!.sandbox : resolveCodexSandboxMode(options, mode);
+  const approvalPolicy = translated ? translated.codex!.approvalPolicy : resolveCodexApprovalPolicy(options, mode);
+  const approvalsReviewer = translated?.codex?.approvalsReviewer;
   const validAttachments = validateLocalAttachments(options.attachments);
   const imageArgs: string[] = [];
   const nonImageLines: string[] = [];
@@ -1360,7 +1419,7 @@ export function buildCodexExecArgs(
     `approval_policy="${approvalPolicy}"`,
     // exec has no --ask-for-approval flag. Match Manual through config overrides.
     // Requests needing a human cannot be answered in exec; never auto-bypass them.
-    ...(mode === undefined ? [] : ['-c', `approvals_reviewer="${mode === 'approve-for-me' ? 'auto_review' : 'user'}"`]),
+    ...(approvalsReviewer === undefined ? [] : ['-c', `approvals_reviewer="${approvalsReviewer}"`]),
     '--skip-git-repo-check',
     ...controlPlaneArgs,
   ];

@@ -2,7 +2,11 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { spawn, execFile, type ChildProcessWithoutNullStreams } from 'child_process';
 import type { AddressInfo } from 'node:net';
 import { WebSocketServer, WebSocket } from 'ws';
-import type { CodexPermissionMode } from '@atris-agent-code/domain';
+import {
+  isFullAccessConfirmationValid,
+  type CodexPermissionMode,
+  type FullAccessConfirmationScope,
+} from '@atris-agent-code/domain';
 import { isCodexPermissionMode } from './manual-codex-permissions';
 
 type Json = Record<string, any>;
@@ -284,9 +288,41 @@ export class ManualCodexSession {
   activity(): {state: string; at: string} {
     return {state:this.approvals.size ? 'attention' : this.active ? 'working' : this.hasCompletedTurn ? 'completed' : this.initialized ? 'ready' : 'unknown', at:this.activityAt};
   }
-  async apply(input: {mode: unknown; runtimeId?: unknown; threadId?: unknown; revision?: unknown; fullAccessConfirmed?: unknown}): Promise<CodexLivePermissions> {
+  async apply(input: {
+    mode: unknown;
+    runtimeId?: unknown;
+    threadId?: unknown;
+    revision?: unknown;
+    fullAccessConfirmed?: unknown;
+    fullAccessConfirmation?: Partial<FullAccessConfirmationScope>;
+    userId?: string;
+    workspaceId?: string;
+    sessionId?: string;
+    policyRevision?: number;
+    scope?: FullAccessConfirmationScope['scope'];
+  }): Promise<CodexLivePermissions> {
     if (!isCodexPermissionMode(input.mode)) throw unavailable('Invalid Codex permission mode.', 400);
-    if (input.mode === 'full-access' && input.fullAccessConfirmed !== true) throw unavailable('Confirm Full Access before applying this mode.', 400);
+    if (input.mode === 'full-access') {
+      const hasValidScope = Boolean(
+        input.fullAccessConfirmation
+        && input.userId
+        && input.workspaceId
+        && input.sessionId
+        && typeof input.policyRevision === 'number'
+        && input.scope
+        && isFullAccessConfirmationValid(input.fullAccessConfirmation, {
+          userId: input.userId,
+          workspaceId: input.workspaceId,
+          sessionId: input.sessionId,
+          runtimeType: 'codex',
+          policyRevision: input.policyRevision,
+          scope: input.scope,
+        }),
+      );
+      if (!hasValidScope) {
+        throw unavailable('Scoped full_access confirmation is missing or invalid for this user, workspace, session, runtime, revision, and scope.', 400);
+      }
+    }
     const status = this.status();
     if (!status.available) throw unavailable(status.reason!);
     if (this.applying) throw unavailable('A permission change is already in progress.');

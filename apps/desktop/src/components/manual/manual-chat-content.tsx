@@ -8,7 +8,7 @@ import { useWorkspaceStore } from '@/stores/workspace-store';
 import { useI18n } from '@/stores/language-store';
 import type { ManualSwarmSummary, ManualToolArtifact, ManualToolItem } from '@/stores/manual-store';
 import { ArtifactPreviewDialog, findMatchingArtifact } from '@/components/shared/ArtifactPreviewDialog';
-import { TurnProcessView } from '@/components/shared/TurnProcessView';
+import { TurnProcessView, type TurnProcessStep } from '@/components/shared/TurnProcessView';
 
 export { ArtifactPreviewDialog, findMatchingArtifact };
 
@@ -103,6 +103,7 @@ export function AssistantTurnProcess(props: {
   thinking?: string;
   thinkingTokens?: number;
   tools?: ManualToolItem[];
+  steps?: Array<TurnProcessStep<ManualToolArtifact>>;
   cwd?: string;
   swarm?: ManualSwarmSummary;
   onOpenSubagent?: (conversationId: string, label?: string) => void;
@@ -120,6 +121,8 @@ export const ManualChatContent = memo(function ManualChatContent({
   thinking,
   thinkingTokens,
   tools,
+  processSteps,
+  allTools,
   conversationTools,
   findOlderArtifact,
   swarm,
@@ -133,6 +136,8 @@ export const ManualChatContent = memo(function ManualChatContent({
   thinking?: string;
   thinkingTokens?: number;
   tools?: ManualToolItem[];
+  processSteps?: Array<TurnProcessStep<ManualToolArtifact>>;
+  allTools?: ManualToolItem[];
   conversationTools?: ManualToolItem[];
   findOlderArtifact?: (path: string) => Promise<ManualToolArtifact | undefined>;
   swarm?: ManualSwarmSummary;
@@ -152,7 +157,7 @@ export const ManualChatContent = memo(function ManualChatContent({
   };
   const handleFileLink = (path: string) => {
     const lookup = ++artifactLookup.current;
-    const matched = findMatchingArtifact(tools, path) ?? findMatchingArtifact(conversationTools, path);
+    const matched = findMatchingArtifact(allTools ?? tools, path) ?? findMatchingArtifact(conversationTools, path);
     if (matched) setOpenArtifact(matched);
     else if (!readOnly) void findOlderArtifact?.(path).then(found => {
       if (found && artifactLookup.current === lookup) setOpenArtifact(found);
@@ -165,6 +170,7 @@ export const ManualChatContent = memo(function ManualChatContent({
           thinking={thinking}
           thinkingTokens={thinkingTokens}
           tools={tools}
+          steps={processSteps}
           cwd={cwd}
           swarm={swarm}
           onOpenSubagent={onOpenSubagent}

@@ -5,7 +5,7 @@ export interface SQLiteMigrationDatabase {
   transaction<T extends (...args: any[]) => any>(fn: T): T;
 }
 
-export const DATABASE_SCHEMA_VERSION = 30;
+export const DATABASE_SCHEMA_VERSION = 31;
 
 const createPlanningWorkspaceLinks = `
   CREATE TABLE IF NOT EXISTS planning_workspace_links (
@@ -27,6 +27,141 @@ const createPlanningShareOutbox = `
     dispatched INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (user_id, plan_id)
   );
+`;
+
+const createExecutionAndPolicySchema = `
+  CREATE TABLE IF NOT EXISTS execution_threads (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    mission_id TEXT,
+    manual_conversation_id TEXT,
+    parent_thread_id TEXT,
+    mode TEXT NOT NULL DEFAULT 'direct' CHECK (mode IN ('direct', 'orchestrator')),
+    transport TEXT NOT NULL DEFAULT 'interactive-pty',
+    runtime_type TEXT NOT NULL,
+    catalog_id TEXT,
+    status TEXT NOT NULL DEFAULT 'idle',
+    generation INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS execution_sessions (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES execution_threads(id) ON DELETE CASCADE,
+    runtime_type TEXT NOT NULL,
+    provider_session_id TEXT,
+    transport TEXT NOT NULL,
+    policy_fingerprint TEXT,
+    generation INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'active',
+    started_at TEXT NOT NULL,
+    ended_at TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_execution_sessions_thread
+    ON execution_sessions(thread_id);
+
+  CREATE TABLE IF NOT EXISTS worker_runs (
+    id TEXT PRIMARY KEY,
+    parent_thread_id TEXT NOT NULL,
+    mission_id TEXT,
+    task_id TEXT,
+    attempt_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    canonical_role TEXT NOT NULL,
+    runtime_type TEXT NOT NULL,
+    model_id TEXT,
+    model_display_name TEXT,
+    origin TEXT NOT NULL DEFAULT 'managed',
+    authority TEXT NOT NULL DEFAULT 'controlled',
+    access_mode TEXT NOT NULL DEFAULT 'read-only',
+    isolation TEXT NOT NULL DEFAULT 'shared',
+    worktree_path TEXT,
+    status TEXT NOT NULL DEFAULT 'starting',
+    outcome TEXT,
+    error TEXT,
+    legacy_source_key TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    completed_at TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_worker_runs_parent
+    ON worker_runs(parent_thread_id);
+  CREATE INDEX IF NOT EXISTS idx_worker_runs_status
+    ON worker_runs(status);
+  CREATE INDEX IF NOT EXISTS idx_worker_runs_attempt
+    ON worker_runs(attempt_id);
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_worker_runs_legacy_source_key
+    ON worker_runs(legacy_source_key) WHERE legacy_source_key IS NOT NULL;
+
+  CREATE TABLE IF NOT EXISTS continuation_barriers (
+    id TEXT PRIMARY KEY,
+    mission_id TEXT,
+    coordinator_thread_id TEXT NOT NULL,
+    generation INTEGER NOT NULL DEFAULT 1,
+    condition TEXT NOT NULL DEFAULT 'all-terminal',
+    status TEXT NOT NULL DEFAULT 'waiting',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_continuation_barriers_thread
+    ON continuation_barriers(coordinator_thread_id);
+
+  CREATE TABLE IF NOT EXISTS continuation_dependencies (
+    barrier_id TEXT NOT NULL REFERENCES continuation_barriers(id) ON DELETE CASCADE,
+    child_attempt_id TEXT NOT NULL,
+    terminal_status TEXT,
+    completed_at TEXT,
+    PRIMARY KEY (barrier_id, child_attempt_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS continuation_operations (
+    id TEXT PRIMARY KEY,
+    barrier_id TEXT NOT NULL REFERENCES continuation_barriers(id) ON DELETE CASCADE,
+    coordinator_thread_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'claimed', 'dispatched', 'delivered', 'reconcile_required', 'cancelled', 'failed')),
+    provider_turn_id TEXT,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_continuation_ops_status
+    ON continuation_operations(status);
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_continuation_ops_barrier
+    ON continuation_operations(barrier_id);
+
+  CREATE TABLE IF NOT EXISTS permission_preferences (
+    scope_key TEXT PRIMARY KEY,
+    scope_type TEXT NOT NULL CHECK (scope_type IN ('workspace', 'manual_agent', 'mission', 'thread')),
+    workspace_id TEXT,
+    session_id TEXT,
+    runtime_type TEXT,
+    requested_mode TEXT NOT NULL DEFAULT 'supervised',
+    full_access_confirmed_json TEXT,
+    revision INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_permission_prefs_workspace
+    ON permission_preferences(workspace_id);
+
+  CREATE TABLE IF NOT EXISTS execution_policy_snapshots (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT,
+    worker_run_id TEXT,
+    mission_id TEXT,
+    requested_mode TEXT NOT NULL,
+    effective_mode TEXT NOT NULL,
+    canonical_role TEXT NOT NULL,
+    policy_json TEXT NOT NULL,
+    policy_fingerprint TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_execution_policy_snapshots_thread
+    ON execution_policy_snapshots(thread_id, created_at);
+  CREATE INDEX IF NOT EXISTS idx_execution_policy_snapshots_worker
+    ON execution_policy_snapshots(worker_run_id, created_at);
 `;
 
 function hasColumn(sqlite: SQLiteMigrationDatabase, table: string, column: string): boolean {
@@ -325,6 +460,7 @@ function ensureBaseSchema(sqlite: SQLiteMigrationDatabase): void {
       updated_at TEXT NOT NULL
     );
   `);
+  sqlite.exec(createExecutionAndPolicySchema);
   ensurePerformanceIndexes(sqlite);
 }
 
@@ -1001,5 +1137,10 @@ export function migrateDatabase(sqlite: SQLiteMigrationDatabase): void {
       if (!hasColumn(sqlite, 'artifacts', 'metadata_json')) sqlite.exec('ALTER TABLE artifacts ADD COLUMN metadata_json TEXT');
     }
     sqlite.exec('PRAGMA user_version = 30');
+  })();
+  current = Number(sqlite.pragma('user_version', { simple: true }) || 0);
+  if (current < 31) sqlite.transaction(() => {
+    sqlite.exec(createExecutionAndPolicySchema);
+    sqlite.exec('PRAGMA user_version = 31');
   })();
 }

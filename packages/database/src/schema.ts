@@ -581,6 +581,152 @@ export const orchestratorSettings = sqliteTable('orchestrator_settings', {
   updatedAt: text('updated_at').notNull(),
 });
 
+export type ExecutionThreadMode = 'direct' | 'orchestrator';
+export type ContinuationOperationStatus =
+  | 'queued'
+  | 'claimed'
+  | 'dispatched'
+  | 'delivered'
+  | 'reconcile_required'
+  | 'cancelled'
+  | 'failed';
+export type PermissionPreferenceScopeType = 'workspace' | 'manual_agent' | 'mission' | 'thread';
+
+export const executionThreads = sqliteTable('execution_threads', {
+  id: text('id').primaryKey(),
+  workspaceId: text('workspace_id').notNull(),
+  missionId: text('mission_id'),
+  manualConversationId: text('manual_conversation_id'),
+  parentThreadId: text('parent_thread_id'),
+  mode: text('mode').$type<ExecutionThreadMode>().notNull().default('direct'),
+  transport: text('transport').notNull().default('interactive-pty'),
+  runtimeType: text('runtime_type').notNull(),
+  catalogId: text('catalog_id'),
+  status: text('status').notNull().default('idle'),
+  generation: integer('generation').notNull().default(1),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+
+export const executionSessions = sqliteTable('execution_sessions', {
+  id: text('id').primaryKey(),
+  threadId: text('thread_id')
+    .notNull()
+    .references(() => executionThreads.id, { onDelete: 'cascade' }),
+  runtimeType: text('runtime_type').notNull(),
+  providerSessionId: text('provider_session_id'),
+  transport: text('transport').notNull(),
+  policyFingerprint: text('policy_fingerprint'),
+  generation: integer('generation').notNull().default(1),
+  status: text('status').notNull().default('active'),
+  startedAt: text('started_at').notNull(),
+  endedAt: text('ended_at'),
+}, (table) => ({
+  thread: index('idx_execution_sessions_thread').on(table.threadId),
+}));
+
+export const workerRuns = sqliteTable('worker_runs', {
+  id: text('id').primaryKey(),
+  parentThreadId: text('parent_thread_id').notNull(),
+  missionId: text('mission_id'),
+  taskId: text('task_id'),
+  attemptId: text('attempt_id').notNull(),
+  name: text('name').notNull(),
+  canonicalRole: text('canonical_role').notNull(),
+  runtimeType: text('runtime_type').notNull(),
+  modelId: text('model_id'),
+  modelDisplayName: text('model_display_name'),
+  origin: text('origin').notNull().default('managed'),
+  authority: text('authority').notNull().default('controlled'),
+  accessMode: text('access_mode').notNull().default('read-only'),
+  isolation: text('isolation').notNull().default('shared'),
+  worktreePath: text('worktree_path'),
+  status: text('status').notNull().default('starting'),
+  outcome: text('outcome'),
+  error: text('error'),
+  legacySourceKey: text('legacy_source_key'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+  completedAt: text('completed_at'),
+}, (table) => ({
+  parent: index('idx_worker_runs_parent').on(table.parentThreadId),
+  status: index('idx_worker_runs_status').on(table.status),
+  attempt: index('idx_worker_runs_attempt').on(table.attemptId),
+  legacySourceKey: uniqueIndex('idx_worker_runs_legacy_source_key')
+    .on(table.legacySourceKey)
+    .where(sql`${table.legacySourceKey} IS NOT NULL`),
+}));
+
+export const continuationBarriers = sqliteTable('continuation_barriers', {
+  id: text('id').primaryKey(),
+  missionId: text('mission_id'),
+  coordinatorThreadId: text('coordinator_thread_id').notNull(),
+  generation: integer('generation').notNull().default(1),
+  condition: text('condition').notNull().default('all-terminal'),
+  status: text('status').notNull().default('waiting'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+}, (table) => ({
+  thread: index('idx_continuation_barriers_thread').on(table.coordinatorThreadId),
+}));
+
+export const continuationDependencies = sqliteTable('continuation_dependencies', {
+  barrierId: text('barrier_id')
+    .notNull()
+    .references(() => continuationBarriers.id, { onDelete: 'cascade' }),
+  childAttemptId: text('child_attempt_id').notNull(),
+  terminalStatus: text('terminal_status'),
+  completedAt: text('completed_at'),
+}, (table) => [primaryKey({ columns: [table.barrierId, table.childAttemptId] })]);
+
+export const continuationOperations = sqliteTable('continuation_operations', {
+  id: text('id').primaryKey(),
+  barrierId: text('barrier_id')
+    .notNull()
+    .references(() => continuationBarriers.id, { onDelete: 'cascade' }),
+  coordinatorThreadId: text('coordinator_thread_id').notNull(),
+  generation: integer('generation').notNull(),
+  status: text('status').$type<ContinuationOperationStatus>().notNull().default('queued'),
+  providerTurnId: text('provider_turn_id'),
+  error: text('error'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+}, (table) => ({
+  status: index('idx_continuation_ops_status').on(table.status),
+  barrierUnique: uniqueIndex('idx_continuation_ops_barrier').on(table.barrierId),
+}));
+
+export const permissionPreferences = sqliteTable('permission_preferences', {
+  scopeKey: text('scope_key').primaryKey(),
+  scopeType: text('scope_type').$type<PermissionPreferenceScopeType>().notNull(),
+  workspaceId: text('workspace_id'),
+  sessionId: text('session_id'),
+  runtimeType: text('runtime_type'),
+  requestedMode: text('requested_mode').notNull().default('supervised'),
+  fullAccessConfirmedJson: text('full_access_confirmed_json'),
+  revision: integer('revision').notNull().default(1),
+  updatedAt: text('updated_at').notNull(),
+}, (table) => ({
+  workspace: index('idx_permission_prefs_workspace').on(table.workspaceId),
+}));
+
+export const executionPolicySnapshots = sqliteTable('execution_policy_snapshots', {
+  id: text('id').primaryKey(),
+  threadId: text('thread_id'),
+  workerRunId: text('worker_run_id'),
+  missionId: text('mission_id'),
+  requestedMode: text('requested_mode').notNull(),
+  effectiveMode: text('effective_mode').notNull(),
+  canonicalRole: text('canonical_role').notNull(),
+  policyJson: text('policy_json').notNull(),
+  policyFingerprint: text('policy_fingerprint').notNull(),
+  revision: integer('revision').notNull().default(1),
+  createdAt: text('created_at').notNull(),
+}, (table) => ({
+  thread: index('idx_execution_policy_snapshots_thread').on(table.threadId, table.createdAt),
+  worker: index('idx_execution_policy_snapshots_worker').on(table.workerRunId, table.createdAt),
+}));
+
 export type WorkspaceSelect = typeof workspaces.$inferSelect;
 export type WorkspaceInsert = typeof workspaces.$inferInsert;
 
@@ -661,3 +807,20 @@ export type CheckpointInsert = typeof checkpoints.$inferInsert;
 
 export type OrchestratorSettingSelect = typeof orchestratorSettings.$inferSelect;
 export type OrchestratorSettingInsert = typeof orchestratorSettings.$inferInsert;
+
+export type ExecutionThreadSelect = typeof executionThreads.$inferSelect;
+export type ExecutionThreadInsert = typeof executionThreads.$inferInsert;
+export type ExecutionSessionSelect = typeof executionSessions.$inferSelect;
+export type ExecutionSessionInsert = typeof executionSessions.$inferInsert;
+export type WorkerRunSelect = typeof workerRuns.$inferSelect;
+export type WorkerRunInsert = typeof workerRuns.$inferInsert;
+export type ContinuationBarrierSelect = typeof continuationBarriers.$inferSelect;
+export type ContinuationBarrierInsert = typeof continuationBarriers.$inferInsert;
+export type ContinuationDependencySelect = typeof continuationDependencies.$inferSelect;
+export type ContinuationDependencyInsert = typeof continuationDependencies.$inferInsert;
+export type ContinuationOperationSelect = typeof continuationOperations.$inferSelect;
+export type ContinuationOperationInsert = typeof continuationOperations.$inferInsert;
+export type PermissionPreferenceSelect = typeof permissionPreferences.$inferSelect;
+export type PermissionPreferenceInsert = typeof permissionPreferences.$inferInsert;
+export type ExecutionPolicySnapshotSelect = typeof executionPolicySnapshots.$inferSelect;
+export type ExecutionPolicySnapshotInsert = typeof executionPolicySnapshots.$inferInsert;

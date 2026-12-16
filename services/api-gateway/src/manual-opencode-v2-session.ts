@@ -13,11 +13,13 @@ import {
   spawnHidden,
   terminateProcessTree,
 } from '../../runtime-host/src/runtime-utils';
+import type { ManualToolItem } from './manual-antigravity-bridge';
 import type {
   ManualAgentActivitySummary,
   ManualMessage,
   ManualQuestion,
 } from './manual-conversations';
+import { normalizeManualTool, sanitizePublicText } from './manual-tool-normalizer';
 
 const MARKER = '// AtrisAgent managed manual session bridge v1';
 const MAX_HISTORY_BYTES = 16 * 1024 * 1024;
@@ -54,6 +56,114 @@ interface PendingPermission {
   id: string;
   action: string;
   message?: string;
+  permission?: string;
+  patterns?: string[];
+  metadata?: Record<string, unknown>;
+  command?: string;
+  path?: string;
+  title?: string;
+}
+
+const SAFE_AUTO_APPROVE_FILE_ACTIONS = new Set([
+  'read',
+  'edit',
+  'write',
+  'patch',
+  'multiedit',
+  'glob',
+  'grep',
+  'list',
+  'ls',
+  'view',
+  'file_read',
+  'file_edit',
+  'file_write',
+]);
+
+const SAFE_AUTO_APPROVE_COMMAND_ACTIONS = new Set([
+  'bash',
+  'shell',
+  'run_command',
+  'exec',
+  'command',
+  'terminal',
+]);
+
+function isSensitivePathOrReference(raw: string): boolean {
+  const norm = raw.replace(/\\/g, '/').trim().toLowerCase();
+  if (!norm) return false;
+  if (norm === '..' || /(?:^|\/)\.\.(?:\/|$)/.test(norm)) return true;
+  if (/(?:^|\/)(?:\.env(?:\.[^/\s]+)?|[^/\s]+\.env)(?:$|\/|\s)/.test(norm)) return true;
+  if (/(?:^|\/)(?:\.secret[^/\s]*|secrets?)(?:$|\/|\s)/.test(norm)) return true;
+  if (/(?:^|\/)\.git\/(?:config|hooks|credentials)(?:$|\/|\s)/.test(norm)) return true;
+  if (/(?:^|\/)(?:id_(?:rsa|ed25519|dsa|ecdsa)(?:\.[^/\s]+)?|authorized_keys|\.ssh(?:\/|$))/.test(norm)) return true;
+  if (/\.(?:pem|key|p12|pfx)(?:$|\/|\s)/.test(norm)) return true;
+  if (/(?:^|\/)(?:shadow|passwd|\.npmrc|\.pypirc|\.netrc)(?:$|\/|\s)/.test(norm)) return true;
+  if (/(?:^|\/)\.aws(?:$|\/)/.test(norm)) return true;
+  return false;
+}
+
+function isPathOutsideWorkspace(raw: string, workspaceCwd: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (trimmed === '~' || trimmed.startsWith('~/') || trimmed.startsWith('~\\')) return true;
+  if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(trimmed) || trimmed === '..') return true;
+  const looksAbsolute = path.isAbsolute(trimmed)
+    || /^[a-zA-Z]:[\\/]/.test(trimmed)
+    || trimmed.startsWith('\\\\')
+    || trimmed.startsWith('/');
+  if (!looksAbsolute) return false;
+  if (process.platform !== 'win32' && (/^[a-zA-Z]:[\\/]/.test(trimmed) || trimmed.startsWith('\\\\'))) {
+    return true;
+  }
+  const resolvedRoot = path.resolve(workspaceCwd);
+  const resolvedTarget = path.resolve(resolvedRoot, trimmed);
+  const normRoot = process.platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
+  const normTarget = process.platform === 'win32' ? resolvedTarget.toLowerCase() : resolvedTarget;
+  if (normTarget !== normRoot && !normTarget.startsWith(normRoot + path.sep)) {
+    return true;
+  }
+  try {
+    if (fs.existsSync(resolvedRoot) && fs.existsSync(resolvedTarget)) {
+      const realRoot = fs.realpathSync(resolvedRoot);
+      const realTarget = fs.realpathSync(resolvedTarget);
+      const normRealRoot = process.platform === 'win32' ? realRoot.toLowerCase() : realRoot;
+      const normRealTarget = process.platform === 'win32' ? realTarget.toLowerCase() : realTarget;
+      if (normRealTarget !== normRealRoot && !normRealTarget.startsWith(normRealRoot + path.sep)) {
+        return true;
+      }
+    }
+  } catch {
+    return true;
+  }
+  return false;
+}
+
+function isDangerousCommandText(raw: string, workspaceCwd: string): boolean {
+  const cmd = raw.trim();
+  if (!cmd) return false;
+  if (/(&&|\|\||;|\||`|\$\(|<\(|>\()/.test(cmd)) return true;
+  if (/\brm\b[^\n]*(?:-[a-z]*[rf][a-z]*|--recursive|--force)/i.test(cmd)) return true;
+  if (/\b(?:sudo|doas)\b/i.test(cmd)) return true;
+  if (/\b(?:curl|wget)\b/i.test(cmd)) return true;
+  if (/\bgit\s+push\b[^\n]*(?:--force(?:-with-lease)?|-f\b)/i.test(cmd)) return true;
+  if (/\bgit\s+reset\b[^\n]*--hard\b/i.test(cmd)) return true;
+  if (/\bgit\s+clean\b[^\n]*-[a-z]*f/i.test(cmd)) return true;
+  if (/\b(?:format(?:\.com|\.exe)?|mkfs(?:\.[a-z0-9]+)?|diskpart)\b/i.test(cmd)) return true;
+  if (/\bdd\s+if=/i.test(cmd)) return true;
+  if (/\b(?:del|erase)\b[^\n]*\/[sqf]/i.test(cmd)) return true;
+  if (/\b(?:rmdir|rd)\b[^\n]*\/s/i.test(cmd)) return true;
+  if (/\bremove-item\b[^\n]*(?:-recurse|-force)/i.test(cmd)) return true;
+  if (/\b(?:chmod\s+777|chown|printenv|eval|invoke-expression|iex|nc|ncat|ssh|scp|rsync)\b/i.test(cmd)) return true;
+  if (isSensitivePathOrReference(cmd)) return true;
+  const tokens = cmd.match(/(?:"[^"]*"|'[^']*'|\S+)/g) || [];
+  for (const rawToken of tokens) {
+    const token = rawToken.replace(/^['"]|['"]$/g, '');
+    if (isSensitivePathOrReference(token) || isPathOutsideWorkspace(token, workspaceCwd)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 interface PendingForm {
@@ -190,6 +300,10 @@ export class ManualOpenCodeV2Session {
   private currentTurnStreamKey?: string;
   private pendingPermissions = new Map<string, PendingPermission>();
   private autoApprovedIds = new Set<string>();
+  private manualDecisionPermissionIds = new Set<string>();
+  private reconcilingPermissions = false;
+  private bufferedPermissions: PendingPermission[] = [];
+  private reconcileSeq = 0;
   private pendingForms = new Map<string, PendingForm>();
   private inboxItems = new Map<string, OpenCodeV2InboxItem>();
 
@@ -426,8 +540,8 @@ export class ManualOpenCodeV2Session {
     }
   }
 
-  private async hydrateSessionState(): Promise<void> {
-    if (!this.sessionId || this.closed) return;
+  private async hydrateSessionState(): Promise<boolean> {
+    if (!this.sessionId || this.closed) return false;
     const id = encodeURIComponent(this.sessionId);
 
     const [msgRes, inboxRes, permRes] = await Promise.all([
@@ -454,19 +568,54 @@ export class ManualOpenCodeV2Session {
       }
     }
 
+    let permissionsHydrated = false;
     if (permRes?.ok) {
       const payload = (await permRes.json().catch(() => undefined)) as any;
       if (Array.isArray(payload?.data)) {
-        for (const raw of payload.data) {
-          if (raw && typeof raw.id === 'string') {
-            this.handlePermissionAsked({
-              id: raw.id,
-              action: typeof raw.action === 'string' ? raw.action : 'permission',
-              message: typeof raw.message === 'string' ? raw.message : undefined,
-            });
-          }
-        }
+        this.hydratePendingPermissions(payload.data);
+        permissionsHydrated = true;
       }
+    }
+    return permissionsHydrated;
+  }
+
+  private markManualDecisionPermission(id: string): void {
+    this.manualDecisionPermissionIds.add(id);
+    while (this.manualDecisionPermissionIds.size > MAX_DEDUPE_IDS) {
+      const oldest = this.manualDecisionPermissionIds.values().next().value;
+      if (oldest === undefined) break;
+      this.manualDecisionPermissionIds.delete(oldest);
+    }
+  }
+
+  private hydratePendingPermissions(rows: unknown[]): void {
+    for (const raw of rows) {
+      if (!raw || typeof raw !== 'object') continue;
+      const item = raw as {
+        id?: unknown;
+        action?: unknown;
+        message?: unknown;
+        permission?: unknown;
+        patterns?: unknown;
+        metadata?: unknown;
+        command?: unknown;
+        path?: unknown;
+        title?: unknown;
+      };
+      if (typeof item.id !== 'string' || !item.id) continue;
+      this.markManualDecisionPermission(item.id);
+      this.pendingPermissions.set(item.id, {
+        id: item.id,
+        action: typeof item.action === 'string' ? item.action : typeof item.permission === 'string' ? item.permission : 'permission',
+        message: typeof item.message === 'string' ? item.message : typeof item.title === 'string' ? item.title : undefined,
+        ...(typeof item.permission === 'string' ? { permission: item.permission } : {}),
+        ...(Array.isArray(item.patterns) ? { patterns: item.patterns.filter((p): p is string => typeof p === 'string') } : {}),
+        ...(item.metadata && typeof item.metadata === 'object' && !Array.isArray(item.metadata) ? { metadata: item.metadata as Record<string, unknown> } : {}),
+        ...(typeof item.command === 'string' ? { command: item.command } : {}),
+        ...(typeof item.path === 'string' ? { path: item.path } : {}),
+        ...(typeof item.title === 'string' ? { title: item.title } : {}),
+      });
+      this.activityAt = new Date().toISOString();
     }
   }
 
@@ -481,7 +630,7 @@ export class ManualOpenCodeV2Session {
         : (row.role === 'user' || row.role === 'assistant' ? row.role : undefined);
       if (!msgId || !role) continue;
       const parts = Array.isArray(row.parts) ? row.parts : Array.isArray(info.parts) ? info.parts : undefined;
-      const text = typeof row.text === 'string'
+      const rawText = typeof row.text === 'string'
         ? row.text
         : typeof row.content === 'string'
           ? row.content
@@ -492,11 +641,70 @@ export class ManualOpenCodeV2Session {
               : parts
                 ? parts.filter((p: any) => p?.type === 'text' && typeof p.text === 'string').map((p: any) => p.text).join('')
                 : '';
-      if (text.trim()) {
-        this.messageMap.set(`${this.sessionId}:${msgId}`, {
-          id: `${this.sessionId}:${msgId}`,
+      const tools: ManualToolItem[] = [];
+      if (role === 'assistant' && Array.isArray(parts)) {
+        parts.forEach((part: any, index: number) => {
+          if (!part || part.type !== 'tool') return;
+          const toolName = (typeof part.tool === 'string' && part.tool.trim())
+            || (typeof part.name === 'string' && part.name.trim())
+            || 'Tool';
+          const stateObj = part.state && typeof part.state === 'object' ? part.state as Record<string, any> : undefined;
+          const rawStatus = String(stateObj?.status ?? part.status ?? '').toLowerCase();
+          const status: ManualToolItem['status'] = rawStatus === 'error' || rawStatus === 'failed'
+            ? 'failed'
+            : rawStatus === 'running' || rawStatus === 'pending' || rawStatus === 'requested'
+              ? 'running'
+              : 'completed';
+          const rawInput = stateObj?.input && typeof stateObj.input === 'object' && !Array.isArray(stateObj.input)
+            ? stateObj.input as Record<string, unknown>
+            : part.input && typeof part.input === 'object' && !Array.isArray(part.input)
+              ? part.input as Record<string, unknown>
+              : undefined;
+          const isCommandTool = ['run_command', 'command_status', 'bash', 'shell_command', 'exec_command', 'shell'].includes(toolName.toLowerCase());
+          const rawTitle = typeof stateObj?.title === 'string' && stateObj.title.trim() ? stateObj.title.trim() : undefined;
+          const normalized = normalizeManualTool(toolName, rawInput, isCommandTool ? undefined : rawTitle);
+          const partId = typeof part.id === 'string' && part.id
+            ? part.id
+            : typeof part.callID === 'string' && part.callID
+              ? part.callID
+              : `${msgId}:tool:${index}`;
+          tools.push({
+            id: `${this.sessionId}:${partId}`,
+            name: toolName,
+            summary: normalized.summary,
+            toolKind: normalized.toolKind,
+            labelKey: normalized.labelKey,
+            ...(normalized.labelParams ? { labelParams: normalized.labelParams } : {}),
+            ...(normalized.target ? { target: normalized.target } : {}),
+            status,
+          });
+          if (typeof part.id === 'string' && part.id) this.messageMap.delete(`${this.sessionId}:tool:${part.id}`);
+          if (typeof part.callID === 'string' && part.callID) this.messageMap.delete(`${this.sessionId}:tool:${part.callID}`);
+        });
+      }
+      const mapKey = `${this.sessionId}:${msgId}`;
+      const existing = this.messageMap.get(mapKey);
+      const mergedTools = tools.length > 0 ? tools : existing?.tools;
+      const streamedRaw = this.streamingTextByMsg.get(msgId);
+      const effectiveRawText = rawText.trim()
+        ? (this.working && streamedRaw && streamedRaw.length > rawText.length && streamedRaw.startsWith(rawText)
+            ? streamedRaw
+            : rawText)
+        : '';
+      const safeText = effectiveRawText.trim()
+        ? (sanitizePublicText(effectiveRawText, 65536) ?? '')
+        : (existing?.text ?? '');
+      if (effectiveRawText.trim()) {
+        const boundedRaw = effectiveRawText.length > 131_072 ? effectiveRawText.slice(0, 131_072) : effectiveRawText;
+        this.streamingTextByMsg.set(msgId, boundedRaw);
+      }
+      if (safeText || (mergedTools && mergedTools.length > 0)) {
+        this.messageMap.set(mapKey, {
+          ...(existing || {}),
+          id: mapKey,
           role,
-          text: text.slice(0, 65536),
+          text: safeText,
+          ...(mergedTools && mergedTools.length > 0 ? { tools: mergedTools } : {}),
         });
         ingested++;
       }
@@ -529,7 +737,17 @@ export class ManualOpenCodeV2Session {
   private startSseLoop(isReconnect = false): void {
     if (this.closed) return;
     if (isReconnect) {
-      void this.hydrateSessionState();
+      const seq = ++this.reconcileSeq;
+      this.reconcilingPermissions = true;
+      void this.hydrateSessionState()
+        .then((permissionsHydrated) => {
+          if (this.closed || seq !== this.reconcileSeq) return;
+          this.drainBufferedPermissions(permissionsHydrated);
+        })
+        .catch(() => {
+          if (this.closed || seq !== this.reconcileSeq) return;
+          this.drainBufferedPermissions(false);
+        });
     }
     this.sseController = new AbortController();
     void this.consumeSse(this.sseController.signal).finally(() => {
@@ -541,6 +759,19 @@ export class ManualOpenCodeV2Session {
         this.reconnectTimer.unref?.();
       }
     });
+  }
+
+  private drainBufferedPermissions(hydrationSucceeded: boolean): void {
+    const buffered = this.bufferedPermissions.splice(0);
+    this.reconcilingPermissions = false;
+    for (const perm of buffered) {
+      if (!this.pendingPermissions.has(perm.id)) continue;
+      if (!hydrationSucceeded || this.manualDecisionPermissionIds.has(perm.id) || !this.autoApproveEnabled) {
+        this.markManualDecisionPermission(perm.id);
+        continue;
+      }
+      void this.autoApprovePermission(perm);
+    }
   }
 
   private async consumeSse(signal: AbortSignal): Promise<void> {
@@ -639,11 +870,22 @@ export class ManualOpenCodeV2Session {
         if (!delta || !this.sessionId) break;
         const canonicalId = typeof data.messageID === 'string' && data.messageID ? data.messageID : undefined;
         const key = canonicalId ?? (this.currentTurnStreamKey ||= `stream:${++this.turnSeq}`);
-        const nextText = ((this.streamingTextByMsg.get(key) || '') + delta).slice(0, 65536);
-        this.streamingTextByMsg.set(key, nextText);
         const id = `${this.sessionId}:${key}`;
+        const existing = this.messageMap.get(id);
+        const baseText = this.streamingTextByMsg.has(key)
+          ? (this.streamingTextByMsg.get(key) || '')
+          : (existing?.text || '');
+        const nextRawText = baseText + delta;
+        const boundedRaw = nextRawText.length > 131_072 ? nextRawText.slice(0, 131_072) : nextRawText;
+        this.streamingTextByMsg.set(key, boundedRaw);
+        const safeText = sanitizePublicText(boundedRaw, 65536) ?? '';
         if (!canonicalId) this.ephemeralStreamKeys.add(id);
-        this.messageMap.set(id, { id, role: 'assistant', text: nextText });
+        this.messageMap.set(id, {
+          ...(existing || {}),
+          id,
+          role: existing?.role || 'assistant',
+          text: safeText,
+        });
         this.scheduleHistoryFlush();
         break;
       }
@@ -691,8 +933,24 @@ export class ManualOpenCodeV2Session {
         if (typeof data.id !== 'string') break;
         this.handlePermissionAsked({
           id: data.id,
-          action: typeof data.action === 'string' ? data.action : 'permission',
-          message: typeof data.message === 'string' ? data.message : undefined,
+          action: typeof data.action === 'string'
+            ? data.action
+            : typeof data.permission === 'string'
+              ? data.permission
+              : typeof data.type === 'string'
+                ? data.type
+                : 'permission',
+          message: typeof data.message === 'string'
+            ? data.message
+            : typeof data.title === 'string'
+              ? data.title
+              : undefined,
+          ...(typeof data.permission === 'string' ? { permission: data.permission } : {}),
+          ...(Array.isArray(data.patterns) ? { patterns: data.patterns.filter((p: unknown): p is string => typeof p === 'string') } : {}),
+          ...(data.metadata && typeof data.metadata === 'object' && !Array.isArray(data.metadata) ? { metadata: data.metadata as Record<string, unknown> } : {}),
+          ...(typeof data.command === 'string' ? { command: data.command } : {}),
+          ...(typeof data.path === 'string' ? { path: data.path } : {}),
+          ...(typeof data.title === 'string' ? { title: data.title } : {}),
         });
         break;
       }
@@ -700,6 +958,8 @@ export class ManualOpenCodeV2Session {
       case 'permission.replied': {
         if (typeof data.id === 'string') {
           this.pendingPermissions.delete(data.id);
+          this.manualDecisionPermissionIds.delete(data.id);
+          this.bufferedPermissions = this.bufferedPermissions.filter((p) => p.id !== data.id);
           this.activityAt = nowIso;
         }
         break;
@@ -756,16 +1016,102 @@ export class ManualOpenCodeV2Session {
     }
   }
 
+  private isSafeAutoApprovePermission(perm: PendingPermission): boolean {
+    // P1-05: Independently validate EVERY classification field (permission, action, metadata tool/action).
+    // Reject missing, unrecognized, command/shell, or conflicting classifications so a safe permission
+    // string can never mask a shell/exec action.
+    const meta = perm.metadata;
+    const rawFields: unknown[] = [
+      perm.permission,
+      perm.action,
+      meta?.permission,
+      meta?.action,
+      meta?.tool,
+      meta?.toolName,
+      meta?.tool_name,
+    ];
+    const READ_CLASSIFICATIONS = new Set(['read', 'glob', 'grep', 'list', 'ls', 'view', 'file_read']);
+    const classifications: string[] = [];
+    for (const raw of rawFields) {
+      if (raw === undefined) continue;
+      if (typeof raw !== 'string' || !raw.trim()) {
+        return false;
+      }
+      classifications.push(raw.trim().toLowerCase());
+    }
+    if (classifications.length === 0) {
+      return false;
+    }
+    let category: 'read' | 'write' | null = null;
+    for (const cls of classifications) {
+      if (!SAFE_AUTO_APPROVE_FILE_ACTIONS.has(cls) || SAFE_AUTO_APPROVE_COMMAND_ACTIONS.has(cls)) {
+        return false;
+      }
+      const nextCategory: 'read' | 'write' = READ_CLASSIFICATIONS.has(cls) ? 'read' : 'write';
+      if (category && category !== nextCategory) {
+        return false;
+      }
+      category = nextCategory;
+    }
+
+    if (perm.command !== undefined || (meta && (meta.command !== undefined || meta.cmd !== undefined))) {
+      return false;
+    }
+
+    const pathCandidates: string[] = [];
+    if (perm.path) pathCandidates.push(perm.path);
+    if (Array.isArray(perm.patterns)) pathCandidates.push(...perm.patterns);
+    if (meta) {
+      for (const key of ['path', 'filePath', 'file_path', 'target_file', 'filename', 'file', 'cwd', 'directory']) {
+        const val = meta[key];
+        if (typeof val === 'string' && val.trim()) pathCandidates.push(val);
+      }
+      for (const key of ['files', 'patterns', 'paths']) {
+        const arr = meta[key];
+        if (Array.isArray(arr)) {
+          for (const entry of arr) {
+            if (typeof entry === 'string' && entry.trim()) pathCandidates.push(entry);
+          }
+        }
+      }
+    }
+
+    for (const candidate of pathCandidates) {
+      if (isSensitivePathOrReference(candidate) || isPathOutsideWorkspace(candidate, this.options.cwd)) {
+        return false;
+      }
+    }
+
+    if (perm.title && isSensitivePathOrReference(perm.title)) return false;
+    if (perm.message && isSensitivePathOrReference(perm.message)) return false;
+
+    return true;
+  }
+
   private handlePermissionAsked(perm: PendingPermission): void {
     this.pendingPermissions.set(perm.id, perm);
     this.activityAt = new Date().toISOString();
+    if (this.manualDecisionPermissionIds.has(perm.id)) {
+      return;
+    }
+    if (this.reconcilingPermissions) {
+      this.bufferedPermissions.push(perm);
+      return;
+    }
     if (this.autoApproveEnabled) {
-      void this.autoApprovePermission(perm.id);
+      void this.autoApprovePermission(perm);
+    } else {
+      this.markManualDecisionPermission(perm.id);
     }
   }
 
-  private async autoApprovePermission(requestId: string): Promise<void> {
-    if (this.closed || !this.sessionId || this.autoApprovedIds.has(requestId)) return;
+  private async autoApprovePermission(perm: PendingPermission): Promise<void> {
+    const requestId = perm.id;
+    if (this.closed || !this.sessionId || this.manualDecisionPermissionIds.has(requestId) || this.autoApprovedIds.has(requestId)) return;
+    if (!this.isSafeAutoApprovePermission(perm)) {
+      this.markManualDecisionPermission(requestId);
+      return;
+    }
     this.autoApprovedIds.add(requestId);
     while (this.autoApprovedIds.size > MAX_DEDUPE_IDS) {
       const oldest = this.autoApprovedIds.values().next().value;
@@ -795,6 +1141,15 @@ export class ManualOpenCodeV2Session {
     };
   }
 
+  private firstManualPendingPermission(): PendingPermission | undefined {
+    for (const perm of this.pendingPermissions.values()) {
+      if (!this.autoApprovedIds.has(perm.id)) {
+        return perm;
+      }
+    }
+    return undefined;
+  }
+
   setAutoApprove(enabled: unknown): void {
     if (typeof enabled !== 'boolean') {
       throw httpError('Invalid OpenCode permission mode.', 400);
@@ -802,12 +1157,11 @@ export class ManualOpenCodeV2Session {
     if (this.closed || !this.sessionId) {
       throw httpError('Open this OpenCode agent before changing permissions.', 409);
     }
-    this.autoApproveEnabled = enabled;
-    if (enabled) {
-      for (const permId of this.pendingPermissions.keys()) {
-        void this.autoApprovePermission(permId);
-      }
+    // Only apply auto-approve to future permission.asked events; already-pending requests stay for explicit user decision.
+    for (const id of this.pendingPermissions.keys()) {
+      this.markManualDecisionPermission(id);
     }
+    this.autoApproveEnabled = enabled;
   }
 
   activity(): ManualAgentActivitySummary {
@@ -818,16 +1172,16 @@ export class ManualOpenCodeV2Session {
         state: 'attention',
         at: this.activityAt,
         attentionKind: 'question',
-        attentionPreview: preview.slice(0, 140),
+        attentionPreview: sanitizePublicText(preview, 140) || '',
       };
     }
-    if (this.pendingPermissions.size > 0 && !this.autoApproveEnabled) {
-      const firstPerm = this.pendingPermissions.values().next().value as PendingPermission;
+    const firstPerm = this.firstManualPendingPermission();
+    if (firstPerm) {
       return {
         state: 'attention',
         at: this.activityAt,
         attentionKind: 'approval',
-        attentionPreview: (firstPerm.message || `Permission requested: ${firstPerm.action}`).slice(0, 140),
+        attentionPreview: sanitizePublicText(firstPerm.message || `Permission requested: ${firstPerm.action}`, 140) || '',
       };
     }
     const state = this.working
@@ -899,7 +1253,7 @@ export class ManualOpenCodeV2Session {
     const isBusy =
       this.working
       || this.pendingForms.size > 0
-      || (this.pendingPermissions.size > 0 && !this.autoApproveEnabled);
+      || Boolean(this.firstManualPendingPermission());
     const resolvedDelivery = delivery === 'auto' ? (isBusy ? 'queue' : undefined) : delivery;
     const res = await this.apiFetch(`/api/session/${encodeURIComponent(this.sessionId)}/prompt`, {
       method: 'POST',
@@ -991,6 +1345,8 @@ export class ManualOpenCodeV2Session {
 
   private async stop(reason: string): Promise<void> {
     this.closed = true;
+    this.reconcilingPermissions = false;
+    this.bufferedPermissions = [];
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;

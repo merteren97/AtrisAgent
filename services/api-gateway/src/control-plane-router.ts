@@ -15,13 +15,17 @@ import {
   turnDirectives,
   type AtrisDatabase,
 } from '@atris-agent-code/database';
-import type { LocalEventBus } from '@atris-agent-code/event-bus';
+import { redactSensitiveString, redactSensitiveValue, type LocalEventBus } from '@atris-agent-code/event-bus';
 import type { RuntimeHost } from '@atris-agent-code/runtime-host';
 import type { WorkspaceManager } from '@atris-agent-code/workspace-manager';
 import type { CoordinationMCP } from '@atris-agent-code/coordination-mcp';
 import { ControlPlaneGrantRegistry, type ControlPlaneGrant } from './control-plane-grants';
+import type { ExecutionStore, RegisterContinuationBarrierResult } from './execution-store';
 import { createHash } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import type { ManualIntegrationGateway } from './manual-integration-gateway';
 import {
   executePlanningMcpTool,
@@ -69,6 +73,25 @@ export interface ControlPlaneRuntimeHost extends Pick<RuntimeHost, 'getModelCata
   getAdapterCapabilities?: (adapterId: string) => { liveSteer?: boolean } | undefined;
 }
 
+export interface WorkspaceApplyRequestInput {
+  missionId: string;
+  candidateId: string;
+  expectedRevision: string;
+  planId?: string | null;
+  runId?: string | null;
+  summary?: string;
+  requestedByAgentId: string;
+  requestedByTaskId: string;
+}
+
+export interface PlanBoardUpdateRecord {
+  missionId: string;
+  agentInstanceId: string;
+  items: Array<Record<string, unknown>>;
+  summary?: string;
+  updatedAt: string;
+}
+
 export interface ControlPlaneServices {
   coordination: CoordinationMCP;
   eventBus: LocalEventBus;
@@ -79,6 +102,280 @@ export interface ControlPlaneServices {
   runtimeHost?: ControlPlaneRuntimeHost;
   orchestrator?: ControlPlaneOrchestrator;
   db?: AtrisDatabase;
+  executionStore?: ExecutionStore;
+  requestWorkspaceApply?: (input: WorkspaceApplyRequestInput) => Promise<Record<string, unknown>>;
+  onContinuationBarrierRegistered?: (result: RegisterContinuationBarrierResult) => void | Promise<void>;
+  onPlanBoardUpdate?: (update: PlanBoardUpdateRecord) => void | Promise<void>;
+}
+
+const execFileAsync = promisify(execFile);
+
+function normalizeRoleOptional(value: unknown): string {
+  return typeof value === 'string' ? value.trim().toLowerCase() : '';
+}
+
+const REVISION_FIELD_KEYS = [
+  'reviewedRevision',
+  'targetRevision',
+  'candidateRevision',
+  'expectedRevision',
+  'headRevision',
+  'headCommitSha',
+  'commitSha',
+  'revision',
+  'reviewPackHash',
+] as const;
+
+const GATE_REVISION_FIELD_KEYS = [
+  'reviewedRevision',
+  'targetRevision',
+  'candidateRevision',
+  'expectedRevision',
+  'headCommitSha',
+] as const;
+
+function extractRevisionFieldFromKeys(record: unknown, keys: readonly string[]): string | null {
+  if (!record || typeof record !== 'object') return null;
+  const r = record as Record<string, unknown>;
+  for (const key of keys) {
+    const val = r[key];
+    if (typeof val === 'string' && val.trim()) return val.trim();
+  }
+  return null;
+}
+
+function extractRevisionField(record: unknown): string | null {
+  return extractRevisionFieldFromKeys(record, REVISION_FIELD_KEYS);
+}
+
+function extractGateRevisionField(record: unknown): string | null {
+  return extractRevisionFieldFromKeys(record, GATE_REVISION_FIELD_KEYS);
+}
+
+function computeDirectoryContentDigest(dirPath: string): string {
+  const hash = createHash('sha256');
+  const walk = (currentDir: string, relPrefix: string) => {
+    const entries = fs.readdirSync(currentDir, { withFileTypes: true })
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const entry of entries) {
+      if (entry.name === '.git' || entry.name === 'node_modules') continue;
+      const fullPath = path.join(currentDir, entry.name);
+      const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      const stat = fs.lstatSync(fullPath);
+      if (stat.isDirectory()) {
+        hash.update(`dir:${relPath}:${stat.mode}\n`);
+        walk(fullPath, relPath);
+      } else if (stat.isSymbolicLink()) {
+        hash.update(`link:${relPath}:${stat.mode}->${fs.readlinkSync(fullPath)}\n`);
+      } else if (stat.isFile()) {
+        const data = fs.readFileSync(fullPath);
+        hash.update(`file:${relPath}:${stat.mode}:${data.length}\n`);
+        hash.update(data);
+        hash.update('\n');
+      } else {
+        hash.update(`other:${relPath}:${stat.mode}\n`);
+      }
+    }
+  };
+  walk(dirPath, '');
+  return hash.digest('hex');
+}
+
+export async function resolveCandidateRevision(
+  services: Pick<ControlPlaneServices, 'workspaceManager'>,
+  _missionId: string,
+  candidateTask: Record<string, any>,
+): Promise<string | null> {
+  if (typeof (services.workspaceManager as any).getCandidateRevision === 'function') {
+    const rev = await (services.workspaceManager as any).getCandidateRevision(candidateTask.id);
+    if (typeof rev === 'string' && rev.trim()) return rev.trim();
+  }
+
+  let worktreeRecord: unknown = null;
+  if (typeof (services.workspaceManager as any).getWorktreeForTask === 'function') {
+    try {
+      worktreeRecord = await (services.workspaceManager as any).getWorktreeForTask(candidateTask.id);
+    } catch {
+      worktreeRecord = null;
+    }
+  }
+  const worktreePath = (worktreeRecord && typeof (worktreeRecord as any).path === 'string' && (worktreeRecord as any).path.trim())
+    ? String((worktreeRecord as any).path).trim()
+    : (typeof candidateTask.worktreeId === 'string' && candidateTask.worktreeId.trim()
+      ? candidateTask.worktreeId.trim()
+      : null);
+
+  if (worktreePath && fs.existsSync(worktreePath)) {
+    let isGitWorktree = false;
+    try {
+      const { stdout } = await execFileAsync('git', ['rev-parse', '--is-inside-work-tree'], {
+        cwd: worktreePath,
+        windowsHide: true,
+      });
+      isGitWorktree = stdout.trim() === 'true';
+    } catch {
+      isGitWorktree = false;
+    }
+
+    if (isGitWorktree) {
+      let statusOut = '';
+      try {
+        const res = await execFileAsync('git', ['status', '--porcelain'], {
+          cwd: worktreePath,
+          windowsHide: true,
+        });
+        statusOut = res.stdout;
+      } catch (error: any) {
+        throw Object.assign(
+          new Error(`Failed to inspect Git worktree status for candidate ${candidateTask.id}: ${error?.message || 'unknown git error'}`),
+          { status: 409, code: 'DIRTY_CANDIDATE_WORKTREE' },
+        );
+      }
+      if (statusOut.trim().length > 0) {
+        throw Object.assign(
+          new Error(`Candidate ${candidateTask.id} worktree has uncommitted changes; a clean committed candidate is required before apply.`),
+          { status: 409, code: 'DIRTY_CANDIDATE_WORKTREE' },
+        );
+      }
+      try {
+        const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
+          cwd: worktreePath,
+          windowsHide: true,
+        });
+        const sha = stdout.trim();
+        return sha || null;
+      } catch {
+        return null;
+      }
+    }
+
+    // Non-Git worktree on disk: ALWAYS compute deterministic digest over canonical paths, file mode/type, and exact bytes.
+    return computeDirectoryContentDigest(worktreePath);
+  }
+
+  const fromTask = extractRevisionField(candidateTask);
+  if (fromTask) return fromTask;
+
+  const fromWorktree = extractRevisionField(worktreeRecord);
+  if (fromWorktree) return fromWorktree;
+
+  if (typeof (services.workspaceManager as any).buildTaskReviewPack === 'function') {
+    try {
+      const pack = await services.workspaceManager.buildTaskReviewPack(candidateTask.id);
+      const fromPack = extractRevisionField(pack);
+      if (fromPack) return fromPack;
+      if (typeof pack?.contentHash === 'string' && pack.contentHash.trim() && pack.contentHash !== 'empty') {
+        return pack.contentHash.trim();
+      }
+    } catch {
+      // Ignore if review pack unavailable.
+    }
+  }
+
+  return null;
+}
+
+async function extractGateRevision(
+  services: ControlPlaneServices,
+  missionId: string,
+  gateTask: Record<string, any>,
+): Promise<string | null> {
+  const fromTask = extractGateRevisionField(gateTask)
+    || extractGateRevisionField(gateTask.reviewPack)
+    || extractGateRevisionField(gateTask.metadataJson)
+    || extractGateRevisionField(gateTask.metadata);
+  if (fromTask) return fromTask;
+
+  if (typeof (services.workspaceManager as any).listTaskAttempts === 'function') {
+    try {
+      const attempts = await services.workspaceManager.listTaskAttempts(gateTask.id);
+      if (Array.isArray(attempts) && attempts.length > 0) {
+        const eligible = attempts.filter((a) => !a?.status || (a.status !== 'failed' && a.status !== 'expired'));
+        const latest = [...eligible].sort((a, b) => (b.attemptNumber ?? 0) - (a.attemptNumber ?? 0))[0];
+        if (latest) {
+          const fromAttempt = extractGateRevisionField(latest)
+            || extractGateRevisionField(latest.reviewPack);
+          if (fromAttempt) return fromAttempt;
+        }
+      }
+    } catch {
+      // Optional in lightweight test fixtures.
+    }
+  }
+
+  let taskArtifacts: Array<Record<string, any>> = [];
+  if (typeof (services.workspaceManager as any).listArtifacts === 'function') {
+    try {
+      taskArtifacts = await services.workspaceManager.listArtifacts(missionId, { taskId: gateTask.id });
+    } catch {
+      taskArtifacts = [];
+    }
+  } else if (services.db) {
+    try {
+      taskArtifacts = await services.db
+        .select()
+        .from(artifacts)
+        .where(and(eq(artifacts.missionId, missionId), eq(artifacts.taskId, gateTask.id)))
+        .orderBy(desc(artifacts.createdAt));
+    } catch {
+      taskArtifacts = [];
+    }
+  }
+  for (const art of taskArtifacts) {
+    const meta = art.metadataJson && typeof art.metadataJson === 'object' ? art.metadataJson as Record<string, unknown> : null;
+    if (art.type !== 'review_pack' && meta?.kind !== 'review_pack') continue;
+    const fromMeta = extractGateRevisionField(meta);
+    if (fromMeta) return fromMeta;
+    if (typeof meta?.contentHash === 'string' && meta.contentHash.trim()) {
+      return meta.contentHash.trim();
+    }
+  }
+
+  return null;
+}
+
+function resolveCandidateQualityGates(
+  tasks: Array<Record<string, any>>,
+  candidateTask: Record<string, any>,
+): { reviewers: Array<Record<string, any>>; qas: Array<Record<string, any>> } {
+  const planTasks = candidateTask.planId
+    ? tasks.filter((task) => !task.planId || task.planId === candidateTask.planId)
+    : tasks;
+
+  const byId = new Map(planTasks.map((task) => [task.id, task]));
+  const dependentsOf = new Map<string, string[]>();
+  const addEdge = (parentId: string, childId: string) => {
+    const list = dependentsOf.get(parentId) || [];
+    list.push(childId);
+    dependentsOf.set(parentId, list);
+  };
+
+  for (const task of planTasks) {
+    if (Array.isArray(task.dependsOn)) {
+      for (const depId of task.dependsOn) addEdge(String(depId), task.id);
+    }
+    if (task.parentTaskId) addEdge(String(task.parentTaskId), task.id);
+  }
+
+  const visited = new Set<string>([candidateTask.id]);
+  const queue = [...(dependentsOf.get(candidateTask.id) || [])];
+  const downstream: Array<Record<string, any>> = [];
+  while (queue.length > 0) {
+    const nextId = queue.shift()!;
+    if (visited.has(nextId)) continue;
+    visited.add(nextId);
+    const task = byId.get(nextId);
+    if (!task) continue;
+    downstream.push(task);
+    for (const childId of dependentsOf.get(nextId) || []) {
+      queue.push(childId);
+    }
+  }
+
+  return {
+    reviewers: downstream.filter((task) => normalizeRoleOptional(task.assignedRole) === 'reviewer'),
+    qas: downstream.filter((task) => normalizeRoleOptional(task.assignedRole) === 'qa'),
+  };
 }
 
 interface AgentView {
@@ -114,6 +411,15 @@ function cleanString(value: unknown, maxLength = 8_000): string | undefined {
   const cleaned = value.trim();
   if (!cleaned) return undefined;
   return cleaned.slice(0, maxLength);
+}
+
+function redactAndCleanString(value: unknown, maxLength = 8_000): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  const redacted = redactSensitiveString(trimmed).trim();
+  if (!redacted) return undefined;
+  return redacted.length > maxLength ? redacted.slice(0, maxLength) : redacted;
 }
 
 function cleanStringList(value: unknown, maxItems = 32, maxLength = 512): string[] | undefined {
@@ -1514,6 +1820,165 @@ export async function dispatchControlPlaneTool(
       return { status: 'attached', label, sourceType };
     }
 
+    case 'request_workspace_apply': {
+      assertOrchestrator(grant, 'request workspace apply');
+      const candidateId = cleanString(args.candidateId, 256);
+      const expectedRevision = cleanString(args.expectedRevision, 256);
+      const summary = cleanString(args.summary, 4_000);
+      if (!candidateId || !expectedRevision) {
+        throw Object.assign(
+          new Error('request_workspace_apply requires non-empty candidateId and expectedRevision.'),
+          { status: 400 },
+        );
+      }
+
+      const candidateTask = await services.workspaceManager.getTask(candidateId);
+      if (!candidateTask) {
+        throw Object.assign(new Error(`Candidate task ${candidateId} was not found.`), { status: 404 });
+      }
+      if (candidateTask.missionId !== grant.missionId) {
+        throw Object.assign(
+          new Error(`Candidate task ${candidateId} belongs to another mission and is not allowed.`),
+          { status: 403 },
+        );
+      }
+      if (candidateTask.assignedRole && normalizeRoleOptional(candidateTask.assignedRole) !== 'builder') {
+        throw Object.assign(new Error(`Task ${candidateId} is not a Builder candidate.`), { status: 400 });
+      }
+
+      const currentRevision = await resolveCandidateRevision(services, grant.missionId, candidateTask as Record<string, any>);
+      if (!currentRevision || currentRevision !== expectedRevision) {
+        throw Object.assign(
+          new Error(
+            `Candidate ${candidateId} revision mismatch: expected '${expectedRevision}', current persisted revision is '${currentRevision ?? 'unavailable'}'.`,
+          ),
+          { status: 409, code: 'STALE_CANDIDATE_REVISION' },
+        );
+      }
+
+      if (candidateTask.status !== 'done') {
+        throw Object.assign(
+          new Error(`Candidate ${candidateId} is '${candidateTask.status}' and has not completed.`),
+          { status: 409, code: 'QUALITY_GATE_INCOMPLETE' },
+        );
+      }
+
+      const missionTasks = await services.workspaceManager.listTasks(grant.missionId);
+      const { reviewers, qas } = resolveCandidateQualityGates(missionTasks as Array<Record<string, any>>, candidateTask as Record<string, any>);
+      if (reviewers.length === 0) {
+        throw Object.assign(
+          new Error(`Quality gate incomplete: no candidate-linked Reviewer task exists for candidate ${candidateId}.`),
+          { status: 409, code: 'QUALITY_GATE_INCOMPLETE' },
+        );
+      }
+      if (qas.length === 0) {
+        throw Object.assign(
+          new Error(`Quality gate incomplete: no candidate-linked QA task exists for candidate ${candidateId}.`),
+          { status: 409, code: 'QUALITY_GATE_INCOMPLETE' },
+        );
+      }
+
+      for (const gateTask of [...reviewers, ...qas]) {
+        if (gateTask.status !== 'done') {
+          throw Object.assign(
+            new Error(`Quality gate incomplete: ${gateTask.assignedRole} task ${gateTask.id} has status '${gateTask.status}'.`),
+            { status: 409, code: 'QUALITY_GATE_INCOMPLETE' },
+          );
+        }
+        const gateRevision = await extractGateRevision(services, grant.missionId, gateTask);
+        if (!gateRevision) {
+          throw Object.assign(
+            new Error(
+              `Quality gate incomplete: ${gateTask.assignedRole} task ${gateTask.id} has no authoritative revision evidence matching '${expectedRevision}'.`,
+            ),
+            { status: 409, code: 'QUALITY_GATE_INCOMPLETE' },
+          );
+        }
+        if (gateRevision !== expectedRevision) {
+          throw Object.assign(
+            new Error(
+              `Quality gate incomplete: ${gateTask.assignedRole} task ${gateTask.id} verified revision '${gateRevision}', not '${expectedRevision}'.`,
+            ),
+            { status: 409, code: 'QUALITY_GATE_INCOMPLETE' },
+          );
+        }
+      }
+
+      const mission = typeof (services.workspaceManager as any).getMission === 'function'
+        ? await services.workspaceManager.getMission(grant.missionId)
+        : null;
+      const planId = cleanString((candidateTask as any).planId, 256)
+        || cleanString((mission as any)?.planId, 256)
+        || null;
+      const runId = cleanString((mission as any)?.activeRunId, 256) || null;
+      const candidateBinding = {
+        candidateId,
+        expectedRevision,
+        planId,
+        runId,
+      };
+
+      if (typeof services.requestWorkspaceApply === 'function') {
+        const applyResult = await services.requestWorkspaceApply({
+          missionId: grant.missionId,
+          candidateId,
+          expectedRevision,
+          planId,
+          runId,
+          ...(summary ? { summary } : {}),
+          requestedByAgentId: grant.agentInstanceId,
+          requestedByTaskId: grant.taskId,
+        });
+        return {
+          requested: true,
+          candidateId,
+          expectedRevision,
+          planId,
+          runId,
+          ...(summary ? { summary } : {}),
+          ...applyResult,
+        };
+      }
+
+      const approvalId = crypto.randomUUID();
+      services.eventBus.emit(Object.assign({
+        id: crypto.randomUUID(),
+        type: 'approval_requested' as const,
+        missionId: grant.missionId,
+        approvalId,
+        approvalType: 'apply',
+        description: summary || `Apply reviewed candidate ${candidateId} at revision ${expectedRevision}.`,
+        taskId: candidateId,
+        agentInstanceId: grant.agentInstanceId,
+        args: {
+          ...candidateBinding,
+          requestedByAgentId: grant.agentInstanceId,
+          requestedByTaskId: grant.taskId,
+        },
+        timestamp: new Date().toISOString(),
+      }, {
+        ...(planId ? { planId } : {}),
+        ...(runId ? { runId } : {}),
+        candidateBinding,
+      }));
+      return {
+        requested: true,
+        status: 'pending_approval',
+        approvalId,
+        candidateId,
+        expectedRevision,
+        planId,
+        runId,
+        ...(summary ? { summary } : {}),
+      };
+    }
+
+    case 'register_continuation_barrier':
+      return handleRegisterContinuationBarrier(services, grant, args);
+
+    case 'plan_board_update':
+      return handlePlanBoardUpdate(services, grant, args);
+
     case 'workspace_get_rules':
       return services.coordination.getWorkspaceRules();
 
@@ -1522,7 +1987,231 @@ export async function dispatchControlPlaneTool(
   }
 }
 
+async function handleRegisterContinuationBarrier(
+  services: ControlPlaneServices,
+  grant: ControlPlaneGrant,
+  args: Record<string, any>,
+): Promise<RegisterContinuationBarrierResult> {
+  assertOrchestrator(grant, 'register continuation barriers');
+
+  const requestedThreadId = cleanString(args.coordinatorThreadId, 256);
+  const coordinatorThreadId = requestedThreadId || grant.agentInstanceId;
+  const childAttemptIds = cleanStringList(args.childAttemptIds, 64, 256);
+  if (!coordinatorThreadId || !childAttemptIds || childAttemptIds.length === 0) {
+    throw Object.assign(
+      new Error('register_continuation_barrier requires coordinatorThreadId and non-empty childAttemptIds.'),
+      { status: 400 },
+    );
+  }
+  if (requestedThreadId && grant.agentInstanceId && requestedThreadId !== grant.agentInstanceId) {
+    throw Object.assign(
+      new Error(`Coordinator thread '${requestedThreadId}' does not match authenticated coordinator grant '${grant.agentInstanceId}'.`),
+      { status: 403 },
+    );
+  }
+
+  const rawCondition = args.condition === undefined ? 'all-terminal' : cleanString(args.condition, 64);
+  if (rawCondition !== 'all-terminal' && rawCondition !== 'any-terminal') {
+    throw Object.assign(
+      new Error(`Invalid continuation barrier condition '${String(args.condition)}'. Expected 'all-terminal' or 'any-terminal'.`),
+      { status: 400 },
+    );
+  }
+
+  if (!services.executionStore) {
+    throw Object.assign(new Error('Execution store is unavailable.'), { status: 503 });
+  }
+
+  const thread = services.executionStore.getExecutionThread(coordinatorThreadId);
+  if (!thread || thread.missionId !== grant.missionId || thread.mode !== 'orchestrator') {
+    throw Object.assign(
+      new Error(`Coordinator thread '${coordinatorThreadId}' does not belong to mission '${grant.missionId}' and is not allowed.`),
+      { status: 403 },
+    );
+  }
+  if (thread.status === 'cancelled' || thread.status === 'deleted') {
+    throw Object.assign(
+      new Error(`Coordinator thread '${coordinatorThreadId}' is ${thread.status}.`),
+      { status: 409 },
+    );
+  }
+
+  const ownedRuns = services.executionStore.listWorkerRunsByParent(coordinatorThreadId);
+  const ownedAttemptSet = new Set(
+    ownedRuns
+      .filter((run) => run.parentThreadId === coordinatorThreadId && run.missionId === grant.missionId)
+      .map((run) => run.attemptId),
+  );
+  const storeSqlite = (services.executionStore as unknown as {
+    sqlite?: { prepare: (sql: string) => { get: (...params: unknown[]) => unknown } };
+  }).sqlite;
+
+  for (const attemptId of childAttemptIds) {
+    if (ownedAttemptSet.has(attemptId)) continue;
+    if (storeSqlite) {
+      const foreignRow = storeSqlite
+        .prepare('SELECT mission_id, parent_thread_id FROM worker_runs WHERE attempt_id = ? LIMIT 1')
+        .get(attemptId) as { mission_id: string | null; parent_thread_id: string } | undefined;
+      if (foreignRow) {
+        throw Object.assign(
+          new Error(`Child attempt '${attemptId}' does not belong to coordinator thread '${coordinatorThreadId}' in mission '${grant.missionId}' and is not allowed.`),
+          { status: 403 },
+        );
+      }
+      throw Object.assign(
+        new Error(`Unknown childAttemptId '${attemptId}' for coordinator thread '${coordinatorThreadId}'.`),
+        { status: 400 },
+      );
+    }
+    throw Object.assign(
+      new Error(`Child attempt '${attemptId}' is not owned by coordinator thread '${coordinatorThreadId}' in mission '${grant.missionId}' and is not allowed.`),
+      { status: 403 },
+    );
+  }
+
+  const barrierId = cleanString(args.barrierId, 256);
+  const result = services.executionStore.registerContinuationBarrier({
+    ...(barrierId ? { id: barrierId } : {}),
+    missionId: grant.missionId,
+    coordinatorThreadId,
+    generation: thread.generation,
+    childAttemptIds,
+    condition: rawCondition,
+  });
+
+  if (services.onContinuationBarrierRegistered) {
+    await services.onContinuationBarrierRegistered(result);
+  }
+  return result;
+}
+
+async function handlePlanBoardUpdate(
+  services: ControlPlaneServices,
+  grant: ControlPlaneGrant,
+  args: Record<string, any>,
+): Promise<PlanBoardUpdateRecord> {
+  assertOrchestrator(grant, 'update the plan board');
+
+  if (!Array.isArray(args.items)) {
+    throw Object.assign(new Error('plan_board_update requires an items array.'), { status: 400 });
+  }
+
+  const normalizedItems = args.items.slice(0, 100).map((rawItem: unknown, idx: number) => {
+    const itemObj = (rawItem && typeof rawItem === 'object' && !Array.isArray(rawItem)
+      ? rawItem
+      : { title: String(rawItem ?? '') }) as Record<string, unknown>;
+    const redacted = redactSensitiveValue(itemObj) as Record<string, unknown>;
+    const id = redactAndCleanString(redacted.id, 128) || `item-${idx + 1}`;
+    const title = redactAndCleanString(itemObj.title ?? itemObj.label ?? itemObj.name, 240)
+      || redactAndCleanString(redacted.title ?? redacted.label ?? redacted.name, 240)
+      || `Item ${idx + 1}`;
+    const detail = redactAndCleanString(itemObj.detail, 1_000) ?? redactAndCleanString(redacted.detail, 1_000);
+    const owner = redactAndCleanString(itemObj.owner, 128) ?? redactAndCleanString(redacted.owner, 128);
+    const status = redactAndCleanString(redacted.status, 64);
+    const role = redactAndCleanString(redacted.role, 64);
+    const taskId = redactAndCleanString(redacted.taskId, 256);
+    const attemptId = redactAndCleanString(redacted.attemptId, 256);
+    const summary = redactAndCleanString(itemObj.summary ?? itemObj.description, 1_000)
+      ?? redactAndCleanString(redacted.summary ?? redacted.description, 1_000);
+    return {
+      id,
+      title,
+      ...(detail ? { detail } : {}),
+      ...(owner ? { owner } : {}),
+      ...(status ? { status } : {}),
+      ...(role ? { role } : {}),
+      ...(taskId ? { taskId } : {}),
+      ...(attemptId ? { attemptId } : {}),
+      ...(summary ? { summary } : {}),
+    };
+  });
+
+  // SEC-03: Redact complete logical string before applying truncation limits.
+  const redactedSummary = redactAndCleanString(args.summary, 4_000);
+  const updatedAt = new Date().toISOString();
+
+  const updateRecord: PlanBoardUpdateRecord = {
+    missionId: grant.missionId,
+    agentInstanceId: grant.agentInstanceId,
+    items: normalizedItems,
+    ...(redactedSummary ? { summary: redactedSummary } : {}),
+    updatedAt,
+  };
+
+  if (services.onPlanBoardUpdate) {
+    await services.onPlanBoardUpdate(updateRecord);
+  }
+
+  services.eventBus.emit(Object.assign({
+    id: crypto.randomUUID(),
+    type: 'plan_revised' as const,
+    missionId: grant.missionId,
+    planId: 'live-plan-board',
+    reason: redactedSummary || `Updated plan board (${normalizedItems.length} item${normalizedItems.length === 1 ? '' : 's'})`,
+    changedTaskIds: normalizedItems
+      .map((item) => item.taskId)
+      .filter((value): value is string => typeof value === 'string' && value.length > 0),
+    timestamp: updatedAt,
+  }, {
+    boardItems: normalizedItems,
+    ...(redactedSummary ? { summary: redactedSummary } : {}),
+  }));
+
+  return updateRecord;
+}
+
+function sendControlPlaneError(res: Response, error: any): void {
+  const message = error?.message || 'Atris control-plane call failed.';
+  const forbidden = /not allowed|another mission|not part of mission|must reference/i.test(message);
+  const status = typeof error?.status === 'number' ? error.status : (forbidden ? 403 : 400);
+  res.status(status).json({
+    ok: false,
+    error: message,
+    ...(typeof error?.code === 'string' && error.code ? { code: error.code } : {}),
+  });
+}
+
+async function authorizeGrantRoute(
+  services: ControlPlaneServices,
+  req: Request,
+  res: Response,
+  handler: (grant: ControlPlaneGrant) => Promise<unknown>,
+): Promise<void> {
+  let grant: ControlPlaneGrant | null = null;
+  try {
+    grant = services.grants.authorize(req.headers.authorization);
+  } catch (error: any) {
+    res.status(429).json({ ok: false, error: error?.message || 'Control-plane rate limit exceeded.' });
+    return;
+  }
+  if (!grant) {
+    res.status(401).json({ ok: false, error: 'Invalid or expired Atris control-plane grant.' });
+    return;
+  }
+
+  try {
+    const result = await handler(grant);
+    res.json({ ok: true, result });
+  } catch (error: any) {
+    sendControlPlaneError(res, error);
+  }
+}
+
 export function installControlPlaneRoutes(app: Express, services: ControlPlaneServices): void {
+  app.post('/internal/control-plane/continuation-barrier', async (req: Request, res: Response) => {
+    await authorizeGrantRoute(services, req, res, (grant) => {
+      const args = req.body && typeof req.body === 'object' ? req.body : {};
+      return handleRegisterContinuationBarrier(services, grant, args);
+    });
+  });
+
+  app.post('/internal/control-plane/plan-board', async (req: Request, res: Response) => {
+    await authorizeGrantRoute(services, req, res, (grant) => {
+      const args = req.body && typeof req.body === 'object' ? req.body : {};
+      return handlePlanBoardUpdate(services, grant, args);
+    });
+  });
+
   app.post('/api/internal/control-plane/call', async (req: Request, res: Response) => {
     let grant: ControlPlaneGrant | null = null;
     try {
@@ -1564,10 +2253,7 @@ export function installControlPlaneRoutes(app: Express, services: ControlPlaneSe
       const result = await dispatchControlPlaneTool(services, grant, tool, args);
       res.json({ ok: true, result });
     } catch (error: any) {
-      const message = error?.message || 'Atris control-plane call failed.';
-      const forbidden = /not allowed|another mission|not part of mission|must reference/i.test(message);
-      const status = typeof error?.status === 'number' ? error.status : (forbidden ? 403 : 400);
-      res.status(status).json({ ok: false, error: message });
+      sendControlPlaneError(res, error);
     }
   });
 }

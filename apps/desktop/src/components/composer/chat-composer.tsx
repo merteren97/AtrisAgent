@@ -20,6 +20,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { OrchestratorModelSelector } from '@/components/orchestrator/orchestrator-model-selector';
 import { OrchestratorPreferenceFields } from '@/components/orchestrator/orchestrator-defaults';
 import { TierRoutingPopover } from '@/components/orchestrator/tier-routing-popover';
+import { TrustModeSelector } from './trust-mode-selector';
 import { useOrchestratorAttachments, canPreviewAttachment } from '@/stores/orchestrator-attachments-store';
 import { useOrchestratorPreferences, useOrchestratorPreferencesStore } from '@/stores/orchestrator-preferences-store';
 import { useMissionStore, type StartMissionOptions, type TurnDelivery } from '@/stores/mission-store';
@@ -149,7 +150,11 @@ export function ChatComposer() {
   const mission = missions.find((item) => item.id === missionId);
   const busy = Boolean(mission && !TERMINAL.has(mission.status));
   const locked = sending || attachmentState.uploading || loading || Boolean(pendingMissionStart) || !workspaceId;
-  const directive = useMemo(() => parseAgentDirective(message, discoveredModels, 'Orchestrator'), [message, discoveredModels]);
+  const preferredCoordinatorModel = discoveredModels.find((m) => m.catalogId === preferences.selectedModel);
+  const directive = useMemo(
+    () => parseAgentDirective(message, discoveredModels, 'Orchestrator', { preferredRuntimeType: preferredCoordinatorModel?.runtimeType }),
+    [message, discoveredModels, preferredCoordinatorModel?.runtimeType],
+  );
   const route = useMemo(() => resolveOrchestratorRoute(directive, preferences, discoveredModels), [directive, preferences, discoveredModels]);
   const hasModel = discoveredModels.some(
     (model) => model.available && (!model.suitableRoles.length || model.suitableRoles.some((role) => role.toLowerCase() === 'orchestrator')),
@@ -213,8 +218,9 @@ export function ChatComposer() {
     try {
       const uploaded = await attachmentState.upload();
       const liveModels = useAccountStore.getState().discoveredModels;
+      const liveCoordinator = liveModels.find((m) => m.catalogId === submittedPreferences.selectedModel);
       const liveRoute = resolveOrchestratorRoute(
-        parseAgentDirective(submittedMessage, liveModels, 'Orchestrator'),
+        parseAgentDirective(submittedMessage, liveModels, 'Orchestrator', { preferredRuntimeType: liveCoordinator?.runtimeType }),
         submittedPreferences,
         liveModels,
       );
@@ -565,6 +571,13 @@ export function ChatComposer() {
         <div className="mt-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
           <div className="flex min-w-0 flex-wrap items-center gap-1">
             <TierRoutingPopover />
+            <TrustModeSelector
+              value={preferences.trustMode}
+              onChange={(trustMode) => updatePreferences({ trustMode })}
+              runtimeType={activeCoordinatorModel?.runtimeType}
+              workMode={preferences.workMode}
+              capabilities={activeRuntimeStatus?.adapterCapabilities}
+            />
             {Object.keys(externalMcpRoles).length > 0 && <span className="max-w-48 truncate text-[11px] font-medium text-primary" title={t('Workspace MCP assignments override native worker routing')}>MCP · {Object.keys(externalMcpRoles).filter(key => !key.startsWith('profile:')).join(', ') || t('Specialist profiles')}</span>}
             <Button
               type="button"

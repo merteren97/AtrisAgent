@@ -5,6 +5,7 @@ import type { RuntimeHost } from '@atris-agent-code/runtime-host';
 import type { ApplyVerificationOperationStore } from './apply-verification-operation';
 import type { ApprovalOutbox } from './approval-outbox';
 import type { DeletionOperation, DeletionOperationStore } from './deletion-operation';
+import { ExecutionStore } from './execution-store';
 import type { LiveProjectChanges } from './live-project-changes';
 
 export interface StartupRecoverySyncContext {
@@ -21,6 +22,7 @@ export interface StartupRecoveryDeps {
   fenceDeletionMission: (missionId: string, stoppedAt: string) => void;
   applyVerificationStore: ApplyVerificationOperationStore;
   approvalOutbox: ApprovalOutbox;
+  executionStore?: ExecutionStore;
   runtimeHost: RuntimeHost;
   orchestrator: OrchestratorV3;
   eventBus: LocalEventBus;
@@ -58,6 +60,15 @@ async function runWithAbortTimeout<T>(
   }
 }
 
+function hasExecutionTables(sqlite: Database.Database): boolean {
+  const row = sqlite
+    .prepare(
+      "SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name IN ('worker_runs', 'continuation_barriers', 'continuation_operations')",
+    )
+    .get() as { count: number } | undefined;
+  return Number(row?.count ?? 0) === 3;
+}
+
 export function createStartupRecovery(deps: StartupRecoveryDeps) {
   const {
     sqlite,
@@ -67,6 +78,7 @@ export function createStartupRecovery(deps: StartupRecoveryDeps) {
     fenceDeletionMission,
     applyVerificationStore,
     approvalOutbox,
+    executionStore,
     runtimeHost,
     orchestrator,
     eventBus,
@@ -103,6 +115,10 @@ export function createStartupRecovery(deps: StartupRecoveryDeps) {
         )`).run();
     })();
     approvalOutbox.recoverInterrupted();
+    if (executionStore || hasExecutionTables(sqlite)) {
+      const store = executionStore ?? new ExecutionStore(sqlite);
+      store.recoverStartupState(recoveredAt, deletingMissionIds);
+    }
     return { recoveredAt, deletingMissionIds, pendingDeletions };
   }
 

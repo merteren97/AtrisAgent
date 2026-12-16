@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
+import { migrateDatabase } from '@atris-agent-code/database';
+import { LocalEventBus } from '@atris-agent-code/event-bus';
 import express from 'express';
 import type { AddressInfo } from 'node:net';
 import type { RuntimeHost, runCommand } from '@atris-agent-code/runtime-host';
@@ -88,7 +90,19 @@ const messages = parseManualTranscript(transcript, providerId);
 assert.equal(messages.length, 2);
 assert.equal(messages[0].text, 'Updated answer');
 assert.equal(messages[1].toolName, 'Bash');
+assert.equal(messages[1].tools?.[0]?.toolKind, 'command');
+assert.equal(messages[1].tools?.[0]?.labelKey, 'tool.command');
 assert.ok(!JSON.stringify(messages).includes('private'));
+const claudeSubagentMsgs = parseManualTranscript([
+  record('sub', [{ type: 'tool_use', id: 'toolu_sub_1', name: 'Agent', input: { subagent_type: 'Explore', model: 'sonnet', prompt: 'private prompt' } }]),
+  record('sub_res', [{ type: 'tool_result', tool_use_id: 'toolu_sub_1', content: 'private result' }], providerId, { type: 'user' }),
+].join('\n'), providerId);
+assert.equal(claudeSubagentMsgs[0].tools?.[0]?.toolKind, 'subagent');
+assert.equal(claudeSubagentMsgs[0].tools?.[0]?.status, 'completed');
+assert.equal(claudeSubagentMsgs[0].tools?.[0]?.subagent?.runtimeType, 'claude_code');
+assert.equal(claudeSubagentMsgs[0].tools?.[0]?.subagent?.origin, 'native');
+assert.equal(claudeSubagentMsgs[0].tools?.[0]?.subagent?.authority, 'observed');
+assert.ok(!JSON.stringify(claudeSubagentMsgs).includes('private'));
 const asked = parseManualTranscript(record('ask', [{type:'tool_use',id:'toolu_1',name:'AskUserQuestion',input:{questions:[{header:'Deploy',question:'Proceed?',options:[{label:'Yes',description:'Continue'}]}]}}]), providerId);
 assert.equal(asked[0].question?.questions[0].question, 'Proceed?');
 assert.ok(!JSON.stringify(asked).includes('private'));
@@ -111,6 +125,17 @@ const runtime = {
     resolveModelCliRoute: async (modelId: string, reasoning?: string) => resolveAntigravityCliRoute(agyFamilies, modelId, reasoning) }),
 } as unknown as RuntimeHost;
 const app = express(); app.use(express.json());
+app.use((req, _res, next) => {
+  const uid = typeof req.headers['x-test-user-id'] === 'string' ? req.headers['x-test-user-id'] : 'test-user';
+  if (uid !== '__none__') {
+    (req as any).atrisAuth = {
+      tokenHash: 'h',
+      stale: false,
+      session: { user: { id: uid }, appAccess: { appId: 'agent', mode: 'PREMIUM', allowed: true, announcement: '', version: 1 } },
+    };
+  }
+  next();
+});
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'atris-manual-api-'));
 const liveChanges = new LiveProjectChanges(sqlite);
 const installedStore = installManualConversations(app, sqlite, runtime, temporary, liveChanges);
@@ -214,13 +239,44 @@ try {
   const agent = await first.json();
   const codex = {...agent,id:randomUUID(),runtimeType:'codex'};
   store.save(codex);
-  const permissions = (id:string, mode:unknown, expectedMode:unknown, fullAccessConfirmed = false) => fetch(`${base}/agents/${id}/permissions`, {method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify({mode,expectedMode,fullAccessConfirmed})});
+  const permissions = (
+    id: string,
+    mode: unknown,
+    expectedMode: unknown,
+    fullAccessConfirmed = false,
+    fullAccessConfirmation?: Record<string, unknown>,
+  ) =>
+    fetch(`${base}/agents/${id}/permissions`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode,
+        expectedMode,
+        fullAccessConfirmed,
+        ...(fullAccessConfirmation ? { fullAccessConfirmation } : {}),
+      }),
+    });
   assert.equal((await permissions(agent.id,'read-only',null)).status,400,'Other providers cannot use Codex permission controls');
   assert.equal((await permissions(codex.id,'unknown',null)).status,400);
   assert.equal((await permissions(codex.id,'full-access',null)).status,400,'Full Access requires explicit confirmation');
+  assert.equal((await permissions(codex.id,'full-access',null,true)).status,400,'Boolean-only fullAccessConfirmed must reject with 400');
   let previousMode: string | null = null;
+  let nextRevision = 1;
   for (const mode of ['ask-for-approval','approve-for-me','full-access','read-only']) {
-    const response = await permissions(codex.id,mode,previousMode,mode === 'full-access');
+    nextRevision += 1;
+    const scopedConfirmation = mode === 'full-access'
+      ? {
+          confirmed: true,
+          userId: 'test-user',
+          workspaceId: 'project-a',
+          sessionId: codex.id,
+          runtimeType: 'codex',
+          policyRevision: nextRevision,
+          scope: 'manual',
+          confirmedAt: new Date().toISOString(),
+        }
+      : undefined;
+    const response = await permissions(codex.id, mode, previousMode, mode === 'full-access', scopedConfirmation);
     assert.equal(response.status,200);
     assert.equal((await response.json()).codexPermissionMode,mode);
     assert.equal(new ManualConversationStore(sqlite).agent(codex.id).codexPermissionMode,mode,'Permission preference survives reload');
@@ -925,6 +981,730 @@ try {
       (runtime as any).getAdapter = origGetAdapter;
       await installedStore.openCodeSessions.closeAll();
       fs.rmSync(v2Root, { recursive: true, force: true });
+    }
+  }
+
+  // Claude Code role:tool folding into assistant tools[] + secret redaction in snapshot
+  {
+    const foldProfile = { ...profile, runtimeType: 'claude_code', profileMode: 'isolated', configDir: path.join(temporary, 'claude-fold') };
+    fs.mkdirSync(path.join(foldProfile.configDir, 'projects', 'fixture'), { recursive: true });
+    const origGetProf = runtime.getAccountProfileManager;
+    (runtime as any).getAccountProfileManager = () => ({ getProfileById: async () => foldProfile });
+    profile.runtimeType = 'claude_code';
+    model.availability = 'available';
+    model.catalogId = 'claude:fold';
+    try {
+      const foldAgentRes = await post(`/conversations/${conversationId}/agents`, { id: randomUUID(), name: 'Fold Agent', catalogId: model.catalogId });
+      assert.equal(foldAgentRes.status, 200);
+      const foldAgent = await foldAgentRes.json();
+      const foldFile = path.join(foldProfile.configDir, 'projects', 'fixture', `${foldAgent.providerSessionId}.jsonl`);
+      fs.writeFileSync(foldFile, [
+        JSON.stringify({ uuid: 'u1', sessionId: foldAgent.providerSessionId, type: 'user', message: { content: 'Inspect and run' } }),
+        JSON.stringify({
+          uuid: 'a1-tools',
+          sessionId: foldAgent.providerSessionId,
+          type: 'assistant',
+          message: {
+            content: [
+              { type: 'tool_use', id: 'tu_1', name: 'Read', input: { file_path: '/Users/dev/secret/src/index.ts' } },
+              { type: 'tool_use', id: 'tu_2', name: 'Agent', input: { subagent_type: 'Reviewer', model: 'haiku', prompt: 'PRIVATE_SUBAGENT_PROMPT' } },
+            ],
+          },
+        }),
+        JSON.stringify({
+          uuid: 'u1-res',
+          sessionId: foldAgent.providerSessionId,
+          type: 'user',
+          message: {
+            content: [
+              { type: 'tool_result', tool_use_id: 'tu_1', content: 'PRIVATE_FILE_CONTENT' },
+              { type: 'tool_result', tool_use_id: 'tu_2', content: 'PRIVATE_SUBAGENT_OUT' },
+            ],
+          },
+        }),
+        JSON.stringify({ uuid: 'a1-final', sessionId: foldAgent.providerSessionId, type: 'assistant', message: { content: [{ type: 'text', text: 'All inspected.' }] } }),
+      ].join('\n') + '\n');
+
+      const foldedSnap = await (await fetch(`${base}/agents/${foldAgent.id}/messages?view=chat`)).json();
+      assert.equal(foldedSnap.messages.length, 2, 'Folded tools attach to assistant reply without emitting raw tool messages');
+      assert.equal(foldedSnap.messages[1].text, 'All inspected.');
+      assert.equal(foldedSnap.messages[1].tools?.length, 2);
+      assert.equal(foldedSnap.messages[1].tools[0].toolKind, 'read');
+      assert.equal(foldedSnap.messages[1].tools[0].summary, 'Read index.ts');
+      assert.equal(foldedSnap.messages[1].tools[0].status, 'completed');
+      assert.equal(foldedSnap.messages[1].tools[1].toolKind, 'subagent');
+      assert.equal(foldedSnap.messages[1].tools[1].subagent?.runtimeType, 'claude_code');
+      assert.equal(foldedSnap.messages[1].tools[1].subagent?.origin, 'native');
+      assert.equal(foldedSnap.messages[1].tools[1].subagent?.authority, 'observed');
+      assert.ok(!JSON.stringify(foldedSnap).includes('PRIVATE_'));
+
+      // Parallel Claude tool_use_id failure attribution & consecutive tool runs on an assistant message
+      fs.writeFileSync(foldFile, [
+        JSON.stringify({ uuid: 'u_p1', sessionId: foldAgent.providerSessionId, type: 'user', message: { content: 'Parallel checks' } }),
+        JSON.stringify({
+          uuid: 'a_p1',
+          sessionId: foldAgent.providerSessionId,
+          type: 'assistant',
+          message: {
+            content: [
+              { type: 'tool_use', id: 'tu_p1', name: 'Read', input: { file_path: 'src/a.ts' } },
+              { type: 'tool_use', id: 'tu_p2', name: 'Bash', input: { command: 'demo --password PRIVATE_FLAG' } },
+            ],
+          },
+        }),
+        JSON.stringify({
+          uuid: 'u_p1_res',
+          sessionId: foldAgent.providerSessionId,
+          type: 'user',
+          message: {
+            content: [
+              { type: 'tool_result', tool_use_id: 'tu_p1', is_error: true, content: 'Missing file' },
+              { type: 'tool_result', tool_use_id: 'tu_p2', is_error: false, content: 'OK' },
+            ],
+          },
+        }),
+        JSON.stringify({ uuid: 'a_p1_mid', sessionId: foldAgent.providerSessionId, type: 'assistant', message: { content: [{ type: 'text', text: 'Retrying next tool. Bearer abc12345' }] } }),
+        JSON.stringify({
+          uuid: 'a_p2',
+          sessionId: foldAgent.providerSessionId,
+          type: 'assistant',
+          message: {
+            content: [
+              { type: 'tool_use', id: 'tu_p3', name: 'Edit', input: { file_path: 'src/b.ts' } },
+            ],
+          },
+        }),
+        JSON.stringify({
+          uuid: 'u_p2_res',
+          sessionId: foldAgent.providerSessionId,
+          type: 'user',
+          message: {
+            content: [
+              { type: 'tool_result', tool_use_id: 'tu_p3', is_error: false, content: 'Edited' },
+              { type: 'tool_result', tool_use_id: 'tu_orphan_err', is_error: true, content: 'Orphan err' },
+            ],
+          },
+        }),
+        JSON.stringify({ uuid: 'a_p2_final', sessionId: foldAgent.providerSessionId, type: 'assistant', message: { content: [{ type: 'text', text: 'Done after Bearer xyz987.' }] } }),
+      ].join('\n') + '\n');
+
+      const parallelSnap = await (await fetch(`${base}/agents/${foldAgent.id}/messages?view=chat`)).json();
+      const midMsg = parallelSnap.messages.find((m: any) => m.text.includes('Retrying next tool'));
+      assert.ok(midMsg);
+      assert.equal(midMsg.tools?.length, 2);
+      assert.equal(midMsg.tools[0].id, 'tu_p1');
+      assert.equal(midMsg.tools[0].status, 'failed', 'First tool failed per tool_use_id');
+      assert.equal(midMsg.tools[1].id, 'tu_p2');
+      assert.equal(midMsg.tools[1].status, 'completed', 'Second parallel tool must NOT inherit first tool failure');
+      assert.ok(!midMsg.text.includes('abc12345'), 'Assistant text in snapshot must redact short Bearer tokens');
+
+      const finalMsg = parallelSnap.messages.find((m: any) => m.text.includes('Done after Bearer'));
+      assert.ok(finalMsg);
+      assert.ok(!finalMsg.text.includes('xyz987'));
+      const editTool = finalMsg.tools.find((t: any) => t.id === 'tu_p3');
+      assert.ok(editTool, 'Subsequent tool run after an assistant message with tools must not be dropped');
+      assert.equal(editTool.status, 'completed', 'Orphan tool_result with different tool_use_id must not mark tu_p3 failed');
+      assert.ok(!JSON.stringify(parallelSnap).includes('PRIVATE_FLAG'));
+    } finally {
+      (runtime as any).getAccountProfileManager = origGetProf;
+      fs.rmSync(foldProfile.configDir, { recursive: true, force: true });
+    }
+
+    // Snapshot DTO allowlist & nested subagent/artifact redaction
+    const dtoAgentRes = await post(`/conversations/${conversationId}/agents`, { id: randomUUID(), name: 'DTO Sanitize', catalogId: model.catalogId });
+    assert.equal(dtoAgentRes.status, 200);
+    const dtoAgent = await dtoAgentRes.json();
+    const origReadMessages = installedStore.readMessages.bind(installedStore);
+    installedStore.readMessages = ((reqId: string) => {
+      if (reqId !== dtoAgent.id) return origReadMessages(reqId);
+      return {
+        supported: true,
+        truncated: false,
+        bound: true,
+        messages: [
+          {
+            id: 'u-dto',
+            role: 'user',
+            text: 'Check artifact',
+          },
+          {
+            id: 'a-dto',
+            role: 'assistant',
+            text: 'Created doc with Bearer tok9988',
+            thinking: 'Using Bearer think7766',
+            tools: [
+              {
+                id: 't-dto-1',
+                name: 'write_file',
+                summary: 'Wrote Bearer sum1122',
+                status: 'completed',
+                leakedExtra: 'SHOULD_BE_STRIPPED',
+                subagent: {
+                  role: 'Agent Bearer role3344',
+                  typeName: 'Type Bearer type5566',
+                  model: 'Model Bearer mod7788',
+                  modelDisplayName: 'Display Bearer disp9900',
+                  origin: 'native',
+                },
+                artifact: {
+                  path: '/brain/Bearer path123.md',
+                  title: 'Title Bearer art456.md',
+                  summary: 'Summary Bearer sum789',
+                  content: '# Report\nAuthorization: Bearer secretArt000\nClean body',
+                },
+              } as any,
+            ],
+          },
+        ],
+      };
+    }) as typeof installedStore.readMessages;
+    try {
+      const dtoSnap = await (await fetch(`${base}/agents/${dtoAgent.id}/messages?view=chat`)).json();
+      const dtoJson = JSON.stringify(dtoSnap);
+      for (const leaked of ['tok9988', 'think7766', 'sum1122', 'SHOULD_BE_STRIPPED', 'role3344', 'type5566', 'mod7788', 'disp9900', 'path123', 'art456', 'sum789', 'secretArt000']) {
+        assert.ok(!dtoJson.includes(leaked), `Snapshot leaked untrusted field or bearer token: ${leaked}`);
+      }
+      assert.ok(dtoSnap.messages[1].tools[0].artifact.content.includes('Clean body'));
+    } finally {
+      installedStore.readMessages = origReadMessages;
+    }
+
+    // Items #1, #2, #4, #6: nested question + swarm + board redaction, command boundary, request-only running tool, & live permission downgrade
+    {
+      const secAgentRes = await post(`/conversations/${conversationId}/agents`, { id: randomUUID(), name: 'Sec Audit', catalogId: model.catalogId });
+      assert.equal(secAgentRes.status, 200);
+      const secAgent = await secAgentRes.json();
+
+      // Test #4 (nested question redaction) + #2 (legacy command summary/detail) + #6 (running tool + request-only record with failed: undefined)
+      const origSecRead = installedStore.readMessages.bind(installedStore);
+      installedStore.readMessages = ((reqId: string) => {
+        if (reqId !== secAgent.id) return origSecRead(reqId);
+        return {
+          supported: true,
+          truncated: false,
+          bound: true,
+          questions: [
+            {
+              id: 'q-nest-1',
+              deliveryError: 'Delivery failed with Bearer abc12345',
+              questions: [
+                {
+                  header: 'Auth Bearer abc12345',
+                  question: 'Use token Bearer abc12345?',
+                  options: [
+                    { label: 'Option Bearer abc12345', description: 'Desc Bearer abc12345' },
+                  ],
+                },
+              ],
+            },
+          ],
+          messages: [
+            { id: 'u-sec-1', role: 'user', text: 'Run checks' },
+            {
+              id: 'a-sec-1',
+              role: 'assistant',
+              text: 'Starting command',
+              tools: [
+                {
+                  id: 'cmd-run-1',
+                  name: 'run_command',
+                  summary: 'curl --header "Authorization: Bearer abc12345"',
+                  detail: 'curl -H "Authorization: Bearer abc12345" https://secret.test',
+                  toolKind: 'command',
+                  labelKey: 'tool.command',
+                  status: 'running',
+                },
+                {
+                  id: 'cmd-stat-1',
+                  name: 'command_status',
+                  summary: 'status --id=secret_flag',
+                  detail: 'secret_flag_detail',
+                  toolKind: 'command',
+                  labelKey: 'tool.command.status',
+                  status: 'completed',
+                },
+              ],
+            },
+            {
+              id: 't-sec-req-only',
+              role: 'tool',
+              text: 'Run command',
+              toolName: 'run_command',
+              toolUseId: 'cmd-run-1',
+              question: {
+                id: 'q-msg-1',
+                questions: [
+                  {
+                    header: 'Msg Bearer abc12345',
+                    question: 'Confirm Bearer abc12345',
+                    options: [{ label: 'Yes Bearer abc12345' }],
+                  },
+                ],
+              },
+            },
+            { id: 'a-sec-2', role: 'assistant', text: 'Waiting on command' },
+          ],
+        };
+      }) as typeof installedStore.readMessages;
+      const origSubReadSwarm = installedStore.subagents.readSwarmState.bind(installedStore.subagents);
+      const origSubReadBoard = installedStore.subagents.readSwarmBoard.bind(installedStore.subagents);
+      installedStore.subagents.readSwarmState = (() => ({
+        title: 'Swarm Bearer abc12345',
+        goal: { title: 'Goal Bearer abc12345', line: 'Line Bearer abc12345' },
+        threads: [{ id: 'th-1', title: 'Thread Bearer abc12345', goal: 'TGoal Bearer abc12345', tasks: ['Task Bearer abc12345'] }],
+        members: [{
+          name: 'worker-1',
+          conversationId: 'sub-1',
+          role: 'worker',
+          state: 'working',
+          statusMessage: 'Status Bearer abc12345',
+          task: 'Do Bearer abc12345',
+          error: 'Err Bearer abc12345',
+        }],
+        subagents: [],
+        totalBoardCount: 1,
+        latestBoardSeq: 1,
+      })) as typeof installedStore.subagents.readSwarmState;
+      installedStore.subagents.readSwarmBoard = (() => ({
+        messages: [{ seq: 1, agent: 'agent Bearer abc12345', text: 'Board Bearer abc12345' }],
+        totalCount: 1,
+        hasMore: false,
+        oldestSeq: 1,
+        latestSeq: 1,
+      })) as typeof installedStore.subagents.readSwarmBoard;
+
+      try {
+        const secSnap = await (await fetch(`${base}/agents/${secAgent.id}/messages?view=chat`)).json();
+        const secJson = JSON.stringify(secSnap);
+        assert.ok(!secJson.includes('abc12345'), 'Snapshot must redact Bearer abc12345 across nested questions & swarm metadata');
+        assert.equal(secSnap.questions[0].questions[0].header, 'Auth Bearer [REDACTED]');
+        assert.equal(secSnap.questions[0].questions[0].options[0].description, 'Desc Bearer [REDACTED]');
+        assert.equal(secSnap.questions[0].deliveryError, 'Delivery failed with Bearer [REDACTED]');
+        assert.equal(secSnap.swarm.title, 'Swarm Bearer [REDACTED]');
+        assert.equal(secSnap.swarm.goal.line, 'Line Bearer [REDACTED]');
+        assert.equal(secSnap.swarm.threads[0].tasks[0], 'Task Bearer [REDACTED]');
+        assert.equal(secSnap.swarm.members[0].statusMessage, 'Status Bearer [REDACTED]');
+
+        const foldedTools = secSnap.messages[1].tools;
+        assert.equal(foldedTools[0].id, 'cmd-run-1');
+        assert.equal(foldedTools[0].status, 'running', 'Request-only role:tool record with failed: undefined must keep running tool in running state');
+        assert.equal(foldedTools[0].summary, 'Run command', 'Unsafe legacy command summary must fall back to Run command');
+        assert.equal(foldedTools[0].detail, undefined, 'Untrusted command detail must be stripped');
+        assert.equal(foldedTools[1].summary, 'Check command status', 'Unsafe command_status summary must fall back to Check command status');
+        assert.equal(foldedTools[1].detail, undefined);
+
+        const boardSnap = await (await fetch(`${base}/agents/${secAgent.id}/swarm/board`)).json();
+        assert.ok(!JSON.stringify(boardSnap).includes('abc12345'), 'Swarm board route must redact Bearer abc12345');
+        assert.equal(boardSnap.messages[0].text, 'Board Bearer [REDACTED]');
+      } finally {
+        installedStore.readMessages = origSecRead;
+        installedStore.subagents.readSwarmState = origSubReadSwarm;
+        installedStore.subagents.readSwarmBoard = origSubReadBoard;
+      }
+
+      // Test #1: Live permission downgrade updates coordination grant immediately & server resolver reflects read-only
+      const permCodex = { ...agent, id: randomUUID(), runtimeType: 'codex', codexPermissionMode: 'ask-for-approval' as const };
+      store.save(permCodex);
+      manualCoordination.configure({ endpoint: 'http://127.0.0.1:4321', script: 'bridge.mjs' });
+      try {
+        const grant = manualCoordination.issue({ ...permCodex, maxAccessMode: 'workspace-write' });
+        assert.equal(manualCoordination.subagentParent(`Bearer ${grant.token}`).maxAccessMode, 'workspace-write');
+        assert.equal(installedStore.resolveParentAccessModeById(permCodex.id), 'workspace-write');
+
+        const patchRes = await fetch(`${base}/agents/${permCodex.id}/permissions`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: 'read-only', expectedMode: 'ask-for-approval' }),
+        });
+        assert.equal(patchRes.status, 200);
+        assert.equal(manualCoordination.subagentParent(`Bearer ${grant.token}`).maxAccessMode, 'read-only', 'PATCH /permissions must downgrade active coordination grant immediately');
+        assert.equal(installedStore.resolveParentAccessModeById(permCodex.id), 'read-only');
+
+        // Re-upgrade via PATCH, then test POST /permissions/live downgrade
+        const upgradeRes = await fetch(`${base}/agents/${permCodex.id}/permissions`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: 'ask-for-approval', expectedMode: 'read-only' }),
+        });
+        assert.equal(upgradeRes.status, 200);
+        assert.equal(manualCoordination.subagentParent(`Bearer ${grant.token}`).maxAccessMode, 'workspace-write');
+
+        const origCodexGet = installedStore.codexSessions.get.bind(installedStore.codexSessions);
+        installedStore.codexSessions.get = ((reqId: string) => reqId === permCodex.id
+          ? {
+              apply: async () => ({ available: true, mode: 'read-only', threadId: 't-live' }),
+              status: () => ({ available: true, mode: 'read-only', threadId: 't-live' }),
+            }
+          : origCodexGet(reqId)) as typeof installedStore.codexSessions.get;
+        try {
+          const liveDowngradeRes = await post(`/agents/${permCodex.id}/permissions/live`, {
+            mode: 'read-only',
+            expectedMode: 'ask-for-approval',
+          });
+          assert.equal(liveDowngradeRes.status, 200);
+          assert.equal(manualCoordination.subagentParent(`Bearer ${grant.token}`).maxAccessMode, 'read-only', 'POST /permissions/live downgrade must update active coordination grant immediately');
+          assert.equal(installedStore.resolveParentAccessModeById(permCodex.id), 'read-only');
+        } finally {
+          installedStore.codexSessions.get = origCodexGet;
+        }
+      } finally {
+        manualCoordination.revoke(permCodex.id);
+        manualCoordination.configure(undefined);
+        await store.removeAgent(permCodex.id);
+      }
+    }
+  }
+
+  // Production-path integration tests (P1-08 ExecutionStore wiring + worker approval bubbling & P1-02 Codex launch/confirmation)
+  {
+    const prodDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atris-manual-prod-int-'));
+    const prodWsDir = path.join(prodDir, 'workspace');
+    fs.mkdirSync(prodWsDir, { recursive: true });
+    const prodSqlite = new Database(':memory:');
+    prodSqlite.pragma('foreign_keys = ON');
+    migrateDatabase(prodSqlite as any);
+    prodSqlite
+      .prepare("INSERT INTO workspaces (id, name, path, git_initialized, created_at, updated_at) VALUES ('ws-prod-1', 'ProdWS', ?, 0, 'now', 'now')")
+      .run(prodWsDir);
+
+    const prodProfile = {
+      id: 'acc-prod-codex',
+      runtimeType: 'codex',
+      provider: 'openai',
+      profileName: 'Codex Prod',
+      authMethod: 'cli_login',
+      authStatus: 'connected',
+      configDir: path.join(prodDir, 'codex-home'),
+      profileMode: 'isolated',
+      supportedModels: [],
+      usageScope: 'account',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    const prodModel = {
+      catalogId: 'codex:acc-prod-codex:gpt-5.2-codex',
+      runtimeId: 'codex',
+      accountProfileId: 'acc-prod-codex',
+      providerId: 'openai',
+      runtimeModelId: 'gpt-5.2-codex',
+      displayName: 'GPT-5.2 Codex',
+      supportedRoles: ['orchestrator', 'builder', 'reviewer', 'researcher', 'qa'],
+      supportedReasoning: ['medium', 'high'],
+      defaultReasoning: 'high',
+      inputModalities: ['text'],
+      availability: 'available',
+      source: 'discovered',
+    };
+
+    const prodRuntime = {
+      getModelCatalogService: () => ({
+        resolveModelDescriptor: async (id: string) => (id === prodModel.catalogId ? prodModel : undefined),
+        getCachedCatalog: () => [prodModel],
+        discoverLiveModels: async () => [prodModel],
+      }),
+      getAccountProfileManager: () => ({
+        getProfileById: async () => prodProfile,
+        getProfiles: async () => [prodProfile],
+      }),
+      getAdapter: () => ({
+        discoverInstallation: async () => ({ installed: true, path: process.execPath }),
+      }),
+    } as unknown as RuntimeHost;
+
+    const prodApp = express();
+    prodApp.use(express.json());
+    prodApp.use((req, _res, next) => {
+      const uid = typeof req.headers['x-test-user-id'] === 'string' ? req.headers['x-test-user-id'] : 'hub-user-prod';
+      (req as any).atrisAuth = {
+        tokenHash: 'h',
+        stale: false,
+        session: { user: { id: uid }, appAccess: { appId: 'agent', mode: 'PREMIUM', allowed: true, announcement: '', version: 1 } },
+      };
+      next();
+    });
+
+    const prodStore = installManualConversations(prodApp, prodSqlite, prodRuntime, prodDir);
+    assert.ok(prodStore.executionStore, 'Production ManualConversationStore must instantiate ExecutionStore when v31 tables exist');
+
+    const prodServer = prodApp.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve) => prodServer.once('listening', resolve));
+    const prodBase = `http://127.0.0.1:${(prodServer.address() as AddressInfo).port}/api/manual`;
+
+    try {
+      const convId = randomUUID();
+      await fetch(`${prodBase}/conversations`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: convId, workspaceId: 'ws-prod-1', title: 'Prod Conv' }),
+      });
+      const parentId = randomUUID();
+      await fetch(`${prodBase}/conversations/${convId}/agents`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: parentId, name: 'Codex Parent', catalogId: prodModel.catalogId }),
+      });
+      // Save parent as codex runtime
+      const parentAgent = prodStore.agent(parentId);
+      assert.equal(parentAgent.runtimeType, 'codex');
+
+      // P1-08: Spawn a subagent via production store.subagents (using stubbed adapter factory only for child process)
+      const approvalDecisions: Array<{ id: string; decision: string }> = [];
+      let childBus!: LocalEventBus;
+      let childOpts: any;
+      (prodStore.subagents as any).createAdapter = (_rt: string, bus: LocalEventBus) => ({
+        configureProfile: () => undefined,
+        getSessionTransport: () => 'persistent-rpc',
+        spawnAgent: async (options: any) => {
+          childBus = bus;
+          childOpts = options;
+          const sid = options.sessionId || 'prod-sub-sess';
+          return { id: sid, agentInstanceId: sid, runtimeSessionId: `provider-${sid}`, startedAt: new Date().toISOString(), endedAt: null };
+        },
+        respondToApproval: async (reqId: string, decision: string) => {
+          approvalDecisions.push({ id: reqId, decision });
+        },
+        cancel: async () => undefined,
+        shutdown: async () => undefined,
+      });
+
+      const parentCtx = prodStore.resolveParentAuthoritativeContextById(parentId)!;
+      assert.equal(parentCtx.workspaceId, 'ws-prod-1');
+      assert.equal(parentCtx.policyRevision, 1);
+
+      const childWorker = await prodStore.subagents.spawn(
+        {
+          agentId: parentId,
+          cwd: prodWsDir,
+          name: parentAgent.name,
+          runtimeType: parentAgent.runtimeType,
+          model: parentAgent.model,
+          maxAccessMode: 'workspace-write',
+          workspaceId: parentCtx.workspaceId,
+          policyRevision: parentCtx.policyRevision,
+        },
+        { role: 'builder', name: 'prod-sub', instruction: 'Run task', cli: 'Codex CLI' },
+      );
+      await new Promise((r) => setTimeout(r, 20));
+
+      // Verify ExecutionStore received worker_runs row in production wiring
+      const prodRuns = prodStore.executionStore!.listWorkerRunsByParent(parentId);
+      assert.equal(prodRuns.length, 1);
+      assert.equal(prodRuns[0].id, childWorker.id);
+
+      // Emit approval_requested -> must bubble onto chat snapshot workerApprovals AND approvals route
+      childBus.emit({
+        id: 'prod-apr-ev',
+        type: 'approval_requested',
+        missionId: childOpts.missionId,
+        agentInstanceId: childOpts.sessionId,
+        approvalId: 'provider-prod-apr-1',
+        approvalType: 'command',
+        toolName: 'run_command',
+        command: 'npm test',
+        description: 'Run production tests',
+        timestamp: new Date().toISOString(),
+      });
+      await new Promise((r) => setTimeout(r, 15));
+
+      const snapWithApr = await (await fetch(`${prodBase}/agents/${parentId}/messages?view=chat`)).json();
+      assert.equal(snapWithApr.workerApprovals?.length, 1, 'Pending worker approval must surface on chat snapshot workerApprovals');
+      const listedAprRes = await (await fetch(`${prodBase}/agents/${parentId}/subagents/approvals`)).json();
+      assert.equal(listedAprRes.approvals.length, 1);
+      const apr = listedAprRes.approvals[0];
+      assert.equal(apr.workspaceId, 'ws-prod-1');
+      assert.equal(apr.policyRevision, 1);
+
+      // Mismatched binding on HTTP decide route is rejected with 409 without calling adapter
+      const badDecide = await fetch(`${prodBase}/agents/${parentId}/subagents/approvals/${apr.approvalId}/decide`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision: 'approved', expectedBinding: { ...apr, workspaceId: 'ws-other' } }),
+      });
+      assert.equal(badDecide.status, 409);
+      assert.equal(approvalDecisions.length, 0);
+
+      // Valid binding approves cleanly via HTTP route
+      const goodDecide = await fetch(`${prodBase}/agents/${parentId}/subagents/approvals/${apr.approvalId}/decide`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision: 'approved', expectedBinding: apr }),
+      });
+      assert.equal(goodDecide.status, 200);
+      assert.equal((await goodDecide.json()).status, 'approved');
+      assert.deepEqual(approvalDecisions, [{ id: 'provider-prod-apr-1', decision: 'approved' }]);
+
+      const afterDecideSnap = await (await fetch(`${prodBase}/agents/${parentId}/messages?view=chat`)).json();
+      assert.equal(afterDecideSnap.workerApprovals, undefined);
+
+      // Finish child turn so ExecutionStore records terminal status
+      childBus.emit({
+        id: 'prod-done',
+        type: 'task_completed',
+        missionId: childOpts.missionId,
+        taskId: childOpts.taskId,
+        agentInstanceId: childOpts.sessionId,
+        result: 'Done',
+        timestamp: new Date().toISOString(),
+      });
+      await prodStore.subagents.awaitSubagents(parentId, { agentId: String(childWorker.id), timeoutMs: 2_000 });
+      assert.equal(prodStore.executionStore!.getWorkerRun(String(childWorker.id))?.status, 'completed');
+
+      // P1-02: Boolean-only fullAccessConfirmed: true without scoped confirmation must reject with 400
+      const booleanOnlyPatch = await fetch(`${prodBase}/agents/${parentId}/permissions`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'full-access',
+          expectedMode: null,
+          fullAccessConfirmed: true,
+        }),
+      });
+      assert.equal(booleanOnlyPatch.status, 400, 'Boolean-only fullAccessConfirmed must reject on PATCH /permissions');
+
+      // P1-02: Scoped confirmation validation on PATCH /permissions, POST /permissions/live, and downgrade on unconfirmed launch
+      const badPatch = await fetch(`${prodBase}/agents/${parentId}/permissions`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'full-access',
+          expectedMode: null,
+          fullAccessConfirmation: {
+            confirmed: true,
+            userId: 'spoofed-user',
+            workspaceId: 'ws-prod-1',
+            sessionId: parentId,
+            runtimeType: 'codex',
+            policyRevision: 2,
+            scope: 'manual',
+            confirmedAt: new Date().toISOString(),
+          },
+        }),
+      });
+      assert.equal(badPatch.status, 400, 'Spoofed userId in fullAccessConfirmation must reject on PATCH /permissions');
+
+      const goodPatch = await fetch(`${prodBase}/agents/${parentId}/permissions`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'full-access',
+          expectedMode: null,
+          fullAccessConfirmation: {
+            confirmed: true,
+            userId: 'hub-user-prod',
+            workspaceId: 'ws-prod-1',
+            sessionId: parentId,
+            runtimeType: 'codex',
+            policyRevision: 2,
+            scope: 'manual',
+            confirmedAt: new Date().toISOString(),
+          },
+        }),
+      });
+      assert.equal(goodPatch.status, 200);
+      assert.equal((await goodPatch.json()).codexPermissionMode, 'full-access');
+
+      // Launch without fresh scoped confirmation downgrades persisted full-access to ask-for-approval!
+      const seenLaunchModes: Array<{ mode: string; workspaceId?: string; sessionId?: string; userId?: string; scope?: string }> = [];
+      const origProdCreate = prodStore.codexSessions.create.bind(prodStore.codexSessions);
+      prodStore.codexSessions.create = (async (_id: string, opts: any) => {
+        seenLaunchModes.push({
+          mode: opts.mode,
+          workspaceId: opts.workspaceId,
+          sessionId: opts.sessionId,
+          userId: opts.userId,
+          scope: opts.scope,
+        });
+        throw Object.assign(new Error('Stop after capture'), { status: 409 });
+      }) as typeof prodStore.codexSessions.create;
+      // Stub compatibility check via fake native binary check? Instead check verifyManualCodexCompatibility behavior:
+      // On non-codex binary, verifyManualCodexCompatibility fails with 400 BEFORE codexSessions.create unless AT-mode binary;
+      // so test direct downgrade helper + live permissions apply context!
+      prodStore.codexSessions.create = origProdCreate;
+
+      const downgradedAgent = prodStore.downgradePersistedCodexFullAccess(parentId);
+      assert.equal(downgradedAgent.codexPermissionMode, 'ask-for-approval');
+      assert.equal(prodStore.agent(parentId).codexPermissionMode, 'ask-for-approval');
+
+      // POST /permissions/live rejects invalid scoped confirmation and passes server context to session.apply
+      const capturedApplyInputs: Array<Record<string, any>> = [];
+      const origProdGet = prodStore.codexSessions.get.bind(prodStore.codexSessions);
+      prodStore.codexSessions.get = ((reqId: string) =>
+        reqId === parentId
+          ? {
+              apply: async (input: any) => {
+                capturedApplyInputs.push(input);
+                return { available: true, mode: input.mode, threadId: 't-prod' };
+              },
+              status: () => ({ available: true, mode: 'ask-for-approval', threadId: 't-prod' }),
+            }
+          : origProdGet(reqId)) as typeof prodStore.codexSessions.get;
+
+      const booleanOnlyLive = await fetch(`${prodBase}/agents/${parentId}/permissions/live`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'full-access',
+          expectedMode: 'ask-for-approval',
+          fullAccessConfirmed: true,
+        }),
+      });
+      assert.equal(booleanOnlyLive.status, 400, 'Boolean-only fullAccessConfirmed must reject on POST /permissions/live');
+      assert.equal(capturedApplyInputs.length, 0);
+
+      const badLive = await fetch(`${prodBase}/agents/${parentId}/permissions/live`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'full-access',
+          expectedMode: 'ask-for-approval',
+          fullAccessConfirmation: {
+            confirmed: true,
+            userId: 'other-user',
+            workspaceId: 'ws-prod-1',
+            sessionId: parentId,
+            runtimeType: 'codex',
+            policyRevision: 3,
+            scope: 'manual',
+            confirmedAt: new Date().toISOString(),
+          },
+        }),
+      });
+      assert.equal(badLive.status, 400);
+      assert.equal(capturedApplyInputs.length, 0);
+
+      const goodLive = await fetch(`${prodBase}/agents/${parentId}/permissions/live`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'full-access',
+          expectedMode: 'ask-for-approval',
+          fullAccessConfirmation: {
+            confirmed: true,
+            userId: 'hub-user-prod',
+            workspaceId: 'ws-prod-1',
+            sessionId: parentId,
+            runtimeType: 'codex',
+            policyRevision: 3,
+            scope: 'manual',
+            confirmedAt: new Date().toISOString(),
+          },
+        }),
+      });
+      assert.equal(goodLive.status, 200);
+      assert.equal(capturedApplyInputs.length, 1);
+      const capturedApplyInput = capturedApplyInputs[0];
+      assert.equal(capturedApplyInput.userId, 'hub-user-prod');
+      assert.equal(capturedApplyInput.workspaceId, 'ws-prod-1');
+      assert.equal(capturedApplyInput.sessionId, parentId);
+      assert.equal(capturedApplyInput.policyRevision, 3);
+      assert.equal(capturedApplyInput.scope, 'manual');
+      prodStore.codexSessions.get = origProdGet;
+      void seenLaunchModes;
+    } finally {
+      await prodStore.subagents.closeAll();
+      await new Promise<void>((resolve, reject) => prodServer.close((err) => (err ? reject(err) : resolve())));
+      prodSqlite.close();
+      fs.rmSync(prodDir, { recursive: true, force: true });
     }
   }
 

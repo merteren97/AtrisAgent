@@ -214,6 +214,14 @@ try {
     role: 'arch-analyst',
     typeName: 'swarm',
     model: 'Gemini 4 Hydrogen (High)',
+    runtimeType: 'antigravity',
+    modelId: 'gemini-4-hydrogen-high',
+    modelDisplayName: 'Gemini 4 Hydrogen (High)',
+    reasoningLevel: 'high',
+    modelSource: 'reported',
+    origin: 'native',
+    authority: 'observed',
+    outcome: 'running',
   });
   assert.equal(swarmTurn.tools?.[1].status, 'running', 'Swarm add stays running until worker finishes or is killed');
   assert.equal(swarmTurn.tools?.[2].summary, 'atris_workspace: workspace_send_message');
@@ -642,6 +650,303 @@ try {
   assert.equal(mcpTurn.tools?.[1].mcpServer, 'atris_workspace');
   assert.equal(mcpTurn.tools?.[1].mcpTool, 'workspace_claim_paths');
   assert.equal(mcpTurn.tools?.[1].toolCategory, 'coordination');
+  assert.equal(mcpTurn.tools?.[0].toolKind, 'subagent');
+  assert.equal(mcpTurn.tools?.[1].toolKind, 'coordination');
+
+  // 9. Normalized tool kinds across Antigravity tools & secret redaction before truncation
+  {
+    const planItem = buildAntigravityToolItem('update_steps', {
+      steps: JSON.stringify([
+        { title: 'Secret internal detail', status: 'done' },
+        { title: 'Next step', status: 'pending' },
+      ]),
+    }, { id: 'plan-1', status: 'completed' });
+    assert.equal(planItem.toolKind, 'plan');
+    assert.equal(planItem.labelKey, 'tool.plan');
+    assert.equal(planItem.summary, 'Updated steps (1/2 done)');
+    assert.ok(!JSON.stringify(planItem).includes('Secret internal detail'));
+
+    const searchItem = buildAntigravityToolItem('grep_search', {
+      Query: `"Authorization: Bearer secret_token_1234567890 ${'x'.repeat(80)}"`,
+    }, { id: 'search-1', status: 'completed' });
+    assert.equal(searchItem.toolKind, 'search');
+    assert.equal(searchItem.labelKey, 'tool.search');
+    assert.ok((searchItem.target?.length ?? 0) <= 60);
+    assert.ok(!searchItem.summary.includes('secret_token_1234567890'));
+
+    const editItem = buildAntigravityToolItem('replace_file_content', {
+      TargetFile: '"D:\\\\repo\\\\src\\\\auth.ts"',
+    }, { id: 'edit-1', status: 'completed' });
+    assert.equal(editItem.toolKind, 'edit');
+    assert.equal(editItem.labelKey, 'tool.edit');
+    assert.equal(editItem.target, 'auth.ts');
+    assert.equal(editItem.summary, 'Edited auth.ts');
+
+    const cmdItem = buildAntigravityToolItem('run_command', {
+      CommandLine: '"demo --password PRIVATE_ARG token=super_secret_token_999"',
+    }, { id: 'cmd-1', status: 'completed', output: 'Authorization: Bearer top_secret_output_123456' });
+    assert.equal(cmdItem.toolKind, 'command');
+    assert.equal(cmdItem.labelKey, 'tool.command');
+    assert.equal(cmdItem.summary, 'Run command');
+    assert.equal(cmdItem.detail, undefined);
+    assert.equal(cmdItem.target, undefined);
+    assert.ok(!cmdItem.summary.includes('PRIVATE_ARG'));
+    assert.ok(!cmdItem.summary.includes('super_secret_token_999'));
+    assert.ok(!cmdItem.output?.includes('top_secret_output_123456'));
+
+    // Artifact fields (title, summary, content) & slice-boundary secret redaction
+    const artifactItem = buildAntigravityToolItem('write_file', {
+      Path: JSON.stringify(path.join(provider, 'brain', session, 'secret Bearer abc12345.md')),
+      Content: JSON.stringify('Header\nAuthorization: Bearer abc12345\nFooter'),
+      ArtifactMetadata: JSON.stringify({ Summary: 'Token Bearer abc12345 summary', RequestFeedback: false }),
+    }, { id: 'art-1', status: 'completed' });
+    assert.ok(artifactItem.artifact);
+    assert.ok(!artifactItem.artifact?.content?.includes('abc12345'));
+    assert.ok(!artifactItem.artifact?.summary?.includes('abc12345'));
+    assert.ok(!artifactItem.artifact?.title?.includes('abc12345'));
+
+    // Secret straddling the 4000-char output slice boundary in transcript parsing
+    const boundaryTranscript = [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'Test boundary' }),
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', tool_calls: [{ id: 'c_bound', name: 'read_file', args: { Path: '"src/a.ts"' } }] }),
+      JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', content: `${'a'.repeat(3992)}Bearer abc12345 tail` }),
+    ].join('\n');
+    const boundaryMsgs = parseAntigravityTranscript(boundaryTranscript, session);
+    assert.ok(!JSON.stringify(boundaryMsgs).includes('abc12345'));
+    const boundaryToolMsg = boundaryMsgs.find((m) => m.id === `${session}:2`);
+    assert.ok(boundaryToolMsg && !boundaryToolMsg.text.includes('abc12345'));
+  }
+
+  // 10. invoke_subagent model back-resolution + Swarm accurate completion (killed vs completed vs ended)
+  {
+    const agyParent = { id: randomUUID(), runtimeType: 'antigravity' } as ManualAgent;
+    const agyLaunch = bridge.prepare(agyParent);
+    const parentSess = randomUUID();
+    fs.writeFileSync(agyLaunch[1], `INFO Created conversation ${parentSess}\n`);
+
+    const subWithTranscript = randomUUID();
+    const subWithoutTranscript = randomUUID();
+    const parentTranscript = path.join(provider, 'brain', parentSess, '.system_generated', 'logs', 'transcript_full.jsonl');
+    fs.mkdirSync(path.dirname(parentTranscript), { recursive: true });
+    fs.writeFileSync(parentTranscript, [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'Delegate tasks' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        tool_calls: [
+          { id: 's1', name: 'invoke_subagent', args: { Role: '"Code Researcher"', Model: '"inherit"' } },
+          { id: 's2', name: 'invoke_subagent', args: { Role: '"Pending Helper"', Model: '"flash"' } },
+        ],
+      }),
+      JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', content: `Launched ${subWithTranscript}` }),
+      JSON.stringify({ step_index: 3, type: 'GENERIC', status: 'RUNNING', content: `Launched ${subWithoutTranscript}` }),
+    ].join('\n') + '\n');
+
+    const childLogs = path.join(provider, 'brain', subWithTranscript, '.system_generated', 'logs');
+    fs.mkdirSync(childLogs, { recursive: true });
+    fs.writeFileSync(path.join(childLogs, 'transcript.jsonl'), [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'Research' }),
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', model: 'gemini-4-hydrogen-tiered-medium', content: 'Findings ready.' }),
+    ].join('\n') + '\n');
+
+    const parentRead = bridge.read(agyParent);
+    const inv1 = parentRead.messages.find((m) => m.id === `${parentSess}:1`)?.tools?.[0]?.subagent;
+    const inv2 = parentRead.messages.find((m) => m.id === `${parentSess}:1`)?.tools?.[1]?.subagent;
+    assert.equal(inv1?.modelId, 'gemini-4-hydrogen-tiered-medium');
+    assert.equal(inv1?.modelDisplayName, 'Gemini 4 Hydrogen (Medium)');
+    assert.equal(inv1?.reasoningLevel, 'medium');
+    assert.equal(inv1?.modelSource, 'reported');
+    assert.equal(inv1?.runtimeType, 'antigravity');
+    assert.equal(inv1?.origin, 'native');
+    assert.equal(inv1?.authority, 'observed');
+
+    assert.equal(inv2?.modelSource, 'requested');
+    assert.equal(inv2?.modelDisplayName, 'Flash (Fast)');
+    assert.equal(inv2?.runtimeType, 'antigravity');
+
+    const swarmDir2 = path.join(provider, 'brain', parentSess, '.system_generated', 'swarm');
+    fs.mkdirSync(swarmDir2, { recursive: true });
+
+    const wKilledAfterBoardDone = randomUUID();
+    const wKilledAfterTranscriptDone = randomUUID();
+    const wKilledWithError = randomUUID();
+    const wKilledUnclear = randomUUID();
+    const wQuotedDoneOnly = randomUUID();
+
+    // Clean final PLANNER_RESPONSE child transcript
+    const cleanDoneLogs = path.join(provider, 'brain', wKilledAfterTranscriptDone, '.system_generated', 'logs');
+    fs.mkdirSync(cleanDoneLogs, { recursive: true });
+    fs.writeFileSync(path.join(cleanDoneLogs, 'transcript.jsonl'), [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'Work' }),
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', model: 'gemini-4-neon-medium', content: 'Done cleanly.' }),
+    ].join('\n') + '\n');
+
+    // Error child transcript
+    const errLogs = path.join(provider, 'brain', wKilledWithError, '.system_generated', 'logs');
+    fs.mkdirSync(errLogs, { recursive: true });
+    fs.writeFileSync(path.join(errLogs, 'transcript.jsonl'), [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'Work' }),
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'ERROR', content: 'Crashed' }),
+    ].join('\n') + '\n');
+
+    // Mid-turn incomplete child transcript
+    const unclearLogs = path.join(provider, 'brain', wKilledUnclear, '.system_generated', 'logs');
+    fs.mkdirSync(unclearLogs, { recursive: true });
+    fs.writeFileSync(path.join(unclearLogs, 'transcript.jsonl'), [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'Work' }),
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', tool_calls: [{ name: 'run_command', args: {} }] }),
+      JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'RUNNING', content: '' }),
+    ].join('\n') + '\n');
+
+    fs.writeFileSync(path.join(swarmDir2, 'members.json'), JSON.stringify({
+      title: 'Lifecycle Swarm',
+      members: {
+        coordinator: { conversation_id: parentSess, role: 'coordinator', applied_model: 'gemini-4-neon-high', phase: 'RUNNING', wake_mode: 'mentions' },
+        'w-board-done': { conversation_id: wKilledAfterBoardDone, role: 'worker', desired_model: 'gemini-4-hydrogen-medium', killed: true, phase: 'STOPPED', wake_mode: 'mentions' },
+        'w-transcript-done': { conversation_id: wKilledAfterTranscriptDone, role: 'worker', killed: true, phase: 'STOPPED', wake_mode: 'mentions' },
+        'w-error-killed': { conversation_id: wKilledWithError, role: 'worker', applied_model: 'gemini-4-hydrogen-medium', killed: true, phase: 'STOPPED', wake_mode: 'mentions' },
+        'w-unclear-killed': { conversation_id: wKilledUnclear, role: 'worker', applied_model: 'gemini-4-hydrogen-medium', killed: true, phase: 'STOPPED', wake_mode: 'mentions' },
+        'w-quoted-done': { conversation_id: wQuotedDoneOnly, role: 'worker', applied_model: 'gemini-4-hydrogen-medium', phase: 'RUNNING', wake_mode: 'mentions' },
+      },
+    }));
+
+    fs.writeFileSync(path.join(swarmDir2, 'board.jsonl'), [
+      JSON.stringify({ seq: 1, agent: 'w-board-done', text: '@coordinator [done] finished audit' }),
+      // Later follow-up message without [done] must not erase earlier completion
+      JSON.stringify({ seq: 2, agent: 'w-board-done', text: '@coordinator uploaded summary artifact' }),
+      // Quoted/backticked [done] must NOT falsely mark completion
+      JSON.stringify({ seq: 3, agent: 'w-quoted-done', text: 'Remember to post `[done]` when finished' }),
+    ].join('\n') + '\n');
+
+    const lifecycleSwarm = bridge.readSwarmState(agyParent);
+    assert.ok(lifecycleSwarm);
+    const mBoardDone = lifecycleSwarm.members.find((m) => m.name === 'w-board-done')!;
+    const mTranscriptDone = lifecycleSwarm.members.find((m) => m.name === 'w-transcript-done')!;
+    const mErrKilled = lifecycleSwarm.members.find((m) => m.name === 'w-error-killed')!;
+    const mUnclear = lifecycleSwarm.members.find((m) => m.name === 'w-unclear-killed')!;
+    const mQuoted = lifecycleSwarm.members.find((m) => m.name === 'w-quoted-done')!;
+
+    assert.equal(mBoardDone.runtimeType, 'antigravity');
+    assert.equal(mBoardDone.origin, 'native');
+    assert.equal(mBoardDone.authority, 'observed');
+    assert.equal(mBoardDone.completedSignaled, true);
+    assert.equal(mBoardDone.outcome, 'completed');
+    assert.equal(mBoardDone.cleanedUp, true);
+    assert.equal(mBoardDone.termination, 'coordinator-cleanup');
+
+    assert.equal(mTranscriptDone.completedSignaled, true);
+    assert.equal(mTranscriptDone.outcome, 'completed');
+    assert.equal(mTranscriptDone.cleanedUp, true);
+    assert.equal(mTranscriptDone.termination, 'coordinator-cleanup');
+    assert.equal(mTranscriptDone.modelId, 'gemini-4-neon-medium');
+    assert.equal(mTranscriptDone.modelDisplayName, 'Gemini 4 Neon (Medium)');
+
+    assert.equal(mErrKilled.outcome, 'killed');
+    assert.equal(mErrKilled.termination, 'aborted');
+
+    assert.equal(mUnclear.outcome, 'ended');
+    assert.equal(mUnclear.cleanedUp, true);
+    assert.equal(mUnclear.termination, 'coordinator-cleanup');
+    assert.notEqual(mUnclear.completedSignaled, true);
+
+    assert.equal(mQuoted.outcome, 'waiting');
+    assert.notEqual(mQuoted.completedSignaled, true);
+
+    const swarmSub = lifecycleSwarm.subagents.find((s) => s.conversationId === subWithTranscript);
+    assert.equal(swarmSub?.modelSource, 'reported');
+    assert.equal(swarmSub?.modelDisplayName, 'Gemini 4 Hydrogen (Medium)');
+    assert.equal(swarmSub?.runtimeType, 'antigravity');
+    assert.equal(swarmSub?.origin, 'native');
+    assert.equal(swarmSub?.authority, 'observed');
+
+    // Failed native subagent, ambiguous stopped subagent, and unanswered trailing coordination calls
+    const failedSubId = randomUUID();
+    const ambiguousStoppedId = randomUUID();
+    const unansweredCoordId = randomUUID();
+    const failParent = { ...first, id: randomUUID() };
+    const failLaunch = bridge.prepare(failParent);
+    const failSess = randomUUID();
+    fs.writeFileSync(failLaunch[1], `INFO Created conversation ${failSess}\n`);
+    const failTranscript = path.join(provider, 'brain', failSess, '.system_generated', 'logs', 'transcript_full.jsonl');
+    fs.mkdirSync(path.dirname(failTranscript), { recursive: true });
+    fs.writeFileSync(failTranscript, [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'Spawn' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        tool_calls: [
+          { id: 'f1', name: 'invoke_subagent', args: { Role: '"Failing Worker"', conversationId: `"${failedSubId}"` } },
+        ],
+      }),
+      JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'ERROR', content: 'Subagent crashed' }),
+    ].join('\n') + '\n');
+
+    const failSubagentsDir = path.join(provider, 'brain', failSess, '.system_generated', 'subagents');
+    fs.mkdirSync(failSubagentsDir, { recursive: true });
+    fs.writeFileSync(path.join(failSubagentsDir, `${ambiguousStoppedId}.json`), JSON.stringify({
+      conversationId: ambiguousStoppedId,
+      state: 'stopped',
+      subagentDescriptor: { role: 'Ambiguous Worker' },
+    }));
+
+    // Unanswered trailing post_message with no GENERIC DONE step must NOT mark cleanCompleted
+    const unansweredLogs = path.join(provider, 'brain', unansweredCoordId, '.system_generated', 'logs');
+    fs.mkdirSync(unansweredLogs, { recursive: true });
+    fs.writeFileSync(path.join(unansweredLogs, 'transcript.jsonl'), [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'Work' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        tool_calls: [{ name: 'post_message', args: { text: '"@coordinator hi"' } }],
+      }),
+    ].join('\n') + '\n');
+    const failSwarmDir = path.join(provider, 'brain', failSess, '.system_generated', 'swarm');
+    fs.mkdirSync(failSwarmDir, { recursive: true });
+    fs.writeFileSync(path.join(failSwarmDir, 'members.json'), JSON.stringify({
+      members: {
+        'w-unanswered': { conversation_id: unansweredCoordId, role: 'worker', killed: true, phase: 'STOPPED' },
+      },
+    }));
+
+    const failSwarm = bridge.readSwarmState(failParent);
+    assert.ok(failSwarm);
+    const failedSub = failSwarm.subagents.find((s) => s.conversationId === failedSubId);
+    assert.equal(failedSub?.outcome, 'failed', 'Failed native subagent must report failed, never completed');
+    const ambiguousSub = failSwarm.subagents.find((s) => s.conversationId === ambiguousStoppedId);
+    assert.equal(ambiguousSub?.outcome, 'stopped', 'Ambiguous stopped subagent must not be marked completed');
+    const unansweredMember = failSwarm.members.find((m) => m.name === 'w-unanswered');
+    assert.equal(unansweredMember?.outcome, 'ended', 'Unanswered trailing coordination calls must not mark clean completion');
+    assert.notEqual(unansweredMember?.completedSignaled, true);
+
+    // Request-only / still-running invoke_subagent must not emit failed: false in stepToolMessages,
+    // and command_status emits distinct tool.command.status labelKey with no detail
+    const cmdStatusItem = buildAntigravityToolItem('command_status', { TaskId: '"t-1"' }, { id: 'cs-1', status: 'completed' });
+    assert.equal(cmdStatusItem.labelKey, 'tool.command.status');
+    assert.equal(cmdStatusItem.summary, 'Check command status');
+    assert.equal(cmdStatusItem.detail, undefined);
+
+    const runningSubId = randomUUID();
+    const runningTranscript = [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'Run subagent' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        tool_calls: [{ id: 'inv-run-1', name: 'invoke_subagent', args: { Role: '"Active Worker"' } }],
+      }),
+      JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', content: `Launched ${runningSubId}` }),
+    ].join('\n');
+    const runningMsgs = parseAntigravityTranscript(runningTranscript, session);
+    const invToolMsg = runningMsgs.filter((m) => m.role === 'tool');
+    assert.ok(invToolMsg.every((m) => m.failed === undefined), 'Running invoke_subagent stepToolMessages must leave failed undefined until subagent completes');
+  }
 
   console.log('Antigravity transcript parsing, isolated log binding, resume and ambiguity tests passed.');
 } finally { fs.rmSync(root,{recursive:true,force:true}); }

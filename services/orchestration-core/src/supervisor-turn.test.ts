@@ -646,6 +646,72 @@ function runTests() {
     'buildSupervisorDecisionPrompt instructs Orchestrator LLM to leverage user-selected worker/review models without overriding them',
   );
 
+  // Prompt-driven mode ALSO includes routingDefaults in supervisor context and applies them when supervisor does not explicitly override.
+  const promptDrivenPrompt = buildSupervisorDecisionPrompt({
+    turnId: 'turn-pd-prompt',
+    userMessage: 'Run worker subagent to refactor and review',
+    conversationContext: '',
+    workspaceContext: '',
+    orchestrationMode: 'prompt_driven',
+    routingDefaults: userRoutingDefaults,
+  });
+  assert(
+    promptDrivenPrompt.includes('Tier routing defaults')
+      && promptDrivenPrompt.includes('builder-model')
+      && promptDrivenPrompt.includes('review-model'),
+    'prompt_driven mode includes user-configured tier routingDefaults in supervisor decision prompt',
+  );
+
+  const promptDrivenNoOverridePlan = decisionToTaskPlan({
+    turnId: 'turn-pd-defaults',
+    action: 'execute',
+    delegations: [
+      { id: 'r1', role: 'researcher', objective: 'Research module', requiredCapabilities: ['research'] },
+      { id: 'b1', role: 'builder', objective: 'Implement module', requiredCapabilities: ['implementation'], dependsOnDelegationIds: ['r1'] },
+    ],
+  }, {
+    orchestrationMode: 'prompt_driven',
+    routingDefaults: userRoutingDefaults,
+    planningResources: pinnedCatalogResources,
+  });
+  assert(
+    promptDrivenNoOverridePlan.find((t) => t.role === 'researcher')?.routePreference?.modelCatalogId === 'builder-model'
+      && promptDrivenNoOverridePlan.find((t) => t.role === 'builder')?.routePreference?.modelCatalogId === 'builder-model'
+      && promptDrivenNoOverridePlan.find((t) => t.role === 'reviewer')?.routePreference?.modelCatalogId === 'review-model'
+      && promptDrivenNoOverridePlan.find((t) => t.role === 'qa')?.routePreference?.modelCatalogId === 'review-model',
+    'prompt_driven mode honors user-configured worker and review routingDefaults when supervisor does not explicitly override',
+  );
+
+  const promptDrivenExplicitOverridePlan = decisionToTaskPlan({
+    turnId: 'turn-pd-override',
+    action: 'execute',
+    delegations: [
+      {
+        id: 'b1',
+        role: 'builder',
+        objective: 'Implement with explicit route',
+        requiredCapabilities: ['implementation'],
+        routePreference: {
+          modelCatalogId: 'llm-guess-model',
+          accountProfileId: 'account-guess',
+          fallbackCatalogIds: [],
+          selectionMode: 'fixed',
+          modelDisplayName: 'LLM Guess Model',
+        },
+      },
+    ],
+  }, {
+    orchestrationMode: 'prompt_driven',
+    routingDefaults: userRoutingDefaults,
+    planningResources: pinnedCatalogResources,
+  });
+  assert(
+    promptDrivenExplicitOverridePlan.find((t) => t.role === 'builder')?.routePreference?.modelCatalogId === 'llm-guess-model'
+      && promptDrivenExplicitOverridePlan.find((t) => t.role === 'reviewer')?.routePreference?.modelCatalogId === 'review-model'
+      && promptDrivenExplicitOverridePlan.find((t) => t.role === 'qa')?.routePreference?.modelCatalogId === 'review-model',
+    'prompt_driven mode preserves explicit supervisor override while still honoring routingDefaults on uncovered roles',
+  );
+
   // normalizeSupervisorDecision does not force-inject generic research-1 when Orchestrator already planned concrete delegations.
   const concreteExecute = normalizeSupervisorDecision({
     turnId: 'turn-concrete-execute',
@@ -692,6 +758,61 @@ function runTests() {
       && repairedPlan.tasks[0]?.sandboxTier === 'inspect'
       && repairedPlan.tasks[0]?.routePreference?.modelCatalogId === 'custom-model',
     'validateAndRepairPlan preserves displayName, sandboxTier, and routePreference with empty accountProfileId',
+  );
+
+  // SEC-04: Model JSON { skipAutoQualityGates: true } cannot skip mandatory Reviewer/QA gates.
+  const modelBypassDecision = parseSupervisorDecision(JSON.stringify({
+    action: 'execute',
+    skipAutoQualityGates: true,
+    delegations: [
+      { id: 'b-bypass', role: 'builder', objective: 'Edit auth policy', requiredCapabilities: ['implementation'] },
+    ],
+  }), 'turn-sec04-model-bypass');
+  assert(
+    modelBypassDecision !== null && modelBypassDecision.skipAutoQualityGates === undefined,
+    'SEC-04: parseSupervisorDecision strips skipAutoQualityGates from model JSON',
+  );
+  const normalizedBypass = normalizeSupervisorDecision({
+    turnId: 'turn-sec04-norm',
+    action: 'execute',
+    skipAutoQualityGates: true,
+    delegations: [
+      { id: 'b-bypass', role: 'builder', objective: 'Edit auth policy', requiredCapabilities: ['implementation'] },
+    ],
+  }, {
+    turnId: 'turn-sec04-norm',
+    userMessage: 'Edit auth policy',
+    conversationContext: '',
+    workspaceContext: '',
+    orchestrationMode: 'prompt_driven',
+  });
+  assert(
+    normalizedBypass.skipAutoQualityGates === undefined,
+    'SEC-04: normalizeSupervisorDecision strips skipAutoQualityGates',
+  );
+  const bypassAttemptPlan = decisionToTaskPlan({
+    turnId: 'turn-sec04-plan',
+    action: 'execute',
+    skipAutoQualityGates: true,
+    delegations: [
+      { id: 'b-bypass', role: 'builder', objective: 'Edit auth policy', requiredCapabilities: ['implementation'] },
+    ],
+  }, { orchestrationMode: 'prompt_driven' });
+  assert(
+    bypassAttemptPlan.some((t) => t.role === 'reviewer') && bypassAttemptPlan.some((t) => t.role === 'qa'),
+    'SEC-04: decisionToTaskPlan enforces Reviewer and QA gates even in prompt_driven mode when decision.skipAutoQualityGates is true',
+  );
+  assert(
+    !promptDrivenPrompt.includes('skipAutoQualityGates'),
+    'SEC-04: buildSupervisorDecisionPrompt never offers skipAutoQualityGates to the supervisor model',
+  );
+  const serverPolicyRelaxedPlan = decisionToTaskPlan(modelBypassDecision!, {
+    orchestrationMode: 'prompt_driven',
+    skipAutoQualityGates: true,
+  });
+  assert(
+    serverPolicyRelaxedPlan.length === 1 && serverPolicyRelaxedPlan[0]?.role === 'builder',
+    'SEC-04: only explicit server-side DecisionToTaskPlanOptions.skipAutoQualityGates may relax auto gates',
   );
 
   console.log(`--- Supervisor Turn Policy Tests Complete: ${passed} passed, ${failed} failed ---`);
@@ -790,6 +911,58 @@ async function runOrchestratorIntegrationChecks() {
       'retryTasks consumes targeted pending turn_directives, marks them applied, and appends follow-up guidance to task description',
     );
     orch.dispose();
+    sqlite.close();
+  }
+
+  // 4. OrchestratorV2 honors getRoutingDefaults() in prompt_driven orchestration turns
+  {
+    const sqlite = new Database(':memory:');
+    sqlite.exec('PRAGMA foreign_keys = ON;');
+    migrateDatabase(sqlite as any);
+    const db = drizzle(sqlite, { schema }) as unknown as AtrisDatabase;
+    const eventBus = new LocalEventBus();
+    const manager = new WorkspaceManager(db, eventBus);
+
+    const now = new Date().toISOString();
+    const workspacePath = process.cwd();
+    sqlite.prepare(`INSERT INTO workspaces (id, name, path, created_at, updated_at) VALUES ('ws-pd', 'WS', ?, ?, ?)`).run(workspacePath, now, now);
+    sqlite.prepare(`INSERT INTO missions (id, workspace_id, title, status, created_at, updated_at) VALUES ('m-pd', 'ws-pd', 'Prompt Driven Defaults', 'planning', ?, ?)`).run(now, now);
+
+    let capturedPrompt = '';
+    registerSupervisorTurnRunner(async (req) => {
+      capturedPrompt = req.prompt;
+      return JSON.stringify({
+        action: 'execute',
+        delegations: [
+          { id: 'b1', role: 'builder', objective: 'Implement requested change', requiredCapabilities: ['implementation'] },
+        ],
+      });
+    });
+    const orch = new OrchestratorV2({
+      workspacePath,
+      getRoutingDefaults: async () => ({
+        worker: { modelCatalogId: 'codex:acc-w:gpt-5.4', reasoningLevel: 'high', fallbackCatalogIds: [] },
+        review: { modelCatalogId: 'claude_code:acc-r:claude-sonnet-4-6', reasoningLevel: 'medium', fallbackCatalogIds: [] },
+      }),
+    }, eventBus, db, manager);
+    const started = await orch.startMission('m-pd', 'Spawn a worker subagent to update the config', {
+      turnId: 'turn-pd-v2',
+      runId: 'run-pd-v2',
+      orchestrationMode: 'prompt_driven',
+    });
+    const builderTask = started.tasks.find((t) => t.assignedRole === 'builder');
+    const reviewerTask = started.tasks.find((t) => t.assignedRole === 'reviewer');
+    assert(
+      capturedPrompt.includes('codex:acc-w:gpt-5.4') && capturedPrompt.includes('claude_code:acc-r:claude-sonnet-4-6'),
+      'OrchestratorV2 passes getRoutingDefaults() to supervisor prompt in prompt_driven mode',
+    );
+    assert(
+      builderTask?.routePreference?.modelCatalogId === 'codex:acc-w:gpt-5.4'
+        && reviewerTask?.routePreference?.modelCatalogId === 'claude_code:acc-r:claude-sonnet-4-6',
+      'OrchestratorV2 applies worker/review routingDefaults to prompt_driven planned tasks when supervisor does not override',
+    );
+    orch.dispose();
+    registerSupervisorTurnRunner(null);
     sqlite.close();
   }
 

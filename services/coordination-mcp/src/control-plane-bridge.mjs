@@ -28,12 +28,14 @@ const server = new Server(
     ...(manual
       ? {
           instructions: [
-            'Coordinate with other agents in this workspace and spawn cross-CLI subagents when requested by the user.',
+            'Coordinate with other agents in this workspace and follow capability-based hybrid delegation.',
             'Before editing shared files, read workspace state and messages, join with your task summary, and claim exact workspace-relative paths. Stop on conflicts and message the owner. Release claims when finished. Do not include source code or secrets in coordination messages.',
-            'Cross-CLI Subagent & Orchestrator Delegation: Whenever the user asks you to create/spawn a worker or subagent on another model or another CLI (for example Codex CLI, Claude Code, Antigravity, OpenCode, or a specific model like "GPT 5.2 medium"), or asks for orchestrator-style multi-agent delegation, use this server\'s agent_list_models, agent_spawn, agent_await, agent_send_message, agent_read_messages, agent_list, and agent_stop tools so the subagent runs on the requested CLI/model and appears live in AtrisAgent\'s Swarm & Subagents panel. Prefer these tools over CLI-native same-provider subagent tools whenever the user specifies a different CLI or model.',
+            'Capability-Based Hybrid Delegation: Same-CLI informational research that does not require worktree isolation, guaranteed model/account routing, independent approval control, deterministic cancellation, or review/QA gates may use CLI-native subagents. Whenever the task requires cross-CLI execution (for example Codex CLI, Claude Code, Antigravity, OpenCode, or a specific model like "GPT 5.2 medium"), isolated builders, guaranteed model/account selection, independent approval control, deterministic cancellation, or reviewer/QA gates, use this server\'s agent_list_models, agent_spawn, agent_await, agent_send_message, agent_read_messages, agent_list, and agent_stop tools so the worker runs under Atris policy and appears live in AtrisAgent\'s Swarm & Subagents panel.',
           ].join(' '),
         }
-      : {}),
+      : {
+          instructions: 'Capability-Based Hybrid Delegation: Use agent_spawn for cross-CLI workers, isolated builders, guaranteed model/account routing, or reviewer/QA gates; same-CLI informational research without those guarantees may use native subagents. Never merge directly; use request_workspace_apply after Reviewer and QA gates pass.',
+        }),
   },
 );
 
@@ -312,6 +314,72 @@ const tools = [
     },
   },
   {
+    name: 'request_workspace_apply',
+    description: 'Orchestrator-only. Request deterministic workspace apply for a reviewed Builder candidate at its exact verified revision. Never executes a direct git merge; routes through Atris apply/approval gates.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        candidateId: { type: 'string', description: 'Builder candidate task ID within the current mission.' },
+        expectedRevision: { type: 'string', description: 'Exact Git commit SHA or persisted candidate revision that was reviewed and verified.' },
+        summary: { type: 'string', description: 'Optional summary of verified changes for user/apply approval.' },
+      },
+      required: ['candidateId', 'expectedRevision'],
+    },
+  },
+  {
+    name: 'register_continuation_barrier',
+    description: 'Orchestrator-only. Register a durable continuation barrier over delegated child attempt IDs so the coordinator resumes deterministically when children reach terminal state.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        coordinatorThreadId: { type: 'string', description: 'Coordinator execution thread ID owned by the current mission.' },
+        childAttemptIds: {
+          type: 'array',
+          items: { type: 'string' },
+          minItems: 1,
+          maxItems: 64,
+          description: 'Child attempt IDs to wait on.',
+        },
+        condition: {
+          type: 'string',
+          enum: ['all-terminal', 'any-terminal'],
+          default: 'all-terminal',
+          description: 'Barrier completion condition.',
+        },
+      },
+      required: ['coordinatorThreadId', 'childAttemptIds'],
+    },
+  },
+  {
+    name: 'plan_board_update',
+    description: 'Orchestrator-only. Persist structured plan board items and emit a redacted plan board update event.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        items: {
+          type: 'array',
+          maxItems: 100,
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              title: { type: 'string' },
+              status: { type: 'string' },
+              role: { type: 'string' },
+              taskId: { type: 'string' },
+              attemptId: { type: 'string' },
+              summary: { type: 'string' },
+            },
+            required: ['title'],
+          },
+          description: 'Structured plan board items.',
+        },
+        summary: { type: 'string', description: 'Optional summary of the plan board state.' },
+      },
+      required: ['items'],
+    },
+  },
+  {
     name: 'workspace_get_rules',
     description: 'Read Atris workspace safety and agent concurrency policy for this runtime.',
     annotations: READ_ONLY_ANNOTATIONS,
@@ -443,16 +511,29 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       : 30_000;
   const timer = setTimeout(() => controller.abort(), requestTimeoutMs);
   try {
-    const response = await fetch(`${origin}${manual ? '/api/internal/manual-coordination/call' : '/api/internal/control-plane/call'}`, {
+    const toolArgs = request.params.arguments || {};
+    let targetPath = manual ? '/api/internal/manual-coordination/call' : '/api/internal/control-plane/call';
+    let requestBody;
+    if (!manual && request.params.name === 'register_continuation_barrier') {
+      targetPath = '/internal/control-plane/continuation-barrier';
+      requestBody = toolArgs;
+    } else if (!manual && request.params.name === 'plan_board_update') {
+      targetPath = '/internal/control-plane/plan-board';
+      requestBody = toolArgs;
+    } else if (request.params.name.startsWith('github__')) {
+      requestBody = { tool: 'integration_call', arguments: { name: request.params.name, arguments: toolArgs } };
+    } else {
+      requestBody = { tool: request.params.name, arguments: toolArgs };
+    }
+
+    const response = await fetch(`${origin}${targetPath}`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
         'Content-Type': 'application/json',
         ...(runtimeToken ? { 'X-Atris-Runtime-Token': runtimeToken } : {}),
       },
-      body: JSON.stringify(request.params.name.startsWith('github__')
-        ? { tool:'integration_call', arguments:{name:request.params.name,arguments:request.params.arguments || {}} }
-        : { tool:request.params.name, arguments:request.params.arguments || {} }),
+      body: JSON.stringify(requestBody),
       signal: controller.signal,
     });
     const payload = await response.json().catch(() => ({ ok: false, error: `HTTP ${response.status}` }));

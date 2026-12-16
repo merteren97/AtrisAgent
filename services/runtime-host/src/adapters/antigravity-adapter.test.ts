@@ -1,10 +1,14 @@
 import nodeAssert from 'node:assert/strict';
+import path from 'node:path';
 import type { ChildProcess } from 'child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { LocalEventBus } from '@atris-agent-code/event-bus';
 import type { AgentEvent } from '@atris-agent-code/event-schema';
 import { AntigravityAdapter, findAntigravityExecutable, resolveAntigravityExecutionMode } from './antigravity-adapter';
+import { MAX_TURN_OUTPUT_CHARS } from './antigravity-stream-transport';
+import { configureRuntimeControlPlaneBridge } from '../control-plane';
+import { getRuntimeApprovalCapabilities, translatePermissionForRuntime } from '../permission-translator';
 
 async function runTests() {
   console.log('--- Starting Antigravity Adapter Tests ---');
@@ -400,6 +404,480 @@ claude-opus-4-6-thinking   Claude Opus 4.6 (Thinking)
       'result event with new trailing prose outside matched atris-plan-update block is not suppressed',
     );
     (adapter4 as any).cleanupSessionState('stream-4');
+  }
+
+  // SEC-01: Read-only and unknown roles cannot escalate via accessMode: 'workspace-write',
+  // while builder defaults to accept-edits and planning_only preserves explicit server write grant.
+  {
+    const spawnedModes: Array<{ role?: string; mode?: string }> = [];
+    const secAdapter = new AntigravityAdapter(
+      new LocalEventBus(),
+      {
+        getHelpText: async () => '--print --output-format stream-json --sandbox --mode --model',
+        runCommand: async () => ({ stdout: '', stderr: '', exitCode: 0 }),
+      } as any,
+      (async (_cmd: string, args: string[]) => {
+        const modeIdx = args.indexOf('--mode');
+        spawnedModes.push({ mode: modeIdx >= 0 ? args[modeIdx + 1] : undefined });
+        const child = new EventEmitter() as any;
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.stdin = new PassThrough();
+        child.exitCode = null;
+        setTimeout(() => child.emit('close', 0, null), 10);
+        return child as unknown as ChildProcess;
+      }) as any,
+    );
+    secAdapter.discoverInstallation = async () => ({ installed: true, path: 'agy', version: '1.1.12' });
+    (secAdapter as any).resolveRequestedModelRoute = async () => ({ modelRoute: 'agy-default', args: [] });
+
+    await secAdapter.spawnAgent({
+      missionId: 'm-sec', taskId: 't-sec-1', prompt: 'Review',
+      role: 'reviewer', accessMode: 'workspace-write', enableCoordinationMcp: false,
+    });
+    await secAdapter.spawnAgent({
+      missionId: 'm-sec', taskId: 't-sec-2', prompt: 'Unknown',
+      role: 'unknown-role', accessMode: 'workspace-write', enableCoordinationMcp: false,
+    });
+    await secAdapter.spawnAgent({
+      missionId: 'm-sec', taskId: 't-sec-3', prompt: 'Build',
+      role: 'builder', enableCoordinationMcp: false,
+    });
+    await secAdapter.spawnAgent({
+      missionId: 'm-sec', taskId: 't-sec-4', prompt: 'Plan',
+      role: 'researcher', accessMode: 'workspace-write',
+      planningScope: { workspaceId: 'w', planId: 'p', mode: 'planning_only' },
+      enableCoordinationMcp: false,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert(spawnedModes[0]?.mode === 'plan', 'reviewer with workspace-write is clamped to Antigravity plan mode');
+    assert(spawnedModes[1]?.mode === 'plan', 'unknown role with workspace-write is clamped to Antigravity plan mode');
+    assert(spawnedModes[2]?.mode === 'accept-edits', 'builder defaults to Antigravity accept-edits mode');
+    assert(spawnedModes[3]?.mode === 'accept-edits', 'planning_only explicit grant preserves accept-edits mode for planning chat');
+  }
+
+  // Phase P1B: capability-probed auto_safe, full_access clamping, and honest approvalCapabilities
+  {
+    assert(
+      getRuntimeApprovalCapabilities('antigravity').supportsDecision === false
+        && new AntigravityAdapter().getAdapterCapabilities().interactiveApproval === false,
+      'Antigravity honestly reports approvalCapabilities.supportsDecision === false',
+    );
+    const winSupervised = translatePermissionForRuntime({
+      runtimeType: 'antigravity',
+      role: 'builder',
+      permissionMode: 'supervised',
+      platform: 'win32',
+    });
+    assert(
+      winSupervised.effectivePolicy.enforcement === 'limited'
+        && winSupervised.effectivePolicy.limitations.includes('win32_sandbox_isolation_unverified'),
+      'Antigravity reports Windows sandbox isolation limitations in supervised mode',
+    );
+
+    const spawnedFlags: string[][] = [];
+    let probeHelp = '--print --output-format stream-json --sandbox --mode --model';
+    const p1bAdapter = new AntigravityAdapter(
+      new LocalEventBus(),
+      {
+        getHelpText: async () => probeHelp,
+        runCommand: async () => ({ stdout: '', stderr: '', exitCode: 0 }),
+      } as any,
+      (async (_cmd: string, args: string[]) => {
+        spawnedFlags.push(args);
+        const child = new EventEmitter() as any;
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.stdin = new PassThrough();
+        child.exitCode = null;
+        setTimeout(() => child.emit('close', 0, null), 10);
+        return child as unknown as ChildProcess;
+      }) as any,
+    );
+    p1bAdapter.discoverInstallation = async () => ({ installed: true, path: 'agy', version: '1.1.12' });
+    (p1bAdapter as any).resolveRequestedModelRoute = async () => ({ modelRoute: 'agy-default', args: [] });
+
+    await p1bAdapter.spawnAgent({
+      missionId: 'm-p1b', taskId: 't-1', prompt: 'Auto without probe',
+      role: 'builder', permissionMode: 'auto_safe', enableCoordinationMcp: false,
+    });
+    await p1bAdapter.spawnAgent({
+      missionId: 'm-p1b', taskId: 't-2', prompt: 'Full without confirmation',
+      role: 'builder', permissionMode: 'full_access', enableCoordinationMcp: false,
+    });
+    probeHelp = '--print --output-format stream-json --sandbox --mode auto --dangerously-skip-permissions --model';
+    await p1bAdapter.spawnAgent({
+      missionId: 'm-p1b', taskId: 't-3', prompt: 'Auto with probe',
+      role: 'builder', permissionMode: 'auto_safe', enableCoordinationMcp: false,
+    });
+    await p1bAdapter.spawnAgent({
+      missionId: 'm-p1b', taskId: 't-4', prompt: 'Read-only full_access clamped',
+      role: 'reviewer', permissionMode: 'full_access', enableCoordinationMcp: false,
+    });
+    await p1bAdapter.spawnAgent({
+      missionId: 'm-p1b', taskId: 't-5', prompt: 'Self-validated confirmation without expectedFullAccessScope',
+      sessionId: 'agy-full-neg',
+      role: 'builder', permissionMode: 'full_access', policyRevision: 1, enableCoordinationMcp: false,
+      fullAccessConfirmation: {
+        confirmed: true, userId: 'u-1', workspaceId: 'ws-1', sessionId: 'agy-full-neg',
+        runtimeType: 'antigravity', policyRevision: 1, scope: 'manual', confirmedAt: '2026-12-16T00:00:00Z',
+      },
+    });
+    await p1bAdapter.spawnAgent({
+      missionId: 'm-p1b', taskId: 't-6', prompt: 'Valid expectedFullAccessScope + fullAccessConfirmation',
+      sessionId: 'agy-full-pos',
+      role: 'builder', permissionMode: 'full_access', policyRevision: 1, enableCoordinationMcp: false,
+      expectedFullAccessScope: {
+        userId: 'u-1', workspaceId: 'ws-1', sessionId: 'agy-full-pos',
+        runtimeType: 'antigravity', policyRevision: 1, scope: 'manual',
+      },
+      fullAccessConfirmation: {
+        confirmed: true, userId: 'u-1', workspaceId: 'ws-1', sessionId: 'agy-full-pos',
+        runtimeType: 'antigravity', policyRevision: 1, scope: 'manual', confirmedAt: '2026-12-16T00:00:00Z',
+      },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert(spawnedFlags[0][spawnedFlags[0].indexOf('--mode') + 1] === 'accept-edits', 'auto_safe without supportsAutoMode falls back to accept-edits');
+    assert(!spawnedFlags[1].includes('--dangerously-skip-permissions'), 'unconfirmed full_access never emits --dangerously-skip-permissions');
+    assert(spawnedFlags[2][spawnedFlags[2].indexOf('--mode') + 1] === 'auto', 'auto_safe with probed --mode auto emits --mode auto');
+    assert(spawnedFlags[3][spawnedFlags[3].indexOf('--mode') + 1] === 'plan', 'reviewer stays clamped to --mode plan even when full_access is requested');
+    assert(!spawnedFlags[4].includes('--dangerously-skip-permissions') && spawnedFlags[4][spawnedFlags[4].indexOf('--mode') + 1] === 'accept-edits', 'Antigravity full_access without expectedFullAccessScope clamps to accept-edits');
+    assert(spawnedFlags[5].includes('--dangerously-skip-permissions'), 'Antigravity full_access with matching expectedFullAccessScope emits --dangerously-skip-permissions');
+  }
+
+  // Phase P6: Persistent NDJSON transport, per-profile probe, getSessionTransport, reuse isolation, and print fallback
+  {
+    const busP6 = new LocalEventBus();
+    const eventsP6: AgentEvent[] = [];
+    busP6.on('*', (event) => { eventsP6.push(event); });
+
+    let helpTextP6 = '--print --input-format stream-json --output-format stream-json --sandbox --mode auto --model';
+    let failPersistentStartup = false;
+    const spawnedP6: Array<{ args: string[]; child: any; turnsReceived: any[] }> = [];
+
+    const p6Adapter = new AntigravityAdapter(
+      busP6,
+      {
+        getHelpText: async () => helpTextP6,
+        runCommand: async () => ({ stdout: '', stderr: '', exitCode: 0 }),
+      } as any,
+      (async (_cmd: string, args: string[]) => {
+        if (args.includes('--input-format') && failPersistentStartup) {
+          throw new Error('simulated --input-format startup failure');
+        }
+        const child = new EventEmitter() as any;
+        child.stdin = new PassThrough();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.exitCode = null;
+        child.signalCode = null;
+        child.killed = false;
+        child.kill = () => {
+          child.killed = true;
+          child.exitCode = 0;
+          queueMicrotask(() => child.emit('close', 0, null));
+          return true;
+        };
+        const turnsReceived: any[] = [];
+        spawnedP6.push({ args: [...args], child, turnsReceived });
+
+        if (args.includes('--input-format')) {
+          queueMicrotask(() => {
+            child.stdout.write(`${JSON.stringify({ event: 'init', conversation_id: `agy-conv-${spawnedP6.length}` })}\n`);
+          });
+          let stdinBuf = '';
+          child.stdin.on('data', (chunk: Buffer) => {
+            stdinBuf += chunk.toString('utf8');
+            const lines = stdinBuf.split(/\r?\n/);
+            stdinBuf = lines.pop() || '';
+            for (const line of lines) {
+              if (!line.trim()) continue;
+              const msg = JSON.parse(line);
+              turnsReceived.push(msg);
+              const n = turnsReceived.length;
+              setTimeout(() => {
+                child.stdout.write(`${JSON.stringify({
+                  event: 'step_update',
+                  step_update: { step_index: n, step_type: 'agent_response', state: 'DONE', text_delta: `turn-${n}:${msg.message.content}` },
+                })}\n`);
+                child.stdout.write(`${JSON.stringify({
+                  event: 'result',
+                  result: { status: 'SUCCESS', conversation_id: `agy-conv-${spawnedP6.length}`, response: `turn-${n}:${msg.message.content}` },
+                })}\n`);
+              }, 10);
+            }
+          });
+        } else {
+          setTimeout(() => {
+            child.stdout.write(`${JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'print-fallback-ok' } })}\n`);
+            child.exitCode = 0;
+            child.emit('close', 0, null);
+          }, 10);
+        }
+        return child as unknown as ChildProcess;
+      }) as any,
+    );
+    p6Adapter.discoverInstallation = async () => ({ installed: true, path: 'agy.exe', version: '1.2.0' });
+    (p6Adapter as any).resolveRequestedModelRoute = async (model: string) => (
+      model === 'antigravity-active-route' ? { args: [] } : { modelRoute: 'gemini-3.8-flash-high', args: ['--model', 'gemini-3.8-flash-high'] }
+    );
+
+    const caps = await p6Adapter.probeCapabilities('prof-persistent');
+    assert(caps.structuredEventStreaming === true && p6Adapter.hasPersistentStreamJsonSupport('prof-persistent') === true, 'probes --input-format + stream-json per profile');
+    assert(p6Adapter.getAdapterCapabilities().reuseWhileAlive === true, 'advertises reuseWhileAlive when persistent stream-json is probed');
+
+    const persistentSession1 = await p6Adapter.spawnAgent({
+      sessionId: 'agy-p6-1',
+      missionId: 'm-p6',
+      taskId: 't-p6-1',
+      role: 'builder',
+      profileId: 'prof-persistent',
+      permissionMode: 'supervised',
+      model: 'gemini-3.8-flash',
+      reasoningLevel: 'high',
+      prompt: 'First persistent turn',
+      cwd: process.cwd(),
+      preserveProviderSession: true,
+      preferPersistentTransport: true,
+      enableCoordinationMcp: false,
+    });
+    assert(p6Adapter.getSessionTransport(persistentSession1.id) === 'persistent-jsonl', 'getSessionTransport returns persistent-jsonl while persistent turn is active');
+    assert(spawnedP6[0].args.includes('--input-format') && spawnedP6[0].args.includes('stream-json') && !spawnedP6[0].args.includes('--effort'), 'persistent spawn uses stream-json without --effort');
+    await new Promise((r) => setTimeout(r, 50));
+    assert(p6Adapter.getSessionTransport(persistentSession1.id) === undefined, 'getSessionTransport returns undefined after persistent turn completes');
+
+    const expectedFp = translatePermissionForRuntime({
+      runtimeType: 'antigravity',
+      transport: 'persistent-jsonl',
+      role: 'builder',
+      permissionMode: 'supervised',
+      cwd: process.cwd(),
+      capabilities: {
+        supportsAutoMode: true,
+        supportsDangerouslySkipPermissions: false,
+        nativeSubAgent: true,
+      },
+      enableCoordinationMcp: false,
+    }).policyFingerprint;
+    assert(await p6Adapter.probeProviderSession('agy-conv-1', { profileId: 'prof-persistent', cwd: process.cwd(), policyFingerprint: expectedFp, model: 'gemini-3.8-flash-high', role: 'builder', missionId: 'm-p6', controlPlaneEnabled: false }) === true, 'probeProviderSession verifies matching live persistent transport');
+    assert(await p6Adapter.probeProviderSession('agy-conv-1', { profileId: 'prof-persistent', cwd: process.cwd(), policyFingerprint: expectedFp }) === false, 'probeProviderSession rejects incomplete context missing controlPlaneKey');
+    assert(await p6Adapter.probeProviderSession('agy-conv-1', { profileId: 'other-profile', cwd: process.cwd(), policyFingerprint: expectedFp, model: 'gemini-3.8-flash-high', role: 'builder', missionId: 'm-p6', controlPlaneEnabled: false }) === false, 'probeProviderSession rejects mismatched profileId');
+    assert(await p6Adapter.probeProviderSession('agy-conv-1', { profileId: 'prof-persistent', cwd: process.cwd(), policyFingerprint: 'other-fp', model: 'gemini-3.8-flash-high', role: 'builder', missionId: 'm-p6', controlPlaneEnabled: false }) === false, 'probeProviderSession rejects mismatched policyFingerprint');
+    assert(await p6Adapter.probeProviderSession('agy-conv-1', { profileId: 'prof-persistent', cwd: process.cwd(), policyFingerprint: expectedFp, model: 'gemini-3.8-flash-low', role: 'builder', missionId: 'm-p6', controlPlaneEnabled: false }) === false, 'probeProviderSession rejects mismatched model');
+    assert(await p6Adapter.probeProviderSession('agy-conv-1', { profileId: 'prof-persistent', cwd: process.cwd(), policyFingerprint: expectedFp, model: 'gemini-3.8-flash-high', role: 'reviewer', missionId: 'm-p6', controlPlaneEnabled: false }) === false, 'probeProviderSession rejects mismatched role');
+    assert(await p6Adapter.probeProviderSession('agy-conv-1', { profileId: 'prof-persistent', cwd: process.cwd(), policyFingerprint: expectedFp, model: 'gemini-3.8-flash-high', role: 'builder', missionId: 'm-other', controlPlaneEnabled: false }) === false, 'probeProviderSession rejects mismatched missionId');
+
+    // Continuation turn with matching context reuses live transport without respawning
+    const persistentSession2 = await p6Adapter.spawnAgent({
+      sessionId: 'agy-p6-2',
+      missionId: 'm-p6',
+      taskId: 't-p6-2',
+      role: 'builder',
+      profileId: 'prof-persistent',
+      permissionMode: 'supervised',
+      model: 'gemini-3.8-flash',
+      reasoningLevel: 'high',
+      providerSessionId: 'agy-conv-1',
+      prompt: 'Second persistent turn',
+      cwd: process.cwd(),
+      preserveProviderSession: true,
+      enableCoordinationMcp: false,
+    });
+    assert(spawnedP6.length === 1, 'continuation turn reuses live persistent transport without respawning');
+    assert(p6Adapter.getSessionTransport(persistentSession2.id) === 'persistent-jsonl', 'getSessionTransport returns persistent-jsonl for reused continuation turn');
+    await new Promise((r) => setTimeout(r, 50));
+    assert(spawnedP6[0].turnsReceived.length === 2, 'live transport received both turns on stdin');
+
+    // Mismatched policyFingerprint allocates a fresh persistent transport instead of reusing
+    const persistentSession3 = await p6Adapter.spawnAgent({
+      sessionId: 'agy-p6-3',
+      missionId: 'm-p6',
+      taskId: 't-p6-3',
+      role: 'builder',
+      profileId: 'prof-persistent',
+      permissionMode: 'auto_safe',
+      model: 'gemini-3.8-flash',
+      reasoningLevel: 'high',
+      providerSessionId: 'agy-conv-1',
+      prompt: 'Different policy turn',
+      cwd: process.cwd(),
+      preserveProviderSession: false,
+      preferPersistentTransport: true,
+      enableCoordinationMcp: false,
+    });
+    assert(spawnedP6.length === 2, 'mismatched policyFingerprint never reuses prior persistent transport');
+    await new Promise((r) => setTimeout(r, 50));
+    assert(eventsP6.some((e) => e.type === 'task_completed' && e.agentInstanceId === persistentSession3.id), 'non-preserved persistent turn completes cleanly');
+
+    // Fallback 1: preferPersistentTransport when CLI lacks --input-format falls back to print mode
+    helpTextP6 = '--print --output-format stream-json --sandbox --mode --model';
+    const fallbackUnprobed = await p6Adapter.spawnAgent({
+      sessionId: 'agy-p6-fb-1',
+      missionId: 'm-p6',
+      taskId: 't-p6-fb-1',
+      role: 'builder',
+      profileId: 'prof-legacy',
+      prompt: 'Legacy CLI fallback',
+      preferPersistentTransport: true,
+      enableCoordinationMcp: false,
+    });
+    assert(p6Adapter.getSessionTransport(fallbackUnprobed.id) === 'print', 'falls back to print transport when CLI help lacks --input-format');
+    await new Promise((r) => setTimeout(r, 50));
+
+    // Fallback 2: pre-session persistent startup failure falls back cleanly to print mode
+    helpTextP6 = '--print --input-format stream-json --output-format stream-json --sandbox --mode --model';
+    failPersistentStartup = true;
+    const fallbackStartup = await p6Adapter.spawnAgent({
+      sessionId: 'agy-p6-fb-2',
+      missionId: 'm-p6',
+      taskId: 't-p6-fb-2',
+      role: 'builder',
+      profileId: 'prof-persistent',
+      prompt: 'Startup failure fallback',
+      preferPersistentTransport: true,
+      enableCoordinationMcp: false,
+    });
+    assert(p6Adapter.getSessionTransport(fallbackStartup.id) === 'print', 'falls back to print transport when persistent startup fails pre-session');
+    await new Promise((r) => setTimeout(r, 50));
+    assert(eventsP6.some((e) => e.type === 'task_completed' && e.agentInstanceId === fallbackStartup.id && e.result === 'print-fallback-ok'), 'fallback print turn completes normally');
+
+    await p6Adapter.shutdown();
+  }
+
+  // P0-02: Identical filesystem and policy contexts with different mission grants NEVER share a persistent Antigravity transport,
+  // and mismatched reuse revokes the previous grant and terminates the old transport cleanly before spawning fresh.
+  {
+    const activeGrants = new Map<string, { missionId: string; taskId: string; role: string }>();
+    const revokedAgents: string[] = [];
+    let grantSeq = 0;
+    configureRuntimeControlPlaneBridge({
+      endpoint: 'http://127.0.0.1:0/mcp',
+      bridgeScriptPath: path.join(process.cwd(), 'mock-agy-bridge.js'),
+      issueGrant: ({ agentInstanceId, missionId, taskId, role }) => {
+        grantSeq += 1;
+        activeGrants.set(agentInstanceId, { missionId, taskId, role: String(role) });
+        return { token: `agy-cp-tok-${grantSeq}`, expiresAt: new Date(Date.now() + 60_000).toISOString() };
+      },
+      revokeAgent: (agentInstanceId) => {
+        revokedAgents.push(agentInstanceId);
+        activeGrants.delete(agentInstanceId);
+      },
+    });
+    try {
+      const busP0 = new LocalEventBus();
+      const eventsP0: AgentEvent[] = [];
+      busP0.on('*', (e) => { eventsP0.push(e); });
+      const childrenP0: Array<{ args: string[]; env: Record<string, string | undefined>; child: any; killed: boolean }> = [];
+      const p0Adapter = new AntigravityAdapter(
+        busP0,
+        {
+          getHelpText: async () => '--print --input-format stream-json --output-format stream-json --sandbox --mode auto --model',
+          runCommand: async () => ({ stdout: '', stderr: '', exitCode: 0 }),
+        } as any,
+        (async (_cmd: string, args: string[], spawnOpts: any) => {
+          const child = new EventEmitter() as any;
+          child.stdin = new PassThrough();
+          child.stdout = new PassThrough();
+          child.stderr = new PassThrough();
+          child.exitCode = null;
+          child.signalCode = null;
+          child.killed = false;
+          const record = { args: [...args], env: { ...(spawnOpts?.env || {}) }, child, killed: false };
+          child.kill = () => {
+            child.killed = true;
+            record.killed = true;
+            child.exitCode = 0;
+            queueMicrotask(() => child.emit('close', 0, null));
+            return true;
+          };
+          childrenP0.push(record);
+          const idx = childrenP0.length;
+          queueMicrotask(() => {
+            child.stdout.write(`${JSON.stringify({ event: 'init', conversation_id: `agy-p0-conv-${idx}` })}\n`);
+          });
+          let stdinBuf = '';
+          child.stdin.on('data', (chunk: Buffer) => {
+            stdinBuf += chunk.toString('utf8');
+            const lines = stdinBuf.split(/\r?\n/);
+            stdinBuf = lines.pop() || '';
+            for (const line of lines) {
+              if (!line.trim()) continue;
+              const msg = JSON.parse(line);
+              setTimeout(() => {
+                child.stdout.write(`${JSON.stringify({
+                  event: 'result',
+                  result: { status: 'SUCCESS', conversation_id: `agy-p0-conv-${idx}`, response: `ok-${idx}:${msg.message.content}` },
+                })}\n`);
+              }, 10);
+            }
+          });
+          return child as unknown as ChildProcess;
+        }) as any,
+      );
+      p0Adapter.discoverInstallation = async () => ({ installed: true, path: 'agy.exe', version: '1.2.0' });
+      (p0Adapter as any).resolveRequestedModelRoute = async () => ({ modelRoute: 'gemini-3.8-flash-high', args: ['--model', 'gemini-3.8-flash-high'] });
+
+      const s1 = await p0Adapter.spawnAgent({
+        sessionId: 'agy-p0-1',
+        missionId: 'mission-alpha',
+        taskId: 'task-1',
+        role: 'builder',
+        profileId: 'prof-p0',
+        permissionMode: 'supervised',
+        model: 'gemini-3.8-flash',
+        reasoningLevel: 'high',
+        prompt: 'Mission alpha turn',
+        cwd: process.cwd(),
+        preserveProviderSession: true,
+        preferPersistentTransport: true,
+        enableCoordinationMcp: true,
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      assert(s1.runtimeSessionId === 'agy-p0-conv-1', 'first mission persistent session initialized');
+      assert(activeGrants.has('agy-p0-1'), 'first mission grant is active');
+
+      // Second spawn with identical filesystem/policy/profile/model/role/providerSessionId but DIFFERENT mission grant
+      const s2 = await p0Adapter.spawnAgent({
+        sessionId: 'agy-p0-2',
+        missionId: 'mission-beta',
+        taskId: 'task-2',
+        role: 'builder',
+        profileId: 'prof-p0',
+        permissionMode: 'supervised',
+        model: 'gemini-3.8-flash',
+        reasoningLevel: 'high',
+        providerSessionId: 'agy-p0-conv-1',
+        prompt: 'Mission beta turn',
+        cwd: process.cwd(),
+        preserveProviderSession: false,
+        preferPersistentTransport: true,
+        enableCoordinationMcp: true,
+      });
+      await new Promise((r) => setTimeout(r, 50));
+
+      assert(childrenP0.length === 2, 'different mission grant MUST spawn a fresh persistent Antigravity transport');
+      assert(s2.runtimeSessionId === 'agy-p0-conv-2', 'fresh persistent session has new providerSessionId');
+      assert(childrenP0[0].killed === true || childrenP0[0].child.exitCode !== null, 'old persistent transport terminated before spawning fresh');
+      assert(revokedAgents.includes('agy-p0-1'), 'previous mission grant revoked when mission/controlPlaneKey changed');
+      assert(revokedAgents.includes('agy-p0-2'), 'non-preserved second mission grant revoked on finish');
+      assert(activeGrants.size === 0, 'all grants revoked cleanly');
+      assert(childrenP0[0].env.ATRIS_CONTROL_PLANE_TOKEN !== childrenP0[1].env.ATRIS_CONTROL_PLANE_TOKEN, 'fresh transport received a distinct control-plane token');
+
+      // P2-01: AntigravityAdapter recordSessionOutput caps aggregate output at MAX_TURN_OUTPUT_CHARS after redaction
+      (p0Adapter as any).sessionContext.set('cap-sess', { missionId: 'm-cap', taskId: 't-cap' });
+      const chunk256 = 'B'.repeat(256 * 1024);
+      (p0Adapter as any).recordSessionOutput('cap-sess', chunk256, true);
+      (p0Adapter as any).recordSessionOutput('cap-sess', chunk256, true);
+      (p0Adapter as any).recordSessionOutput('cap-sess', 'Authorization: Bearer secret_at_cap\n' + chunk256, true);
+      const capped = (p0Adapter as any).accumulatedOutputBySession.get('cap-sess') as string;
+      assert(capped.length === MAX_TURN_OUTPUT_CHARS && !capped.includes('secret_at_cap'), 'recordSessionOutput enforces MAX_TURN_OUTPUT_CHARS cap after redaction');
+      (p0Adapter as any).cleanupSessionState('cap-sess');
+
+      await p0Adapter.shutdown();
+    } finally {
+      configureRuntimeControlPlaneBridge(undefined);
+    }
   }
 
   console.log(`\nAntigravity adapter tests: ${passed} passed, ${failed} failed`);

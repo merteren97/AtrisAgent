@@ -77,12 +77,17 @@ import { installActivityRoutes } from './activity-routes';
 import { installInsightsRoutes, recordPlanningTurnTelemetry } from './insights-routes';
 import { LocalCliInsightsScanner } from './local-cli-insights-scanner';
 import { installUsageLimitsRoutes } from './usage-limits-routes';
+import { installPermissionRoutes } from './permission-routes';
+import { installExecutionHandoffRoutes } from './execution-handoff-routes';
+import { LiveCoordinatorV4, isLiveCoordinatorV4Enabled } from './live-coordinator-v4';
+import { ExecutionStore } from './execution-store';
 import {
   getOrchestratorRoutingDefaults,
   installOrchestratorGraphRoutes,
   normalizeFallbackCatalogIds,
 } from './orchestrator-graph-routes';
 import { createStartupRecovery, type StartupRecoverySyncContext } from './startup-recovery';
+import { resolveCandidateRevision } from './control-plane-router';
 
 import path from 'path';
 import fs from 'fs';
@@ -110,6 +115,7 @@ const db = drizzle(sqlite, { schema }) as unknown as AtrisDatabase;
 const deletionStore = new DeletionOperationStore(sqlite);
 const approvalOutbox = new ApprovalOutbox(sqlite);
 export const attachmentStore = new AttachmentStore(sqlite, gatewayDataPath.dataDir);
+const executionStore = new ExecutionStore(sqlite);
 
 // Seed default team template
 try {
@@ -170,7 +176,10 @@ const liveProjectChanges = new LiveProjectChanges(sqlite, scope => {
 }, scope => scope.kind === 'manual' || Boolean(sqlite.prepare(`SELECT 1 FROM tasks t JOIN missions m ON m.id = t.mission_id
   WHERE t.id = ? AND m.id = ? AND t.status NOT IN ('cancelled','superseded','rejected')
   AND m.status NOT IN ('cancelled','completed','failed')`).get(scope.id.slice('builder:'.length), scope.owner)));
-const publishOrApplyBuilder = async (taskId: string, operation?: { operationId?: string; idempotencyKey?: string }) => {
+const publishOrApplyBuilder = async (
+  taskId: string,
+  operation?: { operationId?: string; idempotencyKey?: string; expectedRevision?: string; allowAutoCommit?: boolean },
+) => {
   const id = `builder:${taskId}`;
   if (liveProjectChanges.get(id)) {
     await liveProjectChanges.finalize(id);
@@ -193,13 +202,13 @@ const orchestrator = new Orchestrator(
     postApplyVerification: (context) => verifyAppliedMission(context, workspaceManager),
     executeApplyVerificationOperation: async (context) => {
       const result = await executeApplyVerificationOperation(
-      applyVerificationStore,
-      context,
-      async (taskId, operation) => {
-        const result = await publishOrApplyBuilder(taskId, operation);
-        return { success: result.success, output: result.output };
-      },
-      (operation) => verifyAppliedMission(operation, workspaceManager),
+        applyVerificationStore,
+        context,
+        async (taskId, operation) => {
+          const applyResult = await publishOrApplyBuilder(taskId, operation);
+          return { success: applyResult.success, output: applyResult.output };
+        },
+        (operation) => verifyAppliedMission(operation, workspaceManager),
       );
       for (const id of context.builderTaskIds) liveProjectChanges.quality(`builder:${id}`, result.passed ? 'verified' : 'failed');
       return result;
@@ -342,27 +351,7 @@ eventBus.on('*', (event: AgentEvent) => {
   if (!event.missionId) return;
   const taskId = 'taskId' in event && typeof event.taskId === 'string' ? event.taskId : null;
   const agentInstanceId = 'agentInstanceId' in event && typeof event.agentInstanceId === 'string' ? event.agentInstanceId : null;
-  const payload = redactEventValue(event) as Record<string, unknown>;
-  if (event.type === 'approval_requested') {
-    try {
-      const existing = (db.select().from((schema as any).approvals)
-        .where(eq((schema as any).approvals.id, event.approvalId)).all() as any[])[0];
-      if (!existing) {
-        db.insert((schema as any).approvals).values({
-          id: event.approvalId,
-          missionId: event.missionId,
-          taskId: 'taskId' in event && typeof (event as any).taskId === 'string' ? (event as any).taskId : null,
-          runId: null,
-          type: event.approvalType as any,
-          description: event.description,
-          status: 'pending',
-          createdAt: event.timestamp,
-        }).run();
-      }
-    } catch (error) {
-      console.warn('[API Gateway] Failed to persist approval request:', error);
-    }
-  }
+  let payload = redactEventValue(event) as Record<string, unknown>;
   if (event.type === 'runtime_telemetry') {
     try {
       persistRuntimeTelemetry(sqlite, event);
@@ -372,6 +361,63 @@ eventBus.on('*', (event: AgentEvent) => {
   }
   try {
     const persisted = sqlite.transaction(() => {
+      if (event.type === 'approval_requested') {
+        const rawBinding = (event as any).candidateBinding && typeof (event as any).candidateBinding === 'object'
+          ? (event as any).candidateBinding
+          : ((event as any).args && typeof (event as any).args === 'object' ? (event as any).args : null);
+        const isCandidateApply = event.approvalType === 'apply' && Boolean(
+          (event as any).candidateBinding
+          || (typeof rawBinding?.candidateId === 'string' && rawBinding.candidateId.trim())
+          || (typeof rawBinding?.expectedRevision === 'string' && rawBinding.expectedRevision.trim())
+          || (typeof taskId === 'string' && taskId.trim())
+          || (event as any).origin === 'candidate_apply'
+          || (event as any).approvalKind === 'candidate_apply',
+        );
+        const boundCandidateId = typeof rawBinding?.candidateId === 'string' && rawBinding.candidateId.trim()
+          ? rawBinding.candidateId.trim()
+          : (taskId && taskId.trim() ? taskId.trim() : '');
+        const boundExpectedRevision = typeof rawBinding?.expectedRevision === 'string' && rawBinding.expectedRevision.trim()
+          ? rawBinding.expectedRevision.trim()
+          : '';
+        const boundPlanId = typeof rawBinding?.planId === 'string' && rawBinding.planId.trim()
+          ? rawBinding.planId.trim()
+          : (typeof (event as any).planId === 'string' && (event as any).planId.trim()
+            ? (event as any).planId.trim()
+            : null);
+        const eventRunId = typeof rawBinding?.runId === 'string' && rawBinding.runId.trim()
+          ? rawBinding.runId.trim()
+          : (typeof (event as any).runId === 'string' && (event as any).runId.trim()
+            ? (event as any).runId.trim()
+            : null);
+        if (isCandidateApply && (!boundCandidateId || !boundExpectedRevision)) {
+          throw new Error('Candidate apply approval_requested event is missing immutable candidateId or expectedRevision binding.');
+        }
+        if (isCandidateApply) {
+          payload = {
+            ...payload,
+            candidateBinding: {
+              candidateId: boundCandidateId,
+              expectedRevision: boundExpectedRevision,
+              planId: boundPlanId,
+              runId: eventRunId,
+            },
+          };
+        }
+        const existingApprovalRow = sqlite.prepare('SELECT id FROM approvals WHERE id = ?').get(event.approvalId);
+        if (!existingApprovalRow) {
+          sqlite.prepare(`INSERT INTO approvals
+            (id, mission_id, task_id, run_id, type, description, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)`).run(
+            event.approvalId,
+            event.missionId,
+            isCandidateApply ? boundCandidateId : taskId,
+            eventRunId,
+            event.approvalType,
+            event.description,
+            event.timestamp,
+          );
+        }
+      }
       const duplicate = stmtSelectEventById.get(event.id) as { payload: string } | undefined;
       if (duplicate) return JSON.parse(duplicate.payload) as AgentEvent;
       const sequence = nextMissionSequence(event.missionId!);
@@ -550,6 +596,61 @@ installInsightsRoutes(app, {
   localCliScanner: new LocalCliInsightsScanner(),
 });
 installUsageLimitsRoutes(app);
+installPermissionRoutes(app, {
+  executionStore,
+  getRuntimeCapabilities: safeGetRuntimeCapabilities,
+  resolveScopeBinding: (scopeType, scopeKey) => {
+    const idx = scopeKey.indexOf(':');
+    const entityId = idx >= 0 ? scopeKey.slice(idx + 1).trim() : scopeKey.trim();
+    if (!entityId) return null;
+    if (scopeType === 'manual_agent') {
+      try {
+        const agent = manualConversationStore.agent(entityId);
+        const conv = manualConversationStore.conversation(agent.conversationId);
+        return {
+          workspaceId: conv.workspaceId,
+          sessionId: agent.id,
+          runtimeType: agent.runtimeType as any,
+        };
+      } catch {
+        return null;
+      }
+    }
+    if (scopeType === 'mission') {
+      const row = sqlite.prepare('SELECT id, workspace_id FROM missions WHERE id = ?').get(entityId) as { id: string; workspace_id: string } | undefined;
+      if (!row) return null;
+      const threadRow = sqlite.prepare(
+        'SELECT runtime_type FROM execution_threads WHERE mission_id = ? ORDER BY updated_at DESC LIMIT 1',
+      ).get(entityId) as { runtime_type?: string } | undefined;
+      const agentRow = !threadRow?.runtime_type
+        ? (sqlite.prepare(
+            "SELECT runtime_type FROM agent_instances WHERE mission_id = ? AND role = 'orchestrator' ORDER BY created_at DESC LIMIT 1",
+          ).get(entityId) as { runtime_type?: string } | undefined)
+        : undefined;
+      const resolvedRuntime = threadRow?.runtime_type || agentRow?.runtime_type || null;
+      return {
+        workspaceId: row.workspace_id,
+        sessionId: row.id,
+        ...(resolvedRuntime ? { runtimeType: resolvedRuntime as any } : {}),
+      };
+    }
+    if (scopeType === 'workspace') {
+      const row = sqlite.prepare('SELECT id FROM workspaces WHERE id = ?').get(entityId) as { id: string } | undefined;
+      if (!row) return null;
+      return { workspaceId: row.id };
+    }
+    if (scopeType === 'thread') {
+      const row = sqlite.prepare('SELECT id, workspace_id, runtime_type FROM execution_threads WHERE id = ?').get(entityId) as { id: string; workspace_id: string; runtime_type?: string } | undefined;
+      if (!row) return null;
+      return {
+        workspaceId: row.workspace_id,
+        sessionId: row.id,
+        ...(row.runtime_type ? { runtimeType: row.runtime_type as any } : {}),
+      };
+    }
+    return null;
+  },
+});
 const planningHandoffOptions = {
   store: planningStore, manualStore: manualConversationStore, runtimeHost, sqlite, fenced: planningFence,
   startOrchestrator: async ({ workspaceId, request, options, idempotencyKey }: {
@@ -566,6 +667,74 @@ const planningHandoffOptions = {
   },
 };
 const submitHandoff = installPlanningHandoffRoutes(app, planningHandoffOptions);
+installExecutionHandoffRoutes(app, {
+  executionStore,
+  sqlite,
+  eventBus,
+  resolveSourceEntity: ({ fromMode, sourceId }) => {
+    if (fromMode === 'direct') {
+      try {
+        const agent = manualConversationStore.agent(sourceId);
+        const conv = manualConversationStore.conversation(agent.conversationId);
+        return { workspaceId: conv.workspaceId, mode: 'direct' };
+      } catch {
+        try {
+          const conv = manualConversationStore.conversation(sourceId);
+          return { workspaceId: conv.workspaceId, mode: 'direct' };
+        } catch {
+          return null;
+        }
+      }
+    }
+    const row = sqlite.prepare('SELECT id, workspace_id FROM missions WHERE id = ?').get(sourceId) as
+      | { id: string; workspace_id: string }
+      | undefined;
+    if (!row) return null;
+    return { workspaceId: row.workspace_id, mode: 'orchestrator' };
+  },
+  onStartOrchestratorMission: async ({ workspaceId, sourceId, summary, idempotencyKey, runtimeType, catalogId }) => {
+    const requestText = (summary && summary.trim())
+      ? summary.trim()
+      : `Continue work handed off from Direct session (${sourceId}).`;
+    const result = await planningHandoffOptions.startOrchestrator({
+      workspaceId,
+      request: requestText,
+      options: {},
+      idempotencyKey: idempotencyKey || `execution-handoff:${workspaceId}:${sourceId}`,
+    });
+    if (isLiveCoordinatorV4Enabled()) {
+      const ws = await workspaceManager.getWorkspace(workspaceId);
+      if (ws?.path) {
+        const started = await liveCoordinatorV4.startCoordinatorThread({
+          workspaceId,
+          missionId: result.missionId,
+          cwd: ws.path,
+          prompt: requestText,
+          runtimeType: 'codex',
+          catalogId: catalogId ?? undefined,
+        });
+        return { missionId: result.missionId, threadId: started.thread.id };
+      }
+    }
+    return { missionId: result.missionId };
+  },
+  onCreateManualConversation: async ({ workspaceId, sourceId, summary }) => {
+    const title = (summary && summary.trim())
+      ? summary.trim().slice(0, 80)
+      : `Direct handoff (${sourceId.slice(0, 8)})`;
+    const conversation = manualConversationStore.create(workspaceId, title);
+    return { conversationId: conversation.id };
+  },
+});
+export const liveCoordinatorV4 = new LiveCoordinatorV4({
+  executionStore,
+  eventBus,
+  sqlite,
+  runtimeToken: RUNTIME_TOKEN,
+});
+shutdownCoordinator.addCleanup(async () => {
+  await liveCoordinatorV4.close().catch(() => undefined);
+});
 const externalMcp = installExternalMcp(app, sqlite, { ...planningHandoffOptions,
   async handoff(workspaceId, planId, id) {
     const result = await submitHandoff(workspaceId, planId, { id, target: 'orchestrator', options: {} });
@@ -3511,16 +3680,98 @@ app.post('/api/approvals/:id/decide', async (req, res) => {
       .where(eq((schema as any).approvals.id, req.params.id)).all() as any[])[0];
     if (!existingApproval) return void res.status(404).json({ error: 'Approval not found' });
     if (existingApproval.status !== 'pending') return void res.status(409).json({ error: `Approval has already been ${existingApproval.status}.` });
+    const approvalEvent = (existingApproval.type === 'plan' || existingApproval.type === 'worker_route' || existingApproval.type === 'apply')
+      ? (sqlite.prepare("SELECT payload FROM mission_events WHERE mission_id = ? AND type = 'approval_requested' ORDER BY sequence DESC")
+        .all(existingApproval.missionId) as { payload: string }[])
+        .map((row) => JSON.parse(row.payload)).find((payload) => payload.approvalId === existingApproval.id)
+      : undefined;
     if (existingApproval.type === 'plan' || existingApproval.type === 'worker_route') {
       const mission = await workspaceManager.getMission(existingApproval.missionId);
-      const event = (sqlite.prepare("SELECT payload FROM mission_events WHERE mission_id = ? AND type = 'approval_requested' ORDER BY sequence DESC")
-        .all(existingApproval.missionId) as { payload: string }[])
-        .map((row) => JSON.parse(row.payload)).find((payload) => payload.approvalId === existingApproval.id);
-      if ((decision === 'approved' || existingApproval.runId || event?.planId) && (!mission || mission.status !== 'waiting_for_approval'
-        || (decision === 'approved' && !existingApproval.runId && !event?.planId)
+      if ((decision === 'approved' || existingApproval.runId || approvalEvent?.planId) && (!mission || mission.status !== 'waiting_for_approval'
+        || (decision === 'approved' && !existingApproval.runId && !approvalEvent?.planId)
         || (existingApproval.runId && existingApproval.runId !== mission.activeRunId)
-        || (event?.planId && event.planId !== mission.planId))) {
+        || (approvalEvent?.planId && approvalEvent.planId !== mission.planId))) {
         return void res.status(409).json({ code: 'STALE_PLAN_APPROVAL', error: 'This approval no longer belongs to the current held plan.' });
+      }
+    }
+    const rawApplyBinding = existingApproval.type === 'apply'
+      ? ((approvalEvent?.candidateBinding && typeof approvalEvent.candidateBinding === 'object')
+        ? approvalEvent.candidateBinding
+        : (approvalEvent?.args && typeof approvalEvent.args === 'object' ? approvalEvent.args : null))
+      : null;
+    const boundCandidateId = typeof rawApplyBinding?.candidateId === 'string' && rawApplyBinding.candidateId.trim()
+      ? rawApplyBinding.candidateId.trim()
+      : undefined;
+    const boundExpectedRevision = typeof rawApplyBinding?.expectedRevision === 'string' && rawApplyBinding.expectedRevision.trim()
+      ? rawApplyBinding.expectedRevision.trim()
+      : undefined;
+    const boundPlanId = typeof rawApplyBinding?.planId === 'string' && rawApplyBinding.planId.trim()
+      ? rawApplyBinding.planId.trim()
+      : (typeof approvalEvent?.planId === 'string' && approvalEvent.planId.trim() ? approvalEvent.planId.trim() : undefined);
+    const boundRunId = typeof rawApplyBinding?.runId === 'string' && rawApplyBinding.runId.trim()
+      ? rawApplyBinding.runId.trim()
+      : (typeof approvalEvent?.runId === 'string' && approvalEvent.runId.trim()
+        ? approvalEvent.runId.trim()
+        : (typeof existingApproval.runId === 'string' && existingApproval.runId.trim() ? existingApproval.runId.trim() : undefined));
+    const isCandidateApplyApproval = existingApproval.type === 'apply' && Boolean(
+      approvalEvent?.candidateBinding
+      || rawApplyBinding?.candidateId
+      || rawApplyBinding?.expectedRevision
+      || approvalEvent?.origin === 'candidate_apply'
+      || approvalEvent?.approvalKind === 'candidate_apply'
+      || (typeof existingApproval.taskId === 'string' && existingApproval.taskId.trim())
+      || (typeof approvalEvent?.taskId === 'string' && approvalEvent.taskId.trim())
+      || (typeof req.body?.selectedCandidateId === 'string' && req.body.selectedCandidateId.trim())
+      || !approvalEvent,
+    );
+    if (existingApproval.type === 'apply' && decision === 'approved' && isCandidateApplyApproval) {
+      if (!boundCandidateId || !boundExpectedRevision) {
+        return void res.status(409).json({
+          code: 'MISSING_APPROVAL_BINDING',
+          error: 'Apply approval is missing immutable candidate/revision binding.',
+        });
+      }
+      const requestedSelectedCandidate = typeof req.body?.selectedCandidateId === 'string' && req.body.selectedCandidateId.trim()
+        ? req.body.selectedCandidateId.trim()
+        : undefined;
+      if (requestedSelectedCandidate && requestedSelectedCandidate !== boundCandidateId) {
+        return void res.status(409).json({
+          code: 'STALE_APPROVAL_REVISION',
+          error: `Apply approval is bound to candidate '${boundCandidateId}', not '${requestedSelectedCandidate}'.`,
+        });
+      }
+      const mission = await workspaceManager.getMission(existingApproval.missionId);
+      if (!mission
+        || (boundPlanId && boundPlanId !== mission.planId)
+        || (boundRunId && mission.activeRunId && boundRunId !== mission.activeRunId)) {
+        return void res.status(409).json({
+          code: 'STALE_APPROVAL_REVISION',
+          error: 'This apply approval no longer belongs to the current plan or run.',
+        });
+      }
+      const candidateTask = await workspaceManager.getTask(boundCandidateId);
+      if (!candidateTask
+        || candidateTask.missionId !== existingApproval.missionId
+        || (boundPlanId && candidateTask.planId && candidateTask.planId !== boundPlanId)) {
+        return void res.status(409).json({
+          code: 'STALE_APPROVAL_REVISION',
+          error: `Approved candidate '${boundCandidateId}' no longer exists in the current plan.`,
+        });
+      }
+      let currentRevision: string | null = null;
+      try {
+        currentRevision = await resolveCandidateRevision({ workspaceManager } as any, existingApproval.missionId, candidateTask as Record<string, any>);
+      } catch (revError: any) {
+        return void res.status(409).json({
+          code: 'STALE_APPROVAL_REVISION',
+          error: revError?.message || `Candidate '${boundCandidateId}' worktree cannot be applied cleanly.`,
+        });
+      }
+      if (!currentRevision || currentRevision !== boundExpectedRevision) {
+        return void res.status(409).json({
+          code: 'STALE_APPROVAL_REVISION',
+          error: `Approval for candidate '${boundCandidateId}' is stale: expected revision '${boundExpectedRevision}', current revision is '${currentRevision ?? 'unavailable'}'.`,
+        });
       }
     }
     claimedApproval = claimApproval(req.params.id, decision as 'approved' | 'rejected');
@@ -3535,11 +3786,10 @@ app.post('/api/approvals/:id/decide', async (req, res) => {
         reason: typeof req.body?.reason === 'string' ? req.body.reason : undefined,
         operationId: approval.operationId,
         idempotencyKey: approval.idempotencyKey,
-        expectedRunId: approval.runId || undefined,
-        expectedPlanId: (approval.type === 'plan' || approval.type === 'worker_route')
-          ? (sqlite.prepare("SELECT payload FROM mission_events WHERE mission_id = ? AND type = 'approval_requested' ORDER BY sequence DESC")
-            .all(approval.missionId) as { payload: string }[]).map((row) => JSON.parse(row.payload))
-            .find((payload) => payload.approvalId === approval.id)?.planId : undefined,
+        expectedRunId: boundRunId || approval.runId || undefined,
+        expectedPlanId: boundPlanId || ((approval.type === 'plan' || approval.type === 'worker_route') ? approvalEvent?.planId : undefined),
+        ...(boundCandidateId ? { candidateId: boundCandidateId } : {}),
+        ...(boundExpectedRevision ? { expectedRevision: boundExpectedRevision } : {}),
       });
     }
 
@@ -3557,7 +3807,11 @@ app.post('/api/approvals/:id/decide', async (req, res) => {
     res.json({ success: true, decision });
   } catch (error: any) {
     if (claimedApproval) failApproval(claimedApproval.id, error);
-    res.status(400).json({ error: error?.message || 'Failed to decide approval' });
+    const status = typeof error?.status === 'number' ? error.status : 400;
+    res.status(status).json({
+      ...(typeof error?.code === 'string' && error.code ? { code: error.code } : {}),
+      error: error?.message || 'Failed to decide approval',
+    });
   }
 });
 
@@ -3900,6 +4154,7 @@ export const {
   fenceDeletionMission,
   applyVerificationStore,
   approvalOutbox,
+  executionStore,
   runtimeHost,
   orchestrator,
   eventBus,
@@ -3938,4 +4193,4 @@ if (isMain && process.env.NODE_ENV !== 'test' && !server.listening) {
   }
 }
 
-export { app, server, eventBus, workspaceManager, orchestrator, runtimeHost, shutdownCoordinator, startupRecovery, backgroundStartupRecovery, db };
+export { app, server, eventBus, workspaceManager, orchestrator, runtimeHost, shutdownCoordinator, startupRecovery, backgroundStartupRecovery, db, executionStore };

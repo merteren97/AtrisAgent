@@ -819,9 +819,47 @@ export function basicAuthHeader(username: string, password: string): string {
   return `Basic ${Buffer.from(`${username}:${password}`, 'utf8').toString('base64')}`;
 }
 
+function redactPemPrivateKeyBlocks(value: string): string {
+  const beginMarker = '-----BEGIN ';
+  const endMarkerPrefix = '-----END ';
+  let cursor = 0;
+  let out = '';
+  while (cursor < value.length) {
+    const start = value.indexOf(beginMarker, cursor);
+    if (start < 0) {
+      out += value.slice(cursor);
+      break;
+    }
+    const headerEnd = value.indexOf('-----', start + beginMarker.length);
+    if (headerEnd < 0) {
+      out += value.slice(cursor);
+      break;
+    }
+    const label = value.slice(start + beginMarker.length, headerEnd);
+    if (!/PRIVATE KEY/i.test(label)) {
+      out += value.slice(cursor, headerEnd + 5);
+      cursor = headerEnd + 5;
+      continue;
+    }
+    out += value.slice(cursor, start);
+    const endIdx = value.indexOf(`${endMarkerPrefix}${label}-----`, headerEnd + 5);
+    if (endIdx >= 0) {
+      out += '[REDACTED_PEM_KEY]';
+      cursor = endIdx + endMarkerPrefix.length + label.length + 5;
+    } else {
+      out += '[REDACTED_PEM_KEY]';
+      cursor = value.length;
+    }
+  }
+  return out;
+}
+
 export function redactSecrets(value: string): string {
-  return value
-    .replace(/(authorization\s*[:=]\s*bearer\s+)[^\s"']+/gi, '$1[REDACTED]')
-    .replace(/(x-api-key\s*[:=]\s*)[^\s"']+/gi, '$1[REDACTED]')
-    .replace(/((?:api[_-]?key|access[_-]?token|refresh[_-]?token|oauth[_-]?code)\s*[:=]\s*)[^\s,"']+/gi, '$1[REDACTED]');
+  return redactPemPrivateKeyBlocks(value)
+    .replace(/("(?:api[_-]?key|token|secret|password|authorization|access[_-]?token|refresh[_-]?token|private[_-]?key|client[_-]?secret)"\s*:\s*")([^"]*)(")/gi, '$1[REDACTED]$3')
+    .replace(/(authorization\s*[:=]\s*bearer\s+)[^\s"',}]+/gi, '$1[REDACTED]')
+    .replace(/\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]')
+    .replace(/(x-api-key\s*[:=]\s*)[^\s"',}]+/gi, '$1[REDACTED]')
+    .replace(/((?:api[_-]?key|access[_-]?token|refresh[_-]?token|oauth[_-]?code|secret|password)\s*[:=]\s*)[^\s,"'{}]+/gi, '$1[REDACTED]')
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{12,}|gho_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b/g, '[REDACTED]');
 }

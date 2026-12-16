@@ -7,7 +7,139 @@ export type MobileCapability =
   | 'planningBoard'
   | 'planChat'
   | 'planHandoff'
-  | 'createConversation';
+  | 'createConversation'
+  | 'thread.activity.v1'
+  | 'workers.summary.v1'
+  | 'permissions.effective.v1'
+  | 'workers.approval.v1';
+
+export const MOBILE_V1_CAPABILITIES = [
+  'thread.activity.v1',
+  'workers.summary.v1',
+  'permissions.effective.v1',
+  'workers.approval.v1',
+] as const satisfies readonly MobileCapability[];
+
+export function hasMobileCapability(
+  capabilities: readonly string[] | undefined | null,
+  capability: MobileCapability,
+): boolean {
+  return Array.isArray(capabilities) && capabilities.includes(capability);
+}
+
+export type MobilePublicActivityKindV1 =
+  | 'read'
+  | 'search'
+  | 'edit'
+  | 'command'
+  | 'plan'
+  | 'subagent'
+  | 'coordination'
+  | 'mcp'
+  | 'artifact'
+  | 'turn'
+  | 'approval'
+  | 'other';
+
+export interface MobilePublicActivityItemV1 {
+  id: string;
+  turnId?: string;
+  sequence: number;
+  kind: MobilePublicActivityKindV1;
+  labelKey: string;
+  labelParams?: Record<string, string | number>;
+  target?: string;
+  status: 'running' | 'completed' | 'failed' | 'pending';
+  startedAt?: string;
+  completedAt?: string;
+  publicDetail?: string;
+}
+
+export interface MobileThreadActivityV1 {
+  scope: 'manual' | 'mission';
+  targetId: string;
+  items: MobilePublicActivityItemV1[];
+  truncated?: boolean;
+}
+
+export interface MobileWorkerSummaryV1 {
+  id: string;
+  name: string;
+  role: string;
+  runtimeType: string;
+  modelDisplayName: string;
+  origin: 'native' | 'managed';
+  authority: 'observed' | 'controlled';
+  status: 'idle' | 'working' | 'waiting' | 'stopped' | 'killed' | 'error' | 'done';
+  isolation?: 'shared' | 'worktree' | 'inherit' | 'share' | 'branch' | 'external-sandbox';
+  outcome?: string;
+  cleanedUp?: boolean;
+  error?: string;
+}
+
+export interface MobileWorkersSummaryV1 {
+  scope: 'manual' | 'mission';
+  targetId: string;
+  workers: MobileWorkerSummaryV1[];
+  truncated?: boolean;
+}
+
+export interface MobileEffectivePermissionV1 {
+  scopeKey: string;
+  runtimeType: string;
+  requestedMode: 'read_only' | 'supervised' | 'auto_safe' | 'full_access';
+  effectiveMode: 'read_only' | 'supervised' | 'auto_safe' | 'full_access';
+  enforcement: 'verified' | 'limited' | 'unsupported';
+  files: 'read-only' | 'workspace-write' | 'unrestricted';
+  commands: 'disabled' | 'restricted' | 'provider-managed';
+  approvals: 'user' | 'provider' | 'atris' | 'none';
+  remoteApproval: boolean;
+  limitations: string[];
+}
+
+export interface MobileWorkerApprovalBindingV1 {
+  approvalId: string;
+  workspaceId: string;
+  parentAgentId: string;
+  workerRunId?: string;
+  workerId?: string;
+  attemptId: string;
+  providerSessionId?: string;
+  providerApprovalId?: string;
+  policyRevision: number;
+  operationFingerprint?: string;
+  expiresAt: string;
+}
+
+export interface MobileWorkerApprovalV1 {
+  approvalId: string;
+  workerId: string;
+  workerName: string;
+  runtimeType: string;
+  workspaceId: string;
+  parentAgentId: string;
+  attemptId: string;
+  providerSessionId?: string;
+  providerApprovalId?: string;
+  operationFingerprint?: string;
+  policyRevision: number;
+  approvalType: string;
+  toolName?: string;
+  summary: string;
+  requestedAt: string;
+  expiresAt: string;
+}
+
+export interface MobileWorkerApprovalsV1 {
+  parentAgentId: string;
+  approvals: MobileWorkerApprovalV1[];
+}
+
+export interface MobileWorkerApprovalDecisionResultV1 {
+  ok: boolean;
+  approvalId: string;
+  decision: 'approved' | 'rejected';
+}
 
 export interface MobileToolItem {
   id: string;
@@ -519,4 +651,126 @@ export function isMobileTrustProfile(value: unknown): value is MobileTrustProfil
 
 export function isMobileWorkMode(value: unknown): value is MobileWorkMode {
   return value === 'auto' || value === 'research' || value === 'plan' || value === 'execute';
+}
+
+const PEM_BEGIN_PREFIX = '-----BEGIN ';
+const PEM_FOOTER_PREFIX = '-----END ';
+const PEM_MARKER_SUFFIX = '-----';
+const PRIVATE_KEY_SUFFIX = 'PRIVATE KEY';
+const MAX_PEM_LABEL_LENGTH = 64;
+const PUBLIC_LABEL_KEY_RE = /^[a-z0-9._-]{1,64}$/i;
+const PUBLIC_TOOL_NAME_RE = /^[a-z0-9._:-]{1,64}$/i;
+
+function isPrivateKeyPemLabel(label: string): boolean {
+  if (!label.endsWith(PRIVATE_KEY_SUFFIX) || label.length > MAX_PEM_LABEL_LENGTH) return false;
+  for (let index = 0; index < label.length; index += 1) {
+    const code = label.charCodeAt(index);
+    const isUppercase = code >= 65 && code <= 90;
+    const isDigit = code >= 48 && code <= 57;
+    if (!isUppercase && !isDigit && code !== 32) return false;
+  }
+  return true;
+}
+
+/**
+ * Redacts multiline PEM private-key blocks in linear time before whitespace
+ * normalization or truncation so private key material never leaks.
+ */
+function redactPemPrivateKeyBlocks(value: string): string {
+  let cursor = 0;
+  let output = '';
+
+  while (cursor < value.length) {
+    const begin = value.indexOf(PEM_BEGIN_PREFIX, cursor);
+    if (begin < 0) {
+      output += value.slice(cursor);
+      break;
+    }
+
+    output += value.slice(cursor, begin);
+    const labelStart = begin + PEM_BEGIN_PREFIX.length;
+    const headerEnd = value.indexOf(PEM_MARKER_SUFFIX, labelStart);
+    if (headerEnd < 0) {
+      output += value.slice(begin);
+      break;
+    }
+
+    const label = value.slice(labelStart, headerEnd);
+    if (!isPrivateKeyPemLabel(label)) {
+      output += value.slice(begin, headerEnd + PEM_MARKER_SUFFIX.length);
+      cursor = headerEnd + PEM_MARKER_SUFFIX.length;
+      continue;
+    }
+
+    const footer = `${PEM_FOOTER_PREFIX}${label}${PEM_MARKER_SUFFIX}`;
+    const footerStart = value.indexOf(footer, headerEnd + PEM_MARKER_SUFFIX.length);
+    if (footerStart < 0) {
+      output += '[REDACTED]';
+      break;
+    }
+
+    output += '[REDACTED]';
+    cursor = footerStart + footer.length;
+  }
+
+  return output;
+}
+
+/**
+ * Validates public activity label keys against a strict identifier grammar,
+ * falling back to `'tool.unknown'` when invalid.
+ */
+export function sanitizePublicLabelKey(value: unknown, fallback = 'tool.unknown'): string {
+  const safeFallback = PUBLIC_LABEL_KEY_RE.test(fallback) ? fallback : 'tool.unknown';
+  if (typeof value !== 'string') return safeFallback;
+  const trimmed = value.trim();
+  if (!trimmed) return safeFallback;
+  return PUBLIC_LABEL_KEY_RE.test(trimmed) ? trimmed : 'tool.unknown';
+}
+
+/**
+ * Validates public tool names against a strict identifier grammar and drops
+ * invalid values so raw payloads or secrets never leak as tool names.
+ */
+export function sanitizePublicToolName(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  return PUBLIC_TOOL_NAME_RE.test(trimmed) ? trimmed : undefined;
+}
+
+/**
+ * Strips ANSI control sequences, redacts multiline PEM blocks, quoted JSON
+ * secrets, Bearer/API tokens, and key=value secrets before whitespace
+ * normalization and truncation so partial credentials never leak across mobile boundaries.
+ */
+export function redactPublicText(input: string, maxBytes = 240): string {
+  const stripped = stripAnsi(input);
+  if (!stripped.trim()) return '';
+  const pemRedacted = stripped.includes(PEM_BEGIN_PREFIX)
+    ? redactPemPrivateKeyBlocks(stripped)
+    : stripped;
+  const redacted = pemRedacted
+    .replace(
+      /"((?:api[_-]?key|token|secret|password|passwd|authorization|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|session[_-]?token|client[_-]?secret))"\s*:\s*"[^"]*"/gi,
+      '"$1": "[REDACTED]"',
+    )
+    .replace(/\b(Bearer\s+|Basic\s+|Token\s+)[^\s"'`\r\n]+/gi, '$1[REDACTED]')
+    .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^:\s/@]+:)[^@\s/]+@/g, '$1[REDACTED]@')
+    .replace(
+      /\b(?:sk-[A-Za-z0-9_-]{8,}|atris_[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|gho_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|AIza[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{8,}|xox[baprs]-[A-Za-z0-9-]{8,})\b/g,
+      '[REDACTED]',
+    )
+    .replace(/\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b/g, '[REDACTED]')
+    .replace(
+      /\b(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key|session[_-]?token|client[_-]?secret|token)\s*([:=])\s*("[^"]*"|'[^']*'|[^\s,;]+)/gi,
+      '$1$2[REDACTED]',
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!redacted) return '';
+  if (maxBytes > 0) {
+    return truncateUtf8(redacted, maxBytes).text;
+  }
+  return redacted;
 }

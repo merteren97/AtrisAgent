@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type CSSProperties } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type CSSProperties } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { ExistingConnection, createLink, useMcpLinks } from './mcp-connections';
 import { ExternalMcpChat, ConnectionChoice, startMcp } from './external-mcp';
@@ -6,10 +6,12 @@ import { Unplug, Bot, Code2, MessageSquare, Plus, Square, X, Loader2, RotateCcw,
 import { Button } from '@/components/ui/button';
 import { RuntimeBrandIcon, RUNTIME_BRANDS } from '@/components/runtime/runtime-brand-icon';
 import { useManualStore, type ManualAgent, type ManualMessage, type ManualQuestion, type ManualQueuedPrompt } from '@/stores/manual-store';
+import { useMissionStore } from '@/stores/mission-store';
 import { useWorkspaceStore } from '@/stores/workspace-store';
 import { useAccountStore, type DiscoveredModel } from '@/stores/account-store';
 import { useSettingsStore } from '@/stores/settings-store';
 import { useI18n } from '@/stores/language-store';
+import { requestExecutionHandoff } from '@/components/shared/UnifiedWorkspaceBar';
 import { apiRequest } from '@/lib/api-client';
 import { isTauriRuntime } from '@/lib/secure-storage';
 import { TerminalCanvas } from './terminal-canvas';
@@ -28,10 +30,17 @@ import { LatestMessagesButton, LoadOlderMessages, useChatHistoryScroll } from '@
 import { ChatChangeSummary } from '@/components/chat/chat-change-summary';
 import { useManualChatHistory } from './use-manual-chat-history';
 import { ManualQuestionCard, buildAntigravityQuestionKeystrokes } from './manual-question';
-import { CodexPermissions, type CodexLivePermissions } from './codex-permissions';
+import { type CodexLivePermissions } from './codex-permissions';
+import { PermissionModeSelector } from '@/components/shared/PermissionModeSelector';
 import { ManualSwarmPanel } from './manual-swarm-panel';
 import { ManualSwarmInspector, type SwarmInspectorTab, type SwarmInspectorTarget } from './manual-swarm-inspector';
-import type { CodexPermissionMode } from '@atris-agent-code/domain';
+import { groupManualMessagesIntoTurns, resolveStableTurnKeys } from './manual-turn-grouping';
+import {
+  codexModeToUnifiedPermissionMode,
+  unifiedPermissionModeToCodexMode,
+  type CodexPermissionMode,
+  type UnifiedPermissionMode,
+} from '@atris-agent-code/domain';
 
 export { buildAntigravityQuestionKeystrokes };
 
@@ -206,6 +215,8 @@ export function ManualWorkspace() {
   const conversation = (workspaceId ? conversations[workspaceId] || [] : []).find(c => c.id === activeByWorkspace[workspaceId!]);
   const surface = conversation ? surfaceByConversation[conversation.id] || 'chat' : 'chat';
   const [adding, setAdding] = useState(false); const [handoff, setHandoff] = useState<ManualAgent | null>(null);
+  const [handoffPending, setHandoffPending] = useState(false);
+  const handoffIdempotencyRef = useRef<{ sourceKey: string; key: string } | null>(null);
   const hidden = useManualStore(state => state.hiddenAgents);
   const orders = useManualStore(state => state.orderByConversation);
   const order = conversation ? orders[conversation.id] || [] : [];
@@ -215,6 +226,7 @@ export function ManualWorkspace() {
   const [inputReady, setInputReady] = useState<Record<string, boolean | null | undefined>>({});
   const [memory, setMemory] = useState<{message?:ManualMessage} | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ManualAgent | null>(null);
+  const [codexLive, setCodexLive] = useState<CodexLivePermissions | undefined>(undefined);
   const [swarmInspectorOpen, setSwarmInspectorOpen] = useState(false);
   const [swarmInspectorTab, setSwarmInspectorTab] = useState<SwarmInspectorTab>('overview');
   const [swarmTranscriptStack, setSwarmTranscriptStack] = useState<SwarmInspectorTarget[]>([]);
@@ -245,6 +257,15 @@ export function ManualWorkspace() {
   const { bound, truncated, loading: historyLoading, autoApprove, routeStatus, hasOlder } = snapshot ?? {};
   const connectionError = status?.connectionError;
   const conversationTools = useMemo(() => messages.flatMap(message => message.tools || []), [messages]);
+  const groupedTurns = useMemo(() => groupManualMessagesIntoTurns(messages), [messages]);
+  const prevTurnKeysRef = useRef<{ agentId?: string; map: Map<string, string> }>({ map: new Map() });
+  const { keys: turnRenderKeys, nextMap: nextTurnKeyMap } = useMemo(() => {
+    const prevMap = prevTurnKeysRef.current.agentId === agentId ? prevTurnKeysRef.current.map : new Map<string, string>();
+    return resolveStableTurnKeys(groupedTurns, prevMap);
+  }, [agentId, groupedTurns]);
+  useLayoutEffect(() => {
+    prevTurnKeysRef.current = { agentId, map: nextTurnKeyMap };
+  }, [agentId, nextTurnKeyMap]);
   const findOlderArtifact = useCallback(async (path: string) => {
     if (!agentId || !hasOlder) return undefined;
     const { messages } = await apiRequest<{messages: ManualMessage[]}>(`/manual/agents/${encodeURIComponent(agentId)}/messages`, { cache: 'no-store' });
@@ -432,6 +453,30 @@ export function ManualWorkspace() {
     }, true);
   };
   const live = agent && statuses[agent.id] === 'open';
+  const agentRuntime = useAccountStore(state => (agent ? state.runtimes.find(r => r.runtimeType === agent.runtimeType) : undefined));
+  const codexLiveTargetRef = useRef<string | undefined>(undefined);
+  const refreshCodexLive = useCallback(() => {
+    const targetId = agent?.id;
+    codexLiveTargetRef.current = targetId;
+    if (!targetId || agent?.runtimeType !== 'codex' || !live) {
+      setCodexLive(undefined);
+      return;
+    }
+    void apiRequest<CodexLivePermissions>(`/manual/agents/${targetId}/permissions/live`)
+      .then((value) => {
+        if (codexLiveTargetRef.current === targetId) setCodexLive(value);
+      })
+      .catch((err) => {
+        if (codexLiveTargetRef.current === targetId) {
+          setCodexLive({ available: false, reason: errorText(err) });
+        }
+      });
+  }, [agent?.id, agent?.runtimeType, live]);
+  const codexInputReady = agent?.id ? inputReady[agent.id] : undefined;
+  useEffect(() => {
+    setCodexLive(undefined);
+    refreshCodexLive();
+  }, [agent?.id, live, codexInputReady, refreshCodexLive]);
   const lastVisible = messages[messages.length - 1];
   const questionIndex = recentTools.map(message => Boolean(message.question)).lastIndexOf(true);
   const unresolvedQuestion = questionIndex >= 0 && !recentTools.slice(questionIndex + 1).some(message => !message.toolName) ? recentTools[questionIndex].question : undefined;
@@ -671,6 +716,55 @@ export function ManualWorkspace() {
     });
   }, [agent, live, native, queuedForAgent, observations, questions, unresolvedQuestion, inputReady, busyTick, stageAttachment, serializeDelivery, markOptimisticBusy]);
 
+  const handleHandOffToOrchestrator = async () => {
+    if (!conversation || !agent || handoffPending) return;
+    const sourceId = agent.id || conversation.id;
+    const sourceKey = `${workspaceId || ''}:${sourceId}`;
+    const idempotencyKey = handoffIdempotencyRef.current?.sourceKey === sourceKey
+      ? handoffIdempotencyRef.current.key
+      : crypto.randomUUID();
+    handoffIdempotencyRef.current = { sourceKey, key: idempotencyKey };
+    setHandoffPending(true);
+    setError(null);
+    try {
+      const result = await requestExecutionHandoff({
+        fromMode: 'direct',
+        toMode: 'orchestrator',
+        workspaceId,
+        sourceId,
+        conversationId: conversation.id,
+        agentId: agent.id,
+        idempotencyKey,
+        runtimeType: agent.runtimeType,
+        catalogId: agent.catalogId,
+      });
+      if (!result.ok) {
+        if (!result.uncertain) {
+          handoffIdempotencyRef.current = null;
+        }
+        setError(
+          result.uncertain
+            ? t('Handoff status is uncertain — destination may already exist: {error}', {
+                error: result.error || t('Could not hand off to Orchestrator mode.'),
+              })
+            : (result.error || t('Could not hand off to Orchestrator mode.')),
+        );
+        return;
+      }
+      handoffIdempotencyRef.current = null;
+      if (result.missionId) {
+        useMissionStore.getState().setActiveMission(result.missionId, true);
+        useManualStore.getState().setMode('orchestrator');
+        void useMissionStore.getState().fetchMissions(workspaceId || undefined);
+      } else {
+        // Keep all parked ManualTerminal xterm instances intact on fallback switch.
+        useManualStore.getState().setMode('orchestrator');
+      }
+    } finally {
+      setHandoffPending(false);
+    }
+  };
+
   if (creating || adding) return <ManualAgentSetup conversationId={adding ? conversation?.id : undefined} onClose={closeDialog} onCreated={created} />;
 
   if (conversation?.mcpMode) return <ExternalMcpChat key={conversation.id} id={conversation.id} mode={conversation.mcpMode} title={conversation.title} />;
@@ -680,7 +774,7 @@ export function ManualWorkspace() {
     onDragLeave={event => { if (!event.dataTransfer.types.includes('Files')) return; dragDepth.current = Math.max(0, dragDepth.current - 1); if (!dragDepth.current) setDraggingFiles(false); }}
     onDrop={event => { if (surface !== 'chat' || !event.dataTransfer.files.length) return; event.preventDefault(); dragDepth.current = 0; setDraggingFiles(false); addFiles(Array.from(event.dataTransfer.files)); }}>
     {draggingFiles && surface === 'chat' && <div role="status" className="manual-drop-overlay pointer-events-none absolute inset-2 z-30 flex items-center justify-center rounded-2xl border-2 border-dashed border-primary bg-background/90 backdrop-blur-sm"><div className="flex flex-col items-center gap-2 rounded-2xl bg-primary/10 px-10 py-8 text-center text-primary shadow-lg"><ImagePlus className="h-9 w-9" /><span className="text-base font-semibold">{t('Drop files into this chat')}</span><span className="text-xs text-muted-foreground">{t('Images and documents · preview before sending')}</span></div></div>}
-    <header className="flex h-16 shrink-0 items-end justify-between border-b border-border bg-background px-4">
+    <header className="flex min-h-16 shrink-0 flex-wrap items-end justify-between gap-x-3 gap-y-1.5 border-b border-border bg-background px-4">
       <div className="flex min-w-0 flex-1 items-end gap-3 overflow-hidden">
         <div className="flex shrink-0 items-center gap-2 pb-2.5">
           <h1 className="truncate text-sm font-medium">{conversation?.title || t('Independent agents')}</h1>
@@ -701,22 +795,20 @@ export function ManualWorkspace() {
           />
         )}
       </div>
-      <div className="self-center flex shrink-0 items-center pl-3">
-        <div className="flex items-center gap-1 rounded-lg bg-muted/40 p-1" aria-label={t('Conversation view')}>
-          {(['chat', 'code'] as const).map(view => (
-            <Button
-              key={view}
-              variant={surface === view ? 'secondary' : 'ghost'}
-              size="sm"
-              aria-pressed={surface === view}
-              disabled={!conversation}
-              onClick={() => conversation && setSurface(conversation.id, view)}
-            >
-              {view === 'chat' ? <MessageSquare className="mr-1.5 h-3.5 w-3.5" /> : <Code2 className="mr-1.5 h-3.5 w-3.5" />}
-              {view === 'chat' ? t('Chat') : t('Code')}
-            </Button>
-          ))}
-        </div>
+      <div className="self-center flex shrink-0 items-center gap-1 rounded-lg bg-muted/40 p-1" aria-label={t('Conversation view')}>
+        {(['chat', 'code'] as const).map(view => (
+          <Button
+            key={view}
+            variant={surface === view ? 'secondary' : 'ghost'}
+            size="sm"
+            aria-pressed={surface === view}
+            disabled={!conversation}
+            onClick={() => conversation && setSurface(conversation.id, view)}
+          >
+            {view === 'chat' ? <MessageSquare className="mr-1.5 h-3.5 w-3.5" /> : <Code2 className="mr-1.5 h-3.5 w-3.5" />}
+            {view === 'chat' ? t('Chat') : t('Code')}
+          </Button>
+        ))}
       </div>
     </header>
     {pending?.startsWith('opening:') && <p role="status" className="shrink-0 border-b border-border px-4 py-2 text-xs text-muted-foreground">{pending.slice(8)}</p>}
@@ -771,7 +863,7 @@ export function ManualWorkspace() {
         <div className="flex min-h-0 min-w-0 flex-1 flex-col p-2 sm:p-2.5">
           <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border bg-background shadow-sm">
             <div className="mx-auto flex w-full max-w-3xl shrink-0 items-center justify-between gap-3 px-6 py-1.5 border-b border-border/40">
-               <span className="flex items-center gap-2 text-xs text-muted-foreground"><span className={`h-1.5 w-1.5 rounded-full ${observations[agent.id]?.state === 'attention' && live ? 'bg-amber-500' : live ? 'bg-emerald-500' : 'bg-muted-foreground/50'}`} />{pending === 'model' ? t('Applying model…') : live && observations[agent.id]?.state === 'attention' ? t('Needs your response') : live && observations[agent.id]?.state === 'completed' ? t('Turn finished') : live ? t('CLI connected') : t('CLI closed')}<span className="hidden sm:inline">· {t('Independent session')}</span></span>
+               <span className="flex items-center gap-2 text-xs text-muted-foreground"><span className={`h-1.5 w-1.5 rounded-full ${observations[agent.id]?.state === 'attention' && live ? 'bg-warning' : live ? 'bg-success' : 'bg-muted-foreground/50'}`} />{pending === 'model' ? t('Applying model…') : live && observations[agent.id]?.state === 'attention' ? t('Needs your response') : live && observations[agent.id]?.state === 'completed' ? t('Turn finished') : live ? t('CLI connected') : t('CLI closed')}<span className="hidden sm:inline">· {t('Independent session')}</span></span>
               {!live ? <Button size="sm" variant="ghost" disabled={!native || Boolean(pending)} onClick={() => void action('open', () => launch(agent))}><RotateCcw className="mr-1 h-3 w-3" />{t('Open agent')}</Button> : <Button size="sm" variant="ghost" className={observations[agent.id]?.state === 'completed' || observations[agent.id]?.state === 'ready' ? 'text-muted-foreground opacity-50 hover:opacity-100' : undefined} disabled={Boolean(pending) && pending !== 'send'} onClick={() => interrupt(agent)}><Square className="mr-1 h-3 w-3" />{t('Interrupt')}</Button>}
             </div>
             {snapshot?.swarm && (
@@ -795,20 +887,27 @@ export function ManualWorkspace() {
             )}
             <div className="relative flex min-h-0 flex-1 flex-col">
             <div ref={scroll.viewport} onScroll={scroll.onScroll} className="min-h-0 flex-1 overflow-y-auto select-text">
-              <div ref={scroll.content} className="mx-auto w-full max-w-3xl space-y-7 px-6 py-8">
+              <div ref={scroll.content} className="mx-auto w-full max-w-3xl space-y-5 px-6 py-6">
                 {!supportsChat(agent.runtimeType) ? <div className="rounded-lg border border-border p-5"><h3 className="text-sm font-medium">{t('Continue in Code')}</h3><p className="mt-2 text-sm leading-6 text-muted-foreground">{t('This provider’s structured Chat history is not connected yet. Use its interactive terminal to continue this agent.')}</p><Button className="mt-3" variant="outline" onClick={() => setSurface(conversation.id, 'code')}>{t('Open Code')}</Button></div> : <>
                   {!bound && <div role="status" className="flex items-start gap-3 rounded-xl bg-muted/40 px-4 py-3"><Code2 className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" /><p className="text-xs leading-5 text-muted-foreground">{t('Connect this CLI’s history to see its replies here.')}{' '}{agent.runtimeType === 'codex' ? t('Waiting for Codex startup. If an older CLI is waiting for hook review, reopen the agent to load the managed bridge.') : agent.runtimeType === 'antigravity' ? t('Reopen older agents once to enable their dedicated session link, then send a message.') : t('Complete CLI setup in Code and send your first message.')}<button className="ml-2 font-medium text-foreground underline underline-offset-4" onClick={() => setSurface(conversation.id, 'code')}>{t('Open terminal')}</button></p></div>}
                   {hasOlder ? <LoadOlderMessages onLoad={loadOlder} loading={status?.loading} error={status?.pageError} />
                     : truncated && <p className="text-xs text-muted-foreground">{t('Showing recent messages from this long session.')}</p>}
                   {historyLoading && <p role="status" className="text-xs text-muted-foreground">{t('Syncing Codex history… Displayed messages remain available while records arrive.')}</p>}
                   {!messages.length && <div className="py-8"><RuntimeBrandIcon runtimeId={agent.runtimeType} className="mb-4 h-9 w-9 text-foreground" /><h3 className="text-xl font-semibold tracking-tight">{t('What would you like to work on?')}</h3><p className="mt-2 max-w-lg text-sm leading-6 text-muted-foreground">{t('Message {name}, choose a model in the composer, or open Code for the live terminal. Each agent keeps its own conversation.', { name: agent.name })}</p><div className="mt-5 flex flex-wrap gap-2">{['Explore this project', 'Review recent changes', 'Help me plan a task'].map(prompt => <Button key={prompt} size="sm" variant="outline" className="rounded-full text-xs" onClick={() => setDraft(agent.id, t(prompt))}>{t(prompt)}</Button>)}</div></div>}
-                    {messages.map((message, index) => {
-                        const showAuthor = index === 0 || messages[index - 1].role !== message.role;
+                    {groupedTurns.map((turn, index) => {
+                      const prevTurn = index > 0 ? groupedTurns[index - 1] : undefined;
+                      const prevRole = prevTurn ? (prevTurn.kind === 'message' ? prevTurn.message.role : 'assistant') : undefined;
+                      const currentRole = turn.kind === 'message' ? turn.message.role : 'assistant';
+                      const showAuthor = index === 0 || prevRole !== currentRole;
+                      const turnRenderKey = turnRenderKeys[index] ?? turn.anchorId;
+
+                      if (turn.kind === 'message') {
+                        const message = turn.message;
                         return (
-                          <article key={`${agent.id}:${message.id}`} data-chat-message style={MESSAGE_ROW_STYLE} className={message.role === 'user' ? 'ml-auto max-w-[90%] rounded-xl bg-secondary px-4 py-3' : `min-w-0${showAuthor ? '' : ' !mt-3'}`}>
+                          <article key={`${agent.id}:${turnRenderKey}`} data-chat-message data-message-id={turn.anchorId} style={MESSAGE_ROW_STYLE} className={message.role === 'user' ? 'ml-auto max-w-[90%] rounded-xl bg-secondary px-4 py-3' : `min-w-0${showAuthor ? '' : ' !mt-2.5'}`}>
                             {showAuthor && (
-                              <p className="mb-2 text-[11px] font-medium text-muted-foreground">
-                                {message.role === 'user' ? t('You') : (agent.autoName !== false ? t(cliName(agent.runtimeType)) : agent.name)}
+                              <p className="mb-1.5 text-[11px] font-medium text-muted-foreground">
+                                {message.role === 'user' ? t('You') : (message.toolName || t('Tool'))}
                               </p>
                             )}
                             <ManualChatContent
@@ -826,6 +925,51 @@ export function ManualWorkspace() {
                             />
                           </article>
                         );
+                      }
+
+                      const inlineQuestionAlreadyRendered = Boolean(
+                        turn.question && (
+                          questions.some(q => q.id === turn.question!.id)
+                          || unresolvedQuestion?.id === turn.question.id
+                        ),
+                      );
+
+                      return (
+                        <article key={`${agent.id}:${turnRenderKey}`} data-chat-message data-message-id={turn.anchorId} style={MESSAGE_ROW_STYLE} className={`min-w-0${showAuthor ? '' : ' !mt-2.5'}`}>
+                          {showAuthor && (
+                            <p className="mb-1.5 text-[11px] font-medium text-muted-foreground">
+                              {agent.autoName !== false ? t(cliName(agent.runtimeType)) : agent.name}
+                            </p>
+                          )}
+                          <div className={turn.failed ? 'rounded-xl border border-destructive/35 bg-destructive/5 px-3.5 py-2.5' : undefined}>
+                            <ManualChatContent
+                              text={turn.text}
+                              agentId={agent.id}
+                              cwd={agent.cwd}
+                              user={false}
+                              processSteps={turn.processSteps}
+                              allTools={turn.allTools}
+                              conversationTools={conversationTools}
+                              findOlderArtifact={findOlderArtifact}
+                              swarm={snapshot?.swarm}
+                              onOpenSubagent={handleOpenSubagent}
+                            />
+                            {turn.failed && !turn.text.trim() && (
+                              <p className="text-xs text-destructive">{t('Failed')}</p>
+                            )}
+                          </div>
+                          {turn.question && !inlineQuestionAlreadyRendered && (
+                            <div className="mt-3">
+                              <ManualQuestionCard
+                                draftScope={`manual:${agent.id}`}
+                                request={turn.question}
+                                onReply={live ? answers => replyQuestion(turn.question!, answers) : undefined}
+                                onOpenCode={() => setSurface(conversation.id, 'code')}
+                              />
+                            </div>
+                          )}
+                        </article>
+                      );
                     })}
                      {unresolvedQuestion && !questions.length && <ManualQuestionCard key={`${agent.id}:${unresolvedQuestion.id}`} draftScope={`manual:${agent.id}`} request={unresolvedQuestion} onReply={agent.runtimeType === 'antigravity' && live ? answers => replyQuestion(unresolvedQuestion, answers) : undefined} onOpenCode={() => setSurface(conversation.id, 'code')} />}
                      {questions.map(question => <ManualQuestionCard key={`${agent.id}:${question.id}`} draftScope={`manual:${agent.id}`} request={question} onReply={live ? answers => replyQuestion(question, answers) : undefined} onOpenCode={() => setSurface(conversation.id, 'code')} />)}
@@ -850,7 +994,135 @@ export function ManualWorkspace() {
                  onCancelQueued={itemId => useManualStore.getState().removeQueuedPrompt(agent.id, itemId)}
                />
              )}
-             {supportsChat(agent.runtimeType) && <ConnectedManualComposer key={agent.id} agent={agent} agents={conversation.agents} live={Boolean(live)} native={native} pending={Boolean(pending)} autoApprove={autoApprove} routeStatus={routeStatus} setupPending={Boolean(live) && agent.runtimeType === 'codex' && inputReady[agent.id] === false} onOpenCode={() => setSurface(conversation.id, 'code')} permissionControl={agent.runtimeType === 'codex' ? <CodexPermissions key={agent.id} agent={agent} live={Boolean(live)} disabled={!native || Boolean(pending)} onApply={applyPermissions} /> : undefined} onAutoApprove={async enabled => { await apiRequest(`/manual/agents/${agent.id}/auto-approve`, {method:'POST',body:JSON.stringify({enabled})}); }} onAddFiles={addFiles} onSend={send} onMemory={() => setMemory({})} onApply={applyModel} />}
+             {supportsChat(agent.runtimeType) && (
+               <ConnectedManualComposer
+                 key={agent.id}
+                 agent={agent}
+                 agents={conversation.agents}
+                 live={Boolean(live)}
+                 native={native}
+                 pending={Boolean(pending)}
+                 autoApprove={autoApprove}
+                 routeStatus={routeStatus}
+                 setupPending={Boolean(live) && agent.runtimeType === 'codex' && inputReady[agent.id] === false}
+                 onOpenCode={() => setSurface(conversation.id, 'code')}
+                 permissionControl={
+                   <PermissionModeSelector
+                     key={`perm:${agent.id}`}
+                     scopeKey={`manual:${agent.id}`}
+                     scopeType="manual_agent"
+                     runtimeType={agent.runtimeType}
+                     role="builder"
+                     scope="manual"
+                     workspaceId={conversation.workspaceId}
+                     sessionId={agent.id}
+                     transport={
+                       agent.runtimeType === 'codex'
+                         ? 'app-server'
+                         : agent.runtimeType === 'opencode'
+                           ? 'http-session'
+                           : agent.runtimeType === 'claude_code'
+                             ? 'resumable-process'
+                             : 'print'
+                     }
+                     live={Boolean(live)}
+                     disabled={Boolean(pending)}
+                     initialMode={
+                       agent.runtimeType === 'codex'
+                         ? codexModeToUnifiedPermissionMode(agent.codexPermissionMode)
+                         : agent.runtimeType === 'opencode' && autoApprove?.enabled
+                           ? 'auto_safe'
+                           : 'supervised'
+                     }
+                     supportedLiveModes={
+                       (agent.runtimeType === 'codex'
+                         ? ['read_only', 'supervised', 'auto_safe', 'full_access']
+                         : agent.runtimeType === 'opencode'
+                           ? ['supervised', 'auto_safe']
+                           : []) as readonly UnifiedPermissionMode[]
+                     }
+                     liveMode={
+                       !native || !live
+                         ? undefined
+                         : agent.runtimeType === 'codex'
+                           ? (codexLive?.available && codexLive.mode
+                             ? codexModeToUnifiedPermissionMode(codexLive.mode)
+                             : undefined)
+                           : agent.runtimeType === 'opencode' && autoApprove?.available
+                             ? (autoApprove.enabled ? 'auto_safe' : 'supervised')
+                             : undefined
+                     }
+                     liveControlAvailable={
+                       native && Boolean(live) && (
+                         agent.runtimeType === 'codex'
+                           ? Boolean(codexLive?.available)
+                           : agent.runtimeType === 'opencode'
+                             ? Boolean(autoApprove?.available)
+                             : false
+                       )
+                     }
+                     liveControlReason={
+                       agent.runtimeType === 'codex'
+                         ? codexLive?.reason
+                         : agent.runtimeType === 'opencode' && native && live && !autoApprove?.available
+                           ? t('OpenCode live approval control is unavailable for this session.')
+                           : undefined
+                     }
+                     capabilities={{
+                       ...agentRuntime?.adapterCapabilities,
+                       ...(agentRuntime?.capabilities as Record<string, boolean> | undefined),
+                     }}
+                     codexLiveAvailable={native && Boolean(live) && Boolean(codexLive?.available)}
+                     codexApplying={Boolean(codexLive?.applying)}
+                     codexLiveReason={codexLive?.reason}
+                     onOpenRefresh={agent.runtimeType === 'codex' ? refreshCodexLive : undefined}
+                     onApplyMode={async (mode, ctx) => {
+                       if (agent.runtimeType === 'codex') {
+                         const codexMode = unifiedPermissionModeToCodexMode(mode);
+                         if (ctx.applyLive) {
+                           try {
+                             const appliedLive = await applyPermissions(codexMode, true, ctx.fullAccessConfirmed, codexLive);
+                             if (!appliedLive) {
+                               throw new Error(t('Could not finish applying permissions. Check the workspace error and retry.'));
+                             }
+                             await useManualStore.getState().updateCodexPermissions(agent, codexMode, ctx.fullAccessConfirmed);
+                           } finally {
+                             refreshCodexLive();
+                           }
+                         } else {
+                           const savedPref = await applyPermissions(codexMode, false, ctx.fullAccessConfirmed);
+                           if (!savedPref) {
+                             throw new Error(t('Could not finish applying permissions. Check the workspace error and retry.'));
+                           }
+                         }
+                       } else if (agent.runtimeType === 'opencode') {
+                         if (ctx.applyLive) {
+                           if (!native || !live || !autoApprove?.available) {
+                             throw new Error(t('OpenCode live approval control is unavailable for this session.'));
+                           }
+                           if (mode !== 'supervised' && mode !== 'auto_safe') {
+                             throw new Error(t('Not live-enforced by OpenCode manual session'));
+                           }
+                           await apiRequest(`/manual/agents/${agent.id}/auto-approve`, {
+                             method: 'POST',
+                             body: JSON.stringify({ enabled: mode === 'auto_safe' }),
+                           });
+                         }
+                       } else if (ctx.applyLive) {
+                         throw new Error(t('Saved preference only — Claude/Antigravity manual sessions manage live approvals in terminal'));
+                       }
+                     }}
+                   />
+                 }
+                 onAutoApprove={async enabled => { await apiRequest(`/manual/agents/${agent.id}/auto-approve`, {method:'POST',body:JSON.stringify({enabled})}); }}
+                 onAddFiles={addFiles}
+                 onSend={send}
+                 onMemory={() => setMemory({})}
+                 onHandOffToOrchestrator={() => void handleHandOffToOrchestrator()}
+                 handoffPending={handoffPending}
+                 onApply={applyModel}
+               />
+             )}
              {Boolean(live) && agent.runtimeType === 'antigravity' && inputReady[agent.id] === false && !questions.length && !unresolvedQuestion && <p role="status" className="mx-auto mb-2 max-w-3xl px-6 text-xs text-muted-foreground">{t('Antigravity is starting or waiting for input in Code. Your draft is kept until the CLI is ready.')}{' '}<button type="button" className="font-medium text-foreground underline underline-offset-4" onClick={() => setSurface(conversation.id, 'code')}>{t('View CLI setup')}</button></p>}
           </div>
         </div>

@@ -1,3 +1,8 @@
+import { createHash } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { promisify } from 'node:util';
 import { and, eq, inArray, isNotNull, isNull } from 'drizzle-orm';
 import {
   conversationTurns,
@@ -82,6 +87,75 @@ const REVISION_ROUND_END = '[ATRIS_REVISION_ROUND_END]';
 const DEFAULT_MAX_BUILDER_REVISIONS = 2;
 const DEFAULT_MAX_ENV_RECOVERY_RETRIES = 1;
 const DEFAULT_MAX_SUPERVISOR_REENTRIES = 3;
+const execFileAsync = promisify(execFile);
+
+const APPLY_REVISION_FIELD_KEYS = [
+  'reviewedRevision',
+  'targetRevision',
+  'candidateRevision',
+  'expectedRevision',
+  'headRevision',
+  'headCommitSha',
+  'commitSha',
+  'revision',
+] as const;
+
+const GATE_REVISION_FIELD_KEYS_FOR_APPLY = [
+  'reviewedRevision',
+  'targetRevision',
+  'candidateRevision',
+  'expectedRevision',
+  'headCommitSha',
+] as const;
+
+function extractRevisionFieldForApply(record: unknown): string | null {
+  if (!record || typeof record !== 'object') return null;
+  const r = record as Record<string, unknown>;
+  for (const key of APPLY_REVISION_FIELD_KEYS) {
+    const val = r[key];
+    if (typeof val === 'string' && val.trim()) return val.trim();
+  }
+  return null;
+}
+
+function extractGateRevisionFieldForApply(record: unknown): string | null {
+  if (!record || typeof record !== 'object') return null;
+  const r = record as Record<string, unknown>;
+  for (const key of GATE_REVISION_FIELD_KEYS_FOR_APPLY) {
+    const val = r[key];
+    if (typeof val === 'string' && val.trim()) return val.trim();
+  }
+  return null;
+}
+
+function computeDirectoryDigestForApply(dirPath: string): string {
+  const hash = createHash('sha256');
+  const walk = (currentDir: string, relPrefix: string) => {
+    const entries = fs.readdirSync(currentDir, { withFileTypes: true })
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const entry of entries) {
+      if (entry.name === '.git' || entry.name === 'node_modules') continue;
+      const fullPath = path.join(currentDir, entry.name);
+      const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      const stat = fs.lstatSync(fullPath);
+      if (stat.isDirectory()) {
+        hash.update(`dir:${relPath}:${stat.mode}\n`);
+        walk(fullPath, relPath);
+      } else if (stat.isSymbolicLink()) {
+        hash.update(`link:${relPath}:${stat.mode}->${fs.readlinkSync(fullPath)}\n`);
+      } else if (stat.isFile()) {
+        const data = fs.readFileSync(fullPath);
+        hash.update(`file:${relPath}:${stat.mode}:${data.length}\n`);
+        hash.update(data);
+        hash.update('\n');
+      } else {
+        hash.update(`other:${relPath}:${stat.mode}\n`);
+      }
+    }
+  };
+  walk(dirPath, '');
+  return hash.digest('hex');
+}
 
 interface QualityEmissionResult {
   verdict: QualityVerdict;
@@ -1242,8 +1316,8 @@ export class OrchestratorV2 extends LegacyOrchestrator {
       });
       planningResources = { models: [], specialists: [] };
     }
-    let routingDefaults = options?.orchestrationMode === 'prompt_driven' ? undefined : options?.routingDefaults;
-    if (options?.orchestrationMode !== 'prompt_driven' && !routingDefaults && this.v2GetRoutingDefaults) {
+    let routingDefaults = options?.routingDefaults;
+    if (!routingDefaults && this.v2GetRoutingDefaults) {
       try {
         routingDefaults = await this.v2GetRoutingDefaults();
       } catch (error) {
@@ -1393,10 +1467,8 @@ export class OrchestratorV2 extends LegacyOrchestrator {
     tasks: TaskSelect[];
     structuredPlan: StructuredPlan;
   }> {
-    const routingDefaults = params.options?.orchestrationMode === 'prompt_driven'
-      ? undefined
-      : (params.options?.routingDefaults
-        ?? (this.v2GetRoutingDefaults ? await Promise.resolve(this.v2GetRoutingDefaults()).catch(() => undefined) : undefined));
+    const routingDefaults = params.options?.routingDefaults
+      ?? (this.v2GetRoutingDefaults ? await Promise.resolve(this.v2GetRoutingDefaults()).catch(() => undefined) : undefined);
     const planningResources = params.planningResources
       ?? await getSupervisorPlanningResources(params.missionId, params.agentProfileIds).catch(() => undefined);
     const manager = this.v2WorkspaceManager;
@@ -2555,14 +2627,164 @@ export class OrchestratorV2 extends LegacyOrchestrator {
     return true;
   }
 
+  private async resolveCandidateRevisionForApply(candidateTask: TaskSelect): Promise<string | null> {
+    const manager = this.v2WorkspaceManager as (WorkspaceManager & {
+      getCandidateRevision?: (taskId: string) => Promise<string | null | undefined>;
+      getWorktreeForTask?: (taskId: string) => Promise<{ path?: string | null } | null>;
+      buildTaskReviewPack?: (taskId: string) => Promise<{ contentHash?: string | null } | null>;
+    }) | undefined;
+    if (!manager) return null;
+
+    if (typeof manager.getCandidateRevision === 'function') {
+      const rev = await manager.getCandidateRevision(candidateTask.id);
+      if (typeof rev === 'string' && rev.trim()) return rev.trim();
+    }
+
+    let worktreeRecord: unknown = null;
+    if (typeof manager.getWorktreeForTask === 'function') {
+      try {
+        worktreeRecord = await manager.getWorktreeForTask(candidateTask.id);
+      } catch {
+        worktreeRecord = null;
+      }
+    }
+    const worktreePath = (worktreeRecord && typeof (worktreeRecord as any).path === 'string' && (worktreeRecord as any).path.trim())
+      ? String((worktreeRecord as any).path).trim()
+      : (typeof candidateTask.worktreeId === 'string' && candidateTask.worktreeId.trim()
+        ? candidateTask.worktreeId.trim()
+        : null);
+
+    if (worktreePath && fs.existsSync(worktreePath)) {
+      let isGitWorktree = false;
+      try {
+        const { stdout } = await execFileAsync('git', ['rev-parse', '--is-inside-work-tree'], {
+          cwd: worktreePath,
+          windowsHide: true,
+        });
+        isGitWorktree = stdout.trim() === 'true';
+      } catch {
+        isGitWorktree = false;
+      }
+
+      if (isGitWorktree) {
+        const { stdout: statusOut } = await execFileAsync('git', ['status', '--porcelain'], {
+          cwd: worktreePath,
+          windowsHide: true,
+        });
+        if (statusOut.trim().length > 0) {
+          throw Object.assign(
+            new Error(`Candidate '${candidateTask.id}' worktree has uncommitted changes and cannot be applied.`),
+            { status: 409, code: 'STALE_APPROVAL_REVISION' },
+          );
+        }
+        const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
+          cwd: worktreePath,
+          windowsHide: true,
+        });
+        return stdout.trim() || null;
+      }
+
+      return computeDirectoryDigestForApply(worktreePath);
+    }
+
+    const fromTask = extractRevisionFieldForApply(candidateTask);
+    if (fromTask) return fromTask;
+
+    const fromWorktree = extractRevisionFieldForApply(worktreeRecord);
+    if (fromWorktree) return fromWorktree;
+
+    if (typeof manager.buildTaskReviewPack === 'function') {
+      try {
+        const pack = await manager.buildTaskReviewPack(candidateTask.id);
+        const fromPack = extractRevisionFieldForApply(pack);
+        if (fromPack) return fromPack;
+        if (typeof pack?.contentHash === 'string' && pack.contentHash.trim() && pack.contentHash !== 'empty') {
+          return pack.contentHash.trim();
+        }
+      } catch {
+        // Ignore if review pack unavailable.
+      }
+    }
+
+    return null;
+  }
+
+  private async extractGateRevisionForApply(missionId: string, gateTask: TaskSelect): Promise<string | null> {
+    const record = gateTask as Record<string, any>;
+    const fromTask = extractGateRevisionFieldForApply(record)
+      || extractGateRevisionFieldForApply(record.reviewPack)
+      || extractGateRevisionFieldForApply(record.metadataJson)
+      || extractGateRevisionFieldForApply(record.metadata);
+    if (fromTask) return fromTask;
+
+    const manager = this.v2WorkspaceManager as (WorkspaceManager & {
+      listTaskAttempts?: (taskId: string) => Promise<Array<Record<string, any>>>;
+      listArtifacts?: (missionId: string, options?: { taskId?: string }) => Promise<Array<Record<string, any>>>;
+    }) | undefined;
+
+    if (manager && typeof manager.listTaskAttempts === 'function') {
+      try {
+        const attempts = await manager.listTaskAttempts(gateTask.id);
+        if (Array.isArray(attempts) && attempts.length > 0) {
+          const eligible = attempts.filter((attempt) => !attempt?.status || (attempt.status !== 'failed' && attempt.status !== 'expired'));
+          const latest = [...eligible].sort((a, b) => (b.attemptNumber ?? 0) - (a.attemptNumber ?? 0))[0];
+          if (latest) {
+            const fromAttempt = extractGateRevisionFieldForApply(latest)
+              || extractGateRevisionFieldForApply(latest.reviewPack);
+            if (fromAttempt) return fromAttempt;
+          }
+        }
+      } catch {
+        // Optional in lightweight test fixtures.
+      }
+    }
+
+    let taskArtifacts: Array<Record<string, any>> = [];
+    if (manager && typeof manager.listArtifacts === 'function') {
+      try {
+        taskArtifacts = await manager.listArtifacts(missionId, { taskId: gateTask.id });
+      } catch {
+        taskArtifacts = [];
+      }
+    } else if (this.v2Db) {
+      try {
+        taskArtifacts = await this.v2Db
+          .select()
+          .from(artifacts)
+          .where(and(eq(artifacts.missionId, missionId), eq(artifacts.taskId, gateTask.id)));
+      } catch {
+        taskArtifacts = [];
+      }
+    }
+    for (const art of taskArtifacts) {
+      const meta = art.metadataJson && typeof art.metadataJson === 'object' ? art.metadataJson as Record<string, unknown> : null;
+      if (art.type !== 'review_pack' && meta?.kind !== 'review_pack') continue;
+      const fromMeta = extractGateRevisionFieldForApply(meta);
+      if (fromMeta) return fromMeta;
+      if (typeof meta?.contentHash === 'string' && meta.contentHash.trim()) {
+        return meta.contentHash.trim();
+      }
+    }
+
+    return null;
+  }
+
   private async applyApprovedChanges(
     missionId: string,
-    options?: { operationId?: string; idempotencyKey?: string },
+    options?: {
+      operationId?: string;
+      idempotencyKey?: string;
+      candidateId?: string;
+      expectedRevision?: string;
+      selectedCandidateId?: string;
+    },
     directAgentResult?: string,
   ): Promise<void> {
     const manager = this.v2WorkspaceManager;
     const applyTaskChanges = this.v2ApplyTaskChanges;
-    if (!manager || !applyTaskChanges) throw new Error('No deterministic apply coordinator is configured.');
+    if (!manager || (!applyTaskChanges && !this.v2ExecuteApplyVerificationOperation)) {
+      throw new Error('No deterministic apply coordinator is configured.');
+    }
 
     const lifecycle = this.lifecycleByMission.get(missionId);
     const mission = await this.assertMissionActionCurrent(missionId, lifecycle?.runId);
@@ -2571,34 +2793,140 @@ export class OrchestratorV2 extends LegacyOrchestrator {
 
     const tasks = (await manager.listTasks(missionId)).filter((task) => task.planId === mission.planId);
     const resumingVerification = mission.status === 'verifying';
-    const incomplete = tasks.filter((task) => task.status !== 'done');
-    if (incomplete.length > 0) throw new Error('Changes cannot be applied while mission tasks are incomplete.');
+    const hasCandidateBinding = Boolean(options?.candidateId || options?.expectedRevision);
     const directExecution = await this.isDirectExecutionPlan(missionId, mission.planId);
-    const hasReviewerTask = tasks.some((task) => task.assignedRole === 'reviewer');
-    const reviewerDone = hasReviewerTask
-      ? tasks.some((task) => task.assignedRole === 'reviewer' && task.status === 'done')
-      : directExecution;
-    const qaTasks = tasks.filter((task) => task.assignedRole === 'qa');
-    if (!reviewerDone || !qaTasks.every((task) => task.status === 'done')) {
-      throw new Error('Reviewer and configured QA quality gates must pass before apply.');
+
+    let targetBuilderTasks: TaskSelect[];
+    let boundCandidateId = '';
+    let boundExpectedRevision = '';
+    if (hasCandidateBinding) {
+      boundCandidateId = typeof options?.candidateId === 'string' ? options.candidateId.trim() : '';
+      boundExpectedRevision = typeof options?.expectedRevision === 'string' ? options.expectedRevision.trim() : '';
+      if (!boundCandidateId || !boundExpectedRevision) {
+        throw Object.assign(
+          new Error('Candidate-bound apply approval requires both candidateId and expectedRevision.'),
+          { status: 409, code: 'STALE_APPROVAL_REVISION' },
+        );
+      }
+      if (options?.selectedCandidateId && options.selectedCandidateId.trim() && options.selectedCandidateId.trim() !== boundCandidateId) {
+        throw Object.assign(
+          new Error(`Apply approval is bound to candidate '${boundCandidateId}', not '${options.selectedCandidateId.trim()}'.`),
+          { status: 409, code: 'STALE_APPROVAL_REVISION' },
+        );
+      }
+      const candidateTask = tasks.find((task) => task.id === boundCandidateId);
+      if (!candidateTask || (candidateTask.assignedRole && candidateTask.assignedRole !== 'builder')) {
+        throw Object.assign(
+          new Error(`Approved candidate '${boundCandidateId}' was not found in active plan '${mission.planId}'.`),
+          { status: 409, code: 'STALE_APPROVAL_REVISION' },
+        );
+      }
+      if (candidateTask.status !== 'done') {
+        throw Object.assign(
+          new Error(`Approved candidate '${boundCandidateId}' has status '${candidateTask.status}' and cannot be applied.`),
+          { status: 409, code: 'STALE_APPROVAL_REVISION' },
+        );
+      }
+
+      if (!resumingVerification) {
+        let currentRevision: string | null = null;
+        try {
+          currentRevision = await this.resolveCandidateRevisionForApply(candidateTask);
+        } catch (error: any) {
+          throw Object.assign(
+            new Error(error?.message || `Candidate '${boundCandidateId}' worktree could not be verified at revision '${boundExpectedRevision}'.`),
+            { status: 409, code: 'STALE_APPROVAL_REVISION' },
+          );
+        }
+        if (!currentRevision || currentRevision !== boundExpectedRevision) {
+          throw Object.assign(
+            new Error(
+              `Approval for candidate '${boundCandidateId}' is stale: expected revision '${boundExpectedRevision}', current revision is '${currentRevision ?? 'unavailable'}'.`,
+            ),
+            { status: 409, code: 'STALE_APPROVAL_REVISION' },
+          );
+        }
+      }
+
+      const downstream = this.findDownstreamLaneTasks(candidateTask.id, tasks);
+      const candidateReviewers = downstream.filter((task) => task.assignedRole === 'reviewer');
+      const candidateQas = downstream.filter((task) => task.assignedRole === 'qa');
+      if (candidateReviewers.length === 0 || !candidateReviewers.every((task) => task.status === 'done')
+        || candidateQas.length === 0 || !candidateQas.every((task) => task.status === 'done')) {
+        throw Object.assign(
+          new Error('Reviewer and configured QA quality gates must pass before apply.'),
+          { status: 409, code: 'QUALITY_GATE_INCOMPLETE' },
+        );
+      }
+      for (const gateTask of [...candidateReviewers, ...candidateQas]) {
+        const gateRevision = await this.extractGateRevisionForApply(missionId, gateTask);
+        if (!gateRevision || gateRevision !== boundExpectedRevision) {
+          throw Object.assign(
+            new Error(
+              `Quality gate incomplete: ${gateTask.assignedRole} task '${gateTask.id}' lacks authoritative revision evidence matching '${boundExpectedRevision}' (got '${gateRevision ?? 'unavailable'}').`,
+            ),
+            { status: 409, code: 'QUALITY_GATE_INCOMPLETE' },
+          );
+        }
+      }
+
+      targetBuilderTasks = [candidateTask];
+    } else {
+      const incomplete = tasks.filter((task) => task.status !== 'done');
+      if (incomplete.length > 0) throw new Error('Changes cannot be applied while mission tasks are incomplete.');
+      const hasReviewerTask = tasks.some((task) => task.assignedRole === 'reviewer');
+      const reviewerDone = hasReviewerTask
+        ? tasks.some((task) => task.assignedRole === 'reviewer' && task.status === 'done')
+        : directExecution;
+      const qaTasks = tasks.filter((task) => task.assignedRole === 'qa');
+      if (!reviewerDone || !qaTasks.every((task) => task.status === 'done')) {
+        throw new Error('Reviewer and configured QA quality gates must pass before apply.');
+      }
+      targetBuilderTasks = tasks.filter((item) => item.assignedRole === 'builder' && item.status === 'done');
     }
 
-    const builderTaskIds = tasks.filter((item) => item.assignedRole === 'builder' && item.status === 'done').map((item) => item.id);
+    const builderTaskIds = targetBuilderTasks.map((item) => item.id);
     let operationVerification;
     if (this.v2ExecuteApplyVerificationOperation) {
       if (!resumingVerification) await manager.updateMission(missionId, { status: 'applying' });
-      operationVerification = await this.v2ExecuteApplyVerificationOperation({ missionId, planId: mission.planId, runId, builderTaskIds });
+      operationVerification = await this.v2ExecuteApplyVerificationOperation({
+        missionId,
+        planId: mission.planId,
+        runId,
+        builderTaskIds,
+        ...(hasCandidateBinding ? {
+          candidateId: boundCandidateId,
+          expectedRevision: boundExpectedRevision,
+          allowAutoCommit: false,
+        } : {}),
+      } as any);
       await this.assertMissionActionCurrent(missionId, runId);
+      const actualApplied = Array.isArray(operationVerification?.appliedTaskIds) ? operationVerification.appliedTaskIds : [];
+      const exactMatch = actualApplied.length === builderTaskIds.length
+        && builderTaskIds.every((id, idx) => actualApplied[idx] === id)
+        && (!hasCandidateBinding || actualApplied.includes(boundCandidateId));
+      if (!exactMatch) {
+        await manager.updateMission(missionId, { status: 'blocked', completedAt: null });
+        throw new Error(
+          `Apply verification operation '${operationVerification?.operationId || 'unknown'}' applied tasks [${actualApplied.join(', ')}] instead of expected [${builderTaskIds.join(', ')}].`,
+        );
+      }
       for (const taskId of operationVerification.appliedTaskIds) this.emitEvent({
         id: `changes-applied:${operationVerification.operationId}:${taskId}`,
         type: 'changes_applied', missionId, taskId, filesChanged: 0, checkpointId: '', timestamp: new Date().toISOString(),
       });
     } else {
     if (!resumingVerification) await manager.updateMission(missionId, { status: 'applying' });
-    for (const task of resumingVerification ? [] : tasks.filter((item) => item.assignedRole === 'builder' && item.status === 'done')) {
+    for (const task of resumingVerification ? [] : targetBuilderTasks) {
       await this.assertMissionActionCurrent(missionId, runId);
-      const operation = this.applyOperationForTask(missionId, mission.planId, task.id, options);
-      const result = await applyTaskChanges(task.id, operation);
+      const operation = {
+        ...this.applyOperationForTask(missionId, mission.planId, task.id, options),
+        ...(hasCandidateBinding ? {
+          expectedRevision: boundExpectedRevision,
+          allowAutoCommit: false,
+        } : {}),
+      };
+      const result = await applyTaskChanges!(task.id, operation);
       await this.assertMissionActionCurrent(missionId, runId);
       if (!result.success) {
         await manager.updateMission(missionId, { status: 'blocked' });
@@ -2696,11 +3024,19 @@ export class OrchestratorV2 extends LegacyOrchestrator {
       idempotencyKey?: string;
       expectedPlanId?: string;
       expectedRunId?: string;
+      candidateId?: string;
+      expectedRevision?: string;
     },
   ): Promise<void> {
     const currentMission = await this.v2WorkspaceManager?.getMission(missionId);
     if ((options?.expectedPlanId && options.expectedPlanId !== currentMission?.planId)
       || (options?.expectedRunId && options.expectedRunId !== currentMission?.activeRunId)) {
+      if (approvalType === 'apply' && (options?.candidateId || options?.expectedRevision)) {
+        throw Object.assign(
+          new Error('The apply approval no longer belongs to the current plan/run.'),
+          { status: 409, code: 'STALE_APPROVAL_REVISION' },
+        );
+      }
       throw new Error('The approval no longer belongs to the current plan/run.');
     }
     const requestPolicy = currentMission?.planId ? await this.requestPolicyForPlan(missionId, currentMission.planId) : undefined;

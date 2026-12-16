@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import fs from 'fs';
@@ -229,6 +230,35 @@ async function syncDirectory(directoryPath: string): Promise<void> {
   } finally {
     await handle?.close();
   }
+}
+
+function computeDirectoryDigestForMerge(dirPath: string): string {
+  const hash = createHash('sha256');
+  const walk = (currentDir: string, relPrefix: string) => {
+    const entries = fs.readdirSync(currentDir, { withFileTypes: true })
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const entry of entries) {
+      if (entry.name === '.git' || entry.name === 'node_modules') continue;
+      const fullPath = path.join(currentDir, entry.name);
+      const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      const stat = fs.lstatSync(fullPath);
+      if (stat.isDirectory()) {
+        hash.update(`dir:${relPath}:${stat.mode}\n`);
+        walk(fullPath, relPath);
+      } else if (stat.isSymbolicLink()) {
+        hash.update(`link:${relPath}:${stat.mode}->${fs.readlinkSync(fullPath)}\n`);
+      } else if (stat.isFile()) {
+        const data = fs.readFileSync(fullPath);
+        hash.update(`file:${relPath}:${stat.mode}:${data.length}\n`);
+        hash.update(data);
+        hash.update('\n');
+      } else {
+        hash.update(`other:${relPath}:${stat.mode}\n`);
+      }
+    }
+  };
+  walk(dirPath, '');
+  return hash.digest('hex');
 }
 
 export class WorktreeManager {
@@ -822,8 +852,13 @@ export class WorktreeManager {
     worktreePath: string,
     targetBranch?: string,
     basePath?: string,
-    operation?: { idempotencyKey?: string },
+    operation?: { idempotencyKey?: string; expectedRevision?: string; allowAutoCommit?: boolean },
   ): Promise<{ success: boolean; output: string }> {
+    const expectedRevision = typeof operation?.expectedRevision === 'string' && operation.expectedRevision.trim()
+      ? operation.expectedRevision.trim()
+      : undefined;
+    const allowAutoCommit = operation?.allowAutoCommit !== false && !expectedRevision;
+
     let rootPath = basePath || path.dirname(path.dirname(worktreePath));
     const worktreeIsGit = fs.existsSync(worktreePath) && await this.isGitRepository(worktreePath);
     if (worktreeIsGit) rootPath = (await this.resolveGitOwner(worktreePath)) || rootPath;
@@ -855,7 +890,36 @@ export class WorktreeManager {
         return { success: false, output: error?.stderr || error?.message || 'Git merge preflight failed' };
       }
 
-      if (fs.existsSync(worktreePath)) {
+      if (!allowAutoCommit) {
+        if (!fs.existsSync(worktreePath) || !worktreeIsGit) {
+          return { success: false, output: `Candidate git worktree '${worktreePath}' does not exist or is not a Git worktree.` };
+        }
+        try {
+          const { stdout: dirtyStatus } = await git(['status', '--porcelain'], worktreePath);
+          if (dirtyStatus.trim().length > 0) {
+            return {
+              success: false,
+              output: 'Candidate worktree has uncommitted changes; auto-commit is prohibited for bound candidate merges.',
+            };
+          }
+          if (expectedRevision) {
+            const { stdout: headOut } = await git(['rev-parse', 'HEAD'], worktreePath);
+            const headSha = headOut.trim();
+            if (headSha !== expectedRevision) {
+              return {
+                success: false,
+                output: `Candidate worktree HEAD '${headSha}' does not match expected revision '${expectedRevision}'.`,
+              };
+            }
+            await git(['rev-parse', '--verify', `${expectedRevision}^{commit}`], rootPath);
+          }
+        } catch (error: any) {
+          return {
+            success: false,
+            output: error?.stderr || error?.message || 'Candidate worktree clean/revision verification failed.',
+          };
+        }
+      } else if (fs.existsSync(worktreePath)) {
         try {
           await git(['add', '-A'], worktreePath);
           const { stdout: status } = await git(['status', '--porcelain'], worktreePath);
@@ -867,14 +931,16 @@ export class WorktreeManager {
         }
       }
 
-      let branchName = '';
-      try {
-        const { stdout } = await git(['rev-parse', '--abbrev-ref', 'HEAD'], worktreePath);
-        branchName = stdout.trim();
-      } catch {
-        // Handled below.
+      let mergeTarget = expectedRevision || '';
+      if (!mergeTarget) {
+        try {
+          const { stdout } = await git(['rev-parse', '--abbrev-ref', 'HEAD'], worktreePath);
+          mergeTarget = stdout.trim();
+        } catch {
+          // Handled below.
+        }
+        if (!mergeTarget || mergeTarget === 'HEAD') return { success: false, output: 'Could not determine worktree branch name' };
       }
-      if (!branchName || branchName === 'HEAD') return { success: false, output: 'Could not determine worktree branch name' };
 
       try {
         const { stdout: currentBranch } = await git(['rev-parse', '--abbrev-ref', 'HEAD'], rootPath);
@@ -890,8 +956,8 @@ export class WorktreeManager {
         const { stdout } = await git([
           '-c', 'user.name=AtrisAgent',
           '-c', 'user.email=local@atrisagent',
-          'merge', '--no-ff', branchName, '-m', [
-            `Merge task worktree ${branchName}`,
+          'merge', '--no-ff', mergeTarget, '-m', [
+            expectedRevision ? `Merge candidate revision ${expectedRevision}` : `Merge task worktree ${mergeTarget}`,
             operationMarker,
           ].filter(Boolean).join('\n\n'),
         ], rootPath);
@@ -906,6 +972,18 @@ export class WorktreeManager {
     }
 
     try {
+      if (expectedRevision) {
+        if (!fs.existsSync(worktreePath)) {
+          return { success: false, output: `Candidate worktree '${worktreePath}' does not exist.` };
+        }
+        const currentDigest = computeDirectoryDigestForMerge(worktreePath);
+        if (currentDigest !== expectedRevision) {
+          return {
+            success: false,
+            output: `Non-git candidate worktree digest '${currentDigest}' does not match expected revision '${expectedRevision}'.`,
+          };
+        }
+      }
       const changedFiles = await this.getChangedFiles(worktreePath);
       for (const cf of changedFiles) {
         const srcFile = path.join(worktreePath, cf.path);

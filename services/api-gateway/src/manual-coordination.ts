@@ -23,11 +23,18 @@ type Grant = {
   cwd: string;
   name: string;
   provider: string;
+  workspaceId?: string;
+  policyRevision?: number;
   maxAccessMode: 'read-only' | 'workspace-write';
   allowDelegation: boolean;
   expiresAt: number;
   windowStart: number;
   requests: number;
+};
+export type ParentContextSnapshot = {
+  workspaceId?: string;
+  policyRevision?: number;
+  maxAccessMode?: 'read-only' | 'workspace-write';
 };
 type Configuration = { endpoint: string; script: string };
 const hash = (token: string) => createHash('sha256').update(token).digest('hex');
@@ -39,12 +46,16 @@ export class ManualCoordination {
   private integrations?: ManualIntegrationGateway;
   private planningStore?: PlanningStore;
   private resolveWorkspaceIdByCwd?: (cwd: string) => string | undefined;
+  private resolveParentContext?: (agentId: string) => ParentContextSnapshot | undefined;
   private subagents?: ManualSubagentManager;
 
   setIntegrationGateway(gateway?: ManualIntegrationGateway): void { this.integrations = gateway; }
   integrationGateway(): ManualIntegrationGateway | undefined { return this.integrations; }
   setSubagentManager(manager?: ManualSubagentManager): void { this.subagents = manager; }
   subagentManager(): ManualSubagentManager | undefined { return this.subagents; }
+  setParentContextResolver(resolver?: (agentId: string) => ParentContextSnapshot | undefined): void {
+    this.resolveParentContext = resolver;
+  }
   setPlanningStore(store?: PlanningStore, resolveWorkspaceIdByCwd?: (cwd: string) => string | undefined): void {
     this.planningStore = store;
     this.resolveWorkspaceIdByCwd = resolveWorkspaceIdByCwd;
@@ -63,6 +74,8 @@ export class ManualCoordination {
     cwd: string;
     name: string;
     runtimeType: string;
+    workspaceId?: string;
+    policyRevision?: number;
     maxAccessMode?: 'read-only' | 'workspace-write';
     allowDelegation?: boolean;
     mcpAccess?: 'read' | 'edit' | 'build' | 'delegate' | string;
@@ -79,11 +92,16 @@ export class ManualCoordination {
       ? agent.maxAccessMode
       : (agent.mcpAccess === 'read' || agent.codexPermissionMode === 'read-only' ? 'read-only' : 'workspace-write');
     const allowDelegation = typeof agent.allowDelegation === 'boolean' ? agent.allowDelegation : true;
+    const resolved = this.resolveParentContext?.(agent.id);
+    const workspaceId = agent.workspaceId ?? resolved?.workspaceId;
+    const policyRevision = typeof agent.policyRevision === 'number' ? agent.policyRevision : resolved?.policyRevision;
     this.grants.set(hash(token), {
       agentId: agent.id,
       cwd: agent.cwd,
       name: agent.name,
       provider: agent.runtimeType,
+      ...(workspaceId ? { workspaceId } : {}),
+      ...(typeof policyRevision === 'number' ? { policyRevision } : {}),
       maxAccessMode,
       allowDelegation,
       expiresAt: now + 8 * 60 * 60 * 1000,
@@ -98,6 +116,20 @@ export class ManualCoordination {
       if (grant.session) try { this.live.leave(grant.agentId, grant.session); } catch { /* Already expired. */ }
       this.grants.delete(key);
       void this.integrations?.revoke(key).catch(() => undefined);
+    }
+  }
+
+  updateAgentMaxAccessMode(agentId: string, maxAccessMode: 'read-only' | 'workspace-write'): void {
+    this.updateAgentPolicyContext(agentId, { maxAccessMode });
+  }
+
+  updateAgentPolicyContext(agentId: string, update: ParentContextSnapshot): void {
+    for (const grant of this.grants.values()) {
+      if (grant.agentId === agentId) {
+        if (update.maxAccessMode) grant.maxAccessMode = update.maxAccessMode;
+        if (update.workspaceId) grant.workspaceId = update.workspaceId;
+        if (typeof update.policyRevision === 'number') grant.policyRevision = update.policyRevision;
+      }
     }
   }
 
@@ -129,13 +161,18 @@ export class ManualCoordination {
   subagentParent(header: string | undefined): ManualSubagentParent {
     const {grant} = this.authorize(header);
     if (!grant.session) grant.session = this.live.join(grant.cwd, grant.agentId, grant.name, grant.provider);
+    const resolved = this.resolveParentContext?.(grant.agentId);
+    const workspaceId = resolved?.workspaceId ?? grant.workspaceId;
+    const policyRevision = resolved?.policyRevision ?? grant.policyRevision;
     return {
       agentId: grant.agentId,
       cwd: grant.cwd,
       name: grant.name,
       runtimeType: grant.provider,
-      maxAccessMode: grant.maxAccessMode,
+      maxAccessMode: resolved?.maxAccessMode ?? grant.maxAccessMode,
       allowDelegation: grant.allowDelegation,
+      ...(workspaceId ? { workspaceId } : {}),
+      ...(typeof policyRevision === 'number' ? { policyRevision } : {}),
     };
   }
 
@@ -192,7 +229,11 @@ export function installManualCoordinationCallRoute(app: Express, jsonParser: any
         let result: unknown;
         switch (tool) {
           case 'agent_list_models': result = await manager.listAvailableModels(args); break;
-          case 'agent_spawn': result = await manager.spawn(parent, args); break;
+          case 'agent_spawn': {
+            const { worktreePath: _ignoredWorktreePath, ...safeSpawnArgs } = args as Record<string, unknown>;
+            result = await manager.spawn(parent, safeSpawnArgs);
+            break;
+          }
           case 'agent_list': result = manager.list(parent.agentId); break;
           case 'agent_send_message': result = await manager.sendMessage(parent, args); break;
           case 'agent_read_messages': result = manager.readMessages(parent.agentId, args); break;

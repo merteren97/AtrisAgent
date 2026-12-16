@@ -14,7 +14,7 @@ import { useAccountStore } from '@/stores/account-store';
 import { orderWorkspaces, useWorkspaceStore } from '@/stores/workspace-store';
 import { isTauriRuntime } from './secure-storage';
 
-const MOBILE_CAPABILITIES: MobileCapability[] = [
+export const MOBILE_CAPABILITIES: MobileCapability[] = [
   'chatSnapshot',
   'steer',
   'swarm',
@@ -24,6 +24,10 @@ const MOBILE_CAPABILITIES: MobileCapability[] = [
   'planChat',
   'planHandoff',
   'createConversation',
+  'thread.activity.v1',
+  'workers.summary.v1',
+  'permissions.effective.v1',
+  'workers.approval.v1',
 ];
 
 const defaultRelay = import.meta.env?.VITE_ATRIS_RELAY_URL || 'wss://agent.atrishub.com/remote/v1/ws';

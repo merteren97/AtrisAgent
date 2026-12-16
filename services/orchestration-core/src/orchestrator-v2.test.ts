@@ -1,8 +1,13 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
 import { LocalEventBus, registerSupervisorTurnRunner } from '@atris-agent-code/event-bus';
 import { artifacts, missionRuns, type MissionSelect, type TaskSelect } from '@atris-agent-code/database';
 import type { EffectiveWorkerPoolPolicy, MemoryNode, OrchestratorDelegation } from '@atris-agent-code/domain';
 import type { AgentEvent } from '@atris-agent-code/event-schema';
-import type { WorkspaceManager } from '@atris-agent-code/workspace-manager';
+import { WorktreeManager, type WorkspaceManager } from '@atris-agent-code/workspace-manager';
 import { OrchestratorV2 } from './orchestrator-v2';
 import { allocateWorkerBatch, DEFAULT_CORE_WORKER_POOL } from './worker-pool';
 import { rankMemoryNodes } from './memory-retrieval';
@@ -1749,6 +1754,325 @@ async function runTests() {
       now: new Date('2026-08-13T00:00:00.000Z'),
     });
     assert(hits[0]?.node.id === 'antigravity', 'memory ranking prioritizes lexical + graph relevance over unrelated confidence');
+  }
+
+  // P0-02: Candidate-bound apply approval strictly applies only the approved
+  // candidateId and revalidates expectedRevision against the live worktree.
+  {
+    const execFileAsync = promisify(execFile);
+    const gitWtA = fs.mkdtempSync(path.join(os.tmpdir(), 'atris-v2-cand-a-'));
+    try {
+      await execFileAsync('git', ['init'], { cwd: gitWtA, windowsHide: true });
+      await execFileAsync('git', ['config', 'user.email', 'test@atris.local'], { cwd: gitWtA, windowsHide: true });
+      await execFileAsync('git', ['config', 'user.name', 'Atris Test'], { cwd: gitWtA, windowsHide: true });
+      fs.writeFileSync(path.join(gitWtA, 'a.ts'), 'export const a = 1;\n');
+      await execFileAsync('git', ['add', 'a.ts'], { cwd: gitWtA, windowsHide: true });
+      await execFileAsync('git', ['commit', '-m', 'revA1'], { cwd: gitWtA, windowsHide: true });
+      const revA1 = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: gitWtA, windowsHide: true })).stdout.trim();
+
+      const missionId = 'mission-candidate-bound-apply';
+      const planId = 'plan-candidate-bound-apply';
+      const runId = 'run-candidate-bound-apply';
+      const manager = new FakeWorkspaceManager(missionId, planId);
+      manager.mission = { ...manager.mission, status: 'waiting_for_approval', activeRunId: runId };
+      manager.tasks.set('builder-a', {
+        ...task({ id: 'builder-a', missionId, planId, role: 'builder', status: 'done', title: 'Candidate A' }),
+        worktreeId: gitWtA,
+      });
+      manager.tasks.set('reviewer-a', {
+        ...task({ id: 'reviewer-a', missionId, planId, role: 'reviewer', status: 'done', dependsOn: ['builder-a'] }),
+        reviewedRevision: revA1,
+      } as any);
+      manager.tasks.set('qa-a', {
+        ...task({ id: 'qa-a', missionId, planId, role: 'qa', status: 'done', dependsOn: ['reviewer-a'] }),
+        reviewedRevision: revA1,
+      } as any);
+      manager.tasks.set('builder-b', task({
+        id: 'builder-b', missionId, planId, role: 'builder', status: 'done', title: 'Candidate B',
+      }));
+      manager.tasks.set('reviewer-b', {
+        ...task({ id: 'reviewer-b', missionId, planId, role: 'reviewer', status: 'done', dependsOn: ['builder-b'] }),
+        reviewedRevision: revA1,
+      } as any);
+      manager.tasks.set('qa-b', {
+        ...task({ id: 'qa-b', missionId, planId, role: 'qa', status: 'done', dependsOn: ['reviewer-b'] }),
+        reviewedRevision: revA1,
+      } as any);
+
+      const appliedTaskIds: string[] = [];
+      const verifiedOperationContexts: Array<{
+        builderTaskIds: string[];
+        candidateId?: string;
+        expectedRevision?: string;
+        allowAutoCommit?: boolean;
+      }> = [];
+      const eventBus = new LocalEventBus();
+      const orchestrator = new OrchestratorV2(
+        {
+          workspacePath: 'test',
+          workspaceManager: manager as unknown as WorkspaceManager,
+          applyTaskChanges: async (taskId) => {
+            appliedTaskIds.push(taskId);
+            return { success: true };
+          },
+          executeApplyVerificationOperation: async (context: any) => {
+            verifiedOperationContexts.push({
+              builderTaskIds: [...context.builderTaskIds],
+              candidateId: context.candidateId,
+              expectedRevision: context.expectedRevision,
+              allowAutoCommit: context.allowAutoCommit,
+            });
+            for (const taskId of context.builderTaskIds) appliedTaskIds.push(taskId);
+            return {
+              operationId: `op-${context.planId}`,
+              appliedTaskIds: [...context.builderTaskIds],
+              passed: true,
+              summary: 'Verified candidate A only',
+              evidence: ['candidate-a-ok'],
+            };
+          },
+        },
+        eventBus,
+        undefined,
+        manager as unknown as WorkspaceManager,
+      );
+
+      // 1. Cross-candidate override attempt must be rejected with 409 STALE_APPROVAL_REVISION
+      let crossCandidateErr: any = null;
+      try {
+        await orchestrator.handleApprovalDecision(missionId, 'apply', true, {
+          candidateId: 'builder-a',
+          expectedRevision: revA1,
+          expectedPlanId: planId,
+          expectedRunId: runId,
+          selectedCandidateId: 'builder-b',
+        });
+      } catch (error) {
+        crossCandidateErr = error;
+      }
+      assert(
+        crossCandidateErr?.status === 409 && crossCandidateErr?.code === 'STALE_APPROVAL_REVISION' && appliedTaskIds.length === 0,
+        'Approval bound to Candidate A rejects Candidate B override with 409 STALE_APPROVAL_REVISION',
+      );
+
+      // 2. Dirty candidate worktree must be rejected with 409 STALE_APPROVAL_REVISION
+      fs.writeFileSync(path.join(gitWtA, 'a.ts'), 'export const a = 2; // dirty\n');
+      let dirtyApplyErr: any = null;
+      try {
+        await orchestrator.handleApprovalDecision(missionId, 'apply', true, {
+          candidateId: 'builder-a',
+          expectedRevision: revA1,
+          expectedPlanId: planId,
+          expectedRunId: runId,
+        });
+      } catch (error) {
+        dirtyApplyErr = error;
+      }
+      assert(
+        dirtyApplyErr?.status === 409 && dirtyApplyErr?.code === 'STALE_APPROVAL_REVISION' && appliedTaskIds.length === 0,
+        'Candidate-bound apply approval rejects dirty worktree with 409 STALE_APPROVAL_REVISION',
+      );
+
+      // 3. Committed revA2 must reject approval bound to stale revA1
+      await execFileAsync('git', ['add', 'a.ts'], { cwd: gitWtA, windowsHide: true });
+      await execFileAsync('git', ['commit', '-m', 'revA2'], { cwd: gitWtA, windowsHide: true });
+      const revA2 = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: gitWtA, windowsHide: true })).stdout.trim();
+      let staleRevApplyErr: any = null;
+      try {
+        await orchestrator.handleApprovalDecision(missionId, 'apply', true, {
+          candidateId: 'builder-a',
+          expectedRevision: revA1,
+          expectedPlanId: planId,
+          expectedRunId: runId,
+        });
+      } catch (error) {
+        staleRevApplyErr = error;
+      }
+      assert(
+        staleRevApplyErr?.status === 409 && staleRevApplyErr?.code === 'STALE_APPROVAL_REVISION' && appliedTaskIds.length === 0,
+        'Candidate-bound apply approval rejects stale revision rev1 after worktree moves to rev2',
+      );
+
+      // 3b. P1-03: Reviewer/QA bound to older revA1 cannot approve revA2 apply!
+      let staleGateRevErr: any = null;
+      try {
+        await orchestrator.handleApprovalDecision(missionId, 'apply', true, {
+          candidateId: 'builder-a',
+          expectedRevision: revA2,
+          expectedPlanId: planId,
+          expectedRunId: runId,
+        });
+      } catch (error) {
+        staleGateRevErr = error;
+      }
+      assert(
+        staleGateRevErr?.status === 409 && staleGateRevErr?.code === 'QUALITY_GATE_INCOMPLETE' && appliedTaskIds.length === 0,
+        'P1-03: Candidate-bound apply rejects Reviewer/QA whose authoritative revision evidence is stale (revA1 != revA2)',
+      );
+
+      // 3c. P1-03: Candidate without its own linked Reviewer/QA cannot fall back to builder-b's plan-wide gates!
+      manager.tasks.set('builder-unlinked', {
+        ...task({ id: 'builder-unlinked', missionId, planId, role: 'builder', status: 'done', title: 'Unlinked' }),
+        worktreeId: gitWtA,
+      });
+      manager.tasks.set('reviewer-b', {
+        ...(manager.tasks.get('reviewer-b') as any),
+        reviewedRevision: revA2,
+      });
+      manager.tasks.set('qa-b', {
+        ...(manager.tasks.get('qa-b') as any),
+        reviewedRevision: revA2,
+      });
+      let unlinkedApplyErr: any = null;
+      try {
+        await orchestrator.handleApprovalDecision(missionId, 'apply', true, {
+          candidateId: 'builder-unlinked',
+          expectedRevision: revA2,
+          expectedPlanId: planId,
+          expectedRunId: runId,
+        });
+      } catch (error) {
+        unlinkedApplyErr = error;
+      }
+      assert(
+        unlinkedApplyErr?.status === 409 && unlinkedApplyErr?.code === 'QUALITY_GATE_INCOMPLETE' && appliedTaskIds.length === 0,
+        'P1-03: Candidate-bound apply refuses plan-wide gate fallback when candidate has no linked Reviewer/QA',
+      );
+
+      // 4. Approval bound to builder-a + revA2 with matching Reviewer/QA applies ONLY builder-a and passes expectedRevision + allowAutoCommit: false
+      manager.tasks.set('reviewer-a', {
+        ...(manager.tasks.get('reviewer-a') as any),
+        reviewedRevision: revA2,
+      });
+      manager.tasks.set('qa-a', {
+        ...(manager.tasks.get('qa-a') as any),
+        reviewedRevision: revA2,
+      });
+      await orchestrator.handleApprovalDecision(missionId, 'apply', true, {
+        candidateId: 'builder-a',
+        expectedRevision: revA2,
+        expectedPlanId: planId,
+        expectedRunId: runId,
+      });
+      assert(
+        appliedTaskIds.length === 1
+          && appliedTaskIds[0] === 'builder-a'
+          && verifiedOperationContexts.length === 1
+          && verifiedOperationContexts[0].builderTaskIds.length === 1
+          && verifiedOperationContexts[0].builderTaskIds[0] === 'builder-a'
+          && verifiedOperationContexts[0].candidateId === 'builder-a'
+          && verifiedOperationContexts[0].expectedRevision === revA2
+          && verifiedOperationContexts[0].allowAutoCommit === false
+          && manager.mission.status === 'completed',
+        'Candidate-bound apply approval restricts apply strictly to approved candidateId with expectedRevision and allowAutoCommit=false',
+      );
+
+      // 5. P1-11: Orchestrator rejects operation result if appliedTaskIds does not match candidateId
+      manager.mission = { ...manager.mission, status: 'waiting_for_approval', completedAt: null };
+      const mismatchOrchestrator = new OrchestratorV2(
+        {
+          workspacePath: 'test',
+          workspaceManager: manager as unknown as WorkspaceManager,
+          executeApplyVerificationOperation: async () => ({
+            operationId: `op-stale-cand-b`,
+            appliedTaskIds: ['builder-b'],
+            passed: true,
+            summary: 'Wrong candidate operation returned',
+            evidence: ['wrong-cand'],
+          }),
+        },
+        new LocalEventBus(),
+        undefined,
+        manager as unknown as WorkspaceManager,
+      );
+      let mismatchOpErr: any = null;
+      try {
+        await mismatchOrchestrator.handleApprovalDecision(missionId, 'apply', true, {
+          candidateId: 'builder-a',
+          expectedRevision: revA2,
+          expectedPlanId: planId,
+          expectedRunId: runId,
+        });
+      } catch (error) {
+        mismatchOpErr = error;
+      }
+      assert(
+        Boolean(mismatchOpErr) && /instead of expected/.test(String(mismatchOpErr?.message)) && manager.mission.status === 'blocked',
+        'P1-11: OrchestratorV2 rejects mismatched appliedTaskIds and never marks mission completed',
+      );
+    } finally {
+      fs.rmSync(gitWtA, { recursive: true, force: true });
+    }
+  }
+
+  // P0-02: WorktreeManager.merge prohibits auto-commit and merges exact immutable expectedRevision SHA
+  {
+    const execFileAsync = promisify(execFile);
+    const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'atris-wtm-merge-'));
+    const wtDir = path.join(repoRoot, '.atris-worktrees', 'cand-a');
+    try {
+      await execFileAsync('git', ['init'], { cwd: repoRoot, windowsHide: true });
+      await execFileAsync('git', ['config', 'user.email', 'test@atris.local'], { cwd: repoRoot, windowsHide: true });
+      await execFileAsync('git', ['config', 'user.name', 'Atris Test'], { cwd: repoRoot, windowsHide: true });
+      fs.writeFileSync(path.join(repoRoot, 'base.txt'), 'base\n');
+      await execFileAsync('git', ['add', 'base.txt'], { cwd: repoRoot, windowsHide: true });
+      await execFileAsync('git', ['commit', '-m', 'base'], { cwd: repoRoot, windowsHide: true });
+
+      const wtm = new WorktreeManager();
+      await wtm.createWorktree(repoRoot, 'cand/a', wtDir);
+      await execFileAsync('git', ['config', 'user.email', 'test@atris.local'], { cwd: wtDir, windowsHide: true });
+      await execFileAsync('git', ['config', 'user.name', 'Atris Test'], { cwd: wtDir, windowsHide: true });
+      fs.writeFileSync(path.join(wtDir, 'cand.txt'), 'committed-v1\n');
+      await execFileAsync('git', ['add', 'cand.txt'], { cwd: wtDir, windowsHide: true });
+      await execFileAsync('git', ['commit', '-m', 'cand v1'], { cwd: wtDir, windowsHide: true });
+      const rev1 = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: wtDir, windowsHide: true })).stdout.trim();
+
+      // Dirty change in worktree must fail WITHOUT auto-commit when expectedRevision/allowAutoCommit:false
+      fs.writeFileSync(path.join(wtDir, 'cand.txt'), 'dirty-uncommitted\n');
+      const dirtyMerge = await wtm.merge(wtDir, undefined, repoRoot, {
+        idempotencyKey: 'op-dirty',
+        expectedRevision: rev1,
+        allowAutoCommit: false,
+      });
+      const wtStatusAfterDirty = (await execFileAsync('git', ['status', '--porcelain'], { cwd: wtDir, windowsHide: true })).stdout.trim();
+      assert(
+        dirtyMerge.success === false && wtStatusAfterDirty.length > 0 && !fs.existsSync(path.join(repoRoot, 'cand.txt')),
+        'P0-02: WorktreeManager.merge refuses dirty worktree without auto-committing when allowAutoCommit=false',
+      );
+
+      // Revert dirty change and move branch head to rev2 -> merging rev1 must fail HEAD !== expectedRevision
+      await execFileAsync('git', ['checkout', '--', 'cand.txt'], { cwd: wtDir, windowsHide: true });
+      fs.writeFileSync(path.join(wtDir, 'cand.txt'), 'committed-v2\n');
+      await execFileAsync('git', ['add', 'cand.txt'], { cwd: wtDir, windowsHide: true });
+      await execFileAsync('git', ['commit', '-m', 'cand v2'], { cwd: wtDir, windowsHide: true });
+      const rev2 = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: wtDir, windowsHide: true })).stdout.trim();
+
+      const staleShaMerge = await wtm.merge(wtDir, undefined, repoRoot, {
+        idempotencyKey: 'op-stale-sha',
+        expectedRevision: rev1,
+        allowAutoCommit: false,
+      });
+      assert(
+        staleShaMerge.success === false && !fs.existsSync(path.join(repoRoot, 'cand.txt')),
+        'P0-02: WorktreeManager.merge rejects HEAD mismatch against expectedRevision',
+      );
+
+      // Checkout detached rev1 and merge -> merges exact immutable commit SHA rev1 cleanly
+      await execFileAsync('git', ['checkout', '--detach', rev1], { cwd: wtDir, windowsHide: true });
+      const exactShaMerge = await wtm.merge(wtDir, undefined, repoRoot, {
+        idempotencyKey: 'op-exact-sha',
+        expectedRevision: rev1,
+        allowAutoCommit: false,
+      });
+      assert(
+        exactShaMerge.success === true
+          && fs.readFileSync(path.join(repoRoot, 'cand.txt'), 'utf8').replace(/\r\n/g, '\n') === 'committed-v1\n'
+          && rev2 !== rev1,
+        'P0-02: WorktreeManager.merge merges exact immutable expectedRevision SHA even when branch ref moved to rev2',
+      );
+    } finally {
+      fs.rmSync(repoRoot, { recursive: true, force: true });
+    }
   }
 
   console.log(`--- Orchestrator v2 Phase 1 Tests Complete: ${passed} passed, ${failed} failed ---`);

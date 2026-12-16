@@ -1,3 +1,4 @@
+import { formatRuntimeCliLabel } from '@atris-agent-code/domain';
 import { ExternalSetupDialog } from './external-orchestrator';
 import { useExternalRouting } from '@/stores/external-routing-store';
 import { useMcpLinks, type McpLink } from '../manual/mcp-connections';
@@ -33,11 +34,16 @@ export function OrchestratorModelSelector() {
   const [search, setSearch] = useState('');
   const [runtime, setRuntime] = useState('all');
   const selected = discoveredModels.find(model => model.catalogId === preferences.selectedModel);
+  const selectedCliLabel = selected ? formatRuntimeCliLabel(selected.runtimeType) : '';
+  const selectedDisplayLabel = selected ? `${selectedCliLabel} · ${selected.name}` : t('Auto');
+  const selectedReasoningLabel = selected?.supportedReasoning.length && preferences.reasoningLevel && preferences.reasoningLevel !== 'none'
+    ? (preferences.reasoningLevel === 'xhigh' ? t('Extra high') : preferences.reasoningLevel)
+    : '';
   const compatible = useMemo(() => discoveredModels.filter(model => model.available && modelSupportsRole(model, 'orchestrator') && (preferences.modelScope !== 'all' || ['builder', 'reviewer', 'researcher', 'qa'].every(role => modelSupportsRole(model, role)))), [discoveredModels, preferences.modelScope]);
-  const matches = compatible.filter(model => (runtime === 'all' || model.runtimeType === runtime) && [model.name, model.accountName, model.routeLabel].some(value => value.toLowerCase().includes(search.toLowerCase().trim())));
+  const matches = compatible.filter(model => (runtime === 'all' || model.runtimeType === runtime) && [model.name, model.accountName, model.routeLabel, formatRuntimeCliLabel(model.runtimeType), model.runtimeModelId].some(value => value.toLowerCase().includes(search.toLowerCase().trim())));
   return <><DropdownMenu open={open} onOpenChange={setOpen}>
-    <DropdownMenuTrigger asChild><Button variant="ghost" size="sm" aria-label={t('Coordinator model: {model}', { model: selected?.name || t('Auto') })} className="h-8 max-w-[220px] gap-1.5 px-2 text-xs text-muted-foreground">
-      {selected ? <RuntimeBrandIcon runtimeId={selected.runtimeType} className="h-3.5 w-3.5 shrink-0" /> : <Sparkles className="h-3.5 w-3.5 shrink-0" />}<span className="truncate">{selected?.name || t('Model: Auto')}</span><ChevronDown className="h-3 w-3 shrink-0" />
+    <DropdownMenuTrigger asChild><Button variant="ghost" size="sm" aria-label={t('Coordinator model: {model}', { model: selectedDisplayLabel })} title={selected ? `${selectedDisplayLabel}${selectedReasoningLabel ? ` · ${selectedReasoningLabel}` : ''} (${selected.accountName})` : t('Automatic selection')} className="h-8 max-w-[260px] gap-1.5 px-2 text-xs text-muted-foreground">
+      {selected ? <RuntimeBrandIcon runtimeId={selected.runtimeType} className="h-3.5 w-3.5 shrink-0" /> : <Sparkles className="h-3.5 w-3.5 shrink-0" />}<span className="truncate">{selected ? selectedDisplayLabel : t('Model: Auto')}</span><ChevronDown className="h-3 w-3 shrink-0" />
     </Button></DropdownMenuTrigger>
     <DropdownMenuContent align="end" sideOffset={8} className="max-h-[min(78vh,var(--radix-dropdown-menu-content-available-height))] w-[min(420px,calc(100vw-2rem))] overflow-y-auto p-0">
       <div className="flex items-start justify-between gap-2 border-b border-border p-4"><div><h3 className="text-sm font-semibold">{t('Choose a model')}</h3><p className="mt-1 text-xs text-muted-foreground">{preferences.modelScope === 'all' ? t('Coordinator and all new specialists') : t('Coordinator only · specialists follow task policies')}</p></div><Button variant="ghost" size="icon" className="h-7 w-7 shrink-0" aria-label={t('Refresh models')} disabled={modelCatalogLoading} onClick={() => void refreshModels().catch(() => undefined)}><RefreshCw className={cn('h-3.5 w-3.5', modelCatalogLoading && 'animate-spin')} /></Button></div>
@@ -47,7 +53,20 @@ export function OrchestratorModelSelector() {
         <div className="flex flex-wrap gap-1"><button type="button" aria-pressed={runtime === 'all'} className={cn('rounded-md px-2 py-1 text-xs', runtime === 'all' ? 'bg-secondary text-foreground' : 'text-muted-foreground')} onClick={() => setRuntime('all')}>{t('All')}</button>{RUNTIME_BRANDS.map(brand => <button type="button" key={brand.id} aria-label={t('Filter {brand} models', { brand: brand.label })} aria-pressed={runtime === brand.id} onClick={() => setRuntime(brand.id)} className={cn('flex items-center gap-1 rounded-md px-2 py-1 text-xs', runtime === brand.id ? 'bg-secondary text-foreground' : 'text-muted-foreground')}><RuntimeBrandIcon runtimeId={brand.id} className="h-3 w-3" />{brand.label}</button>)}</div>
       </div>
       <div className="max-h-56 overflow-y-auto border-t border-border p-2">
-        {matches.map(model => <button type="button" key={model.catalogId} onClick={() => updatePreferences({ selectedModel: model.catalogId, reasoningLevel: model.defaultReasoning || model.supportedReasoning[0] || 'none' })} className={cn('flex w-full items-center gap-3 rounded-lg p-2.5 text-left hover:bg-accent', model.catalogId === preferences.selectedModel && 'bg-secondary')}><RuntimeBrandIcon runtimeId={model.runtimeType} className="h-4 w-4 shrink-0" /><span className="min-w-0 flex-1"><span className="block truncate text-sm font-medium">{model.name}</span><span className="block truncate text-xs text-muted-foreground">{model.accountName} · {model.routeLabel}</span></span>{model.catalogId === preferences.selectedModel && <Check className="h-4 w-4 text-primary" />}</button>)}
+        {matches.map(model => {
+          const cliLabel = formatRuntimeCliLabel(model.runtimeType);
+          const isCurrent = model.catalogId === preferences.selectedModel;
+          const activeEffort = isCurrent ? preferences.reasoningLevel : model.defaultReasoning;
+          const effortLabel = activeEffort && activeEffort !== 'none'
+            ? (activeEffort === 'xhigh' ? t('Extra high') : activeEffort)
+            : '';
+          const routeMeta = [
+            model.accountName,
+            effortLabel,
+            model.routeLabel && model.routeLabel.toLowerCase() !== cliLabel.toLowerCase() ? model.routeLabel : '',
+          ].filter(Boolean).join(' · ');
+          return <button type="button" key={model.catalogId} onClick={() => updatePreferences({ selectedModel: model.catalogId, reasoningLevel: model.defaultReasoning || model.supportedReasoning[0] || 'none' })} className={cn('flex w-full items-center gap-3 rounded-lg p-2.5 text-left hover:bg-accent', isCurrent && 'bg-secondary')}><RuntimeBrandIcon runtimeId={model.runtimeType} className="h-4 w-4 shrink-0" /><span className="min-w-0 flex-1"><span className="block truncate text-sm font-medium"><span className="text-muted-foreground">{cliLabel} · </span>{model.name}</span><span className="block truncate text-xs text-muted-foreground">{routeMeta}</span></span>{isCurrent && <Check className="h-4 w-4 text-primary" />}</button>;
+        })}
         {!matches.length && <div className="space-y-2 p-3 text-xs text-muted-foreground">{modelCatalogLoading ? <span className="flex items-center gap-2"><Loader2 className="h-4 w-4 animate-spin" />{t('Discovering models…')}</span> : modelCatalogError ? <><p className="flex items-start gap-2"><AlertCircle className="h-4 w-4 shrink-0" />{modelCatalogError}</p><Button variant="outline" size="sm" onClick={() => void refreshModels().catch(() => undefined)}>{t('Retry discovery')}</Button></> : compatible.length ? <><p>{t('No models match these filters.')}</p><Button variant="ghost" size="sm" onClick={() => { setRuntime('all'); setSearch(''); }}>{t('Clear filters')}</Button></> : <><p>{t('No local model supports this scope.')}</p><Button variant="outline" size="sm" onClick={() => useSettingsStore.getState().setActiveView('accounts')}>{t('Connect a model')}</Button></>}</div>}
       </div>
       {workspaceId && <div className="border-t border-border p-2">

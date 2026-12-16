@@ -903,7 +903,19 @@ for (const runtime of ['codex', 'claude_code', 'opencode', 'antigravity'] as con
     assert(!f.adapters[0].options!.prompt.includes('Unrelated second topic'));
     assert(!f.adapters[1].options!.prompt.includes('Secret first topic'));
     await assert.rejects(f.controller.updateConversation('w', 'p', a, { closed: true }), /Stop the active/);
-    await f.controller.updateConversation('w', 'p', a, { codexPermissionMode: 'full-access', fullAccessConfirmed: true });
+    await f.controller.updateConversation('w', 'p', a, {
+      codexPermissionMode: 'full-access',
+      fullAccessConfirmation: {
+        confirmed: true,
+        userId: 'user-a',
+        workspaceId: 'w',
+        sessionId: a,
+        runtimeType: 'codex',
+        policyRevision: 2,
+        scope: 'planning',
+        confirmedAt: new Date().toISOString(),
+      },
+    }, { userId: 'user-a' });
     assert.equal(one.get('w', 'p').conversation?.codexPermissionMode, 'full-access', 'Preference saves for next turn');
     assert.equal(f.adapters[0].options!.planningControls?.codexPermissionMode, 'ask-for-approval');
     f.adapters[0].emit('task_completed', { result: 'First answer' + update('plan.md', '# First proposal') });
@@ -918,10 +930,23 @@ for (const runtime of ['codex', 'claude_code', 'opencode', 'antigravity'] as con
     await assert.rejects(one.send('w', 'p', input('closed')), /Reopen/);
     await f.controller.updateConversation('w', 'p', a, { closed: false, title: 'Reopened' });
     assert.equal(one.get('w', 'p').conversation?.closedAt, null);
-    await assert.rejects(f.controller.updateConversation('w', 'p', a, { codexPermissionMode: 'full-access' }), /Confirm Full Access/);
+    await assert.rejects(f.controller.updateConversation('w', 'p', a, { codexPermissionMode: 'full-access' }), /Scoped full_access confirmation/);
+    await assert.rejects(f.controller.updateConversation('w', 'p', a, { codexPermissionMode: 'full-access', fullAccessConfirmed: true }, { userId: 'user-a' }), /Scoped full_access confirmation/);
     assert.equal((await f.controller.updateConversation('w', 'p', a, { codexPermissionMode: 'ask-for-approval' })).codexPermissionMode, 'ask-for-approval');
     await assert.rejects(f.controller.updateConversation('w', 'p', a, { openCodeAutoApprove: true }), /OpenCode/);
-    await f.controller.updateConversation('w', 'p', a, { codexPermissionMode: 'full-access', fullAccessConfirmed: true });
+    await f.controller.updateConversation('w', 'p', a, {
+      codexPermissionMode: 'full-access',
+      fullAccessConfirmation: {
+        confirmed: true,
+        userId: 'user-a',
+        workspaceId: 'w',
+        sessionId: a,
+        runtimeType: 'codex',
+        policyRevision: 4,
+        scope: 'planning',
+        confirmedAt: new Date().toISOString(),
+      },
+    }, { userId: 'user-a' });
     await one.send('w', 'p', input('full-access'));
     await until(() => Boolean(f.adapters[2]?.options));
     assert.equal(f.adapters[2].options!.planningControls?.codexPermissionMode, 'full-access');
@@ -1568,6 +1593,97 @@ for (const autoApprove of [false, true]) {
     } finally {
       fs.rmSync(mcpRoot, { recursive: true, force: true });
     }
+  }
+}
+
+// P1-02: Planning chat validates scoped fullAccessConfirmation when supplied, passes policyRevision,
+// and downgrades unconfirmed persisted full-access across controller restarts.
+{
+  const f = fixture('codex');
+  const convId = '30000000-0000-4000-8000-000000000001';
+  try {
+    await f.controller.createConversation('w', 'p', { id: convId, catalogId: 'catalog-route', reasoning: 'high' });
+
+    // Boolean-only fullAccessConfirmed: true without scoped confirmation must reject
+    await assert.rejects(
+      f.controller.updateConversation('w', 'p', convId, {
+        codexPermissionMode: 'full-access',
+        fullAccessConfirmed: true,
+      }, { userId: 'user-a' }),
+      /Scoped full_access confirmation/,
+    );
+
+    // Spoofed/wrong-scope fullAccessConfirmation must reject
+    await assert.rejects(
+      f.controller.updateConversation('w', 'p', convId, {
+        codexPermissionMode: 'full-access',
+        fullAccessConfirmation: {
+          confirmed: true,
+          userId: 'user-a',
+          workspaceId: 'w',
+          sessionId: convId,
+          runtimeType: 'codex',
+          policyRevision: 2,
+          scope: 'manual',
+          confirmedAt: new Date().toISOString(),
+        },
+      }, { userId: 'user-a' }),
+      /Scoped full_access confirmation/,
+    );
+
+    // Wrong userId must reject
+    await assert.rejects(
+      f.controller.updateConversation('w', 'p', convId, {
+        codexPermissionMode: 'full-access',
+        fullAccessConfirmation: {
+          confirmed: true,
+          userId: 'user-other',
+          workspaceId: 'w',
+          sessionId: convId,
+          runtimeType: 'codex',
+          policyRevision: 2,
+          scope: 'planning',
+          confirmedAt: new Date().toISOString(),
+        },
+      }, { userId: 'user-a' }),
+      /Scoped full_access confirmation/,
+    );
+
+    // Valid scoped planning confirmation succeeds and passes authoritative policyRevision into spawnAgent
+    await f.controller.updateConversation('w', 'p', convId, {
+      codexPermissionMode: 'full-access',
+      fullAccessConfirmation: {
+        confirmed: true,
+        userId: 'user-a',
+        workspaceId: 'w',
+        sessionId: convId,
+        runtimeType: 'codex',
+        policyRevision: 2,
+        scope: 'planning',
+        confirmedAt: new Date().toISOString(),
+      },
+    }, { userId: 'user-a' });
+
+    const eng = f.controller.conversation('w', 'p', convId);
+    await eng.send('w', 'p', input('with-scoped-confirm'));
+    await until(() => Boolean(f.adapters[0]?.options));
+    assert.equal(f.adapters[0].options!.planningControls?.codexPermissionMode, 'full-access');
+    assert.equal(f.adapters[0].options!.policyRevision, 2);
+    f.adapters[0].emit('task_completed', { result: 'Done' });
+  } finally {
+    await f.controller.close();
+  }
+
+  // Fresh controller loading persisted full-access from disk without fresh session confirmation downgrades to ask-for-approval
+  const restarted = new PlanningChatController(f.options);
+  try {
+    const eng2 = restarted.conversation('w', 'p', convId);
+    await eng2.send('w', 'p', input('after-restart'));
+    await until(() => Boolean(f.adapters[1]?.options));
+    assert.equal(f.adapters[1].options!.planningControls?.codexPermissionMode, 'ask-for-approval');
+    f.adapters[1].emit('task_completed', { result: 'Safe' });
+  } finally {
+    await restarted.close();
   }
 }
 

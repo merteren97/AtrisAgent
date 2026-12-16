@@ -1,27 +1,39 @@
-import { randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  evaluateDelegationEligibility,
+  extractReasoningFromModelSlug,
+  formatCleanModelDisplayName,
   formatRuntimeCliLabel,
+  normalizeRuntimeTypeHint,
+  resolveEffectiveAccessMode,
   resolveModelRouteHint,
+  stripCliPrefixFromModelLabel,
   type AccountProfile,
   type AgentRole,
+  type DelegationEligibilityDecision,
+  type EffectiveAccessMode,
   type ModelDescriptor,
   type ModelRouteCandidate,
   type RuntimeType,
+  type WorkerOutcome,
 } from '@atris-agent-code/domain';
-import { LocalEventBus, redactSensitiveValue } from '@atris-agent-code/event-bus';
+import { LocalEventBus } from '@atris-agent-code/event-bus';
 import type { AgentEvent } from '@atris-agent-code/event-schema';
 import {
   AntigravityAdapter,
   ClaudeCodeAdapter,
   CodexAdapter,
+  getRuntimeApprovalCapabilities,
   OpenAICompatibleAdapter,
   OpenCodeAdapter,
   type BaseRuntimeAdapter,
   type RuntimeHost,
   type SpawnAgentOptions,
 } from '@atris-agent-code/runtime-host';
+import type { ExecutionStore } from './execution-store';
 import type {
   ManualSwarmBoardMessage,
   ManualSwarmBoardResponse,
@@ -31,6 +43,7 @@ import type {
   ManualToolItem,
 } from './manual-antigravity-bridge';
 import type { ManualMessage, ManualQuestion } from './manual-conversations';
+import { normalizeManualTool, sanitizePublicText } from './manual-tool-normalizer';
 
 const MAX_SUBAGENTS_PER_PARENT = 16;
 const MAX_CONCURRENT_PER_PARENT = 6;
@@ -38,6 +51,7 @@ const MAX_OUTPUT_CHARS = 128_000;
 const MAX_BOARD_MESSAGES = 500;
 const MAX_MAILBOX_MESSAGES = 200;
 const DEFAULT_TURN_TIMEOUT_MS = 10 * 60_000;
+const DEFAULT_APPROVAL_TIMEOUT_MS = 5 * 60_000;
 const SAFE_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 
 export interface ManualSubagentParent {
@@ -48,7 +62,47 @@ export interface ManualSubagentParent {
   model?: string;
   maxAccessMode?: 'read-only' | 'workspace-write';
   allowDelegation?: boolean;
+  workspaceId?: string;
+  policyRevision?: number;
+  supportsNativeSubagents?: boolean;
 }
+
+export interface ScopedWorkerApprovalBinding {
+  approvalId: string;
+  workspaceId: string;
+  parentAgentId: string;
+  workerRunId: string;
+  attemptId: string;
+  providerSessionId: string;
+  providerApprovalId: string;
+  policyRevision: number;
+  operationFingerprint: string;
+  expiresAt: string;
+}
+
+export type WorkerApprovalDecisionBinding = ScopedWorkerApprovalBinding;
+
+export interface ScopedPendingWorkerApproval extends ScopedWorkerApprovalBinding {
+  summary: string;
+  status: 'pending' | 'approved' | 'rejected' | 'expired';
+  createdAt: string;
+  decidedAt?: string;
+}
+
+export interface WorktreeProvisionRequest {
+  parentAgentId: string;
+  workerId: string;
+  name: string;
+  baseCwd: string;
+  canonicalRole: AgentRole;
+}
+
+export type WorktreeProvisionResult =
+  | string
+  | {
+      worktreePath: string;
+      workspaceMode?: 'share' | 'branch';
+    };
 
 export interface ManualSubagentMail {
   id: string;
@@ -67,6 +121,7 @@ export interface ManualManagedSubagentRecord {
   parentAgentId: string;
   name: string;
   role: string;
+  canonicalRole?: AgentRole;
   runtimeType: RuntimeType;
   modelCatalogId: string;
   runtimeModelId: string;
@@ -76,6 +131,13 @@ export interface ManualManagedSubagentRecord {
   cwd: string;
   instruction: string;
   accessMode: 'read-only' | 'workspace-write';
+  isolation?: 'shared' | 'worktree';
+  workspaceMode?: 'inherit' | 'share' | 'branch';
+  worktreePath?: string;
+  baseCwd?: string;
+  delegationDecision?: DelegationEligibilityDecision;
+  workspaceId?: string;
+  policyRevision?: number;
   state: 'working' | 'waiting' | 'stopped' | 'killed';
   completedSignaled?: boolean;
   failed?: boolean;
@@ -104,6 +166,9 @@ interface PersistedParentState {
 
 interface ActiveSubagentRun {
   sessionId: string;
+  attemptId: string;
+  providerSessionId?: string;
+  transport?: string;
   adapter: ManualSubagentAdapter;
   unsubscribe: () => void;
   timeout?: ReturnType<typeof setTimeout>;
@@ -111,16 +176,38 @@ interface ActiveSubagentRun {
   cancel: (reason?: string) => Promise<void>;
 }
 
+interface PendingApprovalEntry {
+  record: ScopedPendingWorkerApproval;
+  sub: ManualManagedSubagentRecord;
+  state: PersistedParentState;
+  adapter: ManualSubagentAdapter;
+  attemptId: string;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
 export interface ManualSubagentAdapter extends Pick<
   BaseRuntimeAdapter,
   'configureProfile' | 'spawnAgent' | 'cancel' | 'shutdown'
 >, Partial<Pick<BaseRuntimeAdapter, 'sendInput' | 'getAdapterCapabilities' | 'getSessionContinuityCapabilities' | 'respondToApproval' | 'rejectQuestion'>> {}
+
+export interface ParentAuthoritativeContext {
+  maxAccessMode?: EffectiveAccessMode;
+  workspaceId?: string;
+  policyRevision?: number;
+}
 
 export interface ManualSubagentManagerOptions {
   dataDir: string;
   runtimeHost?: Pick<RuntimeHost, 'getModelCatalogService' | 'getAccountProfileManager'>;
   createAdapter?: (runtimeType: RuntimeType, bus: LocalEventBus) => ManualSubagentAdapter;
   turnTimeoutMs?: number;
+  approvalTimeoutMs?: number;
+  resolveParentAccessById?: (agentId: string) => EffectiveAccessMode | undefined;
+  resolveParentContextById?: (agentId: string) => ParentAuthoritativeContext | undefined;
+  executionStore?: ExecutionStore;
+  provisionWorktree?: (input: WorktreeProvisionRequest) => Promise<WorktreeProvisionResult>;
+  onApprovalRequested?: (approval: ScopedPendingWorkerApproval) => void | Promise<void>;
+  enableApprovalQueue?: boolean;
 }
 
 function defaultCreateAdapter(runtimeType: RuntimeType, bus: LocalEventBus): ManualSubagentAdapter {
@@ -145,13 +232,25 @@ function cleanText(value: unknown, maxLength = 20_000): string {
   return value.trim().slice(0, maxLength);
 }
 
-function formatSubagentModelLabel(sub: Pick<ManualManagedSubagentRecord, 'runtimeType' | 'modelDisplayName' | 'reasoningLevel'>): string {
-  const cli = formatRuntimeCliLabel(sub.runtimeType);
-  const base = sub.modelDisplayName || sub.runtimeType;
-  const withReasoning = sub.reasoningLevel && !base.toLowerCase().includes(sub.reasoningLevel.toLowerCase())
-    ? `${base} (${sub.reasoningLevel})`
-    : base;
-  return `${cli} · ${withReasoning}`;
+function formatCleanSubagentModel(
+  sub: Pick<ManualManagedSubagentRecord, 'runtimeType' | 'runtimeModelId' | 'modelDisplayName' | 'reasoningLevel'>,
+): string {
+  return formatCleanModelDisplayName(sub.modelDisplayName || sub.runtimeModelId, sub.reasoningLevel)
+    || stripCliPrefixFromModelLabel(sub.modelDisplayName)
+    || sub.runtimeModelId
+    || sub.runtimeType;
+}
+
+function managedWorkerOutcome(
+  sub: Pick<ManualManagedSubagentRecord, 'state' | 'completedSignaled' | 'failed'>,
+): WorkerOutcome {
+  if (sub.failed) return 'failed';
+  if (sub.state === 'working') return 'running';
+  if (sub.completedSignaled) return 'completed';
+  if (sub.state === 'waiting') return 'waiting';
+  if (sub.state === 'killed') return 'killed';
+  if (sub.state === 'stopped') return 'stopped';
+  return 'unknown';
 }
 
 function normalizeWorkerName(raw: string, existingNames: Set<string>): string {
@@ -170,30 +269,101 @@ function normalizeWorkerName(raw: string, existingNames: Set<string>): string {
 }
 
 function roleForRuntime(role: string): AgentRole {
-  const lower = role.toLowerCase();
+  const lower = role.trim().toLowerCase();
+  if (lower === 'builder') return 'builder';
   if (lower === 'researcher' || lower === 'research') return 'researcher';
   if (lower === 'reviewer' || lower === 'review') return 'reviewer';
   if (lower === 'qa' || lower === 'tester') return 'qa';
-  return 'builder';
+  if (lower === 'orchestrator' || lower === 'coordinator') return 'orchestrator';
+  return 'researcher';
+}
+
+function normalizeParentRuntimeTypeForEligibility(runtimeType: string): RuntimeType {
+  return normalizeRuntimeTypeHint(runtimeType) || 'antigravity';
+}
+
+function computeDelegationDecisionForSubagent(input: {
+  parentRuntimeType: string;
+  targetRuntimeType: RuntimeType;
+  canonicalRole: AgentRole;
+  accessMode: 'read-only' | 'workspace-write';
+  isolation: 'shared' | 'worktree';
+  parentSupportsNativeSubagents?: boolean;
+  requiresExactAccountOrModel?: boolean;
+}): DelegationEligibilityDecision {
+  return evaluateDelegationEligibility({
+    parentRuntimeType: normalizeParentRuntimeTypeForEligibility(input.parentRuntimeType),
+    targetRuntimeType: input.targetRuntimeType,
+    canonicalRole: input.canonicalRole,
+    parentSupportsNativeSubagents: Boolean(input.parentSupportsNativeSubagents),
+    requiresWorktreeIsolation: input.isolation === 'worktree',
+    requiresExactAccountOrModel: Boolean(input.requiresExactAccountOrModel),
+    requiresIndependentApprovalControl: true,
+    requiresDeterministicCancellation: true,
+    requiresReviewOrQaGate: input.canonicalRole === 'reviewer' || input.canonicalRole === 'qa',
+    requiresAuditableApply: input.canonicalRole === 'builder' && input.accessMode === 'workspace-write',
+  });
+}
+
+function computeApprovalOperationFingerprint(
+  event: Extract<AgentEvent, { type: 'approval_requested' }>,
+  workerRunId: string,
+  attemptId: string,
+): string {
+  const payload = JSON.stringify({
+    workerRunId,
+    attemptId,
+    approvalType: event.approvalType || null,
+    toolName: event.toolName || null,
+    path: event.path || null,
+    command: event.command || null,
+    args: event.args ?? null,
+    description: event.description || null,
+  });
+  return createHash('sha256').update(payload).digest('hex');
 }
 
 function resolveAccessMode(
   role: string,
   requested?: unknown,
-  maxAccessMode?: 'read-only' | 'workspace-write',
-): 'read-only' | 'workspace-write' {
-  if (maxAccessMode === 'read-only') {
-    if (requested === 'workspace-write') {
-      throw Object.assign(
-        new Error('Cannot spawn a workspace-write subagent from a read-only parent session.'),
-        { status: 403 },
-      );
-    }
-    return 'read-only';
+  maxAccessMode?: EffectiveAccessMode,
+): EffectiveAccessMode {
+  const normalizedRole = role.trim().toLowerCase();
+  if (requested !== undefined && requested !== null && requested !== '' && requested !== 'read-only' && requested !== 'workspace-write') {
+    throw Object.assign(
+      new Error(`Invalid accessMode '${String(requested)}'. Expected 'read-only' or 'workspace-write'.`),
+      { status: 400 },
+    );
   }
-  if (requested === 'read-only' || requested === 'workspace-write') return requested;
-  const runtimeRole = roleForRuntime(role);
-  return runtimeRole === 'researcher' || runtimeRole === 'reviewer' ? 'read-only' : 'workspace-write';
+  const requestedAccessMode: EffectiveAccessMode | undefined =
+    requested === 'read-only' || requested === 'workspace-write' ? requested : undefined;
+  const resolved = resolveEffectiveAccessMode({
+    role: normalizedRole,
+    requestedAccessMode,
+    parentMaxAccessMode: maxAccessMode,
+  });
+  if (!resolved.allowed) {
+    throw Object.assign(new Error(resolved.reason), { status: resolved.status });
+  }
+  return resolved.accessMode;
+}
+
+function assertFollowUpAccessAllowed(
+  sub: Pick<ManualManagedSubagentRecord, 'name' | 'role' | 'accessMode'>,
+  parentMaxAccessMode?: EffectiveAccessMode,
+): EffectiveAccessMode {
+  const resolved = resolveEffectiveAccessMode({
+    role: sub.role.trim().toLowerCase(),
+    requestedAccessMode: sub.accessMode,
+    parentMaxAccessMode,
+  });
+  if (!resolved.allowed) {
+    const message = parentMaxAccessMode === 'read-only' && sub.accessMode === 'workspace-write'
+      ? `Cannot send follow-up to workspace-write subagent '${sub.name}' from a read-only parent session.`
+      : resolved.reason;
+    throw Object.assign(new Error(message), { status: resolved.status });
+  }
+  return resolved.accessMode;
 }
 
 function buildSanitizedSubagentEnv(): Record<string, string> {
@@ -215,6 +385,70 @@ function buildSanitizedSubagentEnv(): Record<string, string> {
     }
   }
   return env;
+}
+
+function isInsideDirectory(rootDir: string, candidateDir: string): boolean {
+  const normRoot = process.platform === 'win32' ? rootDir.toLowerCase() : rootDir;
+  const normCandidate = process.platform === 'win32' ? candidateDir.toLowerCase() : candidateDir;
+  if (normRoot === normCandidate) return true;
+  const rel = path.relative(normRoot, normCandidate);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+function resolveGitCommonDir(dir: string): string | undefined {
+  try {
+    const raw = execFileSync('git', ['-C', dir, 'rev-parse', '--git-common-dir'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 3_000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (!raw) return undefined;
+    const abs = path.isAbsolute(raw) ? raw : path.resolve(dir, raw);
+    return fs.realpathSync.native(abs);
+  } catch {
+    return undefined;
+  }
+}
+
+function verifyProvisionedWorktree(rawWorktreePath: string, baseCwdReal: string): string {
+  const realWorktree = resolveVerifiedWorkspaceDir(rawWorktreePath);
+  if (isInsideDirectory(baseCwdReal, realWorktree)) {
+    return realWorktree;
+  }
+  const baseGitCommon = resolveGitCommonDir(baseCwdReal);
+  const worktreeGitCommon = resolveGitCommonDir(realWorktree);
+  if (baseGitCommon && worktreeGitCommon) {
+    const normBase = process.platform === 'win32' ? baseGitCommon.toLowerCase() : baseGitCommon;
+    const normWt = process.platform === 'win32' ? worktreeGitCommon.toLowerCase() : worktreeGitCommon;
+    if (normBase === normWt) {
+      return realWorktree;
+    }
+  }
+  throw Object.assign(
+    new Error('Provisioned worktree path is outside the workspace boundary and lacks shared git repository ownership.'),
+    { status: 403 },
+  );
+}
+
+function resolveNegotiatedTransport(
+  _runtimeType: RuntimeType,
+  adapter: ManualSubagentAdapter,
+  sessionId: string,
+  session?: { runtimeSessionId?: string; transport?: string },
+): string | undefined {
+  const explicitTransport = (session as { transport?: unknown } | undefined)?.transport;
+  if (typeof explicitTransport === 'string' && explicitTransport.trim()) {
+    return explicitTransport.trim();
+  }
+  const transportFn = (adapter as { getSessionTransport?: (sid: string) => string | undefined }).getSessionTransport;
+  if (typeof transportFn === 'function') {
+    const reported = transportFn.call(adapter, sessionId);
+    if (typeof reported === 'string' && reported.trim()) return reported.trim();
+  }
+  // Fail closed: never infer an interactive transport when neither the session nor adapter
+  // explicitly negotiated/reported one.
+  return undefined;
 }
 
 function resolveVerifiedWorkspaceDir(rawCwd: string): string {
@@ -282,38 +516,44 @@ function writeJsonAtomic(rootDir: string, fileName: string, value: unknown): voi
   }
 }
 
-function summarizeToolStart(toolName: string, args: unknown): { summary: string; detail?: string } {
+function summarizeToolStart(toolName: string, args: unknown): {
+  toolKind: ManualToolItem['toolKind'];
+  labelKey: string;
+  labelParams?: Record<string, string | number>;
+  summary: string;
+  target?: string;
+  detail?: string;
+} {
   const record = args && typeof args === 'object' && !Array.isArray(args) ? args as Record<string, unknown> : {};
-  const filePath = typeof record.path === 'string'
-    ? record.path
-    : typeof record.Path === 'string'
-      ? record.Path
-      : typeof record.file_path === 'string'
-        ? record.file_path
-        : typeof record.filePath === 'string'
-          ? record.filePath
-          : '';
-  const base = filePath ? path.basename(filePath) : '';
-  if (toolName === 'read_file' || toolName === 'view_file' || toolName === 'Read') {
-    return { summary: base ? `Read ${base}` : 'Read file', detail: filePath || undefined };
-  }
-  if (toolName === 'edit_file' || toolName === 'write_file' || toolName === 'Edit' || toolName === 'Write') {
-    return { summary: base ? `Edit ${base}` : `Run ${toolName}`, detail: filePath || undefined };
-  }
-  if (toolName === 'run_command' || toolName === 'Bash' || toolName === 'shell') {
-    const cmd = typeof record.CommandLine === 'string'
-      ? record.CommandLine
-      : typeof record.command === 'string'
-        ? record.command
-        : '';
-    return {
-      summary: typeof record.toolSummary === 'string' && record.toolSummary.trim()
-        ? record.toolSummary.trim().slice(0, 120)
-        : cmd ? cmd.slice(0, 120) : 'Run command',
-      detail: cmd ? cmd.slice(0, 240) : undefined,
-    };
-  }
-  return { summary: toolName || 'Tool' };
+  // Strip raw command arguments before normalizing so neither summary nor detail leaks command text.
+  const {
+    CommandLine: _commandLine,
+    command: _command,
+    cmd: _cmd,
+    Command: _Command,
+    ...safeRecord
+  } = record;
+  const normalized = normalizeManualTool(toolName, safeRecord);
+  const rawDetail = normalized.toolKind === 'command'
+    ? undefined
+    : typeof record.path === 'string'
+      ? record.path
+      : typeof record.Path === 'string'
+        ? record.Path
+        : typeof record.file_path === 'string'
+          ? record.file_path
+          : typeof record.filePath === 'string'
+            ? record.filePath
+            : undefined;
+  const detail = sanitizePublicText(rawDetail, 240);
+  return {
+    toolKind: normalized.toolKind,
+    labelKey: normalized.labelKey,
+    ...(normalized.labelParams ? { labelParams: normalized.labelParams } : {}),
+    summary: normalized.summary,
+    ...(normalized.target ? { target: normalized.target } : {}),
+    ...(detail ? { detail } : {}),
+  };
 }
 
 export class ManualSubagentManager {
@@ -321,6 +561,13 @@ export class ManualSubagentManager {
   private readonly runtimeHost?: ManualSubagentManagerOptions['runtimeHost'];
   private readonly createAdapter: (runtimeType: RuntimeType, bus: LocalEventBus) => ManualSubagentAdapter;
   private readonly turnTimeoutMs: number;
+  private readonly approvalTimeoutMs: number;
+  private readonly resolveParentAccessById?: (agentId: string) => EffectiveAccessMode | undefined;
+  private readonly resolveParentContextById?: (agentId: string) => ParentAuthoritativeContext | undefined;
+  private readonly executionStore?: ExecutionStore;
+  private readonly provisionWorktree?: (input: WorktreeProvisionRequest) => Promise<WorktreeProvisionResult>;
+  private readonly onApprovalRequested?: (approval: ScopedPendingWorkerApproval) => void | Promise<void>;
+  private readonly enableApprovalQueue: boolean;
   private readonly parents = new Map<string, PersistedParentState>();
   private readonly activeRuns = new Map<string, ActiveSubagentRun>();
   private readonly pendingFollowUps = new Map<string, Array<{ content: string; parent: ManualSubagentParent }>>();
@@ -329,6 +576,8 @@ export class ManualSubagentManager {
   private readonly inflightSpawnCounts = new Map<string, number>();
   private readonly cancelledSubagents = new Set<string>();
   private readonly pendingShutdowns = new Set<Promise<void>>();
+  private readonly pendingApprovals = new Map<string, PendingApprovalEntry>();
+  private readonly approvalConsumers = new Map<string, Set<(approval: ScopedPendingWorkerApproval) => void | Promise<void>>>();
   private closing = false;
 
   constructor(options: ManualSubagentManagerOptions) {
@@ -336,6 +585,325 @@ export class ManualSubagentManager {
     this.runtimeHost = options.runtimeHost;
     this.createAdapter = options.createAdapter ?? defaultCreateAdapter;
     this.turnTimeoutMs = Math.max(1_000, options.turnTimeoutMs ?? DEFAULT_TURN_TIMEOUT_MS);
+    this.approvalTimeoutMs = Math.max(25, options.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS);
+    this.resolveParentAccessById = options.resolveParentAccessById;
+    this.resolveParentContextById = options.resolveParentContextById;
+    this.executionStore = options.executionStore;
+    this.provisionWorktree = options.provisionWorktree;
+    this.onApprovalRequested = options.onApprovalRequested;
+    this.enableApprovalQueue = Boolean(options.enableApprovalQueue);
+  }
+
+  registerApprovalConsumer(
+    parentAgentId: string,
+    handler: (approval: ScopedPendingWorkerApproval) => void | Promise<void>,
+  ): () => void {
+    let set = this.approvalConsumers.get(parentAgentId);
+    if (!set) {
+      set = new Set();
+      this.approvalConsumers.set(parentAgentId, set);
+    }
+    set.add(handler);
+    return () => {
+      const current = this.approvalConsumers.get(parentAgentId);
+      if (!current) return;
+      current.delete(handler);
+      if (current.size === 0) this.approvalConsumers.delete(parentAgentId);
+    };
+  }
+
+  private hasActiveApprovalConsumer(parentAgentId: string): boolean {
+    return Boolean(
+      this.onApprovalRequested
+      || this.enableApprovalQueue
+      || (this.approvalConsumers.get(parentAgentId)?.size ?? 0) > 0,
+    );
+  }
+
+  private expirePendingApprovalEntry(entry: PendingApprovalEntry, reason: string): void {
+    if (entry.record.status !== 'pending') return;
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = undefined;
+    }
+    entry.record.status = 'expired';
+    entry.record.decidedAt = new Date().toISOString();
+    entry.sub.statusMessage = sanitizePublicText(`Approval expired (rejected): ${entry.record.summary}`, 160);
+    entry.sub.updatedAt = entry.record.decidedAt;
+    this.appendBoard(entry.state, {
+      agent: entry.sub.name,
+      kind: 'status',
+      text: `@coordinator [approval_expired] ${entry.record.summary}`,
+    });
+    this.appendMailbox(entry.state, entry.sub, 'status', `${reason}: ${entry.record.summary}`);
+    this.schedulePersist(entry.state.parentAgentId);
+    if (typeof entry.adapter.respondToApproval === 'function' && entry.record.providerApprovalId) {
+      void entry.adapter.respondToApproval(entry.record.providerApprovalId, 'rejected').catch(() => undefined);
+    }
+  }
+
+  private cancelPendingApprovalsForAttempt(workerRunId: string, attemptId?: string): void {
+    for (const entry of this.pendingApprovals.values()) {
+      if (entry.record.workerRunId !== workerRunId) continue;
+      if (attemptId && entry.attemptId !== attemptId) continue;
+      if (entry.record.status !== 'pending') continue;
+      this.expirePendingApprovalEntry(entry, 'Pending approval closed with worker run');
+    }
+  }
+
+  private sweepExpiredApprovals(parentAgentId?: string): void {
+    const nowMs = Date.now();
+    for (const entry of this.pendingApprovals.values()) {
+      if (parentAgentId && entry.record.parentAgentId !== parentAgentId) continue;
+      if (entry.record.status !== 'pending') continue;
+      if (Date.parse(entry.record.expiresAt) <= nowMs) {
+        this.expirePendingApprovalEntry(entry, 'Approval timed out and was rejected');
+      }
+    }
+  }
+
+  listPendingApprovals(parentAgentId: string): ScopedPendingWorkerApproval[] {
+    this.sweepExpiredApprovals(parentAgentId);
+    const result: ScopedPendingWorkerApproval[] = [];
+    for (const entry of this.pendingApprovals.values()) {
+      if (entry.record.parentAgentId === parentAgentId && entry.record.status === 'pending') {
+        result.push({ ...entry.record });
+      }
+    }
+    return result;
+  }
+
+  async decideWorkerApproval(
+    parentAgentId: string,
+    approvalId: string,
+    decision: 'approved' | 'rejected',
+    expectedBinding: Partial<ScopedWorkerApprovalBinding>,
+  ): Promise<ScopedPendingWorkerApproval> {
+    if (decision !== 'approved' && decision !== 'rejected') {
+      throw Object.assign(new Error("Approval decision must be 'approved' or 'rejected'."), { status: 400 });
+    }
+    const entry = this.pendingApprovals.get(approvalId);
+    if (!entry) {
+      throw Object.assign(new Error(`Worker approval '${approvalId}' was not found.`), { status: 404 });
+    }
+    if (entry.record.parentAgentId !== parentAgentId) {
+      throw Object.assign(new Error(`Worker approval '${approvalId}' does not belong to parent '${parentAgentId}'.`), { status: 403 });
+    }
+    if (entry.record.status !== 'pending') {
+      throw Object.assign(
+        new Error(`Worker approval '${approvalId}' has already been ${entry.record.status} and cannot be replayed.`),
+        { status: 409, code: 'APPROVAL_ALREADY_DECIDED' },
+      );
+    }
+    if (Date.parse(entry.record.expiresAt) <= Date.now()) {
+      this.expirePendingApprovalEntry(entry, 'Approval expired before decision');
+      throw Object.assign(
+        new Error(`Worker approval '${approvalId}' has expired and was rejected.`),
+        { status: 409, code: 'APPROVAL_EXPIRED' },
+      );
+    }
+
+    const requiredBindingFields: Array<keyof WorkerApprovalDecisionBinding> = [
+      'approvalId',
+      'workspaceId',
+      'parentAgentId',
+      'workerRunId',
+      'attemptId',
+      'providerSessionId',
+      'providerApprovalId',
+      'policyRevision',
+      'operationFingerprint',
+      'expiresAt',
+    ];
+    if (!expectedBinding || typeof expectedBinding !== 'object') {
+      throw Object.assign(new Error('Expected approval binding context is required.'), { status: 409, code: 'APPROVAL_BINDING_MISMATCH' });
+    }
+    if (
+      !entry.record.workspaceId
+      || !entry.record.providerSessionId
+      || !entry.record.expiresAt
+      || typeof entry.record.policyRevision !== 'number'
+      || !Number.isInteger(entry.record.policyRevision)
+      || entry.record.policyRevision < 1
+    ) {
+      throw Object.assign(
+        new Error('Approval record lacks authoritative identity binding.'),
+        { status: 409, code: 'APPROVAL_BINDING_MISMATCH' },
+      );
+    }
+    for (const field of requiredBindingFields) {
+      const provided = expectedBinding[field];
+      if (provided === undefined || provided === '' || provided !== entry.record[field]) {
+        throw Object.assign(
+          new Error(`Approval binding mismatch on '${field}'.`),
+          { status: 409, code: 'APPROVAL_BINDING_MISMATCH' },
+        );
+      }
+    }
+
+    const active = this.activeRuns.get(entry.record.workerRunId);
+    if (!active || active.cancelled || active.attemptId !== entry.attemptId) {
+      throw Object.assign(
+        new Error(`Worker run '${entry.record.workerRunId}' is no longer active on attempt '${entry.attemptId}'.`),
+        { status: 409, code: 'STALE_WORKER_ATTEMPT' },
+      );
+    }
+    const currentProviderSessionId = active.providerSessionId || entry.sub.providerSessionId;
+    if (!currentProviderSessionId || currentProviderSessionId !== entry.record.providerSessionId) {
+      throw Object.assign(
+        new Error(`Worker run '${entry.record.workerRunId}' provider session changed since approval was requested.`),
+        { status: 409, code: 'STALE_WORKER_ATTEMPT' },
+      );
+    }
+    const authIdentity = this.resolveAuthoritativeParentIdentity(parentAgentId, entry.sub);
+    if (!authIdentity.workspaceId || authIdentity.workspaceId !== entry.record.workspaceId) {
+      throw Object.assign(
+        new Error(`Approval workspace binding no longer matches worker workspace identity.`),
+        { status: 409, code: 'APPROVAL_BINDING_MISMATCH' },
+      );
+    }
+    if (typeof authIdentity.policyRevision !== 'number' || authIdentity.policyRevision !== entry.record.policyRevision) {
+      throw Object.assign(
+        new Error(`Approval policyRevision '${entry.record.policyRevision}' is stale for current policy revision '${String(authIdentity.policyRevision)}'.`),
+        { status: 409, code: 'APPROVAL_BINDING_MISMATCH' },
+      );
+    }
+    const approvalCaps = getRuntimeApprovalCapabilities(entry.sub.runtimeType, active.transport);
+    if (!approvalCaps.supportsDecision || typeof active.adapter.respondToApproval !== 'function') {
+      this.expirePendingApprovalEntry(entry, 'Negotiated runtime transport cannot receive approval decisions');
+      throw Object.assign(
+        new Error(`Runtime adapter for '${entry.sub.runtimeType}' cannot receive approval decisions over transport '${active.transport || 'unknown'}'.`),
+        { status: 409, code: 'APPROVAL_UNSUPPORTED' },
+      );
+    }
+
+    const effectiveParentMax = this.resolveEffectiveParentMaxAccess(parentAgentId);
+    if (decision === 'approved' && effectiveParentMax === 'read-only' && entry.sub.accessMode === 'workspace-write') {
+      if (entry.timer) {
+        clearTimeout(entry.timer);
+        entry.timer = undefined;
+      }
+      entry.record.status = 'rejected';
+      entry.record.decidedAt = new Date().toISOString();
+      await active.adapter.respondToApproval(entry.record.providerApprovalId, 'rejected');
+      this.schedulePersist(parentAgentId);
+      throw Object.assign(
+        new Error(`Cannot approve workspace-write action after parent '${parentAgentId}' downgraded to read-only.`),
+        { status: 403, code: 'PARENT_READ_ONLY' },
+      );
+    }
+
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = undefined;
+    }
+    entry.record.status = decision;
+    entry.record.decidedAt = new Date().toISOString();
+    entry.sub.statusMessage = sanitizePublicText(
+      `Approval ${decision}: ${entry.record.summary}`,
+      160,
+    );
+    entry.sub.updatedAt = entry.record.decidedAt;
+    this.appendBoard(entry.state, {
+      agent: entry.sub.name,
+      kind: 'status',
+      text: `@coordinator [approval_${decision}] ${entry.record.summary}`,
+    });
+    this.schedulePersist(parentAgentId);
+    await active.adapter.respondToApproval(entry.record.providerApprovalId, decision);
+    return { ...entry.record };
+  }
+
+  private syncWorkerRunToStore(
+    sub: ManualManagedSubagentRecord,
+    attemptId: string,
+    status: string,
+    outcome: WorkerOutcome,
+  ): void {
+    if (!this.executionStore) return;
+    try {
+      const canonicalRole = sub.canonicalRole ?? roleForRuntime(sub.role);
+      this.executionStore.recordWorkerRun({
+        id: sub.id,
+        parentThreadId: sub.parentAgentId,
+        attemptId,
+        name: sub.name,
+        canonicalRole,
+        runtimeType: sub.runtimeType,
+        modelId: sub.runtimeModelId,
+        modelDisplayName: formatCleanSubagentModel(sub),
+        origin: 'managed',
+        authority: 'controlled',
+        accessMode: sub.accessMode,
+        isolation: sub.isolation ?? 'shared',
+        worktreePath: sub.worktreePath ?? null,
+        status,
+        outcome,
+        error: sub.error ?? null,
+        legacySourceKey: `manual-subagent:${sub.parentAgentId}:${sub.id}`,
+        createdAt: sub.createdAt,
+        updatedAt: sub.updatedAt,
+        completedAt: sub.completedAt ?? null,
+      });
+    } catch (error) {
+      console.warn('[ManualSubagents] Could not persist worker_runs record:', error instanceof Error ? error.message : error);
+    }
+  }
+
+  private updateWorkerRunStatusInStore(
+    sub: ManualManagedSubagentRecord,
+    status: string,
+    outcome: WorkerOutcome,
+    attemptId?: string,
+  ): void {
+    if (!this.executionStore) return;
+    try {
+      const isTerminal = status === 'completed' || status === 'failed' || status === 'killed' || status === 'stopped' || status === 'interrupted' || status === 'cancelled';
+      const updated = this.executionStore.updateWorkerRunStatus(sub.id, {
+        status,
+        outcome,
+        error: sub.error ?? null,
+        worktreePath: sub.worktreePath ?? null,
+        completedAt: sub.completedAt ?? (isTerminal ? sub.updatedAt : null),
+        updatedAt: sub.updatedAt,
+      });
+      if (!updated) {
+        this.syncWorkerRunToStore(sub, attemptId || `${sub.id}:attempt:1`, status, outcome);
+      }
+    } catch (error) {
+      console.warn('[ManualSubagents] Could not update worker_runs status:', error instanceof Error ? error.message : error);
+    }
+  }
+
+  private resolveAuthoritativeParentIdentity(
+    parentAgentId: string,
+    sub?: Pick<ManualManagedSubagentRecord, 'workspaceId' | 'policyRevision'>,
+    parent?: Pick<ManualSubagentParent, 'workspaceId' | 'policyRevision'>,
+  ): { workspaceId?: string; policyRevision?: number } {
+    const resolved = this.resolveParentContextById?.(parentAgentId);
+    const workspaceId = resolved?.workspaceId || parent?.workspaceId || sub?.workspaceId;
+    const policyRevision = typeof resolved?.policyRevision === 'number'
+      ? resolved.policyRevision
+      : typeof parent?.policyRevision === 'number'
+        ? parent.policyRevision
+        : sub?.policyRevision;
+    return {
+      ...(workspaceId ? { workspaceId } : {}),
+      ...(typeof policyRevision === 'number' && Number.isInteger(policyRevision) && policyRevision >= 1
+        ? { policyRevision }
+        : {}),
+    };
+  }
+
+  private resolveEffectiveParentMaxAccess(
+    agentId: string,
+    grantOrParentMax?: EffectiveAccessMode,
+  ): EffectiveAccessMode | undefined {
+    const liveMax = this.resolveParentContextById?.(agentId)?.maxAccessMode ?? this.resolveParentAccessById?.(agentId);
+    if (liveMax === 'read-only' || grantOrParentMax === 'read-only') {
+      return 'read-only';
+    }
+    return liveMax ?? grantOrParentMax;
   }
 
   private stateFileName(parentAgentId: string): string {
@@ -433,8 +1001,8 @@ export class ManualSubagentManager {
   ): ManualSwarmBoardMessage {
     const message: ManualSwarmBoardMessage = {
       seq: state.nextBoardSeq++,
-      agent: entry.agent,
-      text: entry.text.slice(0, 8_000),
+      agent: sanitizePublicText(entry.agent, 120) || 'agent',
+      text: sanitizePublicText(entry.text, 8_000) || '',
       time: new Date().toISOString(),
       ...(entry.kind ? { kind: entry.kind } : {}),
     };
@@ -456,7 +1024,7 @@ export class ManualSubagentManager {
       fromAgentId: sub.id,
       fromName: sub.name,
       runtimeType: sub.runtimeType,
-      model: formatSubagentModelLabel(sub),
+      model: formatCleanSubagentModel(sub),
       kind,
       content: content.slice(0, 16_000),
       createdAt: new Date().toISOString(),
@@ -541,8 +1109,9 @@ export class ManualSubagentManager {
     if (!instruction) {
       throw Object.assign(new Error('agent_spawn requires a non-empty instruction.'), { status: 400 });
     }
-    const role = cleanText(args.role, 64) || 'worker';
-    const accessMode = resolveAccessMode(role, args.accessMode, parent.maxAccessMode);
+    const role = cleanText(args.role, 64) || 'researcher';
+    const effectiveParentMax = this.resolveEffectiveParentMaxAccess(parent.agentId, parent.maxAccessMode);
+    const accessMode = resolveAccessMode(role, args.accessMode, effectiveParentMax);
     const verifiedCwd = resolveVerifiedWorkspaceDir(parent.cwd);
 
     const state = this.ensureParentState(parent);
@@ -621,21 +1190,79 @@ export class ManualSubagentManager {
       const name = normalizeWorkerName(rawName, existingNames);
       const now = new Date().toISOString();
       const id = randomUUID();
+      const canonicalRole = roleForRuntime(role);
 
+      const requestedIsolated = args.isolated === true || args.isolation === 'worktree';
+      const shouldProvisionWorktree = Boolean(
+        this.provisionWorktree
+        && ((canonicalRole === 'builder' && accessMode === 'workspace-write') || requestedIsolated),
+      );
+      if (requestedIsolated && !this.provisionWorktree) {
+        throw Object.assign(
+          new Error('Worktree isolation was requested, but no server worktree provisioner is configured.'),
+          { status: 503 },
+        );
+      }
+
+      let effectiveCwd = verifiedCwd;
+      let isolation: 'shared' | 'worktree' = 'shared';
+      let workspaceMode: 'inherit' | 'share' | 'branch' = 'inherit';
+      let worktreePath: string | undefined;
+      let baseCwd: string | undefined;
+
+      if (shouldProvisionWorktree && this.provisionWorktree) {
+        const provisioned = await this.provisionWorktree({
+          parentAgentId: parent.agentId,
+          workerId: id,
+          name,
+          baseCwd: verifiedCwd,
+          canonicalRole,
+        });
+        const rawWorktreePath = typeof provisioned === 'string' ? provisioned : provisioned.worktreePath;
+        effectiveCwd = verifyProvisionedWorktree(rawWorktreePath, verifiedCwd);
+        isolation = 'worktree';
+        workspaceMode = typeof provisioned === 'object' && provisioned.workspaceMode
+          ? provisioned.workspaceMode
+          : 'branch';
+        worktreePath = effectiveCwd;
+        baseCwd = verifiedCwd;
+      }
+
+      const delegationDecision = computeDelegationDecisionForSubagent({
+        parentRuntimeType: parent.runtimeType,
+        targetRuntimeType: chosen.runtimeId,
+        canonicalRole,
+        accessMode,
+        isolation,
+        parentSupportsNativeSubagents: parent.supportsNativeSubagents,
+        requiresExactAccountOrModel: Boolean(
+          modelHint || modelCatalogIdHint || accountProfileHint || cliHint || runtimeTypeHint,
+        ),
+      });
+
+      const resolvedIdentity = this.resolveAuthoritativeParentIdentity(parent.agentId, undefined, parent);
       const record: ManualManagedSubagentRecord = {
         id,
         parentAgentId: parent.agentId,
         name,
         role,
+        canonicalRole,
         runtimeType: chosen.runtimeId,
         modelCatalogId: chosen.catalogId,
         runtimeModelId: chosen.runtimeModelId,
         modelDisplayName: chosen.displayName,
         ...(resolution.reasoningLevel ? { reasoningLevel: resolution.reasoningLevel } : {}),
         accountProfileId: profile.id,
-        cwd: verifiedCwd,
+        cwd: effectiveCwd,
         instruction,
         accessMode,
+        isolation,
+        workspaceMode,
+        ...(worktreePath ? { worktreePath } : {}),
+        ...(baseCwd ? { baseCwd } : {}),
+        delegationDecision,
+        ...(resolvedIdentity.workspaceId ? { workspaceId: resolvedIdentity.workspaceId } : {}),
+        ...(typeof resolvedIdentity.policyRevision === 'number' ? { policyRevision: resolvedIdentity.policyRevision } : {}),
         state: 'working',
         statusMessage: 'Starting...',
         createdAt: now,
@@ -653,29 +1280,36 @@ export class ManualSubagentManager {
       if (!state.title && typeof args.swarmTitle === 'string' && args.swarmTitle.trim()) {
         state.title = args.swarmTitle.trim().slice(0, 120);
       }
-      const modelBadge = formatSubagentModelLabel(record);
+      const cleanModel = formatCleanSubagentModel(record);
+      const boardBadge = `${formatRuntimeCliLabel(record.runtimeType)} · ${cleanModel}`;
       this.appendBoard(state, {
         agent: state.parentName || 'coordinator',
         kind: 'assignment',
-        text: `@${record.name} [${modelBadge}] assigned:\n${instruction}`,
+        text: `@${record.name} [${boardBadge}] assigned:\n${instruction}`,
       });
       this.persistNow(parent.agentId);
+      this.syncWorkerRunToStore(record, `${record.id}:attempt:1`, 'starting', 'running');
 
-      void this.launchTurn(state, record, profile, instruction, false);
+      void this.launchTurn(state, record, profile, instruction, false, effectiveParentMax);
 
       return {
         id: record.id,
         conversationId: record.id,
         name: record.name,
         role: record.role,
+        canonicalRole,
         runtimeType: record.runtimeType,
         cliLabel: formatRuntimeCliLabel(record.runtimeType),
         modelCatalogId: record.modelCatalogId,
         runtimeModelId: record.runtimeModelId,
-        model: modelBadge,
-        modelDisplayName: record.modelDisplayName,
+        model: cleanModel,
+        modelDisplayName: cleanModel,
         ...(record.reasoningLevel ? { reasoningLevel: record.reasoningLevel } : {}),
         accessMode: record.accessMode,
+        isolation,
+        workspaceMode,
+        ...(worktreePath ? { worktreePath } : {}),
+        delegationDecision,
         state: record.state,
         matchedBy: resolution.matchedBy,
       };
@@ -732,6 +1366,7 @@ export class ManualSubagentManager {
     profile: AccountProfile,
     userPrompt: string,
     isFollowUp: boolean,
+    parentMaxAccessMode?: EffectiveAccessMode,
   ): Promise<void> {
     if (this.closing || this.cancelledSubagents.has(sub.id)) {
       sub.state = 'killed';
@@ -753,15 +1388,17 @@ export class ManualSubagentManager {
       id: assistantMsgId,
       role: 'assistant',
       text: '',
-      model: formatSubagentModelLabel(sub),
+      model: formatCleanSubagentModel(sub),
     };
     sub.messages.push(assistantMessage);
     sub.statusMessage = isFollowUp ? 'Processing follow-up...' : 'Starting...';
     const toolMap = new Map<string, ManualToolItem>();
 
     const sessionId = `manual-subagent-${sub.id}-${turnNumber}`;
+    const attemptId = `${sub.id}:attempt:${turnNumber}`;
     const syntheticMissionId = `manual-parent-${sub.parentAgentId}`;
     const syntheticTaskId = `manual-subagent-task-${sub.id}-${turnNumber}`;
+    this.syncWorkerRunToStore(sub, attemptId, 'running', 'running');
 
     let settled = false;
     let streamedText = '';
@@ -771,13 +1408,14 @@ export class ManualSubagentManager {
       assistantMessage.tools = toolMap.size ? [...toolMap.values()] : undefined;
     };
 
-    const finalize = (outcome: {
+      const finalize = (outcome: {
       status: 'completed' | 'failed' | 'killed';
       resultText?: string;
       error?: string;
     }, options?: { skipShutdown?: boolean }) => {
       if (settled) return;
       settled = true;
+      this.cancelPendingApprovalsForAttempt(sub.id, attemptId);
       const active = this.activeRuns.get(sub.id);
       if (active?.sessionId === sessionId) {
         if (active.timeout) clearTimeout(active.timeout);
@@ -793,17 +1431,19 @@ export class ManualSubagentManager {
 
       let nextFollowUp: { content: string; parent: ManualSubagentParent } | undefined;
       if (outcome.status === 'completed') {
-        const finalText = String(redactSensitiveValue(outcome.resultText || streamedText || '')).trim().slice(0, MAX_OUTPUT_CHARS);
+        const finalText = sanitizePublicText(outcome.resultText || streamedText || '', MAX_OUTPUT_CHARS);
         assistantMessage.text = finalText || '(Completed with no text output.)';
         sub.latestOutput = assistantMessage.text;
         sub.completedSignaled = true;
         sub.failed = false;
         sub.error = undefined;
         sub.completedAt = now;
+        const boardReplyText = sanitizePublicText(`@coordinator [done]\n${assistantMessage.text}`, 4_020)
+          || '@coordinator [done]';
         this.appendBoard(state, {
           agent: sub.name,
           kind: 'reply',
-          text: `@coordinator [done]\n${assistantMessage.text.slice(0, 4_000)}`,
+          text: boardReplyText,
         });
         this.appendMailbox(state, sub, 'reply', assistantMessage.text);
 
@@ -823,19 +1463,19 @@ export class ManualSubagentManager {
       } else if (outcome.status === 'killed') {
         sub.state = 'killed';
         sub.completedSignaled = false;
-        sub.error = outcome.error || 'Stopped by parent session.';
-        sub.statusMessage = sub.error.slice(0, 160);
+        sub.error = sanitizePublicText(outcome.error || 'Stopped by parent session.', 2_000) || 'Stopped by parent session.';
+        sub.statusMessage = sanitizePublicText(sub.error, 160);
         if (!assistantMessage.text.trim()) {
           assistantMessage.text = `Stopped: ${sub.error}`;
         }
         this.pendingFollowUps.delete(sub.id);
       } else {
-        const safeErr = String(redactSensitiveValue(outcome.error || 'Subagent execution failed.')).slice(0, 2_000);
+        const safeErr = sanitizePublicText(outcome.error || 'Subagent execution failed.', 2_000) || 'Subagent execution failed.';
         sub.state = 'stopped';
         sub.completedSignaled = false;
         sub.failed = true;
         sub.error = safeErr;
-        sub.statusMessage = safeErr.slice(0, 160);
+        sub.statusMessage = sanitizePublicText(safeErr, 160);
         if (!assistantMessage.text.trim()) {
           assistantMessage.text = `Error: ${safeErr}`;
         }
@@ -849,6 +1489,8 @@ export class ManualSubagentManager {
       }
 
       this.persistNow(state.parentAgentId);
+      const terminalOutcome: WorkerOutcome = nextFollowUp ? outcome.status : managedWorkerOutcome(sub);
+      this.updateWorkerRunStatusInStore(sub, outcome.status, terminalOutcome, attemptId);
       if (!nextFollowUp) {
         this.notifyWaiters(sub.id);
       }
@@ -868,19 +1510,17 @@ export class ManualSubagentManager {
       if (!matchesSession) return;
 
       if (event.type === 'text_delta' && event.content) {
-        const chunk = String(redactSensitiveValue(event.content));
-        if (streamedText.length < MAX_OUTPUT_CHARS) {
-          streamedText += chunk;
-          assistantMessage.text = streamedText.slice(0, MAX_OUTPUT_CHARS);
+        if (streamedText.length < MAX_OUTPUT_CHARS + 4096) {
+          streamedText += event.content;
+          assistantMessage.text = sanitizePublicText(streamedText, MAX_OUTPUT_CHARS) ?? '';
           sub.statusMessage = 'Responding...';
           sub.updatedAt = new Date().toISOString();
           this.schedulePersist(state.parentAgentId);
         }
       } else if (event.type === 'agent_thought' && event.thought) {
-        const thought = String(redactSensitiveValue(event.thought));
-        if (streamedThinking.length < 32_000) {
-          streamedThinking = streamedThinking ? `${streamedThinking}\n${thought}` : thought;
-          assistantMessage.thinking = streamedThinking.slice(0, 32_000);
+        if (streamedThinking.length < 32_000 + 4096) {
+          streamedThinking = streamedThinking ? `${streamedThinking}\n${event.thought}` : event.thought;
+          assistantMessage.thinking = sanitizePublicText(streamedThinking, 32_000) ?? '';
           if (!sub.statusMessage || sub.statusMessage === 'Starting...' || sub.statusMessage === 'Processing follow-up...') {
             sub.statusMessage = 'Thinking...';
           }
@@ -889,59 +1529,172 @@ export class ManualSubagentManager {
         }
       } else if (event.type === 'tool_call_started') {
         const toolId = event.toolCallId || `${sessionId}:tool:${toolMap.size + 1}`;
-        const { summary, detail } = summarizeToolStart(event.toolName, event.args);
+        const { toolKind, labelKey, labelParams, summary, target, detail } = summarizeToolStart(event.toolName, event.args);
         toolMap.set(toolId, {
           id: toolId,
           name: event.toolName,
           summary,
+          toolKind,
+          labelKey,
+          ...(labelParams ? { labelParams } : {}),
+          ...(target ? { target } : {}),
           ...(detail ? { detail } : {}),
           status: 'running',
         });
         syncAssistantTools();
-        sub.statusMessage = summary.slice(0, 160);
+        sub.statusMessage = sanitizePublicText(summary, 160);
         sub.updatedAt = new Date().toISOString();
         this.schedulePersist(state.parentAgentId);
       } else if (event.type === 'tool_call_completed') {
         const toolId = event.toolCallId || [...toolMap.keys()].find((key) => toolMap.get(key)?.name === event.toolName && toolMap.get(key)?.status === 'running') || `${sessionId}:tool:${toolMap.size + 1}`;
         const existing = toolMap.get(toolId);
-        const output = event.result ? String(redactSensitiveValue(event.result)).slice(0, 2_000) : undefined;
+        const fallback = existing ? undefined : normalizeManualTool(event.toolName);
+        const output = sanitizePublicText(event.result, 2_000);
+        const summary = existing?.summary || fallback?.summary || event.toolName;
+        const resolvedToolKind = existing?.toolKind || fallback?.toolKind;
+        const resolvedLabelParams = existing?.labelParams || fallback?.labelParams;
+        const safeDetail = resolvedToolKind === 'command' ? undefined : existing?.detail;
         toolMap.set(toolId, {
           id: toolId,
           name: existing?.name || event.toolName,
-          summary: existing?.summary || event.toolName,
-          ...(existing?.detail ? { detail: existing.detail } : {}),
+          summary,
+          toolKind: resolvedToolKind,
+          labelKey: existing?.labelKey || fallback?.labelKey,
+          ...(resolvedLabelParams ? { labelParams: resolvedLabelParams } : {}),
+          ...(existing?.target || fallback?.target ? { target: existing?.target || fallback?.target } : {}),
+          ...(safeDetail ? { detail: safeDetail } : {}),
           ...(output ? { output } : {}),
           status: event.success === false ? 'failed' : 'completed',
         });
         syncAssistantTools();
-        sub.statusMessage = (event.success === false
-          ? `Failed: ${existing?.summary || event.toolName}`
-          : existing?.summary || event.toolName).slice(0, 160);
+        sub.statusMessage = sanitizePublicText(
+          event.success === false
+            ? `Failed: ${existing?.summary || event.toolName}`
+            : existing?.summary || event.toolName,
+          160,
+        );
         sub.updatedAt = new Date().toISOString();
         this.schedulePersist(state.parentAgentId);
       } else if (event.type === 'approval_requested') {
-        const desc = cleanText(
-          String(redactSensitiveValue(event.description || event.toolName || event.approvalType || 'action')),
-          240,
-        ) || 'action';
-        sub.statusMessage = `Approval declined (headless): ${desc}`.slice(0, 160);
-        sub.updatedAt = new Date().toISOString();
-        this.appendBoard(state, {
-          agent: sub.name,
-          kind: 'status',
-          text: `@coordinator [approval_declined] ${desc}`,
-        });
-        this.appendMailbox(state, sub, 'status', `Approval requested and auto-declined for headless subagent: ${desc}`);
-        this.schedulePersist(state.parentAgentId);
-        if (typeof adapter.respondToApproval === 'function' && event.approvalId) {
-          void adapter.respondToApproval(event.approvalId, 'rejected').catch(() => undefined);
+        const desc = sanitizePublicText(event.description || event.toolName || event.approvalType || 'action', 240) || 'action';
+        const currentActive = this.activeRuns.get(sub.id);
+        const negotiatedTransport = currentActive?.attemptId === attemptId ? currentActive.transport : undefined;
+        const providerSessionId = currentActive?.attemptId === attemptId ? currentActive.providerSessionId : undefined;
+        const transportEstablished = Boolean(negotiatedTransport && providerSessionId);
+        const approvalCaps = transportEstablished
+          ? getRuntimeApprovalCapabilities(sub.runtimeType, negotiatedTransport)
+          : {
+              emitsRequests: false,
+              supportsDecision: false,
+              supportsCancellation: false,
+              supportsPendingReconciliation: false,
+              supportsRemoteDecision: false,
+            };
+        const canDeliverDecision = transportEstablished
+          && approvalCaps.supportsDecision
+          && typeof adapter.respondToApproval === 'function';
+        const consumerActive = this.hasActiveApprovalConsumer(state.parentAgentId);
+        const authIdentity = this.resolveAuthoritativeParentIdentity(state.parentAgentId, sub);
+        const hasAuthoritativeIdentity = Boolean(
+          authIdentity.workspaceId
+          && typeof authIdentity.policyRevision === 'number'
+          && authIdentity.policyRevision >= 1
+          && providerSessionId,
+        );
+
+        if (!canDeliverDecision) {
+          sub.statusMessage = sanitizePublicText(`Approval unsupported (${sub.runtimeType}): ${desc}`, 160);
+          sub.updatedAt = new Date().toISOString();
+          this.appendBoard(state, {
+            agent: sub.name,
+            kind: 'status',
+            text: `@coordinator [approval_unsupported] ${desc}`,
+          });
+          this.appendMailbox(
+            state,
+            sub,
+            'status',
+            `Approval requested on runtime '${sub.runtimeType}' which does not support interactive approval decisions; failed closed: ${desc}`,
+          );
+          this.schedulePersist(state.parentAgentId);
+          if (typeof adapter.respondToApproval === 'function' && event.approvalId) {
+            void adapter.respondToApproval(event.approvalId, 'rejected').catch(() => undefined);
+          }
+        } else if (!consumerActive || !event.approvalId || !hasAuthoritativeIdentity) {
+          const declineReason = !hasAuthoritativeIdentity
+            ? 'missing authoritative workspace/policy/session identity'
+            : 'headless subagent';
+          sub.statusMessage = sanitizePublicText(`Approval declined (${declineReason}): ${desc}`, 160);
+          sub.updatedAt = new Date().toISOString();
+          this.appendBoard(state, {
+            agent: sub.name,
+            kind: 'status',
+            text: `@coordinator [approval_declined] ${desc}`,
+          });
+          this.appendMailbox(state, sub, 'status', `Approval requested and auto-declined (${declineReason}): ${desc}`);
+          this.schedulePersist(state.parentAgentId);
+          if (event.approvalId) {
+            void adapter.respondToApproval!(event.approvalId, 'rejected').catch(() => undefined);
+          }
+        } else {
+          const createdAt = new Date().toISOString();
+          const expiresAt = new Date(Date.now() + this.approvalTimeoutMs).toISOString();
+          const approvalRecord: ScopedPendingWorkerApproval = {
+            approvalId: randomUUID(),
+            workspaceId: authIdentity.workspaceId!,
+            parentAgentId: state.parentAgentId,
+            workerRunId: sub.id,
+            attemptId,
+            providerSessionId: providerSessionId!,
+            providerApprovalId: event.approvalId,
+            policyRevision: authIdentity.policyRevision!,
+            operationFingerprint: computeApprovalOperationFingerprint(event, sub.id, attemptId),
+            expiresAt,
+            summary: desc,
+            status: 'pending',
+            createdAt,
+          };
+          const entry: PendingApprovalEntry = {
+            record: approvalRecord,
+            sub,
+            state,
+            adapter,
+            attemptId,
+          };
+          const expiryDelayMs = Math.max(10, Date.parse(expiresAt) - Date.now());
+          entry.timer = setTimeout(() => {
+            this.expirePendingApprovalEntry(entry, 'Approval timed out and was rejected');
+          }, expiryDelayMs);
+          entry.timer.unref?.();
+          this.pendingApprovals.set(approvalRecord.approvalId, entry);
+
+          sub.statusMessage = sanitizePublicText(`Approval requested: ${desc}`, 160);
+          sub.updatedAt = createdAt;
+          this.appendBoard(state, {
+            agent: sub.name,
+            kind: 'status',
+            text: `@coordinator [approval_requested] ${desc}`,
+          });
+          this.appendMailbox(state, sub, 'status', `Approval requested (${approvalRecord.approvalId}): ${desc}`);
+          this.schedulePersist(state.parentAgentId);
+
+          const snapshot = { ...approvalRecord };
+          if (this.onApprovalRequested) {
+            void Promise.resolve(this.onApprovalRequested(snapshot)).catch(() => undefined);
+          }
+          const consumers = this.approvalConsumers.get(state.parentAgentId);
+          if (consumers) {
+            for (const consumer of consumers) {
+              void Promise.resolve(consumer(snapshot)).catch(() => undefined);
+            }
+          }
         }
       } else if (event.type === 'question_asked') {
-        const qText = cleanText(
-          String(redactSensitiveValue((event.questions || []).map((q) => q.question).filter(Boolean).join(' | '))),
+        const qText = sanitizePublicText(
+          (event.questions || []).map((q) => q.question).filter(Boolean).join(' | '),
           1_000,
         ) || 'Clarification requested';
-        sub.statusMessage = `Question asked: ${qText}`.slice(0, 160);
+        sub.statusMessage = sanitizePublicText(`Question asked: ${qText}`, 160);
         sub.updatedAt = new Date().toISOString();
         this.appendBoard(state, {
           agent: sub.name,
@@ -968,6 +1721,9 @@ export class ManualSubagentManager {
 
     const activeRun: ActiveSubagentRun = {
       sessionId,
+      attemptId,
+      providerSessionId: undefined,
+      transport: undefined,
       adapter,
       unsubscribe,
       timeout,
@@ -975,6 +1731,7 @@ export class ManualSubagentManager {
       cancel: async (reason) => {
         activeRun.cancelled = true;
         this.cancelledSubagents.add(sub.id);
+        this.cancelPendingApprovalsForAttempt(sub.id, attemptId);
         finalize({ status: 'killed', error: reason || 'Stopped by parent session.' }, { skipShutdown: true });
         await this.trackShutdown(Promise.allSettled([adapter.cancel(sessionId), adapter.shutdown()]));
       },
@@ -982,17 +1739,30 @@ export class ManualSubagentManager {
     this.activeRuns.set(sub.id, activeRun);
 
     try {
-      const verifiedCwd = resolveVerifiedWorkspaceDir(sub.cwd);
+      const verifiedCwd = sub.worktreePath && sub.baseCwd
+        ? verifyProvisionedWorktree(sub.worktreePath, resolveVerifiedWorkspaceDir(sub.baseCwd))
+        : resolveVerifiedWorkspaceDir(sub.worktreePath || sub.cwd);
       const continuityCaps = adapter.getSessionContinuityCapabilities?.();
       const canResume = Boolean(isFollowUp && sub.providerSessionId && continuityCaps?.resumeAfterRestart);
       const fullPrompt = this.buildWorkerPrompt(state, sub, userPrompt, isFollowUp, !canResume);
+      const runtimeRole = roleForRuntime(sub.role);
+      const effectiveParentMax = this.resolveEffectiveParentMaxAccess(state.parentAgentId, parentMaxAccessMode);
+      const effectiveAccess = resolveEffectiveAccessMode({
+        role: sub.role.trim().toLowerCase(),
+        requestedAccessMode: sub.accessMode,
+        parentMaxAccessMode: effectiveParentMax,
+      });
+      if (!effectiveAccess.allowed) {
+        finalize({ status: 'failed', error: effectiveAccess.reason });
+        return;
+      }
       const spawnOptions: SpawnAgentOptions = {
         sessionId,
         missionId: syntheticMissionId,
         taskId: syntheticTaskId,
         prompt: fullPrompt,
-        role: roleForRuntime(sub.role),
-        accessMode: sub.accessMode,
+        role: runtimeRole,
+        accessMode: effectiveAccess.accessMode,
         model: sub.runtimeModelId,
         reasoningLevel: sub.reasoningLevel,
         cwd: verifiedCwd,
@@ -1010,9 +1780,15 @@ export class ManualSubagentManager {
         ]));
         return;
       }
+      const negotiatedTransport = resolveNegotiatedTransport(sub.runtimeType, adapter, sessionId, session);
+      activeRun.transport = negotiatedTransport;
       if (session?.runtimeSessionId) {
         sub.providerSessionId = session.runtimeSessionId;
+        activeRun.providerSessionId = session.runtimeSessionId;
         this.schedulePersist(state.parentAgentId);
+      }
+      if (!getRuntimeApprovalCapabilities(sub.runtimeType, negotiatedTransport).supportsDecision) {
+        this.cancelPendingApprovalsForAttempt(sub.id, attemptId);
       }
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
@@ -1027,6 +1803,8 @@ export class ManualSubagentManager {
     content: string,
   ): Promise<void> {
     try {
+      const initialParentMax = this.resolveEffectiveParentMaxAccess(parent.agentId, parent.maxAccessMode);
+      assertFollowUpAccessAllowed(sub, initialParentMax);
       const { profiles } = await this.loadLiveCatalog();
       if (this.closing || this.cancelledSubagents.has(sub.id) || sub.state === 'killed') {
         sub.state = 'killed';
@@ -1041,25 +1819,30 @@ export class ManualSubagentManager {
         sub.state = 'stopped';
         sub.failed = true;
         sub.error = `Account profile '${sub.accountProfileId}' is no longer connected.`;
-        sub.statusMessage = sub.error.slice(0, 160);
+        sub.statusMessage = sanitizePublicText(sub.error, 160);
         this.appendBoard(state, { agent: sub.name, kind: 'error', text: `@coordinator [failed] ${sub.error}` });
         this.appendMailbox(state, sub, 'error', sub.error);
         this.persistNow(parent.agentId);
         this.notifyWaiters(sub.id);
         return;
       }
+      const refreshedParentMax = this.resolveEffectiveParentMaxAccess(parent.agentId, parent.maxAccessMode);
+      assertFollowUpAccessAllowed(sub, refreshedParentMax);
       sub.state = 'working';
       sub.completedSignaled = false;
       sub.failed = false;
       sub.error = undefined;
       sub.updatedAt = new Date().toISOString();
       this.persistNow(parent.agentId);
-      void this.launchTurn(state, sub, profile, content, true);
+      void this.launchTurn(state, sub, profile, content, true, refreshedParentMax);
     } catch (error) {
       sub.state = 'stopped';
       sub.failed = true;
-      sub.error = error instanceof Error ? error.message : String(error);
-      sub.statusMessage = sub.error.slice(0, 160);
+      sub.error = sanitizePublicText(error instanceof Error ? error.message : String(error), 2_000) || 'Subagent follow-up failed.';
+      sub.statusMessage = sanitizePublicText(sub.error, 160);
+      this.pendingFollowUps.delete(sub.id);
+      this.appendBoard(state, { agent: sub.name, kind: 'error', text: `@coordinator [failed] ${sub.error}` });
+      this.appendMailbox(state, sub, 'error', sub.error);
       this.persistNow(parent.agentId);
       this.notifyWaiters(sub.id);
     }
@@ -1074,25 +1857,50 @@ export class ManualSubagentManager {
 
   list(parentAgentId: string): Record<string, unknown> {
     const state = this.loadParentState(parentAgentId);
-    const subagents = (state?.subagents || []).map((sub) => ({
-      id: sub.id,
-      conversationId: sub.id,
-      name: sub.name,
-      role: sub.role,
-      runtimeType: sub.runtimeType,
-      cliLabel: formatRuntimeCliLabel(sub.runtimeType),
-      modelCatalogId: sub.modelCatalogId,
-      model: formatSubagentModelLabel(sub),
-      ...(sub.reasoningLevel ? { reasoningLevel: sub.reasoningLevel } : {}),
-      accessMode: sub.accessMode,
-      state: sub.state,
-      ...(sub.completedSignaled ? { completedSignaled: true } : {}),
-      ...(sub.failed ? { failed: true } : {}),
-      ...(sub.error ? { error: sub.error } : {}),
-      ...(sub.latestOutput ? { latestOutput: sub.latestOutput.slice(0, 4_000) } : {}),
-      createdAt: sub.createdAt,
-      updatedAt: sub.updatedAt,
-    }));
+    const subagents = (state?.subagents || []).map((sub) => {
+      const cleanModel = formatCleanSubagentModel(sub);
+      const canonicalRole = sub.canonicalRole ?? roleForRuntime(sub.role);
+      const isolation = sub.isolation ?? 'shared';
+      const workspaceMode = sub.workspaceMode ?? (isolation === 'worktree' ? 'branch' : 'inherit');
+      const delegationDecision = sub.delegationDecision ?? computeDelegationDecisionForSubagent({
+        parentRuntimeType: state?.parentRuntimeType || 'antigravity',
+        targetRuntimeType: sub.runtimeType,
+        canonicalRole,
+        accessMode: sub.accessMode,
+        isolation,
+        requiresExactAccountOrModel: true,
+      });
+      return {
+        id: sub.id,
+        conversationId: sub.id,
+        name: sub.name,
+        role: sub.role,
+        canonicalRole,
+        runtimeType: sub.runtimeType,
+        cliLabel: formatRuntimeCliLabel(sub.runtimeType),
+        modelCatalogId: sub.modelCatalogId,
+        modelId: sub.runtimeModelId,
+        model: cleanModel,
+        modelDisplayName: cleanModel,
+        ...(sub.reasoningLevel ? { reasoningLevel: sub.reasoningLevel } : {}),
+        modelSource: 'requested' as const,
+        origin: 'managed' as const,
+        authority: 'controlled' as const,
+        outcome: managedWorkerOutcome(sub),
+        accessMode: sub.accessMode,
+        isolation,
+        workspaceMode,
+        ...(sub.worktreePath ? { worktreePath: sub.worktreePath } : {}),
+        delegationDecision,
+        state: sub.state,
+        ...(sub.completedSignaled ? { completedSignaled: true } : {}),
+        ...(sub.failed ? { failed: true } : {}),
+        ...(sub.error ? { error: sub.error } : {}),
+        ...(sub.latestOutput ? { latestOutput: sanitizePublicText(sub.latestOutput, 4_000) } : {}),
+        createdAt: sub.createdAt,
+        updatedAt: sub.updatedAt,
+      };
+    });
     const unreadMessages = (state?.mailbox || []).filter((msg) => !msg.read).length;
     return { parentAgentId, subagents, unreadMessages };
   }
@@ -1114,6 +1922,8 @@ export class ManualSubagentManager {
     if (target.state === 'killed') {
       throw Object.assign(new Error(`Subagent '${target.name}' was stopped/killed. Spawn a new subagent instead.`), { status: 409 });
     }
+    const effectiveParentMax = this.resolveEffectiveParentMaxAccess(parent.agentId, parent.maxAccessMode);
+    assertFollowUpAccessAllowed(target, effectiveParentMax);
 
     const userMsgIdx = target.messages.filter((m) => m.role === 'user').length + 1;
     target.messages.push({
@@ -1251,20 +2061,38 @@ export class ManualSubagentManager {
     return {
       completed,
       timedOut: !completed,
-      states: targets.map((sub) => ({
-        id: sub.id,
-        conversationId: sub.id,
-        name: sub.name,
-        role: sub.role,
-        runtimeType: sub.runtimeType,
-        cliLabel: formatRuntimeCliLabel(sub.runtimeType),
-        model: formatSubagentModelLabel(sub),
-        state: sub.state,
-        ...(sub.completedSignaled ? { completedSignaled: true } : {}),
-        ...(sub.failed ? { failed: true } : {}),
-        ...(sub.error ? { error: sub.error } : {}),
-        ...(sub.latestOutput ? { latestOutput: sub.latestOutput.slice(0, 8_000) } : {}),
-      })),
+      states: targets.map((sub) => {
+        const cleanModel = formatCleanSubagentModel(sub);
+        const isolation = sub.isolation ?? 'shared';
+        const workspaceMode = sub.workspaceMode ?? (isolation === 'worktree' ? 'branch' : 'inherit');
+        return {
+          id: sub.id,
+          conversationId: sub.id,
+          name: sub.name,
+          role: sub.role,
+          canonicalRole: sub.canonicalRole ?? roleForRuntime(sub.role),
+          runtimeType: sub.runtimeType,
+          cliLabel: formatRuntimeCliLabel(sub.runtimeType),
+          modelId: sub.runtimeModelId,
+          model: cleanModel,
+          modelDisplayName: cleanModel,
+          ...(sub.reasoningLevel ? { reasoningLevel: sub.reasoningLevel } : {}),
+          modelSource: 'requested' as const,
+          origin: 'managed' as const,
+          authority: 'controlled' as const,
+          outcome: managedWorkerOutcome(sub),
+          accessMode: sub.accessMode,
+          isolation,
+          workspaceMode,
+          ...(sub.worktreePath ? { worktreePath: sub.worktreePath } : {}),
+          ...(sub.delegationDecision ? { delegationDecision: sub.delegationDecision } : {}),
+          state: sub.state,
+          ...(sub.completedSignaled ? { completedSignaled: true } : {}),
+          ...(sub.failed ? { failed: true } : {}),
+          ...(sub.error ? { error: sub.error } : {}),
+          ...(sub.latestOutput ? { latestOutput: sanitizePublicText(sub.latestOutput, 8_000) } : {}),
+        };
+      }),
     };
   }
 
@@ -1289,11 +2117,13 @@ export class ManualSubagentManager {
       if (active) {
         void active.cancel(reason);
       } else if (target.state !== 'killed') {
+        this.cancelPendingApprovalsForAttempt(target.id);
         target.state = 'killed';
         target.completedSignaled = false;
         target.error = reason;
         target.statusMessage = reason.slice(0, 160);
         target.updatedAt = new Date().toISOString();
+        this.updateWorkerRunStatusInStore(target, 'killed', 'killed');
       }
       this.appendBoard(state, {
         agent: state.parentName || 'coordinator',
@@ -1326,11 +2156,13 @@ export class ManualSubagentManager {
     if (active) {
       await active.cancel(stopReason);
     } else if (target.state !== 'killed') {
+      this.cancelPendingApprovalsForAttempt(target.id);
       target.state = 'killed';
       target.completedSignaled = false;
       target.error = stopReason;
       target.statusMessage = stopReason.slice(0, 160);
       target.updatedAt = new Date().toISOString();
+      this.updateWorkerRunStatusInStore(target, 'killed', 'killed');
     }
     this.appendBoard(state, {
       agent: 'user',
@@ -1346,43 +2178,72 @@ export class ManualSubagentManager {
     const state = this.loadParentState(parent.id);
     if (!state || (!state.subagents.length && !state.board.length)) return undefined;
 
-    const parentModel = [formatRuntimeCliLabel(parent.runtimeType), parent.model].filter(Boolean).join(' · ');
+    const parentModelDisplay = formatCleanModelDisplayName(parent.model);
+    const parentReasoning = extractReasoningFromModelSlug(parent.model);
+    const coordWorking = state.subagents.some((s) => s.state === 'working');
     const coordinator: ManualSwarmMember = {
       name: 'coordinator',
       conversationId: parent.id,
       role: 'coordinator',
       runtimeType: parent.runtimeType,
-      ...(parentModel ? { model: parentModel } : {}),
-      state: state.subagents.some((s) => s.state === 'working') ? 'working' : 'waiting',
+      ...(parent.model ? { modelId: parent.model } : {}),
+      ...(parentModelDisplay ? { model: parentModelDisplay, modelDisplayName: parentModelDisplay } : {}),
+      ...(parentReasoning ? { reasoningLevel: parentReasoning } : {}),
+      modelSource: parent.model ? 'requested' : 'unknown',
+      origin: 'managed',
+      authority: 'controlled',
+      outcome: coordWorking ? 'running' : 'waiting',
+      state: coordWorking ? 'working' : 'waiting',
     };
 
-    const workerMembers: ManualSwarmMember[] = state.subagents.map((sub) => ({
-      name: sub.name,
-      conversationId: sub.id,
-      role: 'worker',
-      model: formatSubagentModelLabel(sub),
-      runtimeType: sub.runtimeType,
-      accessMode: sub.accessMode,
-      workspaceMode: 'inherit',
-      state: sub.state,
-      ...(sub.completedSignaled ? { completedSignaled: true } : {}),
-      ...(sub.failed ? { failed: true } : {}),
-      ...(sub.error ? { error: sub.error } : {}),
-      ...(sub.statusMessage ? { statusMessage: sub.statusMessage } : {}),
-      task: sub.instruction.slice(0, 240),
-    }));
+    const workerMembers: ManualSwarmMember[] = state.subagents.map((sub) => {
+      const cleanModel = formatCleanSubagentModel(sub);
+      return {
+        name: sub.name,
+        conversationId: sub.id,
+        role: 'worker',
+        model: cleanModel,
+        modelId: sub.runtimeModelId,
+        modelDisplayName: cleanModel,
+        ...(sub.reasoningLevel ? { reasoningLevel: sub.reasoningLevel } : {}),
+        modelSource: 'requested',
+        origin: 'managed',
+        authority: 'controlled',
+        outcome: managedWorkerOutcome(sub),
+        runtimeType: sub.runtimeType,
+        accessMode: sub.accessMode,
+        workspaceMode: sub.workspaceMode ?? (sub.isolation === 'worktree' ? 'branch' : 'inherit'),
+        state: sub.state,
+        ...(sub.completedSignaled ? { completedSignaled: true } : {}),
+        ...(sub.failed ? { failed: true } : {}),
+        ...(sub.error ? { error: sanitizePublicText(sub.error, 400) } : {}),
+        ...(sub.statusMessage ? { statusMessage: sanitizePublicText(sub.statusMessage, 160) } : {}),
+        task: sanitizePublicText(sub.instruction, 240) || '',
+      };
+    });
 
-    const subagents: ManualSwarmSubagent[] = state.subagents.map((sub) => ({
-      conversationId: sub.id,
-      role: sub.name,
-      typeName: formatRuntimeCliLabel(sub.runtimeType),
-      model: formatSubagentModelLabel(sub),
-      state: sub.state === 'working' || sub.state === 'waiting' ? 'alive' : 'stopped',
-    }));
+    const subagents: ManualSwarmSubagent[] = state.subagents.map((sub) => {
+      const cleanModel = formatCleanSubagentModel(sub);
+      return {
+        conversationId: sub.id,
+        role: sub.name,
+        typeName: formatRuntimeCliLabel(sub.runtimeType),
+        model: cleanModel,
+        runtimeType: sub.runtimeType,
+        modelId: sub.runtimeModelId,
+        modelDisplayName: cleanModel,
+        ...(sub.reasoningLevel ? { reasoningLevel: sub.reasoningLevel } : {}),
+        modelSource: 'requested',
+        origin: 'managed',
+        authority: 'controlled',
+        outcome: managedWorkerOutcome(sub),
+        state: sub.state === 'working' || sub.state === 'waiting' ? 'alive' : 'stopped',
+      };
+    });
 
     const latestBoardSeq = state.board.length ? state.board[state.board.length - 1].seq : 0;
     return {
-      title: state.title || 'Cross-CLI Subagents',
+      title: sanitizePublicText(state.title, 120) || 'Cross-CLI Subagents',
       members: [coordinator, ...workerMembers],
       subagents,
       totalBoardCount: state.board.length,
@@ -1397,7 +2258,11 @@ export class ManualSubagentManager {
     const filtered = options.beforeSeq !== undefined
       ? all.filter((msg) => msg.seq < options.beforeSeq!)
       : all;
-    const messages = filtered.slice(-limit);
+    const messages = filtered.slice(-limit).map((msg) => ({
+      ...msg,
+      agent: sanitizePublicText(msg.agent, 120) || 'agent',
+      text: sanitizePublicText(msg.text, 8_000) || '',
+    }));
     return {
       messages,
       totalCount: all.length,
@@ -1436,7 +2301,7 @@ export class ManualSubagentManager {
     const state = this.loadParentState(parentAgentId);
     if (!state || !state.subagents.length) return [];
     return state.subagents.map((sub) => {
-      const modelLabel = formatSubagentModelLabel(sub);
+      const modelLabel = formatCleanSubagentModel(sub);
       const stoppedWithoutCompletion = sub.state === 'killed' || (sub.state === 'stopped' && !sub.completedSignaled);
       const status: ManualToolItem['status'] = sub.failed || stoppedWithoutCompletion
         ? 'failed'
@@ -1448,28 +2313,41 @@ export class ManualSubagentManager {
         : sub.state === 'stopped' && !sub.failed && !sub.completedSignaled
           ? ' · stopped'
           : '';
-      const output = sub.latestOutput
-        ? sub.latestOutput.slice(0, 2_000)
+      const rawOutput = sub.latestOutput
+        ? sub.latestOutput
         : sub.error
           ? sub.error
           : stoppedWithoutCompletion
             ? (sub.state === 'killed' ? 'Stopped by parent session.' : 'Subagent stopped before completing.')
             : undefined;
+      const output = sanitizePublicText(rawOutput, 2_000);
+      const detail = sanitizePublicText(sub.instruction, 240);
       return {
         id: `atris-subagent:${sub.id}`,
         name: 'agent_spawn',
         summary: `${sub.name} (${modelLabel})${statusSuffix}`,
-        detail: sub.instruction.slice(0, 240),
+        ...(detail ? { detail } : {}),
         ...(output ? { output } : {}),
         status,
         mcpServer: 'atris_workspace',
         mcpTool: 'agent_spawn',
         toolCategory: 'subagent',
+        toolKind: 'subagent',
+        labelKey: 'tool.subagent',
+        target: sub.name,
         subagent: {
           conversationId: sub.id,
           role: sub.name,
           typeName: formatRuntimeCliLabel(sub.runtimeType),
           model: modelLabel,
+          runtimeType: sub.runtimeType,
+          modelId: sub.runtimeModelId,
+          modelDisplayName: modelLabel,
+          ...(sub.reasoningLevel ? { reasoningLevel: sub.reasoningLevel } : {}),
+          modelSource: 'requested',
+          origin: 'managed',
+          authority: 'controlled',
+          outcome: managedWorkerOutcome(sub),
         },
       };
     });
@@ -1507,6 +2385,11 @@ export class ManualSubagentManager {
   async closeAll(): Promise<void> {
     this.closing = true;
     this.pendingFollowUps.clear();
+    for (const entry of this.pendingApprovals.values()) {
+      if (entry.record.status === 'pending') {
+        this.expirePendingApprovalEntry(entry, 'Manager shutting down');
+      }
+    }
     const runs = [...this.activeRuns.values()];
     for (const subId of this.activeRuns.keys()) {
       this.cancelledSubagents.add(subId);
