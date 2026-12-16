@@ -113,7 +113,8 @@ function publicMessage(record: unknown, line: string, sessionId: string): Manual
       if (payload.name === 'request_user_input') question = publicQuestion(payload.arguments, nonempty(payload.call_id) || '');
     } else if (payload.type === 'function_call_output' || payload.type === 'custom_tool_call_output') {
       role = 'tool'; kind = 'tool-result'; text = 'Tool returned. Open Code to inspect its output.';
-      if (typeof payload.failed === 'boolean') failed = payload.failed;
+      // An output record ends this invocation even when Codex omits the optional failure flag.
+      failed = payload.failed === true || payload.status === 'failed';
     } else return undefined;
   } else return undefined;
 
@@ -126,7 +127,11 @@ function publicMessage(record: unknown, line: string, sessionId: string): Manual
     : `raw:${createHash('sha256').update(line).digest('hex').slice(0, 24)}`;
   const id = `${sessionId}:${providerId || fallback}`;
   if (question && !question.id) question.id = id;
-  return {id, role, text, ...(toolName ? {toolName} : {}), ...(question ? {question} : {}), ...(failed !== undefined ? {failed} : {})};
+  // Keep request/result message IDs distinct while pairing out-of-order tool results.
+  const toolUseId = role === 'tool' && callId
+    ? createHash('sha256').update(sessionId).update('\0').update(callId).digest('hex')
+    : undefined;
+  return {id, role, text, ...(toolUseId ? {toolUseId} : {}), ...(toolName ? {toolName} : {}), ...(question ? {question} : {}), ...(failed !== undefined ? {failed} : {})};
 }
 
 function history(): PublicHistory {

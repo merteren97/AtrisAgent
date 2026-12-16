@@ -163,6 +163,48 @@ const manualHtml = renderToStaticMarkup(
     pending: false,
     draft: 'Urgent correction',
     files: [],
+    permissionControl: createElement('button', { type: 'button', 'data-testid': 'perm-control' }, 'Perm'),
+    webAgentControl: createElement('button', { type: 'button', 'data-testid': 'mcp-control' }, 'MCP'),
+    onDraft: () => {},
+    onAddFiles: () => {},
+    onRemoveFile: () => {},
+    onSend: () => {},
+    onMemory: () => {},
+    onHandOffToOrchestrator: () => {},
+    onApply: async () => true,
+  }),
+);
+assert.doesNotMatch(manualHtml, />Steer</);
+assert.doesNotMatch(manualHtml, />Queue</);
+assert.doesNotMatch(manualHtml, />Send</);
+assert.match(manualHtml, /type="submit"[^>]*aria-label="Send"/);
+assert.doesNotMatch(manualHtml, /Shift\+Enter for a new line/);
+assert.doesNotMatch(manualHtml, /Drag the handle to resize/);
+
+const permIdx = manualHtml.indexOf('data-testid="perm-control"');
+const modelIdx = manualHtml.indexOf('Choose CLI and model');
+const attachIdx = manualHtml.indexOf('Attach files or images');
+const mcpIdx = manualHtml.indexOf('data-testid="mcp-control"');
+const memoryIdx = manualHtml.indexOf('Open memory and references');
+const handoffIdx = manualHtml.indexOf('Hand off to Orchestrator');
+const sendIdx = manualHtml.indexOf('aria-label="Send"');
+assert.ok(permIdx !== -1 && modelIdx !== -1 && permIdx < modelIdx, 'Manual places permissions before model/reasoning');
+assert.ok(
+  modelIdx < attachIdx && attachIdx < mcpIdx && mcpIdx < memoryIdx && memoryIdx < handoffIdx && handoffIdx < sendIdx,
+  'Manual places right-side controls in attachment -> MCP -> memory -> handoff -> send order',
+);
+
+const openCodeManualHtml = renderToStaticMarkup(
+  createElement(ManualComposer, {
+    agent: { ...composerAgent, runtimeType: 'opencode', name: 'OpenCode' },
+    agents: [composerAgent],
+    live: true,
+    native: true,
+    pending: false,
+    draft: 'Check',
+    files: [],
+    autoApprove: { available: true, enabled: false },
+    onAutoApprove: async () => {},
     onDraft: () => {},
     onAddFiles: () => {},
     onRemoveFile: () => {},
@@ -170,9 +212,10 @@ const manualHtml = renderToStaticMarkup(
     onApply: async () => true,
   }),
 );
-assert.doesNotMatch(manualHtml, />Steer</);
-assert.doesNotMatch(manualHtml, />Queue</);
-assert.match(manualHtml, />Send</);
+assert.ok(
+  openCodeManualHtml.indexOf('Enable OpenCode auto-approve') < openCodeManualHtml.indexOf('Choose CLI and model'),
+  'Manual places OpenCode auto-approve permission before model/reasoning',
+);
 
 const planningHtml = renderToStaticMarkup(
   createElement(ManualComposer, {
@@ -193,6 +236,8 @@ const planningHtml = renderToStaticMarkup(
 );
 assert.doesNotMatch(planningHtml, />Steer</);
 assert.match(planningHtml, />Send</);
+assert.match(planningHtml, /Shift\+Enter for a new line/);
+assert.match(planningHtml, /Drag the handle to resize/);
 
 console.log('Manual composer attachment validation passed.');
 console.log('Manual attachment send navigation, identity, failure and deletion regressions passed.');

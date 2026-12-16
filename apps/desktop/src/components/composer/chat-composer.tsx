@@ -5,6 +5,7 @@ import {
   AtSign,
   Clock3,
   FileText,
+  Globe,
   Loader2,
   Paperclip,
   Send,
@@ -15,12 +16,17 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { trustProfileToUnifiedPermissionMode } from '@atris-agent-code/domain';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { OrchestratorModelSelector } from '@/components/orchestrator/orchestrator-model-selector';
 import { OrchestratorPreferenceFields } from '@/components/orchestrator/orchestrator-defaults';
 import { TierRoutingPopover } from '@/components/orchestrator/tier-routing-popover';
-import { TrustModeSelector } from './trust-mode-selector';
+import { useMcpLinks } from '../manual/mcp-connections';
+import { WebAgentButton, type TurnWorker } from '@/components/orchestrator/web-agent-button';
+import { PermissionModeSelector } from '@/components/shared/PermissionModeSelector';
+import { AutomationSettingsFields } from './trust-mode-selector';
+import { useOrchestrationGraphStore } from '@/stores/orchestration-graph-store';
 import { useOrchestratorAttachments, canPreviewAttachment } from '@/stores/orchestrator-attachments-store';
 import { useOrchestratorPreferences, useOrchestratorPreferencesStore } from '@/stores/orchestrator-preferences-store';
 import { useMissionStore, type StartMissionOptions, type TurnDelivery } from '@/stores/mission-store';
@@ -43,12 +49,6 @@ const COMMANDS = [
   { id: 'review', label: 'Request a focused review' },
   { id: 'summarize', label: 'Summarize the current work' },
 ];
-const MODE_LABELS = {
-  auto: 'Auto',
-  research: 'Research · read-only',
-  plan: 'Plan · no execution',
-  execute: 'Execute & verify',
-};
 
 function ComposerAttachmentChip({
   file,
@@ -132,6 +132,8 @@ export function ChatComposer() {
   const [integrationNotice, setIntegrationNotice] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const [cancelling, setCancelling] = useState(false);
+  const [scopedFullAccessByIdentity, setScopedFullAccessByIdentity] = useState<Record<string, boolean>>({});
+  const snapshot = useOrchestrationGraphStore((state) => (missionId ? state.snapshotsByMission[missionId] : undefined));
   const { missions, loading, pendingMissionStart, composerInput, setComposerInput, queuedTurns, error } = useMissionStore(useShallow((state) => ({
     missions: state.missions,
     loading: state.loading,
@@ -150,6 +152,27 @@ export function ChatComposer() {
   const mission = missions.find((item) => item.id === missionId);
   const busy = Boolean(mission && !TERMINAL.has(mission.status));
   const locked = sending || attachmentState.uploading || loading || Boolean(pendingMissionStart) || !workspaceId;
+  const isV4Thread = Boolean(
+    (mission as { engine?: string } | undefined)?.engine === 'v4_thread'
+    || (snapshot?.mission as { engine?: string } | undefined)?.engine === 'v4_thread'
+    || (snapshot as { engine?: string } | undefined)?.engine === 'v4_thread',
+  );
+  const isIsolated = Boolean(
+    snapshot?.tasks.some((task) => Boolean(task.worktreeId))
+    || snapshot?.agents.some((agent) => Boolean(agent.worktreeId) || agent.workspaceMode === 'worktree' || agent.workspaceMode === 'isolated'),
+  );
+  const isReadOnlyWorkMode = preferences.workMode === 'research' || preferences.workMode === 'plan';
+  const permissionScopeKey = missionId
+    ? `mission:${missionId}`
+    : `workspace:${workspaceId || 'default'}`;
+  const hasScopedFullAccess = !isV4Thread && Boolean(scopedFullAccessByIdentity[permissionScopeKey]);
+  const [worker, setWorker] = useState<TurnWorker>();
+  const turnWorker = worker?.scope === scopeKey ? worker : undefined;
+  const webLinks = useMcpLinks(turnWorker ? workspaceId ?? undefined : undefined);
+  const workerReady = turnWorker && webLinks.some(item => item.id === turnWorker.id && item.kind === 'worker'
+    && item.workspaceId === workspaceId && item.status === 'ready' && item.connected);
+  const mcpRoleKeys = Object.keys(externalMcpRoles);
+  const mcpSummary = mcpRoleKeys.filter((key) => !key.startsWith('profile:')).join(', ');
   const preferredCoordinatorModel = discoveredModels.find((m) => m.catalogId === preferences.selectedModel);
   const directive = useMemo(
     () => parseAgentDirective(message, discoveredModels, 'Orchestrator', { preferredRuntimeType: preferredCoordinatorModel?.runtimeType }),
@@ -203,13 +226,14 @@ export function ChatComposer() {
 
   const submit = async () => {
     if (locked || !serviceOnline || !hasModel || route.error || (!message.trim() && !attachmentState.files.length)) return;
+    if (turnWorker && !workerReady) return;
     setSending(true);
     setLocalError(null);
     setDeliveryFeedback(null);
     const submittedKey = scopeKey;
     const submittedMissionId = missionId;
     const submittedWorkspaceId = workspaceId;
-    const submittedDelivery = delivery;
+    const submittedDelivery = turnWorker ? 'queue' : delivery;
     const submittedBusy = busy;
     const submittedPreferences = preferences;
     const submittedMessage = message;
@@ -228,7 +252,7 @@ export function ChatComposer() {
 
       const options: StartMissionOptions = {
         teamTemplate: submittedPreferences.teamTemplate,
-        externalMcpRoles,
+        externalMcpRoles: turnWorker ? { ...externalMcpRoles, [turnWorker.role]: turnWorker.id } : externalMcpRoles,
         agentProfileIds: submittedPreferences.agentProfileIds,
         trustMode: submittedPreferences.trustMode,
         automationSettings: submittedPreferences.automationSettings,
@@ -260,6 +284,7 @@ export function ChatComposer() {
       const result = useMissionStore.getState();
       if (result.error) throw new Error(result.error);
 
+      if (turnWorker) setWorker(current => current === turnWorker ? undefined : current);
       const prefStore = useOrchestratorPreferencesStore.getState();
       const destination = submittedMissionId || result.activeMissionId;
       const destinationKey = destination ? `conversation:${destination}` : submittedKey;
@@ -346,10 +371,30 @@ export function ChatComposer() {
     <div className="shrink-0 border-t border-border bg-background">
       <div className="mx-auto max-w-4xl px-4 py-3">
         {busy && (
-          <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-            <Clock3 className="h-3.5 w-3.5" />
-            <span>{t('Work is in progress. Keep the conversation going.')}</span>
-            {queued > 0 && <span className="ml-auto">{t('{count} queued', { count: queued })}</span>}
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+            <div className="flex min-w-0 items-center gap-2">
+              <Clock3 className="h-3.5 w-3.5 shrink-0" />
+              <span>{t('Work is in progress. Keep the conversation going.')}</span>
+              {queued > 0 && <span className="tabular-nums">{t('{count} queued', { count: queued })}</span>}
+            </div>
+            <div className="flex items-center gap-1.5">
+              {delivery === 'steer' && supportsLiveSteer && !steerDowngradePreview && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400">
+                  <Zap className="h-2.5 w-2.5" />{t('Live Steer')}
+                </span>
+              )}
+              <select
+                aria-label={t('Message delivery')}
+                className="h-7 max-w-full rounded-md border border-input bg-background px-2 text-xs text-foreground"
+                value={delivery}
+                disabled={Boolean(turnWorker)}
+                onChange={(event) => setDelivery(event.target.value as TurnDelivery)}
+              >
+                <option value="queue">{t('Queue for next turn')}</option>
+                <option value="steer">{t('Guide current work (Steer)')}</option>
+                <option value="stop_and_replan">{t('Stop and replan')}</option>
+              </select>
+            </div>
           </div>
         )}
         {(directive.dynamicAgent || directive.teamWideModel) && (
@@ -489,25 +534,90 @@ export function ChatComposer() {
             }}
           />
 
-          <div className="mt-1 flex items-center justify-between gap-2 border-t border-border/70 pt-2">
-            <div className="flex items-center gap-0.5">
+          {turnWorker && <div role="status" className="flex items-center gap-2 py-1 text-xs text-muted-foreground">
+            <Globe className="size-3.5 shrink-0" />
+            <span>{t('Web worker for this turn')} · {turnWorker.role}</span>
+            {!workerReady && <span>{t('The selected web worker is not connected. Pair it in the worker inbox or remove it.')}</span>}
+            <Button type="button" variant="ghost" size="icon" className="ml-auto size-7 shrink-0" disabled={sending}
+              aria-label={t('Remove worker from this turn')} onClick={() => setWorker(undefined)}>×</Button>
+          </div>}
+          <div className="mt-1 flex flex-wrap items-center justify-between gap-1.5 border-t border-border/70 pt-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-0.5">
+              <PermissionModeSelector
+                scopeKey={permissionScopeKey}
+                scopeType={missionId ? 'mission' : 'workspace'}
+                runtimeType={activeCoordinatorModel?.runtimeType || 'codex'}
+                role={isV4Thread ? 'orchestrator' : (isReadOnlyWorkMode ? 'researcher' : 'builder')}
+                scope="orchestrator"
+                workspaceId={workspaceId}
+                sessionId={missionId ?? undefined}
+                isolated={isIsolated}
+                capabilities={activeRuntimeStatus?.adapterCapabilities}
+                compactTrigger
+                side="top"
+                align="start"
+                initialMode={
+                  isV4Thread
+                    ? 'read_only'
+                    : hasScopedFullAccess
+                      ? 'full_access'
+                      : isReadOnlyWorkMode
+                        ? 'read_only'
+                        : trustProfileToUnifiedPermissionMode(
+                            preferences.trustMode === 'Autonomous' ? 'auto' : 'ask',
+                          )
+                }
+                onApplyMode={(nextMode, context) => {
+                  if (nextMode === 'full_access') {
+                    // Keep full_access scoped strictly to this execution identity; never mutate global Autonomous.
+                    if (context.fullAccessConfirmed && !isV4Thread) {
+                      setScopedFullAccessByIdentity((prev) => ({
+                        ...prev,
+                        [permissionScopeKey]: true,
+                      }));
+                    }
+                    return;
+                  }
+                  setScopedFullAccessByIdentity((prev) => {
+                    if (!prev[permissionScopeKey]) return prev;
+                    const { [permissionScopeKey]: _removed, ...rest } = prev;
+                    return rest;
+                  });
+                  if (isV4Thread) {
+                    return;
+                  }
+                  if (nextMode === 'read_only') {
+                    updatePreferences({ workMode: 'plan' });
+                    return;
+                  }
+                  const nextTrustMode = nextMode === 'auto_safe'
+                    ? 'Autonomous'
+                    : preferences.trustMode === 'Autonomous'
+                      ? 'Balanced'
+                      : preferences.trustMode;
+                  updatePreferences({
+                    trustMode: nextTrustMode,
+                    ...(isReadOnlyWorkMode ? { workMode: 'auto' } : {}),
+                  });
+                }}
+              />
               <Button
                 type="button"
                 variant="ghost"
                 size="icon"
                 aria-label={t('Attach files')}
-                className="h-8 w-8 text-muted-foreground"
+                className="h-7 w-7 text-muted-foreground"
                 disabled={locked}
                 onClick={() => fileRef.current?.click()}
               >
-                <Paperclip className="h-4 w-4" />
+                <Paperclip className="h-3.5 w-3.5" />
               </Button>
               <Button
                 type="button"
                 variant="ghost"
                 size="icon"
                 aria-label={t('Target a specialist')}
-                className="h-8 w-8 text-muted-foreground"
+                className="h-7 w-7 text-muted-foreground"
                 disabled={locked}
                 onClick={() => {
                   setMessage(`${message}${message ? ' ' : ''}@`);
@@ -515,14 +625,14 @@ export function ChatComposer() {
                   textareaRef.current?.focus();
                 }}
               >
-                <AtSign className="h-4 w-4" />
+                <AtSign className="h-3.5 w-3.5" />
               </Button>
               <Button
                 type="button"
                 variant="ghost"
                 size="icon"
                 aria-label={t('Mission commands')}
-                className="hidden h-8 w-8 text-muted-foreground sm:flex"
+                className="h-7 w-7 text-muted-foreground"
                 disabled={locked}
                 onClick={() => {
                   setMessage('/');
@@ -530,10 +640,26 @@ export function ChatComposer() {
                   textareaRef.current?.focus();
                 }}
               >
-                <Terminal className="h-4 w-4" />
+                <Terminal className="h-3.5 w-3.5" />
               </Button>
             </div>
-            <div className="flex min-w-0 items-center gap-1">
+            <div className="flex min-w-0 flex-wrap items-center justify-end gap-1">
+              <WebAgentButton draft={message} onWorker={next => { setDelivery('queue'); setWorker(next); }} disabled={sending} />
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                aria-label={t('Conversation settings')}
+                title={t('Work settings')}
+                className="h-7 gap-1 px-1.5 text-xs text-muted-foreground hover:text-foreground"
+                onClick={() => {
+                  setSaveNotice('');
+                  setSettingsOpen(true);
+                }}
+              >
+                <Settings2 className="h-3.5 w-3.5 shrink-0" />
+              </Button>
+              <TierRoutingPopover compact align="end" side="top" />
               <OrchestratorModelSelector />
               {busy && missionId && (
                 <Button
@@ -544,7 +670,7 @@ export function ChatComposer() {
                   title={t('Stop / Cancel Run')}
                   disabled={cancelling}
                   onClick={() => void handleStopMission()}
-                  className="h-8 gap-1.5 px-2.5 text-xs font-medium text-destructive hover:bg-destructive/10 hover:text-destructive"
+                  className="h-7 gap-1 px-2 text-xs font-medium text-destructive hover:bg-destructive/10 hover:text-destructive"
                 >
                   {cancelling ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -557,71 +683,15 @@ export function ChatComposer() {
               <Button
                 type="button"
                 size="icon"
-                className="h-8 w-8 shrink-0"
+                className="h-7 w-7 shrink-0"
                 aria-label={busy ? t('Send with {delivery} delivery', { delivery }) : missionId ? t('Continue conversation') : t('Send mission')}
-                disabled={locked || !serviceOnline || !hasModel || Boolean(route.error) || (!message.trim() && !attachmentState.files.length)}
+                disabled={locked || Boolean(turnWorker && !workerReady) || !serviceOnline || !hasModel || Boolean(route.error) || (!message.trim() && !attachmentState.files.length)}
                 onClick={() => void submit()}
               >
-                {sending || attachmentState.uploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+                {sending || attachmentState.uploading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
               </Button>
             </div>
           </div>
-        </div>
-
-        <div className="mt-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
-          <div className="flex min-w-0 flex-wrap items-center gap-1">
-            <TierRoutingPopover />
-            <TrustModeSelector
-              value={preferences.trustMode}
-              onChange={(trustMode) => updatePreferences({ trustMode })}
-              runtimeType={activeCoordinatorModel?.runtimeType}
-              workMode={preferences.workMode}
-              capabilities={activeRuntimeStatus?.adapterCapabilities}
-            />
-            {Object.keys(externalMcpRoles).length > 0 && <span className="max-w-48 truncate text-[11px] font-medium text-primary" title={t('Workspace MCP assignments override native worker routing')}>MCP · {Object.keys(externalMcpRoles).filter(key => !key.startsWith('profile:')).join(', ') || t('Specialist profiles')}</span>}
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              aria-label={t('Conversation settings')}
-              className="h-7 gap-1.5 px-2 text-xs text-muted-foreground"
-              onClick={() => {
-                setSaveNotice('');
-                setSettingsOpen(true);
-              }}
-            >
-              <Settings2 className="h-3.5 w-3.5" />
-              {t('Work settings')}
-            </Button>
-            <span className="px-1 text-[11px] text-muted-foreground">
-              {t(MODE_LABELS[preferences.workMode])}
-              {preferences.teamLaunch === 'confirm' ? ` · ${t('team approval')}` : ''}
-              {preferences.modelScope === 'all' ? ` · ${t('model for everyone')}` : ''}
-            </span>
-          </div>
-          {busy ? (
-            <div className="flex items-center gap-1.5">
-              {delivery === 'steer' && supportsLiveSteer && !steerDowngradePreview && (
-                <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400">
-                  <Zap className="h-2.5 w-2.5" />{t('Live Steer')}
-                </span>
-              )}
-              <select
-                aria-label={t('Message delivery')}
-                className="h-7 max-w-full rounded-md border border-input bg-background px-2 text-xs"
-                value={delivery}
-                onChange={(event) => setDelivery(event.target.value as TurnDelivery)}
-              >
-                <option value="queue">{t('Queue for next turn')}</option>
-                <option value="steer">{t('Guide current work (Steer)')}</option>
-                <option value="stop_and_replan">{t('Stop and replan')}</option>
-              </select>
-            </div>
-          ) : (
-            <span className="hidden text-[11px] text-muted-foreground sm:inline">
-              {t('Enter to send · Shift+Enter for a new line · Drag handle to resize')}
-            </span>
-          )}
         </div>
 
         {visibleError && <p role="alert" className="mt-2 break-words text-xs text-destructive">{visibleError}</p>}
@@ -669,14 +739,25 @@ export function ChatComposer() {
       </div>
 
       <Dialog open={settingsOpen} onOpenChange={setSettingsOpen}>
-        <DialogContent className="max-w-xl">
+        <DialogContent className="max-h-[85vh] max-w-xl overflow-y-auto">
           <DialogHeader>
             <DialogTitle>{t('Conversation settings')}</DialogTitle>
             <DialogDescription>
               {t('These choices apply to this conversation and its next turns. Active workers keep their current settings.')}
             </DialogDescription>
           </DialogHeader>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+            <span>{isIsolated ? t('Isolated worktree') : t('Workspace')}</span>
+            <Button type="button" variant="outline" size="sm" onClick={() => { setSettingsOpen(false); useSettingsStore.getState().setActiveView('agents'); }}>
+              <Globe className="size-4" />{mcpRoleKeys.length ? t('MCP routing: {roles}', { roles: mcpSummary || t('Specialist profiles') }) : t('MCP routing')}
+            </Button>
+          </div>
           <OrchestratorPreferenceFields value={preferences} onChange={updatePreferences} />
+          <div className="border-t border-border pt-3">
+            <h3 className="mb-1 text-xs font-semibold text-foreground">{t('Automation settings')}</h3>
+            <AutomationSettingsFields compact automationSettings={preferences.automationSettings}
+              setAutomationSettings={patch => updatePreferences({ automationSettings: { ...preferences.automationSettings, ...patch } })} />
+          </div>
           <div className="flex flex-wrap gap-2 border-t border-border pt-4">
             <Button
               variant="outline"

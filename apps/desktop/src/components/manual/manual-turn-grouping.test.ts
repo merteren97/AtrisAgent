@@ -9,6 +9,18 @@ import { TurnProcessView, formatToolSummary } from '@/components/shared/TurnProc
 import { ManualSwarmPanel } from './manual-swarm-panel';
 import { groupManualMessagesIntoTurns, resolveStableTurnKeys } from './manual-turn-grouping';
 
+test('settled tool history stops spinning while retaining explicit failures and live turns', () => {
+  const tools = [tool('a', 'exec', 'running'), tool('b', 'wait', 'failed')];
+  const history = renderToStaticMarkup(createElement(TurnProcessView, { tools, settled: true }));
+  assert.doesNotMatch(history, /animate-spin/);
+  assert.match(history, /text-destructive/);
+  assert.match(history, /Worked/);
+  assert.equal(tools[0].status, 'running');
+  const live = renderToStaticMarkup(createElement(TurnProcessView, { tools, settled: false }));
+  assert.match(live, /animate-spin/);
+  assert.match(live, /Working/);
+});
+
 function tool(id: string, name = 'read_file', status: ManualToolItem['status'] = 'completed'): ManualToolItem {
   return { id, name, summary: `${name}:${id}`, status };
 }

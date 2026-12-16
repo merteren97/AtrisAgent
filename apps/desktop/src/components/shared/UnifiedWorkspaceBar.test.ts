@@ -11,7 +11,7 @@ import {
   requestExecutionHandoff,
 } from './UnifiedWorkspaceBar';
 
-test('UnifiedWorkspaceBar renders all 3 control groups cleanly in direct and orchestrator modes', () => {
+test('UnifiedWorkspaceBar keeps settings in Direct and avoids duplicate Orchestrator controls', () => {
   const directHtml = renderToStaticMarkup(
     createElement(UnifiedWorkspaceBar, {
       mode: 'direct',
@@ -69,18 +69,18 @@ test('UnifiedWorkspaceBar renders all 3 control groups cleanly in direct and orc
   );
 
   assert.match(orchestratorHtml, /data-control-group="mode"/);
-  assert.match(orchestratorHtml, /data-control-group="team-routes"/);
+  assert.doesNotMatch(orchestratorHtml, /data-control-group="team-routes"/);
   assert.match(orchestratorHtml, /data-control-group="permissions-isolation"/);
   assert.match(orchestratorHtml, /Open in Direct/);
   assert.match(orchestratorHtml, /Chat/);
   assert.match(orchestratorHtml, /Split/);
   assert.match(orchestratorHtml, /Canvas/);
-  assert.match(orchestratorHtml, /Claude Code · Claude Sonnet 4\.6 \(medium\)/);
-  assert.match(orchestratorHtml, /Team Defaults/);
-  assert.match(orchestratorHtml, /Isolated worktree/);
+  assert.doesNotMatch(orchestratorHtml, /Claude Code · Claude Sonnet 4\.6 \(medium\)/);
+  assert.doesNotMatch(orchestratorHtml, /Team Defaults/);
+  assert.doesNotMatch(orchestratorHtml, /Isolated worktree/);
   assert.match(orchestratorHtml, /3 active/);
   assert.match(orchestratorHtml, /running/);
-  assert.match(orchestratorHtml, /Auto-safe/);
+  assert.doesNotMatch(orchestratorHtml, /Auto-safe/);
 });
 
 test('UnifiedWorkspaceBar enforces Tailwind v4 semantic tokens without hardcoded amber, emerald, or zinc classes', () => {
@@ -375,7 +375,7 @@ test('requestExecutionHandoff serializes gateway contract, parses nested handoff
   assert.match(missingSourceResult.error || '', /sourceId/);
 });
 
-test('UnifiedWorkspaceBar enforces orchestrator read-only role ceiling for v4 threads and renders uncertain handoff errors', () => {
+test('UnifiedWorkspaceBar shows coordinator role without duplicating the composer permission picker and renders uncertain handoff errors', () => {
   const v4Html = renderToStaticMarkup(
     createElement(UnifiedWorkspaceBar, {
       mode: 'orchestrator',
@@ -396,7 +396,7 @@ test('UnifiedWorkspaceBar enforces orchestrator read-only role ceiling for v4 th
   );
 
   assert.match(v4Html, /Coordinator: Read-only/);
-  assert.match(v4Html, /Permission mode: Read-only/);
+  assert.doesNotMatch(v4Html, /Permission mode:/);
   assert.match(v4Html, /data-handoff-uncertain="true"/);
   assert.match(v4Html, /Handoff status is uncertain/);
   assert.match(v4Html, /text-warning/);

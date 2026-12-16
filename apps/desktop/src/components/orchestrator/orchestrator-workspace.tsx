@@ -1,9 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
 import { Columns2, Loader2 } from 'lucide-react';
-import { trustProfileToUnifiedPermissionMode } from '@atris-agent-code/domain';
 import { Button } from '@/components/ui/button';
 import { UnifiedWorkspaceBar, formatCoordinatorSummary, requestExecutionHandoff } from '@/components/shared/UnifiedWorkspaceBar';
-import { TierRoutingPopover } from './tier-routing-popover';
 import { ScopedChatInspector, type ScopedInspectorSubTab } from './scoped-chat-inspector';
 import { useOrchestrationGraphStore } from '@/stores/orchestration-graph-store';
 import { useMissionStore } from '@/stores/mission-store';
@@ -47,13 +45,12 @@ export function OrchestratorWorkspace() {
   const [handingOff, setHandingOff] = useState(false);
   const [handoffError, setHandoffError] = useState<string | null>(null);
   const [handoffUncertain, setHandoffUncertain] = useState(false);
-  const [scopedFullAccessByIdentity, setScopedFullAccessByIdentity] = useState<Record<string, boolean>>({});
   const handoffIdempotencyRef = useRef<{ sourceKey: string; key: string } | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const draggingRef = useRef(false);
 
   const workspaceId = useWorkspaceStore((state) => state.activeWorkspaceId);
-  const { preferences, updatePreferences } = useOrchestratorPreferences();
+  const { preferences } = useOrchestratorPreferences();
   const discoveredModels = useAccountStore((state) => state.discoveredModels);
   const selectedCoordinatorModel = discoveredModels.find((m) => m.catalogId === preferences.selectedModel);
   const coordinatorLabel = formatCoordinatorSummary({
@@ -69,11 +66,6 @@ export function OrchestratorWorkspace() {
     || (snapshot?.mission as { engine?: string } | undefined)?.engine === 'v4_thread'
     || (snapshot as { engine?: string } | undefined)?.engine === 'v4_thread',
   );
-  const isIsolated = Boolean(
-    snapshot?.tasks.some((task) => Boolean(task.worktreeId))
-    || snapshot?.agents.some((agent) => Boolean(agent.worktreeId) || agent.workspaceMode === 'worktree' || agent.workspaceMode === 'isolated'),
-  );
-  const isReadOnlyWorkMode = preferences.workMode === 'research' || preferences.workMode === 'plan';
   const runningWorkers = activeMissionId
     ? (snapshot?.agents.filter((a) => a.status === 'running').length
       ?? agents.filter((a) => a.missionId === activeMissionId && a.status === 'running').length)
@@ -238,11 +230,6 @@ export function OrchestratorWorkspace() {
     }
   }, [activeMissionId, handingOff, selectedCoordinatorModel?.catalogId, selectedCoordinatorModel?.runtimeType, t, workspaceId]);
 
-  const permissionScopeKey = activeMissionId
-    ? `mission:${activeMissionId}`
-    : `workspace:${workspaceId || 'default'}`;
-  const hasScopedFullAccess = !isV4Thread && Boolean(scopedFullAccessByIdentity[permissionScopeKey]);
-
   const showCanvas = Boolean(activeMissionId && (layoutPreset === 'split' || layoutPreset === 'canvas'));
   const showChat = !activeMissionId || layoutPreset === 'split' || layoutPreset === 'chat';
 
@@ -259,68 +246,14 @@ export function OrchestratorWorkspace() {
         handoffError={handoffError}
         handoffUncertain={handoffUncertain}
         coordinatorLabel={coordinatorLabel}
-        teamDefaultsSlot={<TierRoutingPopover />}
         isV4Thread={isV4Thread}
         layoutPreset={layoutPreset}
         onLayoutPresetChange={(preset) => setLayoutPreset(preset, { missionId: activeMissionId ?? undefined, manual: true })}
         layoutMissionActive={Boolean(activeMissionId)}
-        isolated={isIsolated}
         activeWorkersCount={activeMissionId ? runningWorkers : undefined}
         missionStatus={activeMissionId ? mission?.status : undefined}
         pendingApprovalsCount={pendingApprovals.length}
         onJumpToApproval={handleJumpToApproval}
-        permissionProps={{
-          scopeKey: permissionScopeKey,
-          scopeType: activeMissionId ? 'mission' : 'workspace',
-          runtimeType: selectedCoordinatorModel?.runtimeType || 'codex',
-          role: isV4Thread ? 'orchestrator' : (isReadOnlyWorkMode ? 'researcher' : 'builder'),
-          scope: 'orchestrator',
-          workspaceId,
-          sessionId: activeMissionId ?? undefined,
-          isolated: isIsolated,
-          initialMode: isV4Thread
-            ? 'read_only'
-            : hasScopedFullAccess
-              ? 'full_access'
-              : isReadOnlyWorkMode
-                ? 'read_only'
-                : trustProfileToUnifiedPermissionMode(
-                    preferences.trustMode === 'Autonomous' ? 'auto' : 'ask',
-                  ),
-          onApplyMode: (nextMode, context) => {
-            if (nextMode === 'full_access') {
-              // Keep full_access scoped strictly to this execution identity; never mutate global Autonomous.
-              if (context.fullAccessConfirmed && !isV4Thread) {
-                setScopedFullAccessByIdentity((prev) => ({
-                  ...prev,
-                  [permissionScopeKey]: true,
-                }));
-              }
-              return;
-            }
-            setScopedFullAccessByIdentity((prev) => {
-              if (!prev[permissionScopeKey]) return prev;
-              const { [permissionScopeKey]: _removed, ...rest } = prev;
-              return rest;
-            });
-            if (isV4Thread) {
-              return;
-            }
-            if (nextMode === 'read_only') {
-              updatePreferences({ workMode: 'plan' });
-              return;
-            }
-            const nextTrustMode = nextMode === 'auto_safe'
-              ? 'Autonomous'
-              : preferences.trustMode === 'Autonomous'
-                ? 'Balanced'
-                : preferences.trustMode;
-            updatePreferences({
-              trustMode: nextTrustMode,
-              ...(isReadOnlyWorkMode ? { workMode: 'auto' } : {}),
-            });
-          },
-        }}
       />
 
       {/* 2-pane split / single-pane content */}

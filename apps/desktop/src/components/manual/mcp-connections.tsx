@@ -8,6 +8,9 @@ import { useI18n } from '@/stores/language-store';
 import { ConnectionChoice, ExternalMcpChat } from './external-mcp';
 
 export interface McpLink {
+  temporary?:boolean;
+  webProvider?:'gemini';
+  pairingKey?:string;
   id:string; workspaceId:string; rootId:string; title:string; mode:'local'|'remote';
   kind:'manual'|'planning'|'orchestrator'|'worker'; planId?:string; client?:string;
   connected:boolean; status:string; assigned?:boolean; pending?:boolean; lastSeen?:number;
@@ -57,7 +60,7 @@ export function useMcpLinks(workspaceId?:string) {
   return useSyncExternalStore(subscribe(id),snapshot,snapshot);
 }
 
-export async function createLink(body:{workspaceId:string;kind:Kind;title:string;mode:McpLink['mode'];access:string;rootId?:string;planId?:string}) {
+export async function createLink(body:{workspaceId:string;kind:Kind;title:string;mode:McpLink['mode'];access:string;rootId?:string;planId?:string;temporary?:boolean;initialMessage?:string;webProvider?:'gemini';pairingKey?:string}) {
   const link=await apiRequest<McpLink>('/mcp/connections',{method:'POST',body:JSON.stringify(body)});
   publish(body.workspaceId,[link,...(records.get(body.workspaceId)??[]).filter(x=>x.id!==link.id)]);
   if(body.kind==='manual') await useManualStore.getState().refresh(body.workspaceId);
@@ -65,7 +68,7 @@ export async function createLink(body:{workspaceId:string;kind:Kind;title:string
 }
 export function ExistingConnection({links,rootId,select}:{links:McpLink[];rootId:string;select:(id:string)=>void}) {
   const { t } = useI18n();
-  const roots=links.filter(l=>l.rootId===l.id && l.status!=='offline');
+  const roots=links.filter(l=>!l.temporary && l.rootId===l.id && l.status!=='offline');
   if(!roots.length) return null;
   return <label className="grid min-w-0 gap-2 text-xs font-medium">{t('Connection')}
     <select value={rootId} onChange={e=>select(e.target.value)} className="w-full min-w-0 rounded-lg border border-border bg-background px-3 py-2 text-sm focus-visible:ring-2 focus-visible:ring-ring">
@@ -83,6 +86,7 @@ export function McpSetup({workspaceId,kind,planId,onCreated,onCancel}:SetupProps
   const links=useMcpLinks(workspaceId);
   const [rootId,setRoot]=useState('');
   const [mode,setMode]=useState<McpLink['mode']>('local');
+  const [temporary,setTemporary]=useState(false);
   const [title,setTitle]=useState('');
   const [access,setAccess]=useState(kind==='orchestrator'?'delegate':'read');
   const [busy,setBusy]=useState(false);
@@ -92,7 +96,7 @@ export function McpSetup({workspaceId,kind,planId,onCreated,onCancel}:SetupProps
     if(busy) return;
     setBusy(true);setError('');
     try {
-      const link=await createLink({workspaceId,kind,planId,title:title.trim()||`${t(labels[kind])} MCP`,access,rootId:rootId||undefined,mode:root?.mode??mode});
+      const link=await createLink({workspaceId,kind,planId,temporary:!rootId && mode==='remote' && temporary,title:title.trim()||`${t(labels[kind])} MCP`,access,rootId:rootId||undefined,mode:root?.mode??mode});
       onCreated(link);
     } catch(e) {setError(String(e));} finally {setBusy(false);}
   }
@@ -102,6 +106,10 @@ export function McpSetup({workspaceId,kind,planId,onCreated,onCancel}:SetupProps
     </label>
     <ExistingConnection links={links} rootId={rootId} select={setRoot}/>
     <ConnectionChoice kind={kind} reuse={!!rootId} mode={mode} change={setMode} access={access} setAccess={setAccess}/>
+    {!rootId && mode==='remote' && <label className="flex items-center gap-2 text-xs">
+      <input type="checkbox" checked={temporary} onChange={e=>setTemporary(e.target.checked)} />
+      {kind==='worker' ? t('Temporary worker · Closes after the assignment or 30 minutes of inactivity.') : t('Temporary tunnel · Closes after 30 minutes of inactivity. Local chat history is kept.')}
+    </label>}
     {error && <p role="alert" className="break-words text-xs text-destructive">{error}</p>}
     <div className="flex flex-wrap justify-end gap-2">
       <Button type="button" variant="ghost" disabled={busy} onClick={onCancel}>{t('Cancel')}</Button>
