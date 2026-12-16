@@ -4,7 +4,9 @@ import { mkdtempSync, existsSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { request } from 'node:http';
+import { setTimeout as delay } from 'node:timers/promises';
 import express from 'express';
 import Database from 'better-sqlite3';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -59,6 +61,8 @@ test('manual MCP: approval, exactly-once retries, scoped mission, rotation, dura
   assert.equal((await call('workspace_write_file',args)).state,'pending');
   assert(!existsSync(join(dir,'file.txt')));
   await send({action:'decide',id:'edit',allow:true});
+  // The approval endpoint acknowledges a queued operation before the write completes.
+  for (let attempt=0; attempt<100 && (await call('task_status',{operationId:'edit'})).state==='running'; attempt++) await delay(20);
   assert.equal(readFileSync(join(dir,'file.txt'),'utf8'),'hello');
   assert.equal((await call('workspace_write_file',args)).state,'completed');
   assert((await client.callTool({name:'workspace_write_file',arguments:{...args,content:'changed'}})).isError);
@@ -200,4 +204,287 @@ test('manual MCP: approval, exactly-once retries, scoped mission, rotation, dura
   manual.remove(readId);
   manual.remove(id);
   assert.equal(db.prepare('SELECT * FROM external_jobs').get(),undefined);
+});
+
+test('temporary remote MCP roots: validation, idle timeout, polling, pending work, worker grace, and history preservation', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'atris-mcp-temp-'));
+  const db = new Database(':memory:');
+  db.exec('CREATE TABLE workspaces(id TEXT PRIMARY KEY, path TEXT NOT NULL)');
+  db.prepare('INSERT INTO workspaces VALUES(?,?)').run('project', dir);
+  const app = express();
+  app.use(express.json());
+  installManualConversations(app, db, {} as never, dir);
+
+  let clock = 1_000_000;
+  let tunnelSeq = 0;
+  const tunnels: Array<{
+    origin: string;
+    host: string;
+    started: number;
+    stopped: number;
+    publish: (status?: 'ready' | 'error') => void;
+  }> = [];
+
+  const external = installExternalMcp(app, db, {
+    store: new PlanningStore(() => ({ id: 'project', path: dir })),
+    fenced: () => false,
+    async handoff() { return {}; },
+    async startOrchestrator() { return { missionId: 'm' }; },
+    idleTimeoutMs: 100,
+    workerGraceMs: 60,
+    cleanupIntervalMs: 15,
+    now: () => clock,
+    createTunnel(origin, onState) {
+      const idx = ++tunnelSeq;
+      const host = `temp-${idx}.trycloudflare.com`;
+      const entry = {
+        origin,
+        host,
+        started: 0,
+        stopped: 0,
+        publish(status: 'ready' | 'error' = 'ready') {
+          onState(status === 'ready' ? { status: 'ready', url: `https://${host}` } : { status: 'error', error: 'down' });
+        },
+      };
+      tunnels.push(entry);
+      return {
+        start() {
+          entry.started++;
+          onState({ status: 'starting' });
+          entry.publish('ready');
+        },
+        stop() {
+          entry.stopped++;
+        },
+      };
+    },
+  });
+
+  const server = app.listen(0, '127.0.0.1');
+  t.after(() => { external.close(); server.close(); db.close(); rmSync(dir, { recursive: true, force: true }); });
+  await once(server, 'listening');
+  const addr = server.address();
+  assert(addr && typeof addr === 'object');
+  const rootUrl = `http://127.0.0.1:${addr.port}`;
+  const connectionsUrl = `${rootUrl}/api/mcp/connections`;
+
+  const postJson = async (url: string, body: unknown) => {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, json: await res.json() as Record<string, any> };
+  };
+  const getJson = async (url: string) => {
+    const res = await fetch(url);
+    return { status: res.status, json: await res.json() as any };
+  };
+
+  // Validation: temporary:true only allowed for dedicated remote roots.
+  assert.equal((await postJson(connectionsUrl, { workspaceId: 'project', mode: 'local', access: 'edit', kind: 'worker', temporary: true })).status, 400);
+  assert.equal((await postJson(connectionsUrl, { workspaceId: 'project', mode: 'remote', access: 'edit', kind: 'worker', temporary: 'yes' })).status, 400);
+
+  // Create persistent remote root and temporary remote root.
+  const persistentRes = await postJson(connectionsUrl, { workspaceId: 'project', mode: 'remote', access: 'edit', kind: 'manual', title: 'Persistent' });
+  assert.equal(persistentRes.status, 201);
+  assert.equal(persistentRes.json.temporary, false);
+
+  assert.equal((await postJson(connectionsUrl, {
+    workspaceId: 'project', mode: 'remote', access: 'edit', kind: 'worker', rootId: persistentRes.json.id, temporary: true,
+  })).status, 400);
+
+  const unpairedRes = await postJson(connectionsUrl, {
+    workspaceId: 'project', mode: 'remote', access: 'edit', kind: 'manual', title: 'Unpaired Temp', temporary: true, initialMessage: 'Review my draft',
+  });
+  assert.equal(unpairedRes.status, 201);
+  assert.equal(unpairedRes.json.temporary, true);
+  const unpairedId = unpairedRes.json.id as string;
+  const initial = (await getJson(`${rootUrl}/api/manual/conversations/${unpairedId}/mcp`)).json.messages;
+  assert.equal(initial.length, 1);
+  assert.equal(initial[0].body, 'Review my draft');
+  assert.equal(initial[0].delivered, 0);
+  const unpairedTunnel = tunnels[1];
+  assert.equal(unpairedTunnel.started, 1);
+
+  // No shared attachment to temporary roots.
+  assert.equal((await postJson(connectionsUrl, {
+    workspaceId: 'project', mode: 'remote', access: 'edit', kind: 'worker', rootId: unpairedId,
+  })).status, 400);
+
+  // Expose temporary boolean in links and status.
+  const listed = await getJson(`${connectionsUrl}?workspaceId=project`);
+  assert.equal(listed.json.find((l: any) => l.id === unpairedId)?.temporary, true);
+  assert.equal(listed.json.find((l: any) => l.id === persistentRes.json.id)?.temporary, false);
+  assert.equal((await getJson(`${rootUrl}/api/manual/conversations/${unpairedId}/mcp`)).json.temporary, true);
+  assert.equal((await getJson(`${rootUrl}/api/manual/conversations/${persistentRes.json.id}/mcp`)).json.temporary, false);
+
+  // Polling status/links does not extend idle timeout; unpaired temporary root closes after idle timeout.
+  clock += 60;
+  await getJson(`${connectionsUrl}?workspaceId=project`);
+  await getJson(`${rootUrl}/api/manual/conversations/${unpairedId}/mcp`);
+  await delay(40);
+  assert.equal(unpairedTunnel.stopped, 0);
+
+  clock += 50; // total 110ms >= 100ms idleTimeoutMs
+  await delay(40);
+  assert.equal(unpairedTunnel.stopped, 1);
+  const afterIdle = await getJson(`${rootUrl}/api/manual/conversations/${unpairedId}/mcp`);
+  assert.equal(afterIdle.json.status, 'stopped');
+  assert.equal(afterIdle.json.temporary, true);
+  // Persistent root remains untouched.
+  assert.equal(tunnels[0].stopped, 0);
+  assert.equal((await getJson(`${rootUrl}/api/manual/conversations/${persistentRes.json.id}/mcp`)).json.status, 'ready');
+
+  // Helper to pair an OAuth client against a fake-tunnel remote origin.
+  const pairClient = async (convId: string, tunnel: typeof tunnels[number]) => {
+    const http = (path: string, body?: string, headers: Record<string, string> = {}) => new Promise<{
+      status?: number; text: string; cookie?: string; location?: string;
+    }>((resolve, reject) => {
+      const req = request(tunnel.origin + path, {
+        method: body ? 'POST' : 'GET',
+        headers: { host: tunnel.host, 'x-forwarded-proto': 'https', 'content-type': 'application/x-www-form-urlencoded', ...headers },
+      }, res => {
+        let text = '';
+        res.setEncoding('utf8');
+        res.on('data', chunk => { text += chunk; });
+        res.on('end', () => resolve({
+          status: res.statusCode,
+          text,
+          location: res.headers.location,
+          cookie: res.headers['set-cookie']?.[0]?.split(';')[0],
+        }));
+      });
+      req.on('error', reject);
+      req.end(body);
+    });
+    const base = `https://${tunnel.host}`;
+    const redirectUri = 'https://agent.example/callback';
+    const reg = await http('/register', JSON.stringify({ redirect_uris: [redirectUri], token_endpoint_auth_method: 'none' }), { 'content-type': 'application/json' });
+    assert.equal(reg.status, 201, reg.text);
+    const { client_id } = JSON.parse(reg.text);
+    const verifier = randomBytes(32).toString('base64url');
+    const params = new URLSearchParams({
+      response_type: 'code', client_id, redirect_uri: redirectUri, state: 'ok',
+      code_challenge: createHash('sha256').update(verifier).digest('base64url'),
+      code_challenge_method: 'S256', resource: `${base}/mcp`,
+    });
+    const auth = await http(`/authorize?${params}`);
+    assert.equal(auth.status, 303, auth.text);
+    const snap = await getJson(`${rootUrl}/api/manual/conversations/${convId}/mcp`);
+    assert(snap.json.pending?.id);
+    const pairRes = await postJson(`${rootUrl}/api/manual/conversations/${convId}/mcp`, { action: 'pair', id: snap.json.pending.id, allow: true });
+    assert.equal(pairRes.status, 200);
+    const redirect = new URL((await http('/pair', undefined, { cookie: auth.cookie! })).location!);
+    const issued = await http('/token', new URLSearchParams({
+      grant_type: 'authorization_code', client_id, redirect_uri: redirectUri,
+      code_verifier: verifier, code: redirect.searchParams.get('code')!,
+    }).toString());
+    assert.equal(issued.status, 200, issued.text);
+    const { access_token } = JSON.parse(issued.text);
+    const callTool = async (name: string, args: Record<string, unknown> = {}) => {
+      const res = await http('/mcp', JSON.stringify({
+        jsonrpc: '2.0', id: randomUUID(), method: 'tools/call', params: { name, arguments: args },
+      }), {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        authorization: `Bearer ${access_token}`,
+      });
+      return { status: res.status, body: res.text ? JSON.parse(res.text) : undefined };
+    };
+    return { callTool, access_token };
+  };
+
+  // Paired temporary worker: pending jobs/assignments skip idle timeout, polling tools do not extend, worker_complete closes after grace & preserves history.
+  const workerRes = await postJson(connectionsUrl, {
+    workspaceId: 'project', mode: 'remote', access: 'edit', kind: 'worker', title: 'Temp Worker', temporary: true,
+  });
+  assert.equal(workerRes.status, 201);
+  const workerId = workerRes.json.id as string;
+  const workerTunnel = tunnels[2];
+  const client = await pairClient(workerId, workerTunnel);
+
+  // Send a message to verify history is preserved after auto-close.
+  await postJson(`${rootUrl}/api/manual/conversations/${workerId}/mcp`, { action: 'send', id: 'm1', text: 'Keep history' });
+
+  // Dispatch assignment: idle timeout must skip while assignment is active, even if clock advances.
+  const ac = new AbortController();
+  const workPromise = external.dispatch({
+    linkId: workerId, workspaceId: 'project', missionId: 'm1', taskId: 't1',
+    role: 'builder', title: 'Build', prompt: 'Do work', cwd: dir, signal: ac.signal,
+  });
+  const nextRes = await client.callTool('worker_next');
+  const assignment = JSON.parse(nextRes.body.result.content[0].text);
+  assert(assignment.assignmentId);
+
+  clock += 200;
+  await client.callTool('task_list');
+  await client.callTool('chat_history', {});
+  await client.callTool('worker_next');
+  await delay(40);
+  assert.equal(workerTunnel.stopped, 0);
+
+  // Complete assignment -> closes after workerGraceMs (60ms), revokes grants, preserves history.
+  const completeRes = await client.callTool('worker_complete', { assignmentId: assignment.assignmentId, answer: 'Done' });
+  assert.equal(JSON.parse(completeRes.body.result.content[0].text).state, 'submitted');
+  assert.equal(await workPromise, 'Done');
+  assert.equal(workerTunnel.stopped, 0);
+
+  await delay(90);
+  assert.equal(workerTunnel.stopped, 1);
+  const workerAfter = await getJson(`${rootUrl}/api/manual/conversations/${workerId}/mcp`);
+  assert.equal(workerAfter.json.status, 'stopped');
+  assert.equal(workerAfter.json.temporary, true);
+  assert.equal(workerAfter.json.messages.length, 1);
+  assert.equal(workerAfter.json.messages[0].body, 'Keep history');
+  await assert.rejects(client.callTool('worker_next'));
+
+  // Pending job skips idle timeout; once denied, idle timeout closes it.
+  const jobTempRes = await postJson(connectionsUrl, {
+    workspaceId: 'project', mode: 'remote', access: 'edit', kind: 'manual', title: 'Pending Job Temp', temporary: true,
+  });
+  assert.equal(jobTempRes.status, 201);
+  const jobTempId = jobTempRes.json.id as string;
+  const jobTunnel = tunnels[3];
+  const jobClient = await pairClient(jobTempId, jobTunnel);
+  const writeCall = await jobClient.callTool('workspace_write_file', {
+    operationId: 'op1', path: 'temp.txt', expectedHash: 'new', content: 'hi',
+  });
+  assert.equal(JSON.parse(writeCall.body.result.content[0].text).state, 'pending');
+
+  clock += 200;
+  await delay(40);
+  assert.equal(jobTunnel.stopped, 0);
+
+  // Deny pending job (touches activity), then advance past idleTimeoutMs -> closes.
+  await postJson(`${rootUrl}/api/manual/conversations/${jobTempId}/mcp`, { action: 'decide', id: 'op1', allow: false });
+  clock += 150;
+  await delay(40);
+  assert.equal(jobTunnel.stopped, 1);
+  const jobAfter = await getJson(`${rootUrl}/api/manual/conversations/${jobTempId}/mcp`);
+  assert.equal(jobAfter.json.status, 'stopped');
+  assert.equal(jobAfter.json.jobs.length, 1);
+  assert.equal(jobAfter.json.jobs[0].state, 'denied');
+
+  const gemini = {workspaceId:'project',mode:'remote',webProvider:'gemini',kind:'manual',access:'read'};
+  assert.equal((await postJson(connectionsUrl,{...gemini,temporary:true})).status,400);
+  const fresh = await postJson(connectionsUrl,gemini);
+  assert.equal(fresh.status,201);
+  assert.equal(fresh.json.temporary,false);
+  assert.equal(fresh.json.webProvider,'gemini');
+  const rootId = fresh.json.id;
+  const attach = {...gemini,rootId,kind:'orchestrator',access:'delegate'};
+  assert.equal((await postJson(connectionsUrl,attach)).status,409);
+  const tunnel = tunnels[tunnels.length-1];
+  const geminiClient = await pairClient(rootId,tunnel);
+  await geminiClient.callTool('session_list');
+  const paired = (await getJson(connectionsUrl+'?workspaceId=project')).json.find((item: {id:string})=>item.id===rootId);
+  assert.ok(paired.pairingKey);
+  const result = await postJson(connectionsUrl,{...attach,pairingKey:paired.pairingKey});
+  assert.equal(result.status,201);
+  assert.equal(result.json.rootId,rootId);
+  assert.equal(result.json.kind,'orchestrator');
+  assert.equal((await postJson(connectionsUrl,{...attach,kind:'worker',access:'read',pairingKey:paired.pairingKey})).status,201);
+  await pairClient(rootId,tunnel);
+  assert.equal((await postJson(connectionsUrl,{...attach,pairingKey:paired.pairingKey})).status,409);
 });

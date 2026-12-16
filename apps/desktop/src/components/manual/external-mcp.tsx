@@ -1,3 +1,4 @@
+import { openGemini, takeGeminiLaunch } from './web-agent';
 import { groupActivity, McpActivity, McpReview, type McpJob } from './mcp-activity';
 import { Fragment, useEffect, useRef, useState } from 'react';
 import {
@@ -27,6 +28,8 @@ import { useI18n } from '@/stores/language-store';
 
 type Mode = 'local' | 'remote';
 interface Snapshot {
+  webProvider?: 'gemini';
+  temporary?: boolean;
   kind?: string;
   rootId?: string;
   assignment?: { assignmentId: string; role: string; title: string; prompt: string; queued: number };
@@ -268,6 +271,14 @@ export function ExternalMcpChat({
 
   const remote = mode === 'remote';
   const connected = data?.connected && data.status === 'ready';
+  const isGemini = data?.webProvider === 'gemini';
+  function launchGemini(setup: boolean) {
+    void openGemini(setup).catch(() => setError(t('Could not open Gemini. Open gemini.google.com in your browser.')));
+  }
+  useEffect(() => {
+    // OAuth completes before the first chat tool call. Waiting for activity here can deadlock setup.
+    if (isGemini && data?.client && data.status === 'ready' && takeGeminiLaunch(id)) launchGemini(false);
+  }, [id, isGemini, data?.client, data?.status]);
   const linked = !!data?.rootId && data.rootId !== id;
   const stopped = data?.status === 'stopped';
   const waiting = data?.status === 'starting' || data?.status === 'reconnecting';
@@ -343,6 +354,17 @@ export function ExternalMcpChat({
             : <span className={`size-2 rounded-full ${connected ? 'bg-emerald-500' : stopped ? 'bg-muted-foreground' : 'bg-amber-500'}`} />}
           {status}
         </span>
+        {isGemini && <Button type="button" variant="outline" size="sm" onClick={()=>launchGemini(!data.client)}>
+          <Globe2 className="size-3.5" />{data.client ? t('Open Gemini Web') : t('Set up Gemini')}
+        </Button>}
+        {isGemini && data.client && <Button type="button" variant="ghost" size="sm"
+          title={t('Paste the start prompt in Gemini to pick up this session.')}
+          onClick={()=>void copy('gemini', 'Use the AtrisAgent MCP app. Call session_list and select only session ' + id +
+            '. Use session_tools and session_call for this session. ' + (data.kind === 'worker'
+              ? 'Check worker_next for the assignment and submit the result via worker_complete.'
+              : 'Read chat_history for instructions and send updates and the final reply via chat_send.'))}>
+          <Copy className="size-3.5" />{copied === 'gemini' ? t('Copied') : t('Copy start prompt')}
+        </Button>}
         {data?.readSession && (
           <Button type="button" size="sm" variant="secondary" disabled={busy} onClick={() => void act('revokeReads')}>
             <ShieldCheck />{t('Revoke reads')}
@@ -451,6 +473,7 @@ export function ExternalMcpChat({
                   {data?.status === 'starting' ? t('Preparing your connection…') : t('Trying to restore the same address…')}
                 </p>
               )}
+              {data?.temporary && <p className="mt-2 text-xs text-muted-foreground">{data.kind === 'worker' ? t('Temporary worker · Closes after the assignment or 30 minutes of inactivity.') : t('Temporary tunnel · Closes after 30 minutes of inactivity. Local chat history is kept.')}</p>}
               {data?.error && <p role="alert" className="mt-3 break-words text-sm text-destructive">{data.error}</p>}
               {data && !stopped && (!connected || expanded) && (
                 <>
@@ -468,7 +491,7 @@ export function ExternalMcpChat({
                         </Button>
                       </div>
                       <p className="mt-3 text-xs leading-5 text-muted-foreground">
-                        {remote
+                        {isGemini ? t('Add the MCP URL in Gemini under Connected Apps → Custom apps. Compare both pairing codes before approving.') : remote
                           ? t('Add this server in your web agent’s MCP settings. Compare the pairing code here before allowing access.')
                           : t('Choose Streamable HTTP in your MCP client. Set the bearer token separately and keep it private.')}
                       </p>

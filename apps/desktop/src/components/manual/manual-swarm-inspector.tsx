@@ -21,7 +21,6 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { ScrollArea } from '@/components/ui/scroll-area';
 import { RuntimeBrandIcon } from '@/components/runtime/runtime-brand-icon';
 import { apiRequest, fetchSubagentMessages, fetchSwarmBoard } from '@/lib/api-client';
 import { useI18n } from '@/stores/language-store';
@@ -58,6 +57,10 @@ function isManagedWorker(member?: ManualSwarmMember): boolean {
   return Boolean(member && member.role !== 'coordinator' && (member.accessMode || member.runtimeType || member.origin === 'managed'));
 }
 
+function isComplete(member: ManualSwarmMember) {
+  return !(member.failed || member.outcome === 'failed') && (member.outcome === 'completed' || !!member.completedSignaled);
+}
+
 function MemberStatusBadge({ member }: { member: ManualSwarmMember }) {
   const { t } = useI18n();
   if (member.failed || member.outcome === 'failed') {
@@ -72,7 +75,7 @@ function MemberStatusBadge({ member }: { member: ManualSwarmMember }) {
       </Badge>
     );
   }
-  if (member.state === 'working' || member.outcome === 'running') {
+  if (!isComplete(member) && (member.state === 'working' || member.outcome === 'running')) {
     return (
       <Badge variant="outline" className="border-primary/40 bg-primary/10 text-[10px] text-primary">
         <Loader2 className="mr-1 h-2.5 w-2.5 animate-spin motion-reduce:animate-none" />
@@ -249,6 +252,10 @@ export function ManualSwarmInspector({
   const activeSubagent = activeTarget
     ? swarm.subagents.find((s) => s.conversationId === activeTarget.conversationId)
     : undefined;
+  const workerFinished = activeMember
+    ? isComplete(activeMember) || activeMember.failed || activeMember.state === 'stopped' || activeMember.state === 'killed'
+      || (!!activeMember.outcome && ['failed', 'ended', 'stopped', 'killed'].includes(activeMember.outcome))
+    : activeSubagent?.state === 'stopped' || (!!activeSubagent?.outcome && ['completed', 'failed', 'ended', 'stopped', 'killed'].includes(activeSubagent.outcome));
   const activeIsManaged = isManagedWorker(activeMember);
   const activeRuntime = asRuntimeType(activeMember?.runtimeType || activeSubagent?.runtimeType);
   const activeOrigin = activeMember?.origin || activeSubagent?.origin;
@@ -429,6 +436,7 @@ export function ManualSwarmInspector({
   const memberByName = new Map(swarm.members.map((m) => [m.name, m]));
   const threadedMembers = new Set((swarm.threads || []).flatMap((t) => t.tasks));
   const ungroupedMembers = swarm.members.filter((m) => !threadedMembers.has(m.name));
+  const workers = ungroupedMembers.filter(member => member.role !== 'coordinator');
   const standaloneSubagents = swarm.subagents.filter(
     (s) => !swarm.members.some((m) => m.conversationId === s.conversationId),
   );
@@ -437,7 +445,7 @@ export function ManualSwarmInspector({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[82vh] w-[min(1024px,calc(100vw-2rem))] max-w-none flex-col overflow-hidden p-0 sm:max-w-none">
+      <DialogContent className={`flex max-h-[86dvh] w-[min(1024px,calc(100vw-2rem))] max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none ${effectiveTab === 'transcript' ? 'h-[min(86dvh,68rem)]' : ''}`}>
         <DialogHeader className="shrink-0 border-b border-border px-6 py-4">
           <DialogTitle className="flex items-center gap-2 pr-8 text-base">
             <Users className="h-4 w-4 text-primary" />
@@ -451,23 +459,23 @@ export function ManualSwarmInspector({
         <Tabs
           value={effectiveTab}
           onValueChange={(value) => onTabChange(value as SwarmInspectorTab)}
-          className="flex min-h-0 flex-1 flex-col gap-0"
+          className="flex min-h-0 min-w-0 flex-1 flex-col gap-0 overflow-hidden"
         >
           <div className="shrink-0 border-b border-border/70 px-6 py-2">
-            <TabsList>
+            <TabsList className="max-w-full [&>button]:flex-none">
               <TabsTrigger value="overview">{t('Overview & Roster')}</TabsTrigger>
               {showBoardTab && (
                 <TabsTrigger value="board" className="tabular-nums">
                   {t('Board Feed ({count})', { count: swarm.totalBoardCount })}
                 </TabsTrigger>
               )}
-              <TabsTrigger value="transcript" disabled={!activeTarget}>
-                {activeTarget ? t('Worker: {label}', { label: activeTarget.label }) : t('Worker Transcript')}
+              <TabsTrigger value="transcript" className="min-w-0 max-w-[40vw] !flex-initial" disabled={!activeTarget}><span className="truncate">
+                {activeTarget ? t('Worker: {label}', { label: activeTarget.label }) : t('Worker Transcript')}</span>
               </TabsTrigger>
             </TabsList>
           </div>
 
-          <TabsContent value="overview" className="min-h-0 flex-1 overflow-y-auto px-6 py-4">
+          <TabsContent value="overview" className="min-h-0 flex-auto overflow-y-auto overscroll-contain px-6 py-4">
               <div className="space-y-5">
                 {swarm.threads && swarm.threads.length > 0 && (
                   <div className="space-y-3">
@@ -547,91 +555,49 @@ export function ManualSwarmInspector({
                 )}
 
                 {ungroupedMembers.length > 0 && (
-                  <div className="space-y-2">
-                    <h3 className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
-                      {t('Members')}
-                    </h3>
-                    <div className="space-y-2">
-                      {ungroupedMembers.map((member) => {
-                        const memberRuntime = asRuntimeType(member.runtimeType);
-                        const memberCli = memberRuntime ? formatRuntimeCliLabel(memberRuntime) : undefined;
-                        const memberModel = formatCleanModelDisplayName(
-                          member.modelDisplayName || member.model,
-                          member.reasoningLevel,
-                        );
-                        const originLabel =
-                          member.origin === 'native'
-                            ? t('Native')
-                            : member.origin === 'managed'
-                              ? t('Cross-CLI')
-                              : undefined;
-                        return (
-                        <div
-                          key={member.conversationId || member.name}
-                          className="flex items-center justify-between gap-3 rounded-xl border border-border/70 bg-card/70 px-3.5 py-2.5 text-xs"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex min-w-0 flex-wrap items-center gap-2">
-                              {memberRuntime && (
-                                <RuntimeBrandIcon
-                                  runtimeId={memberRuntime}
-                                  title={memberCli}
-                                  className="h-3.5 w-3.5 shrink-0 text-primary"
-                                />
-                              )}
-                              <span className="truncate font-medium text-foreground">{member.name}</span>
-                              {member.role === 'coordinator' && (
-                                <Badge variant="secondary" className="text-[10px]">{t('Coordinator')}</Badge>
-                              )}
-                              {memberCli && (
-                                <Badge variant="outline" className="text-[10px]">{memberCli}</Badge>
-                              )}
-                              {memberModel && (
-                                <span className="max-w-[200px] truncate text-[11px] text-muted-foreground">{memberModel}</span>
-                              )}
-                              {originLabel && (
-                                <Badge variant="outline" className="text-[10px] text-muted-foreground">{originLabel}</Badge>
-                              )}
-                              {member.accessMode && (
-                                <Badge variant="outline" className="text-[10px]">{member.accessMode}</Badge>
-                              )}
-                              {member.workspaceMode && !member.accessMode && member.workspaceMode !== 'inherit' && (
-                                <span className="text-[10px] text-muted-foreground">· {member.workspaceMode}</span>
-                              )}
-                            </div>
-                            {(member.error || member.statusMessage || member.task) && (
-                              <p
-                                className={`mt-0.5 truncate text-[11px] ${
-                                  member.failed ? 'text-destructive' : 'text-muted-foreground'
-                                }`}
-                                title={member.error || member.statusMessage || member.task}
-                              >
-                                {member.failed && member.error
-                                  ? member.error
-                                  : member.statusMessage || member.task}
-                              </p>
-                            )}
-                          </div>
-                          <div className="flex shrink-0 items-center gap-2">
-                            <MemberStatusBadge member={member} />
-                            {member.role !== 'coordinator' && (
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="outline"
-                                className="h-7 px-2.5 text-xs"
-                                onClick={() => onSelectTranscript({ conversationId: member.conversationId, label: member.name })}
-                              >
-                                {t('Inspect')}
-                                <ArrowRight className="ml-1 h-3 w-3" />
-                              </Button>
-                            )}
-                          </div>
+                  <section className="space-y-3" aria-label={t('Members')}>
+                    {ungroupedMembers.filter(member => member.role === 'coordinator').map(member => (
+                      <div key={member.conversationId || member.name} className="flex min-w-0 items-center gap-3 border-b border-border/70 pb-3 text-xs">
+                        <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-primary/10 text-primary">
+                          {member.runtimeType ? <RuntimeBrandIcon runtimeId={member.runtimeType} className="size-4" /> : <Bot className="size-4" />}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate font-semibold">{t('Coordinator')}{member.name.toLowerCase() !== 'coordinator' && ' · ' + member.name}</p>
+                          <p className="truncate text-muted-foreground">{[member.runtimeType && formatRuntimeCliLabel(member.runtimeType), formatCleanModelDisplayName(member.modelDisplayName || member.model, member.reasoningLevel)].filter(Boolean).join(' · ')}</p>
                         </div>
-                        );
-                      })}
-                    </div>
-                  </div>
+                        <MemberStatusBadge member={member} />
+                      </div>
+                    ))}
+                    {workers.length > 0 && <>
+                      <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                        <h3 className="font-medium">{t('Members')} · {workers.length}</h3>
+                        <span className="tabular-nums">{t('Done')} {workers.filter(isComplete).length}/{workers.length}</span>
+                      </div>
+                      <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,21rem),1fr))] gap-2">
+                        {workers.map(member => {
+                          const runtime = asRuntimeType(member.runtimeType);
+                          const model = formatCleanModelDisplayName(member.modelDisplayName || member.model, member.reasoningLevel);
+                          const detail = member.error || member.statusMessage || member.task;
+                          return (
+                            <button type="button" key={member.conversationId || member.name}
+                              className="group flex min-w-0 flex-col gap-2 rounded-xl border border-border bg-card px-3 py-3 text-left text-xs transition-colors hover:border-primary/40 hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                              onClick={() => onSelectTranscript({ conversationId: member.conversationId, label: member.name })}>
+                              <span className="flex w-full min-w-0 items-center gap-2">
+                                {runtime ? <RuntimeBrandIcon runtimeId={runtime} className="size-4 shrink-0 text-primary" /> : <Bot className="size-4 shrink-0" />}
+                                <span className="min-w-0 flex-1 truncate font-semibold">{member.name}</span>
+                                <MemberStatusBadge member={member} />
+                                <ChevronRight className="size-3.5 shrink-0 text-muted-foreground group-hover:text-foreground" />
+                                <span className="sr-only">{t('Inspect')}</span>
+                              </span>
+                              <span className="block w-full truncate text-muted-foreground">{[runtime && formatRuntimeCliLabel(runtime), model].filter(Boolean).join(' · ')}</span>
+                              {detail && <span title={detail} className={member.failed || member.error ? 'line-clamp-2 break-all text-destructive' : 'line-clamp-2 break-words text-muted-foreground'}>{detail}</span>}
+                              <span className="mt-auto text-[11px] text-muted-foreground">{[member.origin === 'managed' ? t('Cross-CLI') : member.origin === 'native' ? t('Native') : '', member.accessMode || (member.workspaceMode !== 'inherit' && member.workspaceMode)].filter(Boolean).join(' · ')}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </>}
+                  </section>
                 )}
 
                 {standaloneSubagents.length > 0 && (
@@ -763,7 +729,7 @@ export function ManualSwarmInspector({
             </TabsContent>
           )}
 
-          <TabsContent value="transcript" className="flex min-h-[420px] flex-1 flex-col overflow-hidden">
+          <TabsContent value="transcript" className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
             {activeTarget && (
               <>
                 <div className="flex shrink-0 items-center gap-2 border-b border-border/60 bg-muted/20 px-6 py-2 text-xs">
@@ -868,7 +834,8 @@ export function ManualSwarmInspector({
                   </div>
                 )}
 
-                <ScrollArea className="min-h-0 flex-1 px-6 py-4">
+                <div key={activeTarget.conversationId} tabIndex={0} role="region" aria-label={t('Worker Transcript')}
+                  className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-4 py-4 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring sm:px-6 [overflow-wrap:anywhere]">
                   <div className="mx-auto max-w-3xl space-y-4">
                     {transcriptError && (
                       <p role="alert" className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
@@ -950,6 +917,7 @@ export function ManualSwarmInspector({
                               agentId={agentId}
                               cwd={cwd}
                               user={false}
+                              settled={index < groupedTranscriptTurns.length - 1 || workerFinished || turn.failed}
                               processSteps={turn.processSteps}
                               allTools={turn.allTools}
                               conversationTools={transcriptConversationTools}
@@ -967,7 +935,7 @@ export function ManualSwarmInspector({
                       );
                     })}
                   </div>
-                </ScrollArea>
+                </div>
 
                 {activeIsManaged && (
                   <div className="shrink-0 border-t border-border bg-background/95 px-6 py-3">

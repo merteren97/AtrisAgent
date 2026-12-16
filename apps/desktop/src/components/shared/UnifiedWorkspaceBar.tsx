@@ -373,6 +373,13 @@ export function UnifiedWorkspaceBar({
     ? t('Agent: {route}', { route: coordinatorLabel })
     : t('Coordinator: {route}', { route: coordinatorLabel });
 
+  const isOrchestratorMode = mode === 'orchestrator';
+  const showTeamRoutesGroup = !isOrchestratorMode || isV4Thread;
+  const showPermissionsIsolationGroup = !isOrchestratorMode
+    || pendingApprovalsCount > 0
+    || typeof activeWorkersCount === 'number'
+    || Boolean(missionStatus);
+
   return (
     <div
       role="region"
@@ -424,99 +431,109 @@ export function UnifiedWorkspaceBar({
         )}
       </div>
 
-      {/* Control 2: Team Routes (Coordinator/Agent summary + Team Defaults + Live v4) */}
-      <div
-        data-control-group="team-routes"
-        aria-label={t('Team routes')}
-        className="flex min-w-0 flex-wrap items-center gap-1.5"
-      >
+      {/* Control 2: Team Routes (Direct mode summary/defaults + Live v4 badges) */}
+      {showTeamRoutesGroup && (
         <div
-          title={routeTooltip}
-          className="inline-flex h-7 max-w-[260px] min-w-0 items-center gap-1.5 rounded-md border border-border bg-muted/30 px-2 text-xs text-foreground"
+          data-control-group="team-routes"
+          aria-label={t('Team routes')}
+          className="flex min-w-0 flex-wrap items-center gap-1.5"
         >
-          <Sparkles className="h-3.5 w-3.5 shrink-0 text-primary" />
-          <span className="truncate font-medium">{coordinatorLabel}</span>
+          {!isOrchestratorMode && (
+            <>
+              <div
+                title={routeTooltip}
+                className="inline-flex h-7 max-w-[260px] min-w-0 items-center gap-1.5 rounded-md border border-border bg-muted/30 px-2 text-xs text-foreground"
+              >
+                <Sparkles className="h-3.5 w-3.5 shrink-0 text-primary" />
+                <span className="truncate font-medium">{coordinatorLabel}</span>
+              </div>
+
+              {teamDefaultsSlot ?? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={onOpenTeamDefaults}
+                  disabled={!onOpenTeamDefaults}
+                  className="h-7 shrink-0 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground"
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
+                  <span>{t('Team Defaults')}</span>
+                </Button>
+              )}
+            </>
+          )}
+
+          {isV4Thread && (
+            <>
+              <Badge
+                variant="outline"
+                className="h-5 shrink-0 gap-1 border-primary/40 bg-primary/10 px-1.5 text-[10px] font-medium text-primary"
+              >
+                <Sparkles className="h-2.5 w-2.5 shrink-0" />
+                <span>{t('Live v4')}</span>
+              </Badge>
+              <Badge
+                variant="outline"
+                className="h-5 shrink-0 border-border bg-muted/40 px-1.5 text-[10px] font-medium text-muted-foreground"
+                title={t('Coordinator stays read-only; delegated workers follow team permissions.')}
+              >
+                <span>{t('Coordinator: Read-only')}</span>
+              </Badge>
+            </>
+          )}
         </div>
+      )}
 
-        {teamDefaultsSlot ?? (
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={onOpenTeamDefaults}
-            disabled={!onOpenTeamDefaults}
-            className="h-7 shrink-0 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground"
-          >
-            <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
-            <span>{t('Team Defaults')}</span>
-          </Button>
-        )}
-
-        {isV4Thread && (
-          <>
-            <Badge
+      {/* Control 3: Pending Approvals, Active Status & (Direct-only) Permissions/Isolation */}
+      {showPermissionsIsolationGroup && (
+        <div
+          data-control-group="permissions-isolation"
+          aria-label={t('Permissions and isolation')}
+          className="flex min-w-0 flex-wrap items-center gap-1.5"
+        >
+          {pendingApprovalsCount > 0 && (
+            <Button
+              type="button"
+              size="sm"
               variant="outline"
-              className="h-5 shrink-0 gap-1 border-primary/40 bg-primary/10 px-1.5 text-[10px] font-medium text-primary"
+              onClick={onJumpToApproval}
+              className="h-7 shrink-0 gap-1.5 border-warning/40 bg-warning/10 px-2.5 text-xs font-medium text-warning hover:bg-warning/20 hover:text-warning"
             >
-              <Sparkles className="h-2.5 w-2.5 shrink-0" />
-              <span>{t('Live v4')}</span>
-            </Badge>
-            <Badge
-              variant="outline"
-              className="h-5 shrink-0 border-border bg-muted/40 px-1.5 text-[10px] font-medium text-muted-foreground"
-              title={t('Coordinator stays read-only; delegated workers follow team permissions.')}
-            >
-              <span>{t('Coordinator: Read-only')}</span>
-            </Badge>
-          </>
-        )}
-      </div>
+              <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+              <span className="tabular-nums">
+                {pendingApprovalsCount === 1
+                  ? t('{count} Pending Approval', { count: pendingApprovalsCount })
+                  : t('{count} Pending Approvals', { count: pendingApprovalsCount })}
+              </span>
+            </Button>
+          )}
 
-      {/* Control 3: Permissions & Isolation */}
-      <div
-        data-control-group="permissions-isolation"
-        aria-label={t('Permissions and isolation')}
-        className="flex min-w-0 flex-wrap items-center gap-1.5"
-      >
-        {pendingApprovalsCount > 0 && (
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            onClick={onJumpToApproval}
-            className="h-7 shrink-0 gap-1.5 border-warning/40 bg-warning/10 px-2.5 text-xs font-medium text-warning hover:bg-warning/20 hover:text-warning"
-          >
-            <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
-            <span className="tabular-nums">
-              {pendingApprovalsCount === 1
-                ? t('{count} Pending Approval', { count: pendingApprovalsCount })
-                : t('{count} Pending Approvals', { count: pendingApprovalsCount })}
+          {!isOrchestratorMode && (
+            <span className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border bg-muted/40 px-2 text-[11px] font-medium text-muted-foreground">
+              <GitBranch className="h-3 w-3 shrink-0" />
+              <span>{isolated ? t('Isolated worktree') : t('Workspace')}</span>
             </span>
-          </Button>
-        )}
+          )}
 
-        <span className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border bg-muted/40 px-2 text-[11px] font-medium text-muted-foreground">
-          <GitBranch className="h-3 w-3 shrink-0" />
-          <span>{isolated ? t('Isolated worktree') : t('Workspace')}</span>
-        </span>
+          {typeof activeWorkersCount === 'number' && (
+            <span className="inline-flex h-7 shrink-0 items-center gap-1 px-1.5 text-xs tabular-nums text-muted-foreground">
+              <Users className="h-3.5 w-3.5 shrink-0" />
+              <span>{t('{count} active', { count: activeWorkersCount })}</span>
+            </span>
+          )}
 
-        {typeof activeWorkersCount === 'number' && (
-          <span className="inline-flex h-7 shrink-0 items-center gap-1 px-1.5 text-xs tabular-nums text-muted-foreground">
-            <Users className="h-3.5 w-3.5 shrink-0" />
-            <span>{t('{count} active', { count: activeWorkersCount })}</span>
-          </span>
-        )}
+          {missionStatus && (
+            <Badge variant="outline" className="h-5 shrink-0 px-2 text-[10px] capitalize">
+              {t(missionStatus.replace(/_/g, ' '))}
+            </Badge>
+          )}
 
-        {missionStatus && (
-          <Badge variant="outline" className="h-5 shrink-0 px-2 text-[10px] capitalize">
-            {t(missionStatus.replace(/_/g, ' '))}
-          </Badge>
-        )}
-
-        {showPermissionSelector && (
-          <PermissionModeSelector {...resolvedPermissionProps} />
-        )}
-      </div>
+          {!isOrchestratorMode && showPermissionSelector && (
+            <PermissionModeSelector {...resolvedPermissionProps} />
+          )}
+        </div>
+      )}
 
       {handoffError && (
         <p

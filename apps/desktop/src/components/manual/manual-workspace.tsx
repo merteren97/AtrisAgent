@@ -20,6 +20,7 @@ import { ContextTransfer } from './context-transfer';
 import { markManualLaunch, markManualClosed, forgetManualActivity, useManualActivity } from './manual-activity';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Trash2 } from 'lucide-react';
+import { WebAgentButton } from '@/components/orchestrator/web-agent-button';
 import { ManualComposer, addManualFiles } from './manual-composer';
 import { ManualQueuePanel } from './manual-queue-panel';
 import { sendManualDraft, sendManualPayload } from './manual-attachment-send';
@@ -60,6 +61,7 @@ function ManualAgentSetup({ conversationId, onClose, onCreated }: { conversation
   const models = useAccountStore(s => s.discoveredModels);
   const workspaceId = useWorkspaceStore(s => s.activeWorkspaceId);
   const [access, setAccess] = useState('read');
+  const [temporary, setTemporary] = useState(false);
   const [connection, setConnection] = useState<'local'|'remote'>('local');
   const [runtime, setRuntime] = useState('claude_code'); const [catalogId, setCatalogId] = useState('');
   const [reasoning, setReasoning] = useState<string | undefined>(undefined);
@@ -86,9 +88,10 @@ function ManualAgentSetup({ conversationId, onClose, onCreated }: { conversation
     setPending(true); setError(null);
     try {
       if (external) {
-        if(rootId) {
-          if(!reuse) throw Error(t('Choose an available connection.'));
-          const link=await createLink({workspaceId,rootId,mode:reuse.mode,access,title:reuse.title+' chat',kind:'manual'});
+        if(rootId || (temporary && connection === 'remote')) {
+          if(rootId && !reuse) throw Error(t('Choose an available connection.'));
+          const link=await createLink({workspaceId,rootId:rootId || undefined,mode:reuse?.mode ?? 'remote',access,
+            temporary:!rootId,title:reuse ? reuse.title+' chat' : 'Web MCP',kind:'manual'});
           const store=useManualStore.getState();
           const conversation=store.conversations[workspaceId]?.find(c=>c.id===link.id);
           if(conversation) store.select(conversation);
@@ -129,6 +132,8 @@ function ManualAgentSetup({ conversationId, onClose, onCreated }: { conversation
                 <span className="mt-1 text-xs leading-5 text-muted-foreground">{count ? (count === 1 ? t('{count} available model', { count }) : t('{count} available models', { count })) : t('Connect in Accounts')}</span>
               </label>;
             })}
+            {!conversationId && workspaceId && <WebAgentButton manualWorkspace={workspaceId} disabled={pending}
+              onManualCreated={() => void onCreated([])} />}
             {!conversationId && <label className={`relative flex min-w-0 cursor-pointer flex-col rounded-2xl border p-4 focus-within:ring-2 focus-within:ring-ring ${external ? 'border-primary bg-primary/5' : 'border-border bg-card hover:border-primary/40'}`}>
               <input type="radio" aria-label={t('External MCP')} name="provider" checked={external} onChange={() => setRuntime('external_mcp')} className="absolute right-4 top-4 h-4 w-4 accent-primary" />
               <Unplug className="mb-5 h-8 w-8 text-primary" />
@@ -139,6 +144,9 @@ function ManualAgentSetup({ conversationId, onClose, onCreated }: { conversation
         </fieldset>
         {external ? <>
           <ExistingConnection links={links} rootId={rootId} select={setRootId} />
+          {!rootId && connection === 'remote' && <label className="flex items-center gap-2 text-xs">
+            <input type="checkbox" checked={temporary} onChange={e=>setTemporary(e.target.checked)} />{t('Temporary tunnel · Closes after 30 minutes of inactivity. Local chat history is kept.')}
+          </label>}
           <ConnectionChoice numbered reuse={!!rootId} mode={connection} change={setConnection} access={access} setAccess={setAccess} />
         </> : <>
         <div className="rounded-2xl border border-border bg-card p-5 sm:p-6">
@@ -181,7 +189,7 @@ function ManualAgentSetup({ conversationId, onClose, onCreated }: { conversation
 }
 
 function ConnectedManualComposer(
-  props: Omit<ComponentProps<typeof ManualComposer>, 'draft' | 'files' | 'onDraft' | 'onRemoveFile'>,
+  props: Omit<ComponentProps<typeof ManualComposer>, 'draft' | 'files' | 'onDraft' | 'onRemoveFile'> & { manualWorkspace: string },
 ) {
   const agentId = props.agent.id;
   const draft = useManualStore(state => state.drafts[agentId] || '');
@@ -191,6 +199,7 @@ function ConnectedManualComposer(
   return (
     <ManualComposer
       {...props}
+      webAgentControl={<WebAgentButton manualWorkspace={props.manualWorkspace} draft={draft} />}
       draft={draft}
       files={files}
       onDraft={value => setDraft(agentId, value)}
@@ -947,6 +956,7 @@ export function ManualWorkspace() {
                               agentId={agent.id}
                               cwd={agent.cwd}
                               user={false}
+                              settled={index < groupedTurns.length - 1 || turn.failed || !live || observation?.state === 'completed' || observation?.state === 'ready'}
                               processSteps={turn.processSteps}
                               allTools={turn.allTools}
                               conversationTools={conversationTools}
@@ -996,6 +1006,7 @@ export function ManualWorkspace() {
              )}
              {supportsChat(agent.runtimeType) && (
                <ConnectedManualComposer
+                 manualWorkspace={conversation.workspaceId}
                  key={agent.id}
                  agent={agent}
                  agents={conversation.agents}

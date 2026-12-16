@@ -34,8 +34,14 @@ const SHORT_LABELS: Record<RuntimeType, string> = {
 
 export function TierRoutingPopover({
   capabilitiesOverride,
+  compact = false,
+  align = 'start',
+  side = 'bottom',
 }: {
   capabilitiesOverride?: Partial<Record<string, RuntimeAdapterCapabilities>>;
+  compact?: boolean;
+  align?: 'start' | 'center' | 'end';
+  side?: 'top' | 'right' | 'bottom' | 'left';
 }) {
   const { t } = useI18n();
   const { preferences, updatePreferences } = useOrchestratorPreferences();
@@ -177,6 +183,16 @@ export function TierRoutingPopover({
     );
   };
 
+  const modeSummary = preferences.orchestrationMode === 'prompt_driven'
+    ? t('Prompt-driven')
+    : t('Fixed: {mode}', {
+        mode: hasTierOverrides
+          ? t('Custom')
+          : selectedSpecialists
+            ? t('{count} specialists', { count: selectedSpecialists })
+            : t('Auto'),
+      });
+
   return (
     <DropdownMenu open={open} onOpenChange={setOpen}>
       <DropdownMenuTrigger asChild>
@@ -185,29 +201,23 @@ export function TierRoutingPopover({
           variant="ghost"
           size="sm"
           aria-label={t('Tier routing and CLI health')}
-          className="h-7 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground"
+          title={connectedCount > 0 ? `${modeSummary} · ${connectedCount} CLI` : modeSummary}
+          className={cn(
+            'h-7 text-xs text-muted-foreground hover:text-foreground',
+            compact ? 'gap-1 px-1.5' : 'gap-1.5 px-2',
+          )}
         >
-          <SlidersHorizontal className="h-3.5 w-3.5" />
-          <span>
-            {preferences.orchestrationMode === 'prompt_driven'
-              ? t('Prompt-driven')
-              : t('Fixed: {mode}', {
-                  mode: hasTierOverrides
-                    ? t('Custom')
-                    : selectedSpecialists
-                      ? t('{count} specialists', { count: selectedSpecialists })
-                      : t('Auto'),
-                })}
-          </span>
+          <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
+          {!compact && <span>{modeSummary}</span>}
           {connectedCount > 0 && (
-            <span className="rounded-full bg-emerald-500/15 px-1.5 py-0 text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
+            <span className="rounded-full bg-emerald-500/15 px-1.5 py-0 text-[10px] font-medium tabular-nums text-emerald-700 dark:text-emerald-400">
               {connectedCount} CLI
             </span>
           )}
-          <ChevronDown className="h-3 w-3" />
+          <ChevronDown className="h-3 w-3 opacity-70" />
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" sideOffset={8} className="w-[min(400px,calc(100vw-2rem))] space-y-3 p-3.5">
+      <DropdownMenuContent align={align} side={side} sideOffset={8} className="w-[min(400px,calc(100vw-2rem))] space-y-3 p-3.5">
         <div className="flex items-start justify-between gap-2">
           <div>
             <h3 className="text-xs font-semibold text-foreground">{t('Local CLIs & Tier Routing')}</h3>

@@ -379,11 +379,6 @@ export function ChatTimeline() {
         {t('Describe your goal or add a reference image. AtrisAgent will choose the right expertise, coordinate the work, and bring the results back here.')}
       </p>
 
-      <div className="mt-6 flex items-center gap-2 rounded-lg border border-border/70 bg-muted/20 px-3 py-2 text-[10px] text-muted-foreground">
-        <Sparkles className="h-3 w-3 text-primary" />
-        {t('Project ready · {modelStatus} · Team chosen automatically', { modelStatus: modelsReady ? t('Model connected') : t('Model connection needed') })}
-      </div>
-
       <div className="mt-7 flex max-w-xl flex-wrap justify-center gap-2">
         <button onClick={() => handleSuggestion(t('Investigate and fix the current bug, then verify the result'))} className="flex items-center gap-2 rounded-full border border-border bg-card px-3 py-2 text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:bg-card/90 hover:text-foreground">
           <Wrench className="h-3.5 w-3.5" />{t('Fix a bug')}

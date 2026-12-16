@@ -100,6 +100,7 @@ function SentAttachment({ attachment, agentId }: { attachment: Attachment; agent
 }
 
 export function AssistantTurnProcess(props: {
+  settled?: boolean;
   thinking?: string;
   thinkingTokens?: number;
   tools?: ManualToolItem[];
@@ -122,6 +123,7 @@ export const ManualChatContent = memo(function ManualChatContent({
   thinkingTokens,
   tools,
   processSteps,
+  settled,
   allTools,
   conversationTools,
   findOlderArtifact,
@@ -136,6 +138,7 @@ export const ManualChatContent = memo(function ManualChatContent({
   thinking?: string;
   thinkingTokens?: number;
   tools?: ManualToolItem[];
+  settled?: boolean;
   processSteps?: Array<TurnProcessStep<ManualToolArtifact>>;
   allTools?: ManualToolItem[];
   conversationTools?: ManualToolItem[];
@@ -163,21 +166,23 @@ export const ManualChatContent = memo(function ManualChatContent({
       if (found && artifactLookup.current === lookup) setOpenArtifact(found);
     }).catch(() => {});
   };
+  const process = !user && (
+    <AssistantTurnProcess
+      settled={settled}
+      thinking={thinking}
+      thinkingTokens={thinkingTokens}
+      tools={tools}
+      steps={processSteps}
+      cwd={cwd}
+      swarm={swarm}
+      onOpenSubagent={onOpenSubagent}
+      openArtifact={openArtifact}
+      onOpenArtifact={setOpenArtifact}
+    />
+  );
   return (
     <>
-      {!user && (
-        <AssistantTurnProcess
-          thinking={thinking}
-          thinkingTokens={thinkingTokens}
-          tools={tools}
-          steps={processSteps}
-          cwd={cwd}
-          swarm={swarm}
-          onOpenSubagent={onOpenSubagent}
-          openArtifact={openArtifact}
-          onOpenArtifact={setOpenArtifact}
-        />
-      )}
+      {!settled && process}
       {content.text && (
         <MarkdownContent
           content={content.text}
@@ -186,6 +191,7 @@ export const ManualChatContent = memo(function ManualChatContent({
           onLocalFileLink={!user ? handleFileLink : undefined}
         />
       )}
+      {settled && process}
       {content.attachments.length > 0 && <div aria-label={t('Sent attachments')} className="mt-2 flex flex-wrap gap-2">{content.attachments.map((attachment, index) => <SentAttachment key={`${attachment.path}:${index}`} attachment={attachment} agentId={agentId} />)}</div>}
       {images.length > 0 && <div aria-label={t('Generated image previews')} className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">{images.map(image => <ProjectImagePreview key={image.path} image={image} cwd={cwd} open={selectedPath === image.path} onOpenChange={open => setSelectedPath(open ? image.path : null)} />)}</div>}
       <ArtifactPreviewDialog

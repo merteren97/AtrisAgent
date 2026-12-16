@@ -175,6 +175,19 @@ fn inspect_workspace(path: String) -> Result<WorkspaceInspection, String> {
     })
 }
 
+// Keep Google sign-in in the user's browser. No caller-controlled URL or prompt.
+#[tauri::command]
+#[allow(deprecated)]
+fn open_gemini_web(app: tauri::AppHandle, setup: bool) -> Result<(), String> {
+    use tauri_plugin_shell::ShellExt;
+    let url = if setup {
+        "https://gemini.google.com/apps"
+    } else {
+        "https://gemini.google.com/app"
+    };
+    app.shell().open(url, None).map_err(|err| err.to_string())
+}
+
 #[tauri::command]
 fn greet(name: &str) -> String {
     format!("Hello, {}! Welcome to AtrisAgent.", name)
@@ -401,6 +414,7 @@ pub fn run() {
             }
             let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
             greet,
+            open_gemini_web,
             inspect_workspace_path,
             window_start_dragging,
             window_minimize,

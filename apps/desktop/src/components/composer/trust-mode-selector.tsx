@@ -48,11 +48,68 @@ const ACTIONS = [
   { id: 'packageInstall', label: 'Package installation', description: 'Install dependencies needed for the task.' },
 ] as const;
 
+type AutomationOptions = import('@/stores/orchestrator-preferences-store').OrchestratorPreferences['automationSettings'];
+
+export function AutomationSettingsFields({
+  compact = false, automationSettings, setAutomationSettings,
+}: {
+  compact?: boolean;
+  automationSettings: AutomationOptions;
+  setAutomationSettings: (patch: Partial<AutomationOptions>) => void;
+}) {
+  const { t } = useI18n();
+  const overrideCount = ACTIONS.filter((action) => automationSettings[action.id] !== null).length;
+
+  return (
+    <div className="space-y-3">
+      <div className="divide-y divide-border">
+        {ACTIONS.map((action) => (
+          <div
+            key={action.id}
+            className={cn(
+              'flex flex-wrap items-center justify-between gap-3',
+              compact ? 'py-2.5' : 'py-4',
+            )}
+          >
+            <div className="min-w-0 flex-1 basis-44">
+              <Label htmlFor={action.id}>{t(action.label)}</Label>
+              <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{t(action.description)}</p>
+            </div>
+            <select
+              id={action.id}
+              className="h-9 max-w-full rounded-md border border-input bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              value={automationSettings[action.id] === null ? 'default' : automationSettings[action.id] ? 'auto' : 'ask'}
+              onChange={(event) => setAutomationSettings({ [action.id]: event.target.value === 'default' ? null : event.target.value === 'auto' })}
+            >
+              <option value="default">{t('Mode default')}</option>
+              <option value="auto">{t('Allow automatically')}</option>
+              <option value="ask">{t('Ask first')}</option>
+            </select>
+          </div>
+        ))}
+      </div>
+      {overrideCount > 0 && (
+        <div className="flex justify-end">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={() => setAutomationSettings({ fileWrite: null, gitCommit: null, packageInstall: null })}
+          >
+            {t('Reset to mode defaults')}
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export interface TrustModeSelectorProps {
   value?: TrustMode;
   onChange?: (mode: TrustMode) => void;
   runtimeType?: RuntimeType;
   workMode?: WorkMode;
+  isolated?: boolean;
   capabilities?: RuntimeAdapterCapabilities;
 }
 
@@ -61,6 +118,7 @@ export function TrustModeSelector({
   onChange,
   runtimeType = 'codex',
   workMode = 'auto',
+  isolated = false,
   capabilities,
 }: TrustModeSelectorProps = {}) {
   const { t } = useI18n();
@@ -85,10 +143,10 @@ export function TrustModeSelector({
         runtimeType,
         role: isReadOnlyWorkMode ? 'researcher' : 'builder',
         requestedMode: effectiveRequestedMode,
-        isolated: true,
+        isolated,
         capabilities,
       }),
-    [runtimeType, isReadOnlyWorkMode, effectiveRequestedMode, capabilities],
+    [runtimeType, isReadOnlyWorkMode, effectiveRequestedMode, isolated, capabilities],
   );
 
   const unifiedBadge = t(permissionModeLabel(effectivePolicy.effectiveMode));

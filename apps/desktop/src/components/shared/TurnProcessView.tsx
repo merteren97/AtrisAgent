@@ -191,8 +191,8 @@ function resolveLiveState(
     return 'failed';
   }
   if (member) {
-    if (member.state === 'working' || member.outcome === 'running') return 'working';
     if (member.outcome === 'completed' || member.completedSignaled) return 'done';
+    if (member.state === 'working' || member.outcome === 'running') return 'working';
     if (member.outcome === 'ended') return 'ended';
     if (member.state === 'killed' || member.outcome === 'killed') return 'killed';
     if (member.state === 'stopped' || member.outcome === 'stopped') return 'stopped';
@@ -256,8 +256,11 @@ function StateIndicator({ state, cleanedUp }: { state: EnrichedState; cleanedUp?
   );
 }
 
-function ToolStatusIcon({ status }: { status: SharedToolItem['status'] }) {
+function ToolStatusIcon({ status, settled }: { status: SharedToolItem['status']; settled?: boolean }) {
   const { t } = useI18n();
+  if (status === 'running' && settled) {
+    return <span aria-label={t('Ended')} title={t('Ended')} className="size-1.5 shrink-0 rounded-full bg-muted-foreground/50" />;
+  }
   if (status === 'running') {
     return <Loader2 aria-label={t('Running')} className="h-3.5 w-3.5 shrink-0 animate-spin motion-reduce:animate-none text-primary" />;
   }
@@ -451,7 +454,7 @@ export function formatToolSummary(tool: TurnProcessToolItem, t: TranslateFn): st
   return tool.summary || tool.name;
 }
 
-function ToolActivityRow({ tool }: { tool: TurnProcessToolItem }) {
+function ToolActivityRow({ tool, settled }: { tool: TurnProcessToolItem; settled?: boolean }) {
   const { t } = useI18n();
   const kind = resolveToolKind(tool);
   const summary = formatToolSummary(tool, t);
@@ -465,7 +468,7 @@ function ToolActivityRow({ tool }: { tool: TurnProcessToolItem }) {
           <ToolKindIcon kind={kind} />
           <span className="min-w-0 truncate">{summary}</span>
         </div>
-        <ToolStatusIcon status={tool.status} />
+        <ToolStatusIcon status={tool.status} settled={settled} />
       </div>
     );
   }
@@ -478,7 +481,7 @@ function ToolActivityRow({ tool }: { tool: TurnProcessToolItem }) {
           <ToolKindIcon kind={kind} />
           <span className="min-w-0 truncate">{summary}</span>
         </div>
-        <ToolStatusIcon status={tool.status} />
+        <ToolStatusIcon status={tool.status} settled={settled} />
       </summary>
       <div className="mt-1.5 space-y-1.5 pl-5">
         {tool.detail && (
@@ -736,6 +739,7 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
   cwd,
   swarm,
   onOpenSubagent,
+  settled = false,
   openArtifact: controlledArtifact,
   onOpenArtifact,
 }: {
@@ -746,6 +750,7 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
   cwd?: string;
   swarm?: SharedSwarmSummary;
   onOpenSubagent?: (conversationId: string, label?: string) => void;
+  settled?: boolean;
   openArtifact?: TArtifact | null;
   onOpenArtifact?: (artifact: TArtifact | null) => void;
 }) {
@@ -804,7 +809,7 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
       }
     }
 
-    const runningTools = nonArtifactTools.filter((tool) => tool.status === 'running');
+    const runningTools = settled ? [] : nonArtifactTools.filter((tool) => tool.status === 'running');
     const hasRunningTool = runningTools.length > 0;
     const hasFailedTool = nonArtifactTools.some((tool) => tool.status === 'failed');
     const hasRailContent = thoughtCount > 0 || nonArtifactTools.length > 0 || interimTextCount > 0;
@@ -823,7 +828,7 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
       hasRailContent,
       lastPreview,
     };
-  }, [normalizedSteps, t]);
+  }, [normalizedSteps, settled, t]);
 
   const [railOpen, setRailOpen] = useState<boolean>(stats.hasRunningTool);
   const prevRunningRef = useRef<boolean>(stats.hasRunningTool);
@@ -913,7 +918,7 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
   };
 
   return (
-    <div className="mb-2.5 space-y-2">
+    <div className={settled ? "mt-2.5 space-y-2" : "mb-2.5 space-y-2"}>
       {stats.hasRailContent && (
         <details
           open={railOpen}
@@ -929,10 +934,10 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
             ) : (
               <Layers aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-success/85" />
             )}
-            <span className="shrink-0 font-medium text-foreground/90 tabular-nums">
+            <span className="min-w-0 truncate font-medium text-foreground/90 tabular-nums">
               {buildSummaryLabel()}
             </span>
-            {stats.lastPreview && !stats.hasRunningTool && (
+            {stats.lastPreview && !stats.hasRunningTool && !settled && (
               <span className="min-w-0 flex-1 truncate text-muted-foreground/75 group-open/rail:hidden">
                 {stats.lastPreview}
               </span>
@@ -960,7 +965,7 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
                         <summary className="flex cursor-pointer list-none items-center gap-2 select-none text-muted-foreground hover:text-foreground">
                           <ChevronRight className="h-3 w-3 shrink-0 transition-transform duration-150 motion-reduce:transition-none group-open/thought:rotate-90" />
                           <Brain className="h-3.5 w-3.5 shrink-0 text-primary/80" />
-                          <span className="shrink-0 font-medium text-foreground/90 tabular-nums">
+                          <span className="min-w-0 truncate font-medium text-foreground/90 tabular-nums">
                             {step.thinkingTokens
                               ? t('Thought · {count} tokens', { count: formatTokenCount(step.thinkingTokens) })
                               : t('Thought')}
@@ -996,7 +1001,7 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
                               />
                             );
                           }
-                          return <ToolActivityRow key={tool.id} tool={tool} />;
+                          return <ToolActivityRow key={tool.id} tool={tool} settled={settled} />;
                         })}
                       </div>
                     )}

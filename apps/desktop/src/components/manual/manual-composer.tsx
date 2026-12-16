@@ -46,11 +46,11 @@ function FilePreview({ file, onOpen, onRemove }: { file: File; onOpen: () => voi
   </div>;
 }
 
-export function ManualComposer({ agent, agents, live, native, pending, draft, files, autoApprove, routeStatus, permissionControl, setupPending, onOpenCode, onAutoApprove, onDraft, onAddFiles, onRemoveFile, onSend, onMemory, onHandOffToOrchestrator, handoffPending = false, onApply, surface = 'manual', sendDisabled = false, statusText }: {
+export function ManualComposer({ agent, agents, live, native, pending, draft, files, autoApprove, routeStatus, permissionControl, webAgentControl, setupPending, onOpenCode, onAutoApprove, onDraft, onAddFiles, onRemoveFile, onSend, onMemory, onHandOffToOrchestrator, handoffPending = false, onApply, surface = 'manual', sendDisabled = false, statusText }: {
   agent: ChatControlAgent & { name: string }; agents: readonly unknown[]; live: boolean; native: boolean; pending: boolean;
   autoApprove?: OpenCodeAutoApprove; onAutoApprove?: (enabled: boolean) => Promise<void>;
   routeStatus?: {pending: boolean; error?: string};
-  permissionControl?: ReactNode; setupPending?: boolean; onOpenCode?: () => void;
+  permissionControl?: ReactNode; webAgentControl?: ReactNode; setupPending?: boolean; onOpenCode?: () => void;
   draft: string; files: File[]; onDraft: (value: string) => void; onAddFiles: (files: File[]) => void; onRemoveFile: (file: File) => void;
   onSend: () => void; onMemory?: () => void; onHandOffToOrchestrator?: () => void; handoffPending?: boolean; onApply: (model: DiscoveredModel, independent: boolean, reasoning?: string) => Promise<boolean>;
   surface?: 'manual' | 'planning'; sendDisabled?: boolean; statusText?: string;
@@ -83,6 +83,21 @@ export function ManualComposer({ agent, agents, live, native, pending, draft, fi
     setModeError(undefined); setRequestedMode(next);
     void onAutoApprove(next).catch(error => { setRequestedMode(null); setModeError(error instanceof Error ? error.message : String(error)); });
   };
+  const openCodePermissionControl = agent.runtimeType === 'opencode' && !permissionControl && (
+    <Button
+      type="button"
+      variant={autoApprove?.enabled ? 'secondary' : 'ghost'}
+      size="icon"
+      className={surface === 'manual' ? 'h-8 w-8' : undefined}
+      aria-label={autoApprove?.enabled ? t('Disable OpenCode auto-approve') : t('Enable OpenCode auto-approve')}
+      aria-pressed={Boolean(autoApprove?.enabled)}
+      title={autoApprove?.enabled ? t('Auto-approve on · click to turn off') : t('Auto-approve future permissions · explicit deny rules still apply')}
+      disabled={!native || !live || pending || !autoApprove?.available || requestedMode !== null}
+      onClick={toggleAutoApprove}
+    >
+      {requestedMode !== null ? <Loader2 className="h-4 w-4 animate-spin" /> : autoApprove?.enabled ? <ShieldCheck className="h-4 w-4 text-primary" /> : <Shield className="h-4 w-4" />}
+    </Button>
+  );
   return <form aria-label={surface === 'manual' ? t('Manual message composer') : t('Planning message composer')} className={`shrink-0 px-4 pb-3 pt-2 ${surface === 'planning' ? 'flex min-h-0 max-h-[70%] flex-col' : ''}`} onSubmit={event => { event.preventDefault(); if (canSend) onSend(); }}>
     <div className={`relative mx-auto w-full max-w-3xl rounded-2xl border border-input bg-card p-3 shadow-sm transition-colors focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-ring/15 ${surface === 'planning' ? 'flex min-h-0 flex-1 flex-col' : ''}`}>
       {mentionOpen && <div className="absolute bottom-full left-0 z-20 mb-2 w-[min(300px,calc(100vw-2rem))] rounded-lg border border-border bg-popover p-1 shadow-lg"><IntegrationMentionOptions {...integrations} query={mentionQuery} onSelect={chooseIntegration} /></div>}
@@ -93,31 +108,65 @@ export function ManualComposer({ agent, agents, live, native, pending, draft, fi
       <MentionTextarea ref={textarea} aria-label={t('Message {name}', { name: agent.name })} onPaste={event => { const pastedFiles = extractClipboardFiles(event.clipboardData); if (pastedFiles.length) { event.preventDefault(); onAddFiles(pastedFiles); } }} value={draft} onChange={event => { const value = event.target.value; onDraft(value); setMentionOpen(/(?:^|\s)@([\w-]*)$/.test(value)); if (!value) setIntegrationNotice(false); }} onKeyDown={event => { if (event.key === 'Escape' && mentionOpen) { event.preventDefault(); event.stopPropagation(); setMentionOpen(false); return; } if (event.nativeEvent.isComposing) return; if (event.key === 'Tab' && !event.shiftKey && mentionOpen) { const match = matchingIntegrationMentions(integrations.items, mentionQuery)[0]; if (match) { event.preventDefault(); chooseIntegration(match.mention); } return; } if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); if (mentionOpen) { const match = matchingIntegrationMentions(integrations.items, mentionQuery)[0]; if (match) { chooseIntegration(match.mention); return; } setMentionOpen(false); } if (canSend) onSend(); } }} placeholder={live ? t('Message this agent…') : t('Open the agent to continue…')} maxLength={32000} style={{ height }} className="block w-full resize-none bg-transparent px-2 py-1 text-sm outline-none placeholder:text-muted-foreground" />
       </div>
       <ComposerResizeHandle height={height} onHeightChange={setHeight} />
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2"><ChatSessionControls key={agent.id} agent={agent} agents={agents} pending={pending || !native} onApply={onApply}/><div className="ml-auto flex items-center gap-1">
-        <input ref={input} type="file" multiple className="sr-only" aria-label={t('Choose files to attach')} onChange={(event: ChangeEvent<HTMLInputElement>) => { onAddFiles(Array.from(event.target.files || [])); event.target.value = ''; }} />
-        <Button type="button" variant="ghost" size="icon" aria-label={t('Attach files or images')} title={t('Attach files or images')} onClick={() => input.current?.click()}><ImagePlus className="h-4 w-4" /></Button>
-        {agent.runtimeType === 'opencode' && !permissionControl && <Button type="button" variant={autoApprove?.enabled ? 'secondary' : 'ghost'} size="icon" aria-label={autoApprove?.enabled ? t('Disable OpenCode auto-approve') : t('Enable OpenCode auto-approve')} aria-pressed={Boolean(autoApprove?.enabled)} title={autoApprove?.enabled ? t('Auto-approve on · click to turn off') : t('Auto-approve future permissions · explicit deny rules still apply')} disabled={!native || !live || pending || !autoApprove?.available || requestedMode !== null} onClick={toggleAutoApprove}>{requestedMode !== null ? <Loader2 className="h-4 w-4 animate-spin" /> : autoApprove?.enabled ? <ShieldCheck className="h-4 w-4 text-primary" /> : <Shield className="h-4 w-4" />}</Button>}
-        {permissionControl}
-         {onMemory && <Button type="button" variant="ghost" size="icon" aria-label={t('Open memory and references')} title={t('Open memory and references')} onClick={onMemory}><Brain className="h-4 w-4" /></Button>}
-         {onHandOffToOrchestrator && (
-           <Button
-             type="button"
-             variant="ghost"
-             size="icon"
-             aria-label={t('Hand off to Orchestrator')}
-             title={t('Hand off to Orchestrator')}
-             disabled={pending || handoffPending}
-             onClick={onHandOffToOrchestrator}
-           >
-             {handoffPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowRightLeft className="h-4 w-4" />}
-           </Button>
-         )}
-         <Button type="submit" size="sm" disabled={!canSend} title={t('Send')}>{pending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}<span className="ml-2">{t('Send')}</span></Button>
-      </div></div>
+      {surface === 'manual' ? (
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5">
+          <div className="flex min-w-0 flex-wrap items-center gap-1">
+            {openCodePermissionControl}
+            {permissionControl}
+            <ChatSessionControls key={agent.id} agent={agent} agents={agents} pending={pending || !native} onApply={onApply} />
+          </div>
+          <div className="ml-auto flex shrink-0 items-center gap-1">
+            <input ref={input} type="file" multiple className="sr-only" aria-label={t('Choose files to attach')} onChange={(event: ChangeEvent<HTMLInputElement>) => { onAddFiles(Array.from(event.target.files || [])); event.target.value = ''; }} />
+            <Button type="button" variant="ghost" size="icon" className="h-8 w-8" aria-label={t('Attach files or images')} title={t('Attach files or images')} onClick={() => input.current?.click()}><ImagePlus className="h-4 w-4" /></Button>
+            {webAgentControl}
+            {onMemory && <Button type="button" variant="ghost" size="icon" className="h-8 w-8" aria-label={t('Open memory and references')} title={t('Open memory and references')} onClick={onMemory}><Brain className="h-4 w-4" /></Button>}
+            {onHandOffToOrchestrator && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="h-8 w-8"
+                aria-label={t('Hand off to Orchestrator')}
+                title={t('Hand off to Orchestrator')}
+                disabled={pending || handoffPending}
+                onClick={onHandOffToOrchestrator}
+              >
+                {handoffPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowRightLeft className="h-4 w-4" />}
+              </Button>
+            )}
+            <Button type="submit" size="icon" className="h-8 w-8" disabled={!canSend} aria-label={t('Send')} title={t('Send')}>
+              {pending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2"><ChatSessionControls key={agent.id} agent={agent} agents={agents} pending={pending || !native} onApply={onApply}/><div className="ml-auto flex items-center gap-1">
+          <input ref={input} type="file" multiple className="sr-only" aria-label={t('Choose files to attach')} onChange={(event: ChangeEvent<HTMLInputElement>) => { onAddFiles(Array.from(event.target.files || [])); event.target.value = ''; }} />
+          <Button type="button" variant="ghost" size="icon" aria-label={t('Attach files or images')} title={t('Attach files or images')} onClick={() => input.current?.click()}><ImagePlus className="h-4 w-4" /></Button>
+          {webAgentControl}
+          {openCodePermissionControl}
+          {permissionControl}
+           {onMemory && <Button type="button" variant="ghost" size="icon" aria-label={t('Open memory and references')} title={t('Open memory and references')} onClick={onMemory}><Brain className="h-4 w-4" /></Button>}
+           {onHandOffToOrchestrator && (
+             <Button
+               type="button"
+               variant="ghost"
+               size="icon"
+               aria-label={t('Hand off to Orchestrator')}
+               title={t('Hand off to Orchestrator')}
+               disabled={pending || handoffPending}
+               onClick={onHandOffToOrchestrator}
+             >
+               {handoffPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowRightLeft className="h-4 w-4" />}
+             </Button>
+           )}
+           <Button type="submit" size="sm" disabled={!canSend} title={t('Send')}>{pending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}<span className="ml-2">{t('Send')}</span></Button>
+        </div></div>
+      )}
     </div>
     {setupPending && <p role="status" className="mx-auto mt-2 max-w-3xl px-2 text-xs text-muted-foreground">{t('Codex is starting. Your draft is kept until the CLI is ready.')}{' '}<button type="button" className="font-medium text-foreground underline underline-offset-4" onClick={onOpenCode}>{t('View CLI setup')}</button></p>}
     {integrationNotice && draft && <p role="status" className="mx-auto mt-2 max-w-3xl px-2 text-xs text-muted-foreground">{t('Integration tool access is not yet available in chat; the mention is text only.')}</p>}
-    <p className="mx-auto mt-2 max-w-3xl px-2 text-[10px] text-muted-foreground">{agent.name} · {statusText || (live ? t('CLI open') : t('Offline'))}{agent.runtimeType === 'opencode' && autoApprove?.enabled ? ` · ${t('Auto-approve on')}` : ''} · {t('Shift+Enter for a new line')} · {t('Drag the handle to resize')}</p>
+    <p className="mx-auto mt-2 max-w-3xl px-2 text-[10px] text-muted-foreground">{agent.name} · {statusText || (live ? t('CLI open') : t('Offline'))}{agent.runtimeType === 'opencode' && autoApprove?.enabled ? ` · ${t('Auto-approve on')}` : ''}{surface === 'planning' ? ` · ${t('Shift+Enter for a new line')} · ${t('Drag the handle to resize')}` : ''}</p>
     {requestedMode === null && (modeError || autoApprove?.error) && <p role="alert" className="mx-auto max-w-3xl px-2 text-xs text-destructive">{modeError || autoApprove?.error}</p>}
     {live && routeStatus?.error && <p role="alert" className="mx-auto max-w-3xl px-2 text-xs text-destructive">{routeStatus.error}</p>}
     {live && routeStatus?.pending && !routeStatus.error && <p role="status" className="mx-auto max-w-3xl px-2 text-[10px] text-muted-foreground">{t('CLI selection is syncing… Active turns keep their current reasoning; a different model is restored after its next message.')}</p>}

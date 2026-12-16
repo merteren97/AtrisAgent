@@ -91,6 +91,19 @@ try {
   assert.deepEqual(summaries[0].question?.questions, [{header: 'Publish', question: 'Proceed?', options: [{label: 'Yes', description: 'Continue'}], custom: true}]);
   assert.ok(!JSON.stringify(summaries).includes('PRIVATE'), 'Tool payloads never enter public history');
 
+  const parallel = parseCodexManualTranscript([
+    line('response_item', {type: 'function_call', name: 'exec', call_id: 'a'}),
+    line('response_item', {type: 'custom_tool_call', name: 'wait', call_id: 'b'}),
+    line('response_item', {type: 'custom_tool_call_output', call_id: 'b', failed: true}),
+    line('response_item', {type: 'function_call_output', call_id: 'a', output: 'PRIVATE'}),
+  ].join('\n'), session);
+  assert.ok(parallel[0].toolUseId);
+  assert.notEqual(parallel[0].toolUseId, parallel[1].toolUseId);
+  assert.equal(parallel[0].toolUseId, parallel[3].toolUseId);
+  assert.equal(parallel[1].toolUseId, parallel[2].toolUseId);
+  assert.deepEqual(parallel.map(entry => entry.failed), [undefined, undefined, true, false]);
+  assert.ok(!JSON.stringify(parallel).includes('PRIVATE'));
+
   const stream = filename('stream');
   fs.writeFileSync(stream, user('first', 'Committed') + '\n');
   assert.deepEqual(texts(readCodexManualHistory(stream, session)), ['Committed']);
