@@ -1,8 +1,8 @@
 import { CoordinationMCP, getControlPlaneBridgeScriptPath } from '@atris-agent-code/coordination-mcp';
 import { configureRuntimeControlPlaneBridge } from '@atris-agent-code/runtime-host';
-import { app, server, eventBus, workspaceManager, orchestrator, runtimeHost, shutdownCoordinator, startupRecovery, startBackgroundStartupRecovery, db, manualConversationStore, planningStore } from './index';
+import { app, server, eventBus, workspaceManager, orchestrator, runtimeHost, shutdownCoordinator, startupRecovery, startBackgroundStartupRecovery, db, manualConversationStore, planningStore, executionStore, liveCoordinatorV4 } from './index';
 import { ControlPlaneGrantRegistry } from './control-plane-grants';
-import { installControlPlaneRoutes } from './control-plane-router';
+import { installControlPlaneRoutes, type ControlPlaneServices, type PlanBoardUpdateRecord } from './control-plane-router';
 import { installProjectMemoryRoutes } from './project-memory-routes';
 import { installManualMemoryRoutes } from './manual-memory-routes';
 import { installManualCoordinationRoutes, manualCoordination } from './manual-coordination';
@@ -33,7 +33,7 @@ const manualIntegrations = new ManualIntegrationGateway(new IntegrationBroker(as
 const missionIntegrations = new ManualIntegrationGateway(new IntegrationBroker(async call => call.integrationId === 'github'), readGithubCliToken);
 manualCoordination.setIntegrationGateway(manualIntegrations);
 
-installControlPlaneRoutes(app, {
+const controlPlaneServices: ControlPlaneServices = {
   coordination,
   eventBus,
   workspaceManager,
@@ -43,7 +43,21 @@ installControlPlaneRoutes(app, {
   runtimeHost,
   orchestrator,
   db,
-});
+  executionStore,
+  onContinuationBarrierRegistered: (result) => {
+    liveCoordinatorV4.scheduleBarrierContinuation(result);
+  },
+  onPlanBoardUpdate: (update: PlanBoardUpdateRecord) => {
+    const thread = executionStore.getExecutionThread(update.agentInstanceId);
+    if (thread && thread.mode === 'orchestrator' && thread.missionId === update.missionId) {
+      liveCoordinatorV4.planBoardUpdate(thread.id, {
+        summary: update.summary,
+        items: update.items as any,
+      });
+    }
+  },
+};
+installControlPlaneRoutes(app, controlPlaneServices);
 installManualCoordinationRoutes(app, manualConversationStore);
 
 const projectMemory = orchestrator.getProjectMemoryService();
@@ -66,6 +80,74 @@ function configureBridgeForListeningServer(): string | undefined {
     runtimeToken,
     issueGrant: (context) => grants.issue(context),
     revokeAgent: (agentInstanceId) => { grants.revokeAgent(agentInstanceId); void missionIntegrations.revokeAgent(agentInstanceId).catch(() => undefined); },
+  });
+  liveCoordinatorV4.configureProductionRuntime({
+    grants,
+    controlPlaneEndpoint: origin,
+    controlPlaneBridgeScriptPath: getControlPlaneBridgeScriptPath(),
+    controlPlaneServices,
+    runtimeToken,
+    spawnChildWorker: async (input) => {
+      const task = await workspaceManager.createTask({
+        id: input.taskId,
+        missionId: input.missionId,
+        planId: input.coordinatorThreadId,
+        title: input.name,
+        description: input.instruction,
+        assignedRole: input.role,
+        priority: 'medium',
+        requiredCapabilities: [],
+        dependsOn: [],
+      });
+      const timestamp = new Date().toISOString();
+      const unsubDone = eventBus.on('task_completed', (ev: any) => {
+        if (ev?.missionId !== input.missionId || ev?.taskId !== task.id) return;
+        unsubDone();
+        unsubFail();
+        liveCoordinatorV4.notifyChildAttemptTerminal({
+          coordinatorThreadId: input.coordinatorThreadId,
+          missionId: input.missionId,
+          attemptId: input.attemptId,
+          status: 'completed',
+          resultSummary: typeof ev?.result === 'string' ? ev.result : 'Worker task completed.',
+        });
+      });
+      const unsubFail = eventBus.on('task_failed', (ev: any) => {
+        if (ev?.missionId !== input.missionId || ev?.taskId !== task.id) return;
+        if (ev?.retryable === true || ev?.willRetry === true) return;
+        void (async () => {
+          const current = await workspaceManager.getTask(task.id).catch(() => null);
+          if (current && ['planned', 'ready', 'claimed', 'running'].includes(String(current.status))) {
+            return;
+          }
+          unsubDone();
+          unsubFail();
+          liveCoordinatorV4.notifyChildAttemptTerminal({
+            coordinatorThreadId: input.coordinatorThreadId,
+            missionId: input.missionId,
+            attemptId: input.attemptId,
+            status: 'failed',
+            error: typeof ev?.error === 'string' ? ev.error : 'Worker task failed.',
+          });
+        })();
+      });
+      eventBus.emit({
+        id: `v4-task-created:${task.id}`,
+        type: 'task_created',
+        missionId: input.missionId,
+        taskId: task.id,
+        planId: input.coordinatorThreadId,
+        title: input.name,
+        description: input.instruction,
+        assignedRole: input.role,
+        timestamp,
+      } as any);
+      return {
+        taskId: task.id,
+        attemptId: input.attemptId,
+        worktreePath: input.isolation === 'worktree' ? task.worktreeId : null,
+      };
+    },
   });
   return origin;
 }

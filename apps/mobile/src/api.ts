@@ -1,15 +1,23 @@
 import { invoke } from '@tauri-apps/api/core';
 import {
   decodePairing,
+  hasMobileCapability,
   RemoteClient,
+  type MobileCapability,
   type MobileChangeDiff,
   type MobileChangesSummary,
   type MobileChatSnapshot,
   type MobileCreateManualResult,
   type MobileCreateOptionsResult,
   type MobileCreatePlanResult,
+  type MobileEffectivePermissionV1,
   type MobileStartMissionResult,
+  type MobileThreadActivityV1,
   type MobileTrustProfile,
+  type MobileWorkerApprovalBindingV1,
+  type MobileWorkerApprovalDecisionResultV1,
+  type MobileWorkerApprovalsV1,
+  type MobileWorkersSummaryV1,
   type MobileWorkMode,
   type MobileMessage,
   type MobileMissionGraph,
@@ -64,6 +72,7 @@ let cachedPairing: string | null = null;
 let cachedDeviceId: string | null = null;
 let pairingHydrated = false;
 let pairingHydration: Promise<void> | null = null;
+let negotiatedCapabilities: string[] = [];
 
 export function isNativeTauri(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -71,8 +80,17 @@ export function isNativeTauri(): boolean {
 
 const client = new RemoteClient(undefined, () => {
   paired = false;
+  negotiatedCapabilities = [];
   window.dispatchEvent(new Event('desktop-disconnected'));
 });
+
+export function setNegotiatedCapabilities(capabilities?: readonly string[]): void {
+  negotiatedCapabilities = Array.isArray(capabilities) ? [...capabilities] : [];
+}
+
+export function hasCapability(cap: MobileCapability): boolean {
+  return hasMobileCapability(negotiatedCapabilities, cap);
+}
 
 function safeLocalStorageGet(key: string): string | null {
   try {
@@ -225,11 +243,14 @@ export function isSocketOpen(): boolean {
 
 export function closeClient(): void {
   paired = false;
+  negotiatedCapabilities = [];
   client.close();
 }
 
 export async function probeSession(timeoutMs = 5000): Promise<Session> {
-  return client.request<Session>('session', undefined, { timeoutMs });
+  const status = await client.request<Session>('session', undefined, { timeoutMs });
+  setNegotiatedCapabilities(status.capabilities);
+  return status;
 }
 
 async function establishConnection(code: string, allowExpired: boolean): Promise<Session> {
@@ -238,6 +259,7 @@ async function establishConnection(code: string, allowExpired: boolean): Promise
   const trimmed = code.trim();
   const pairing = decodePairing(trimmed, relay, allowExpired ? { allowExpired: true } : undefined);
   paired = false;
+  negotiatedCapabilities = [];
   try {
     await client.connect(pairing, token, getDeviceId());
     const status = await probeSession(5000);
@@ -246,6 +268,7 @@ async function establishConnection(code: string, allowExpired: boolean): Promise
     await writeSavedPairing(trimmed);
     return status;
   } catch (cause) {
+    negotiatedCapabilities = [];
     client.close();
     throw cause;
   }
@@ -258,6 +281,7 @@ export async function connectDesktop(code: string): Promise<void> {
 
 export function disconnectDesktop(): void {
   paired = false;
+  negotiatedCapabilities = [];
   clearSavedPairing();
   client.close();
 }
@@ -265,7 +289,10 @@ export function disconnectDesktop(): void {
 export async function reconnectSavedPairing(): Promise<Session> {
   await initPairing();
   const saved = readSavedPairing();
-  if (!saved || !hubToken()) return { connected: false };
+  if (!saved || !hubToken()) {
+    negotiatedCapabilities = [];
+    return { connected: false };
+  }
   if (!reconnecting) {
     reconnecting = establishConnection(saved, true).finally(() => {
       reconnecting = null;
@@ -430,4 +457,64 @@ export const api = {
       ...(options?.reasoning ? { reasoning: options.reasoning } : {}),
       ...(options?.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
     }),
+  hasCapability,
+  getThreadActivityV1,
+  getWorkersSummaryV1,
+  getEffectivePermissionV1,
+  getWorkerApprovalsV1,
+  decideWorkerApprovalV1,
 };
+
+export async function getThreadActivityV1(params: {
+  scope: 'manual' | 'mission';
+  workspaceId: string;
+  agentId?: string;
+  missionId?: string;
+  limit?: number;
+}): Promise<MobileThreadActivityV1 | null> {
+  if (!hasCapability('thread.activity.v1')) return null;
+  return client.request<MobileThreadActivityV1>('threadActivityV1', params);
+}
+
+export async function getWorkersSummaryV1(params: {
+  scope: 'manual' | 'mission';
+  workspaceId: string;
+  agentId?: string;
+  missionId?: string;
+}): Promise<MobileWorkersSummaryV1 | null> {
+  if (!hasCapability('workers.summary.v1')) return null;
+  return client.request<MobileWorkersSummaryV1>('workersSummaryV1', params);
+}
+
+export async function getEffectivePermissionV1(params: {
+  scopeKey: string;
+  runtimeType: string;
+  role?: string;
+  requestedMode?: string;
+  workspaceId?: string;
+  sessionId?: string;
+}): Promise<MobileEffectivePermissionV1 | null> {
+  if (!hasCapability('permissions.effective.v1')) return null;
+  return client.request<MobileEffectivePermissionV1>('permissionsEffectiveV1', params);
+}
+
+export async function getWorkerApprovalsV1(params: {
+  workspaceId: string;
+  agentId: string;
+}): Promise<MobileWorkerApprovalsV1 | null> {
+  if (!hasCapability('workers.approval.v1')) return null;
+  return client.request<MobileWorkerApprovalsV1>('workerApprovalsV1', params);
+}
+
+export async function decideWorkerApprovalV1(params: {
+  workspaceId: string;
+  agentId: string;
+  approvalId: string;
+  decision: 'approved' | 'rejected';
+  expectedBinding: MobileWorkerApprovalBindingV1;
+}): Promise<MobileWorkerApprovalDecisionResultV1> {
+  if (!hasCapability('workers.approval.v1')) {
+    throw new Error('Desktop host does not support remote worker approvals (workers.approval.v1).');
+  }
+  return client.request<MobileWorkerApprovalDecisionResultV1>('decideWorkerApprovalV1', params);
+}

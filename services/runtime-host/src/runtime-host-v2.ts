@@ -31,6 +31,7 @@ import {
 } from './runtime-host';
 import { classifyRuntimeFailure } from './runtime-failure';
 import { Scheduler } from './scheduler';
+import { translatePermissionForRuntime } from './permission-translator';
 import { BaseRuntimeAdapter } from './adapters/base-adapter';
 import { CodexAdapter } from './adapters/codex-adapter';
 import { ClaudeCodeAdapter } from './adapters/claude-code-adapter';
@@ -57,6 +58,8 @@ interface SupervisorSession {
   agentProfileId?: string;
   cwd: string;
   enableCoordinationMcp?: boolean;
+  policyFingerprint?: string;
+  controlPlaneKey?: string;
   busy: boolean;
   discarded?: boolean;
   lastUsedAt: number;
@@ -502,13 +505,41 @@ export class RuntimeHostV2 extends LegacyRuntimeHost {
     const turnBus = new LocalEventBus();
     const cwd = request.workspacePath || this.v2WorkspacePath;
     const enableCoordinationMcp = request.enableCoordinationMcp === true;
+    const expectedAccountProfileId = route.profile?.id || 'default';
+    const supervisorTransport = route.adapterId === 'opencode'
+      ? 'http-session'
+      : route.adapterId === 'codex'
+        ? 'app-server'
+        : route.adapterId === 'claude_code'
+          ? 'resumable-process'
+          : route.adapterId === 'antigravity'
+            ? 'print'
+            : undefined;
+    const expectedPolicyFingerprint = translatePermissionForRuntime({
+      runtimeType: route.adapterId as RuntimeType,
+      transport: supervisorTransport,
+      role: 'orchestrator',
+      isolated: false,
+      cwd,
+      enableCoordinationMcp,
+    }).policyFingerprint;
+    const expectedControlPlaneKey = enableCoordinationMcp ? undefined : 'none';
+    const probeContext = {
+      profileId: expectedAccountProfileId,
+      accountProfileId: expectedAccountProfileId,
+      cwd,
+      policyFingerprint: expectedPolicyFingerprint,
+      controlPlaneEnabled: enableCoordinationMcp,
+      ...(expectedControlPlaneKey ? { controlPlaneKey: expectedControlPlaneKey } : {}),
+    };
     let continuity = this.supervisorSessions.get(request.missionId);
     let continuityRejected = false;
     if (continuity?.busy) throw new Error('A supervisor turn is already in flight for this conversation.');
     if (continuity && (continuity.adapterId !== route.adapterId || continuity.profileId !== route.profile?.id
       || continuity.agentProfileId !== agentProfile.profile.id
       || Boolean(continuity.enableCoordinationMcp) !== enableCoordinationMcp
-      || !(await continuity.adapter.probeProviderSession(continuity.providerSessionId, { profileId: continuity.profileId, cwd: continuity.cwd })))) {
+      || (continuity.policyFingerprint && continuity.policyFingerprint !== expectedPolicyFingerprint)
+      || !(await continuity.adapter.probeProviderSession(continuity.providerSessionId, probeContext)))) {
       await this.discardSupervisorSession(request.missionId);
       continuity = undefined;
       continuityRejected = true;
@@ -523,10 +554,12 @@ export class RuntimeHostV2 extends LegacyRuntimeHost {
         && persisted.route.adapterId === route.adapterId
         && persisted.route.accountProfileId === route.profile?.id
         && (persisted.agentProfileId || 'orchestrator') === agentProfile.profile.id
-        && await adapter.probeProviderSession(persisted.providerSessionId, { profileId: route.profile?.id, cwd })) {
+        && await adapter.probeProviderSession(persisted.providerSessionId, probeContext)) {
         continuity = {
           adapter, adapterId: route.adapterId as RuntimeType, providerSessionId: persisted.providerSessionId,
-          profileId: route.profile?.id, agentProfileId: agentProfile.profile.id, cwd, enableCoordinationMcp, busy: false, lastUsedAt: Date.now(),
+          profileId: route.profile?.id, agentProfileId: agentProfile.profile.id, cwd, enableCoordinationMcp,
+          policyFingerprint: expectedPolicyFingerprint, controlPlaneKey: expectedControlPlaneKey,
+          busy: false, lastUsedAt: Date.now(),
         };
         this.supervisorSessions.set(request.missionId, continuity);
       }
@@ -683,7 +716,9 @@ export class RuntimeHostV2 extends LegacyRuntimeHost {
         if (capabilities.reuseWhileAlive) {
           const reusable = continuity || {
             adapter, adapterId: route.adapterId as RuntimeType, providerSessionId: spawned.runtimeSessionId || spawned.id,
-            profileId: route.profile?.id, agentProfileId: agentProfile.profile.id, cwd, enableCoordinationMcp, busy: true, lastUsedAt: Date.now(),
+            profileId: route.profile?.id, agentProfileId: agentProfile.profile.id, cwd, enableCoordinationMcp,
+            policyFingerprint: expectedPolicyFingerprint, controlPlaneKey: expectedControlPlaneKey,
+            busy: true, lastUsedAt: Date.now(),
           };
           this.supervisorSessions.set(request.missionId, reusable);
           continuity = reusable;

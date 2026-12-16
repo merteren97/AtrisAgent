@@ -1,6 +1,6 @@
 import { hasOpenCodeConnections, isOpenCodeV2, v2FormAnswer, v2ModelRef, v2Models, v2Questions, v2Reasoning, type V2Field } from './opencode-v2';
 import { normalizeV2Event } from './opencode-v2-events';
-import { randomBytes } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { pathToFileURL } from 'url';
@@ -26,6 +26,7 @@ import type {
   Provider,
 } from '@atris-agent-code/domain';
 import { BaseRuntimeAdapter, validateLocalAttachments, type SessionContinuityCapabilities, type SpawnAgentOptions } from './base-adapter';
+import { translatePermissionForRuntime, type OpenCodePermissionRuleMap } from '../permission-translator';
 import {
   appendControlPlaneInstructions,
   controlPlaneEnv,
@@ -48,10 +49,37 @@ import {
   waitForHttp,
 } from '../runtime-utils';
 
+export const MAX_TURN_OUTPUT_CHARS = 512 * 1024;
+const MAX_STREAM_EVENT_QUEUE = 4_096;
+const REDACT_BOUNDARY_WINDOW_CHARS = 256;
+const DEFAULT_V2_SSE_HANDSHAKE_TIMEOUT_MS = 5_000;
+
+interface OpenCodeExecutionContext {
+  policyFingerprint: string;
+  accountProfileId: string;
+  canonicalCwd: string;
+  controlPlaneKey: string;
+}
+
+interface ReusableOpenCodeSession {
+  serverKey: string;
+  profileId: string;
+  accountProfileId: string;
+  cwd: string;
+  canonicalCwd: string;
+  policyFingerprint: string;
+  controlPlaneKey: string;
+  controlPlaneSessionId?: string;
+}
+
 interface ServerInstance {
   key: string;
   profileId: string;
+  accountProfileId: string;
   cwd: string;
+  canonicalCwd: string;
+  policyFingerprint: string;
+  controlPlaneKey: string;
   url: string;
   username: string;
   password: string;
@@ -59,6 +87,120 @@ interface ServerInstance {
   version?: string;
   dedicated?: boolean;
   diagnostics: string;
+}
+
+export function canonicalizeOpenCodeCwd(cwd: string): string {
+  const resolved = path.resolve(cwd);
+  try {
+    return fs.realpathSync.native(resolved);
+  } catch {
+    let current = resolved;
+    const tail: string[] = [];
+    while (true) {
+      const parent = path.dirname(current);
+      if (parent === current) return resolved;
+      tail.unshift(path.basename(current));
+      current = parent;
+      try {
+        return path.join(fs.realpathSync.native(current), ...tail);
+      } catch {
+        // Walk up until an existing ancestor can be canonicalized.
+      }
+    }
+  }
+}
+
+export function buildOpenCodeControlPlaneKey(controlPlane?: PreparedControlPlaneSession): string {
+  if (!controlPlane) return 'none';
+  const digest = createHash('sha256')
+    .update(JSON.stringify({
+      endpoint: controlPlane.endpoint,
+      serverName: controlPlane.serverName,
+      planningScope: controlPlane.planningScope ?? null,
+      token: controlPlane.token,
+      runtimeToken: controlPlane.runtimeToken ?? null,
+    }))
+    .digest('hex')
+    .slice(0, 24);
+  return `grant:${digest}`;
+}
+
+function hasCompleteOpenCodeContext(
+  ctx: Partial<OpenCodeExecutionContext> | undefined,
+): ctx is OpenCodeExecutionContext {
+  return Boolean(
+    ctx
+    && typeof ctx.policyFingerprint === 'string' && ctx.policyFingerprint.trim().length > 0
+    && typeof ctx.accountProfileId === 'string' && ctx.accountProfileId.trim().length > 0
+    && typeof ctx.canonicalCwd === 'string' && ctx.canonicalCwd.trim().length > 0
+    && typeof ctx.controlPlaneKey === 'string' && ctx.controlPlaneKey.trim().length > 0,
+  );
+}
+
+function openCodeContextsMatch(
+  candidate: Partial<OpenCodeExecutionContext> | undefined,
+  expected: OpenCodeExecutionContext,
+): boolean {
+  if (!hasCompleteOpenCodeContext(candidate) || !hasCompleteOpenCodeContext(expected)) {
+    return false;
+  }
+  return (
+    candidate.policyFingerprint === expected.policyFingerprint
+    && candidate.accountProfileId === expected.accountProfileId
+    && candidate.canonicalCwd === expected.canonicalCwd
+    && candidate.controlPlaneKey === expected.controlPlaneKey
+  );
+}
+
+export function buildOpenCodeServerKey(input: {
+  profileId: string;
+  cwd: string;
+  policyFingerprint: string;
+  controlPlaneKey?: string;
+  sessionKey?: string;
+}): string {
+  const canonicalCwd = canonicalizeOpenCodeCwd(input.cwd);
+  const cpSuffix = input.controlPlaneKey && input.controlPlaneKey !== 'none'
+    ? `::cp:${input.controlPlaneKey}`
+    : '';
+  const base = `${input.profileId}::${canonicalCwd}::policy:${input.policyFingerprint}${cpSuffix}`;
+  return input.sessionKey ? `${base}::agent:${input.sessionKey}` : base;
+}
+
+export function mergeOpenCodeConfigContent(
+  controlPlaneConfigJson: string | undefined,
+  permissionConfig?: OpenCodePermissionRuleMap,
+): string | undefined {
+  if (!controlPlaneConfigJson && !permissionConfig) return undefined;
+  let parsed: Record<string, any> = {};
+  if (controlPlaneConfigJson) {
+    try {
+      const candidate = JSON.parse(controlPlaneConfigJson);
+      if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+        parsed = candidate as Record<string, any>;
+      }
+    } catch {
+      return controlPlaneConfigJson;
+    }
+  }
+  const mergedPermission: Record<string, unknown> = {};
+  const controlPlanePermission = parsed.permission && typeof parsed.permission === 'object' && !Array.isArray(parsed.permission)
+    ? parsed.permission as Record<string, unknown>
+    : undefined;
+  if (controlPlanePermission) {
+    for (const [k, v] of Object.entries(controlPlanePermission)) {
+      mergedPermission[k] = v;
+    }
+  }
+  if (permissionConfig) {
+    for (const [k, v] of Object.entries(permissionConfig)) {
+      mergedPermission[k] = v;
+    }
+  }
+  return JSON.stringify({
+    ...parsed,
+    permission: mergedPermission,
+  });
 }
 
 interface OpenCodeProvider {
@@ -109,12 +251,15 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
   private v2Forms = new Map<string, V2Field[]>();
   private v2ToolNames = new Map<string, Map<string, string>>();
   private abortControllers = new Map<string, AbortController>();
+  private sseReadyPromises = new Map<string, Promise<void>>();
   private sessionContext = new Map<string, { missionId: string; taskId: string; attemptId?: string; runId?: string; serverKey: string; runtimeSessionId: string; preserveProviderSession?: boolean }>();
   private accumulatedTextBySession = new Map<string, { text: string; lastPartId?: string; lastSnapshot?: string }>();
   private pendingQuestions = new Map<string, QuestionAsked>();
   private questionDeliveries = new Set<string>();
   private profileModes = new Map<string, 'isolated' | 'shared_cli'>();
-  private reusableSessions = new Map<string, { serverKey: string; profileId: string; cwd: string; controlPlaneSessionId?: string }>();
+  private sseHandshakeTimeoutMs = DEFAULT_V2_SSE_HANDSHAKE_TIMEOUT_MS;
+  private reusableSessions = new Map<string, ReusableOpenCodeSession>();
+  private v2SessionAgents = new Map<string, 'build' | 'plan'>();
   private reasoningBuffers = new Map<string, {
     buffer: string;
     lastPartId?: string;
@@ -126,6 +271,14 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
     const context = this.sessionContext.get(sessionId);
     const server = context ? this.servers.get(context.serverKey) : undefined;
     return Boolean(server && server.process.exitCode === null && !server.process.killed && this.activeSessions.has(sessionId));
+  }
+
+  getSessionTransport(sessionId: string): string | undefined {
+    const context = this.sessionContext.get(sessionId);
+    if (!context) return undefined;
+    const server = this.servers.get(context.serverKey);
+    if (!server || server.process.killed) return undefined;
+    return 'http-session';
   }
 
   override async probeSessionResponsiveness(sessionId: string): Promise<boolean> {
@@ -169,17 +322,117 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
     return (await response.json()) as { version?: string };
   }
 
-  override async probeProviderSession(providerSessionId: string, options: { profileId?: string; cwd?: string } = {}): Promise<boolean> {
+  private async probeServerSession(server: ServerInstance, providerSessionId: string): Promise<boolean> {
+    if (!server || server.process.killed || server.process.exitCode !== null) return false;
+    const response = await this.fetchServer(
+      server,
+      this.apiPath(server, `/session/${encodeURIComponent(providerSessionId)}`),
+      {},
+      1_000,
+    );
+    if (!response.ok) return false;
+    const sessionInfo = await response.json() as any;
+    return (isOpenCodeV2(server.version) ? sessionInfo.data?.id : sessionInfo.id) === providerSessionId;
+  }
+
+  private canReuseRememberedSession(
+    providerSessionId: string | undefined,
+    expectedContext: OpenCodeExecutionContext,
+    desiredAgent?: 'build' | 'plan',
+  ): { remembered: ReusableOpenCodeSession; server: ServerInstance } | undefined {
+    if (typeof providerSessionId !== 'string' || !providerSessionId.trim()) {
+      return undefined;
+    }
+    if (!hasCompleteOpenCodeContext(expectedContext)) {
+      return undefined;
+    }
+    const remembered = this.reusableSessions.get(providerSessionId);
+    if (!remembered || !openCodeContextsMatch(remembered, expectedContext)) {
+      return undefined;
+    }
+    const server = this.servers.get(remembered.serverKey);
+    if (!server || server.process.killed || server.process.exitCode !== null || !openCodeContextsMatch(server, expectedContext)) {
+      return undefined;
+    }
+    if (desiredAgent && isOpenCodeV2(server.version)) {
+      const existingAgent = this.v2SessionAgents.get(providerSessionId);
+      if ((desiredAgent === 'plan' && existingAgent !== 'plan') || (existingAgent && existingAgent !== desiredAgent)) {
+        return undefined;
+      }
+    }
+    return { remembered, server };
+  }
+
+  override async probeProviderSession(
+    providerSessionId: string,
+    options: {
+      profileId?: string;
+      accountProfileId?: string;
+      cwd?: string;
+      policyFingerprint?: string;
+      controlPlaneKey?: string;
+      controlPlaneEnabled?: boolean;
+    } = {},
+  ): Promise<boolean> {
     try {
-      const remembered = this.reusableSessions.get(providerSessionId);
-      const server = remembered
-        ? this.getServer(remembered.serverKey)
-        : await this.ensureServer(options.profileId || 'default', options.cwd);
-      const response = await this.fetchServer(server, this.apiPath(server, `/session/${encodeURIComponent(providerSessionId)}`), {}, 1_000);
-      if (!response.ok) return false;
-      const sessionInfo = await response.json() as any;
-      if ((isOpenCodeV2(server.version) ? sessionInfo.data?.id : sessionInfo.id) !== providerSessionId) return false;
-      this.reusableSessions.set(providerSessionId, { serverKey: server.key, profileId: server.profileId, cwd: server.cwd });
+      if (typeof providerSessionId !== 'string' || !providerSessionId.trim()) {
+        return false;
+      }
+      const profileFromOption = typeof options.profileId === 'string' ? options.profileId.trim() : '';
+      const accountFromOption = typeof options.accountProfileId === 'string' ? options.accountProfileId.trim() : '';
+      if (profileFromOption && accountFromOption && profileFromOption !== accountFromOption) {
+        return false;
+      }
+      const accountProfileId = accountFromOption || profileFromOption;
+      if (!accountProfileId) {
+        return false;
+      }
+      if (typeof options.cwd !== 'string' || !options.cwd.trim()) {
+        return false;
+      }
+      if (typeof options.policyFingerprint !== 'string' || !options.policyFingerprint.trim()) {
+        return false;
+      }
+
+      const rawControlPlaneKey = typeof options.controlPlaneKey === 'string' ? options.controlPlaneKey.trim() : '';
+      let controlPlaneKey: string;
+      if (rawControlPlaneKey) {
+        if (options.controlPlaneEnabled === false && rawControlPlaneKey !== 'none') {
+          return false;
+        }
+        if (options.controlPlaneEnabled === true && rawControlPlaneKey === 'none') {
+          return false;
+        }
+        controlPlaneKey = rawControlPlaneKey;
+      } else if (options.controlPlaneEnabled === false) {
+        controlPlaneKey = 'none';
+      } else {
+        return false;
+      }
+
+      const canonicalCwd = canonicalizeOpenCodeCwd(options.cwd);
+      const expectedContext: OpenCodeExecutionContext = {
+        policyFingerprint: options.policyFingerprint,
+        accountProfileId,
+        canonicalCwd,
+        controlPlaneKey,
+      };
+      const authorized = this.canReuseRememberedSession(providerSessionId, expectedContext);
+      if (!authorized) {
+        return false;
+      }
+      const { remembered, server } = authorized;
+      if (!(await this.probeServerSession(server, providerSessionId))) return false;
+      this.reusableSessions.set(providerSessionId, {
+        serverKey: server.key,
+        profileId: server.profileId,
+        accountProfileId: server.accountProfileId,
+        cwd: server.cwd,
+        canonicalCwd: server.canonicalCwd,
+        policyFingerprint: server.policyFingerprint,
+        controlPlaneKey: server.controlPlaneKey,
+        ...(remembered.controlPlaneSessionId ? { controlPlaneSessionId: remembered.controlPlaneSessionId } : {}),
+      });
       return true;
     } catch {
       return false;
@@ -189,6 +442,7 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
   override async releaseProviderSession(providerSessionId: string): Promise<void> {
     const remembered = this.reusableSessions.get(providerSessionId);
     this.reusableSessions.delete(providerSessionId);
+    this.v2SessionAgents.delete(providerSessionId);
     if (!remembered) return;
     const server = this.servers.get(remembered.serverKey);
     if (server) {
@@ -638,7 +892,8 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
 
   async startSession(request: StartSessionRequest): Promise<AgentSession> {
     const profileId = 'default';
-    const server = await this.ensureServer(profileId);
+    const workspaceCwd = request.worktreePath || request.workspacePath || undefined;
+    const server = await this.ensureServer(profileId, workspaceCwd);
     const v2 = isOpenCodeV2(server.version);
     const createBody: Record<string, unknown> = { title: `AtrisAgent · ${request.model}` };
     if (v2 && request.model) {
@@ -655,13 +910,27 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
     const id = (v2 ? created?.data?.id : created?.id || created?.sessionID) || crypto.randomUUID();
     const session: AgentSession = { id, agentInstanceId: id, runtimeSessionId: id, startedAt: new Date().toISOString(), endedAt: null };
     this.activeSessions.set(id, session);
+    this.sessionContext.set(id, {
+      missionId: id,
+      taskId: id,
+      serverKey: server.key,
+      runtimeSessionId: id,
+    });
     return session;
   }
 
   async sendInput(sessionId: string, input: AgentInput): Promise<void> {
     const context = this.sessionContext.get(sessionId);
-    const server = context ? this.getServer(context.serverKey) : await this.ensureServer('default');
-    const runtimeSessionId = context?.runtimeSessionId || sessionId;
+    if (!context) {
+      throw new Error(`OpenCode session ${sessionId} is not initialized.`);
+    }
+    const server = this.getServer(context.serverKey);
+    const runtimeSessionId = context.runtimeSessionId || sessionId;
+    if (!this.abortControllers.has(sessionId)) {
+      await this.ensureEventStreamReady(sessionId, server);
+    } else {
+      await this.sseReadyPromises.get(sessionId);
+    }
     const model = input.metadata?.model;
     if (isOpenCodeV2(server.version)) {
       if (model) {
@@ -700,6 +969,9 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
     let wake: (() => void) | undefined;
     const unsubscribe = this.eventBus.on('*', (event) => {
       if ((event as any).agentInstanceId !== sessionId) return;
+      if (queue.length >= MAX_STREAM_EVENT_QUEUE) {
+        queue.shift();
+      }
       queue.push(event); wake?.(); wake = undefined;
     });
     try {
@@ -833,30 +1105,70 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
     }
     this.servers.clear();
     this.reusableSessions.clear();
+    this.v2SessionAgents.clear();
     await super.shutdown();
   }
 
   async spawnAgent(options: SpawnAgentOptions): Promise<AgentSession> {
     const profileId = options.profileId || 'default';
+    const accountProfileId = profileId;
     const workspaceCwd = path.resolve(options.worktreePath || options.cwd || process.cwd());
+    const canonicalCwd = canonicalizeOpenCodeCwd(workspaceCwd);
     const agentInstanceId = options.sessionId || crypto.randomUUID();
     const controlPlane = prepareControlPlaneSession(options, agentInstanceId);
+    const controlPlaneKey = buildOpenCodeControlPlaneKey(controlPlane);
+    const translated = translatePermissionForRuntime({
+      runtimeType: 'opencode',
+      transport: 'http-session',
+      role: options.role,
+      permissionMode: options.permissionMode,
+      accessMode: options.accessMode,
+      explicitWriteGrant: options.explicitWriteGrant,
+      planningScope: options.planningScope,
+      planningControls: options.planningControls,
+      trustProfile: options.trustProfile,
+      fullAccessConfirmation: options.fullAccessConfirmation,
+      expectedFullAccessScope: options.expectedFullAccessScope,
+      sessionId: agentInstanceId,
+      policyRevision: options.policyRevision,
+      isolated: options.isolated,
+      worktreePath: options.worktreePath,
+      cwd: workspaceCwd,
+      enableCoordinationMcp: options.enableCoordinationMcp,
+    });
+    const policyFingerprint = translated.policyFingerprint;
+    const permissionConfig = translated.openCode?.configPermission;
+    const desiredAgent = translated.openCode!.agent;
+    const expectedContext: OpenCodeExecutionContext = {
+      policyFingerprint,
+      accountProfileId,
+      canonicalCwd,
+      controlPlaneKey,
+    };
 
+    let createdServer: ServerInstance | undefined;
+    let createdSessionId: string | undefined;
     try {
-      const remembered = options.providerSessionId ? this.reusableSessions.get(options.providerSessionId) : undefined;
-      const rememberedServer = remembered ? this.servers.get(remembered.serverKey) : undefined;
-      const server = rememberedServer && !rememberedServer.process.killed && rememberedServer.process.exitCode === null
-        ? rememberedServer
-        : await this.ensureServer(profileId, workspaceCwd, controlPlane, agentInstanceId);
+      const authorizedReuse = this.canReuseRememberedSession(
+        options.providerSessionId,
+        expectedContext,
+        desiredAgent,
+      );
+      let runtimeSessionId = authorizedReuse ? options.providerSessionId : undefined;
+      const server = authorizedReuse
+        ? authorizedReuse.server
+        : await this.ensureServer(profileId, workspaceCwd, controlPlane, agentInstanceId, policyFingerprint, permissionConfig);
+      if (!authorizedReuse) {
+        createdServer = server;
+      }
       const v2 = isOpenCodeV2(server.version);
-      let runtimeSessionId = options.providerSessionId;
-      if (runtimeSessionId && !(await this.probeProviderSession(runtimeSessionId, { profileId, cwd: workspaceCwd }))) {
+      if (runtimeSessionId && !(await this.probeServerSession(server, runtimeSessionId))) {
         throw new Error('OpenCode provider session is unavailable or failed health validation.');
       }
       if (!runtimeSessionId) {
         const createBody: Record<string, unknown> = { title: `${options.role || 'agent'} · ${options.taskId}` };
         if (v2) {
-          createBody.agent = this.mapAgentMode(options.role, options.accessMode);
+          createBody.agent = desiredAgent;
           if (options.model) {
             const ref = v2ModelRef(options.model, options.reasoningLevel);
             if (ref) createBody.model = ref;
@@ -870,6 +1182,10 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
         const created = await createResponse.json() as any;
         runtimeSessionId = v2 ? created?.data?.id : created?.id || created?.sessionID;
         if (!runtimeSessionId) throw new Error('OpenCode session response did not contain an id.');
+        createdSessionId = runtimeSessionId;
+        if (v2) {
+          this.v2SessionAgents.set(runtimeSessionId, desiredAgent);
+        }
       } else if (v2 && options.model) {
         const ref = v2ModelRef(options.model, options.reasoningLevel);
         if (ref) {
@@ -899,20 +1215,18 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
       });
       this.emitEvent({ id: crypto.randomUUID(), type: 'agent_started', missionId: options.missionId, agentInstanceId, role: String(options.role || 'builder'), model: options.model || 'OpenCode default', timestamp: new Date().toISOString() });
 
-      // Establish subscription before submitting a prompt: a fast question must not be lost.
-      await new Promise<void>((resolve, reject) => {
-        void this.startEventStream(agentInstanceId, server, resolve).catch((error) => {
-          reject(error);
-          this.emitFailure(agentInstanceId, error.message);
-          this.cleanupSession(agentInstanceId);
-        });
-      });
+      // Establish SSE subscription (and await v2 server.connected / headers) before submitting any prompt.
+      await this.ensureEventStreamReady(agentInstanceId, server);
       if (options.preserveProviderSession) {
         const existingReusable = this.reusableSessions.get(runtimeSessionId);
         this.reusableSessions.set(runtimeSessionId, {
           serverKey: server.key,
           profileId,
+          accountProfileId,
           cwd: workspaceCwd,
+          canonicalCwd,
+          policyFingerprint,
+          controlPlaneKey,
           controlPlaneSessionId: existingReusable?.controlPlaneSessionId || (controlPlane ? agentInstanceId : undefined),
         });
       }
@@ -936,7 +1250,7 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             ...openCodePromptRoute(options.model, options.reasoningLevel),
-            agent: this.mapAgentMode(options.role, options.accessMode),
+            agent: desiredAgent,
             parts: [{ type: 'text', text: prompt }, ...fileParts],
           }),
         });
@@ -946,16 +1260,58 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
       }
       return session;
     } catch (error) {
+      if (createdSessionId) {
+        this.reusableSessions.delete(createdSessionId);
+        this.v2SessionAgents.delete(createdSessionId);
+      }
+      this.cleanupSession(agentInstanceId);
+      if (createdServer?.dedicated) {
+        const stillInUse = [...this.sessionContext.values()].some((ctx) => ctx.serverKey === createdServer!.key);
+        if (!stillInUse && this.servers.get(createdServer.key) === createdServer) {
+          void terminateProcessTree(createdServer.process).catch(() => undefined);
+          this.servers.delete(createdServer.key);
+        }
+      }
       revokeControlPlaneAgent(agentInstanceId);
       throw error;
     }
   }
 
-  private mapAgentMode(role?: string, accessMode?: SpawnAgentOptions['accessMode']): 'build' | 'plan' {
-    if (accessMode === 'workspace-write') return 'build';
-    if (accessMode === 'read-only') return 'plan';
-    const normalized = String(role || 'builder').toLowerCase();
-    return normalized === 'builder' ? 'build' : 'plan';
+  private mapAgentMode(
+    options: Pick<SpawnAgentOptions, 'role' | 'accessMode' | 'planningScope' | 'explicitWriteGrant' | 'permissionMode' | 'planningControls' | 'trustProfile' | 'fullAccessConfirmation' | 'expectedFullAccessScope' | 'policyRevision' | 'sessionId'>,
+  ): 'build' | 'plan' {
+    return translatePermissionForRuntime({
+      runtimeType: 'opencode',
+      transport: 'http-session',
+      role: options.role,
+      permissionMode: options.permissionMode,
+      accessMode: options.accessMode,
+      explicitWriteGrant: options.explicitWriteGrant,
+      planningScope: options.planningScope,
+      planningControls: options.planningControls,
+      trustProfile: options.trustProfile,
+      fullAccessConfirmation: options.fullAccessConfirmation,
+      expectedFullAccessScope: options.expectedFullAccessScope,
+      sessionId: options.sessionId,
+      policyRevision: options.policyRevision,
+    }).openCode!.agent;
+  }
+
+  getServerKey(
+    profileId: string,
+    cwd: string,
+    policyFingerprint: string,
+    controlPlane?: PreparedControlPlaneSession,
+    sessionKey?: string,
+  ): string {
+    const controlPlaneKey = buildOpenCodeControlPlaneKey(controlPlane);
+    return buildOpenCodeServerKey({
+      profileId,
+      cwd,
+      policyFingerprint,
+      controlPlaneKey,
+      sessionKey: controlPlane && sessionKey ? sessionKey : undefined,
+    });
   }
 
   private async ensureServer(
@@ -963,12 +1319,28 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
     requestedCwd?: string,
     controlPlane?: PreparedControlPlaneSession,
     sessionKey?: string,
+    policyFingerprint?: string,
+    permissionConfig?: OpenCodePermissionRuleMap,
   ): Promise<ServerInstance> {
     const profileDir = getRuntimeProfileDir(this.runtimeType, profileId);
     const cwd = path.resolve(requestedCwd || profileDir);
-    const key = controlPlane && sessionKey ? `${profileId}::${cwd}::agent:${sessionKey}` : `${profileId}::${cwd}`;
+    const accountProfileId = profileId;
+    const canonicalCwd = canonicalizeOpenCodeCwd(cwd);
+    const controlPlaneKey = buildOpenCodeControlPlaneKey(controlPlane);
+    const defaultTranslation = !policyFingerprint
+      ? translatePermissionForRuntime({ runtimeType: 'opencode', transport: 'http-session', role: 'researcher', permissionMode: 'read_only' })
+      : undefined;
+    const effectiveFingerprint = policyFingerprint || defaultTranslation!.policyFingerprint;
+    const effectivePermissionConfig = permissionConfig || defaultTranslation?.openCode?.configPermission;
+    const expectedContext: OpenCodeExecutionContext = {
+      policyFingerprint: effectiveFingerprint,
+      accountProfileId,
+      canonicalCwd,
+      controlPlaneKey,
+    };
+    const key = this.getServerKey(profileId, cwd, effectiveFingerprint, controlPlane, sessionKey);
     const existing = this.servers.get(key);
-    if (existing && !existing.process.killed) {
+    if (existing && !existing.process.killed && openCodeContextsMatch(existing, expectedContext)) {
       try {
         await this.checkServerHealth(existing, 1_000);
         return existing;
@@ -976,6 +1348,9 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
         await terminateProcessTree(existing.process).catch(() => undefined);
         this.servers.delete(key);
       }
+    }
+    if (policyFingerprint && !effectivePermissionConfig) {
+      throw new Error('Cannot spawn an OpenCode server with an explicit policyFingerprint unless its permissionConfig is supplied.');
     }
     const install = await this.discoverInstallation();
     if (!install.installed) throw new Error(install.error || 'OpenCode is not installed.');
@@ -985,13 +1360,14 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
     const password = randomBytes(24).toString('base64url');
     const executable = install.path || 'opencode';
     const inlineControlPlaneConfig = opencodeControlPlaneConfig(controlPlane, install.version);
+    const mergedConfigContent = mergeOpenCodeConfigContent(inlineControlPlaneConfig, effectivePermissionConfig);
     const child = spawnHidden(executable, ['serve', '--hostname', '127.0.0.1', '--port', String(port)], {
       cwd,
       env: {
         ...processEnv(this.profileEnv(profileId)),
         GIT_OPTIONAL_LOCKS: '0',
         ...controlPlaneEnv(controlPlane),
-        ...(inlineControlPlaneConfig ? { OPENCODE_CONFIG_CONTENT: inlineControlPlaneConfig } : {}),
+        ...(mergedConfigContent ? { OPENCODE_CONFIG_CONTENT: mergedConfigContent } : {}),
         OPENCODE_SERVER_USERNAME: username,
         OPENCODE_SERVER_PASSWORD: password,
       },
@@ -1000,7 +1376,11 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
     const instance: ServerInstance = {
       key,
       profileId,
+      accountProfileId,
       cwd,
+      canonicalCwd,
+      policyFingerprint: effectiveFingerprint,
+      controlPlaneKey,
       url: `http://127.0.0.1:${port}`,
       username,
       password,
@@ -1056,7 +1436,13 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
     return server;
   }
 
-  private async fetchServer(server: ServerInstance, pathname: string, init: RequestInit = {}, timeoutMs = 15_000): Promise<Response> {
+  private async fetchServer(
+    server: ServerInstance,
+    pathname: string,
+    init: RequestInit = {},
+    timeoutMs = 15_000,
+    keepSignalAlive = false,
+  ): Promise<Response> {
     const headers = new Headers(init.headers || {});
     headers.set('Authorization', basicAuthHeader(server.username, server.password));
     const controller = new AbortController();
@@ -1064,8 +1450,11 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
     init.signal?.addEventListener('abort', abort, { once: true });
     if (init.signal?.aborted) abort();
     const timer = setTimeout(() => controller.abort(new Error(`OpenCode request timed out after ${timeoutMs}ms`)), timeoutMs);
+    let succeeded = false;
     try {
-      return await fetch(`${server.url}${pathname}`, { ...init, headers, signal: controller.signal });
+      const response = await fetch(`${server.url}${pathname}`, { ...init, headers, signal: controller.signal });
+      succeeded = true;
+      return response;
     } catch (error) {
       const cause = error instanceof Error ? (error as Error & { cause?: { code?: string; message?: string } }).cause : undefined;
       const detail = controller.signal.aborted
@@ -1074,24 +1463,106 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
       throw new Error(redactSecrets(`OpenCode ${init.method || 'GET'} ${pathname.split('?')[0]} failed: ${detail}`), { cause: error });
     } finally {
       clearTimeout(timer);
-      init.signal?.removeEventListener('abort', abort);
+      if (!keepSignalAlive || !succeeded) {
+        init.signal?.removeEventListener('abort', abort);
+      }
     }
   }
 
-  private async startEventStream(sessionId: string, server: ServerInstance, ready?: () => void): Promise<void> {
+  private async ensureEventStreamReady(sessionId: string, server: ServerInstance): Promise<void> {
+    const existing = this.sseReadyPromises.get(sessionId);
+    if (existing && this.abortControllers.has(sessionId)) {
+      return existing;
+    }
+    const readyPromise = new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const settleResolve = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      const settleReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      };
+      void this.startEventStream(sessionId, server, settleResolve, settleReject).catch((error) => {
+        this.sseReadyPromises.delete(sessionId);
+        const err = error instanceof Error ? error : new Error(String(error));
+        settleReject(err);
+        this.emitFailure(sessionId, err.message);
+        this.cleanupSession(sessionId);
+      });
+    });
+    this.sseReadyPromises.set(sessionId, readyPromise);
+    return readyPromise;
+  }
+
+  private async startEventStream(
+    sessionId: string,
+    server: ServerInstance,
+    ready?: () => void,
+    rejectReady?: (error: Error) => void,
+  ): Promise<void> {
     const controller = new AbortController();
     this.abortControllers.set(sessionId, controller);
     const v2 = isOpenCodeV2(server.version);
-    const response = await this.fetchServer(server, this.apiPath(server, '/event'), { signal: controller.signal, headers: { Accept: 'text/event-stream' } });
+    const response = await this.fetchServer(
+      server,
+      this.apiPath(server, '/event'),
+      { signal: controller.signal, headers: { Accept: 'text/event-stream' } },
+      15_000,
+      true,
+    );
     if (!response.ok || !response.body) throw new Error(`OpenCode event stream failed (${response.status}).`);
-    ready?.();
+    let readyFired = false;
+    let handshakeTimedOut = false;
+    let handshakeTimer: ReturnType<typeof setTimeout> | undefined;
+    const markReady = () => {
+      if (readyFired) return;
+      readyFired = true;
+      if (handshakeTimer) {
+        clearTimeout(handshakeTimer);
+        handshakeTimer = undefined;
+      }
+      ready?.();
+    };
+    if (!v2) {
+      markReady();
+    } else {
+      handshakeTimer = setTimeout(() => {
+        if (readyFired) return;
+        handshakeTimedOut = true;
+        const timeoutErr = new Error(`OpenCode v2 event stream did not confirm readiness within ${this.sseHandshakeTimeoutMs}ms.`);
+        controller.abort(timeoutErr);
+        rejectReady?.(timeoutErr);
+      }, this.sseHandshakeTimeoutMs);
+    }
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     const MAX_SSE_BUFFER_CHARS = 2 * 1024 * 1024;
     let buffer = '';
+    const readChunkWithAbort = async (): Promise<{ done: boolean; value?: Uint8Array }> => {
+      if (controller.signal.aborted) {
+        return { done: true, value: undefined };
+      }
+      let onAbort: (() => void) | undefined;
+      const abortPromise = new Promise<{ done: boolean; value?: Uint8Array }>((resolve) => {
+        onAbort = () => {
+          void reader.cancel().catch(() => undefined);
+          resolve({ done: true, value: undefined });
+        };
+        controller.signal.addEventListener('abort', onAbort, { once: true });
+      });
+      try {
+        return await Promise.race([reader.read(), abortPromise]);
+      } finally {
+        if (onAbort) controller.signal.removeEventListener('abort', onAbort);
+      }
+    };
     try {
       while (!controller.signal.aborted) {
-        const { value, done } = await reader.read();
+        const { value, done } = await readChunkWithAbort();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         const frames = buffer.split(/\r?\n\r?\n/);
@@ -1102,14 +1573,30 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
         for (const frame of frames) {
           const data = frame.split(/\r?\n/).filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trim()).join('\n');
           if (!data) continue;
-          try { this.handleServerEvent(sessionId, JSON.parse(data), v2); } catch { /* ignore malformed SSE */ }
+          try {
+            const parsed = JSON.parse(data);
+            if (v2 && !readyFired && parsed && typeof parsed === 'object' && typeof parsed.type === 'string') {
+              markReady();
+            }
+            this.handleServerEvent(sessionId, parsed, v2);
+          } catch { /* ignore malformed SSE */ }
         }
       }
     } catch (error) {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted && readyFired) return;
       throw error;
     } finally {
+      if (handshakeTimer) {
+        clearTimeout(handshakeTimer);
+        handshakeTimer = undefined;
+      }
       try { await reader.cancel(); } catch { /* ignore already-closed stream */ }
+    }
+    if (handshakeTimedOut) {
+      throw new Error(`OpenCode v2 event stream did not confirm readiness within ${this.sseHandshakeTimeoutMs}ms.`);
+    }
+    if (!readyFired) {
+      throw new Error('OpenCode event stream closed before connecting.');
     }
     if (!controller.signal.aborted && this.activeSessions.has(sessionId)) {
       throw new Error('OpenCode event stream ended before the session reported a terminal result.');
@@ -1300,8 +1787,13 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
       entry.lastSnapshot = partText;
     }
 
-    if (increment) {
-      entry.text += increment;
+    if (increment && entry.text.length < MAX_TURN_OUTPUT_CHARS) {
+      const prefixEnd = Math.max(0, entry.text.length - REDACT_BOUNDARY_WINDOW_CHARS);
+      const combined = entry.text.slice(0, prefixEnd) + redactSecrets(entry.text.slice(prefixEnd) + increment);
+      entry.text = combined.length <= MAX_TURN_OUTPUT_CHARS ? combined : combined.slice(0, MAX_TURN_OUTPUT_CHARS);
+    }
+    if (entry.lastSnapshot && entry.lastSnapshot.length > MAX_TURN_OUTPUT_CHARS) {
+      entry.lastSnapshot = entry.lastSnapshot.slice(0, MAX_TURN_OUTPUT_CHARS);
     }
   }
 
@@ -1320,7 +1812,7 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
       increment = delta;
       if (partText) {
         entry.lastPartId = partId;
-        entry.lastSnapshot = partText;
+        entry.lastSnapshot = partText.length <= MAX_TURN_OUTPUT_CHARS ? partText : partText.slice(0, MAX_TURN_OUTPUT_CHARS);
       }
     } else if (partText) {
       if (partId && entry.lastPartId && partId !== entry.lastPartId) {
@@ -1333,11 +1825,15 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
       } else if (partText !== prev) {
         increment = partText;
       }
-      entry.lastSnapshot = partText;
+      entry.lastSnapshot = partText.length <= MAX_TURN_OUTPUT_CHARS ? partText : partText.slice(0, MAX_TURN_OUTPUT_CHARS);
     }
 
     if (!increment) return;
-    entry.buffer += increment;
+    const prefixEnd = Math.max(0, entry.buffer.length - REDACT_BOUNDARY_WINDOW_CHARS);
+    const combinedReasoning = entry.buffer.slice(0, prefixEnd) + redactSecrets(entry.buffer.slice(prefixEnd) + increment);
+    entry.buffer = combinedReasoning.length <= MAX_TURN_OUTPUT_CHARS
+      ? combinedReasoning
+      : combinedReasoning.slice(0, MAX_TURN_OUTPUT_CHARS);
 
     if (entry.timer) {
       clearTimeout(entry.timer);
@@ -1420,6 +1916,7 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
     this.v2ToolNames.delete(sessionId);
     this.abortControllers.get(sessionId)?.abort();
     this.abortControllers.delete(sessionId);
+    this.sseReadyPromises.delete(sessionId);
     this.activeSessions.delete(sessionId);
     if (!options.preserveServer) {
       revokeControlPlaneAgent(sessionId);

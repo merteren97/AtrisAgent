@@ -2,8 +2,16 @@ import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { apiRequest } from '@/lib/api-client';
 import type { TerminalLayout } from '@/components/manual/terminal-layout';
-import type { RuntimeType } from '@atris-agent-code/domain';
-import type { CodexPermissionMode } from '@atris-agent-code/domain';
+import type {
+  ActivityToolKind,
+  CodexPermissionMode,
+  RuntimeType,
+  WorkerAuthority,
+  WorkerModelSource,
+  WorkerOrigin,
+  WorkerOutcome,
+  WorkerTermination,
+} from '@atris-agent-code/domain';
 
 export interface ManualAgent {
   id: string; conversationId: string; name: string; catalogId: string; runtimeType: RuntimeType;
@@ -17,6 +25,12 @@ export interface ManualToolSubagent {
   role?: string;
   typeName?: string;
   model?: string;
+  runtimeType?: RuntimeType;
+  modelId?: string;
+  modelDisplayName?: string;
+  origin?: WorkerOrigin;
+  authority?: WorkerAuthority;
+  modelSource?: WorkerModelSource;
 }
 export interface ManualToolArtifact {
   path: string;
@@ -35,6 +49,10 @@ export interface ManualToolItem {
   mcpServer?: string;
   mcpTool?: string;
   toolCategory?: 'coordination' | 'subagent' | 'artifact' | 'standard';
+  toolKind?: ActivityToolKind;
+  labelKey?: string;
+  labelParams?: Record<string, string | number>;
+  target?: string;
   subagent?: ManualToolSubagent;
   artifact?: ManualToolArtifact;
 }
@@ -67,13 +85,22 @@ export interface ManualSwarmMember {
   conversationId: string;
   role: 'coordinator' | 'worker';
   model?: string;
+  modelId?: string;
+  modelDisplayName?: string;
+  reasoningLevel?: string;
+  modelSource?: WorkerModelSource;
+  origin?: WorkerOrigin;
+  authority?: WorkerAuthority;
+  outcome?: WorkerOutcome;
+  cleanedUp?: boolean;
+  termination?: WorkerTermination;
   workspaceMode?: 'inherit' | 'share' | 'branch';
   state: 'working' | 'waiting' | 'stopped' | 'killed';
   completedSignaled?: boolean;
   failed?: boolean;
   error?: string;
   statusMessage?: string;
-  runtimeType?: string;
+  runtimeType?: RuntimeType;
   accessMode?: 'read-only' | 'workspace-write';
   task?: string;
   threadTitle?: string;
@@ -83,6 +110,16 @@ export interface ManualSwarmSubagent {
   role: string;
   typeName?: string;
   model?: string;
+  runtimeType?: RuntimeType;
+  modelId?: string;
+  modelDisplayName?: string;
+  reasoningLevel?: string;
+  modelSource?: WorkerModelSource;
+  origin?: WorkerOrigin;
+  authority?: WorkerAuthority;
+  outcome?: WorkerOutcome;
+  cleanedUp?: boolean;
+  termination?: WorkerTermination;
   state: 'alive' | 'stopped' | 'unknown';
 }
 export interface ManualSwarmThread {

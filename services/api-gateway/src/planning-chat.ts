@@ -6,7 +6,15 @@ import { applyBoardEdits, boardEditContext, parseBoardEdits } from './planning-b
 import { CONVERSATION_UUID, type PlanningConversation } from './planning-conversations';
 export type { PlanningConversation } from './planning-conversations';
 import type { Application, Request, Response } from 'express';
-import { isRoleAllowedByProfile, type AccountProfile, type ModelDescriptor, type RuntimeType } from '@atris-agent-code/domain';
+import {
+  isFullAccessConfirmationValid,
+  isRoleAllowedByProfile,
+  type AccountProfile,
+  type FullAccessConfirmationScope,
+  type ModelDescriptor,
+  type RuntimeType,
+} from '@atris-agent-code/domain';
+import type { AuthenticatedRequest } from './auth';
 import { LocalEventBus, redactSensitiveValue } from '@atris-agent-code/event-bus';
 import {
   AntigravityAdapter, ClaudeCodeAdapter, CodexAdapter, OpenCodeAdapter, OpenAICompatibleAdapter,
@@ -623,6 +631,10 @@ export class PlanningChatController {
   private conversations = new Map<string, PlanningChatController>();
   private queues = new Map<string, Array<{ item: PlanningQueuedMessage; input: PlanningChatInput }>>();
   private queueTimers = new Set<ReturnType<typeof setTimeout>>();
+  private policyRevision = 1;
+  private fullAccessConfirmedInSession = false;
+  private fullAccessConfirmation?: FullAccessConfirmationScope;
+  private fullAccessUserId?: string;
   constructor(private options: PlanningChatOptions) {}
   private registry(w: string, p: string): PlanningConversation[] {
     this.options.store.get(w, p);
@@ -700,12 +712,18 @@ export class PlanningChatController {
     if (!engine) { engine = new PlanningChatController({ ...this.options, conversationId: id }); this.conversations.set(key, engine); }
     return engine;
   }
-  async updateConversation(w: string, p: string, id: string, body: Record<string, unknown>): Promise<PlanningConversation> {
+  async updateConversation(
+    w: string,
+    p: string,
+    id: string,
+    body: Record<string, unknown>,
+    authContext?: { userId?: string },
+  ): Promise<PlanningConversation> {
     id = id.toLowerCase();
     const engine = this.conversation(w, p, id);
     return engine.locked(engine.key(w, p), () => this.locked(JSON.stringify(['registry', w, p]), async () => {
       if (!body || typeof body !== 'object' || Array.isArray(body)) return fail('Expected conversation settings.');
-      const allowed = ['title', 'catalogId', 'reasoning', 'closed', 'codexPermissionMode', 'fullAccessConfirmed', 'openCodeAutoApprove'];
+      const allowed = ['title', 'catalogId', 'reasoning', 'closed', 'codexPermissionMode', 'fullAccessConfirmed', 'fullAccessConfirmation', 'openCodeAutoApprove'];
       if (Object.keys(body).some(key => !allowed.includes(key))) return fail('Unsupported conversation setting.');
       const current = this.registry(w, p).find(item => item.id === id)!;
       // Model/Codex preferences are snapshotted at acceptance and only affect the next turn.
@@ -723,10 +741,36 @@ export class PlanningChatController {
         if (typeof body.closed !== 'boolean') return fail('closed must be boolean.');
         next.closedAt = body.closed ? current.closedAt || new Date().toISOString() : null;
       }
-      if (body.codexPermissionMode !== undefined || body.fullAccessConfirmed !== undefined) {
+      if (body.codexPermissionMode !== undefined || body.fullAccessConfirmed !== undefined || body.fullAccessConfirmation !== undefined) {
         if (current.runtimeType !== 'codex') return fail('Codex permissions only apply to Codex conversations.');
         if (!['read-only', 'ask-for-approval', 'approve-for-me', 'full-access'].includes(String(body.codexPermissionMode))) return fail('Invalid Codex permission mode.');
-        if (body.codexPermissionMode === 'full-access' && body.fullAccessConfirmed !== true) return fail('Confirm Full Access before saving this mode.');
+        const nextRevision = engine.policyRevision + 1;
+        if (body.codexPermissionMode === 'full-access') {
+          if (
+            !authContext?.userId
+            || !isFullAccessConfirmationValid(
+              body.fullAccessConfirmation as Partial<FullAccessConfirmationScope> | undefined,
+              {
+                userId: authContext.userId,
+                workspaceId: w,
+                sessionId: id,
+                runtimeType: 'codex',
+                policyRevision: nextRevision,
+                scope: 'planning',
+              },
+            )
+          ) {
+            return fail('Scoped full_access confirmation is missing or invalid for this user, workspace, session, runtime, revision, and scope.');
+          }
+          engine.fullAccessConfirmedInSession = true;
+          engine.fullAccessConfirmation = body.fullAccessConfirmation as FullAccessConfirmationScope;
+          engine.fullAccessUserId = authContext.userId;
+        } else {
+          engine.fullAccessConfirmedInSession = false;
+          engine.fullAccessConfirmation = undefined;
+          engine.fullAccessUserId = undefined;
+        }
+        engine.policyRevision = nextRevision;
         next.codexPermissionMode = body.codexPermissionMode as PlanningConversation['codexPermissionMode'];
       }
       if (body.openCodeAutoApprove !== undefined) {
@@ -1806,6 +1850,24 @@ export class PlanningChatController {
         }
       });
       const usePlanningMcp = profile.runtimeType !== 'openai_compatible';
+      const rawCodexMode = active.conversation?.codexPermissionMode || 'ask-for-approval';
+      const sessionIdForScope = this.options.conversationId || 'default';
+      const hasValidFullAccess = Boolean(
+        rawCodexMode === 'full-access'
+        && this.fullAccessConfirmedInSession
+        && this.fullAccessUserId
+        && isFullAccessConfirmationValid(this.fullAccessConfirmation, {
+          userId: this.fullAccessUserId,
+          workspaceId: w,
+          sessionId: sessionIdForScope,
+          runtimeType: 'codex',
+          policyRevision: this.policyRevision,
+          scope: 'planning',
+        }),
+      );
+      const effectiveCodexMode = rawCodexMode === 'full-access' && !hasValidFullAccess
+        ? 'ask-for-approval'
+        : rawCodexMode;
       const options: SpawnAgentOptions = {
         sessionId: active.sessionId, taskId: `planning-turn-${active.turnId}`, missionId: `planning-only-${active.turnId}`,
         role: 'researcher',
@@ -1813,8 +1875,26 @@ export class PlanningChatController {
         reasoningLevel: reasoning, profileId: profile.id, cwd, isolated: false,
         enableCoordinationMcp: usePlanningMcp,
         ...(usePlanningMcp ? { planningScope: { workspaceId: w, planId: p, mode: 'planning_only' as const } } : {}),
+        policyRevision: this.policyRevision,
         preserveProviderSession: false,
-        ...(profile.runtimeType === 'codex' ? { planningControls: { codexPermissionMode: active.conversation?.codexPermissionMode || 'ask-for-approval' } } : {}),
+        ...(profile.runtimeType === 'codex'
+          ? {
+              planningControls: { codexPermissionMode: effectiveCodexMode },
+              ...(effectiveCodexMode === 'full-access' && hasValidFullAccess && this.fullAccessConfirmation && this.fullAccessUserId
+                ? {
+                    fullAccessConfirmation: this.fullAccessConfirmation,
+                    expectedFullAccessScope: {
+                      userId: this.fullAccessUserId,
+                      workspaceId: w,
+                      sessionId: sessionIdForScope,
+                      runtimeType: 'codex' as const,
+                      policyRevision: this.policyRevision,
+                      scope: 'planning' as const,
+                    },
+                  }
+                : {}),
+            }
+          : {}),
         ...this.profileEnvironment(profile),
       };
       await adapter.spawnAgent(options);
@@ -1949,7 +2029,15 @@ export function installPlanningChatRoutes(app: Application, options: PlanningCha
     }
     return res.json(state);
   }));
-  app.patch(thread, route(async (req, res, w, p) => res.json(await controller.updateConversation(w, p, required(req.params.conversationId, 'conversation ID'), req.body))));
+  app.patch(thread, route(async (req, res, w, p) => {
+    const authReq = req as AuthenticatedRequest & { atrisUser?: { id?: unknown } };
+    const userId = typeof authReq.atrisAuth?.session?.user?.id === 'string'
+      ? authReq.atrisAuth.session.user.id.trim()
+      : typeof authReq.atrisUser?.id === 'string'
+        ? authReq.atrisUser.id.trim()
+        : undefined;
+    return res.json(await controller.updateConversation(w, p, required(req.params.conversationId, 'conversation ID'), req.body, { userId }));
+  }));
   app.post(`${thread}/messages`, route(async (req, res, w, p) => res.status(202).json(await conversation(req, w, p).send(w, p, req.body, true))));
   app.delete(`${thread}/queue/:itemId`, route((req, res, w, p) => res.json(conversation(req, w, p).removeQueued(w, p, required(req.params.itemId, 'queued item ID', 128)))));
   app.post(`${thread}/queue/:itemId/steer`, route(async (req, res, w, p) => res.status(202).json(await conversation(req, w, p).steerQueued(w, p, required(req.params.itemId, 'queued item ID', 128)))));

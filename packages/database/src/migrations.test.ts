@@ -179,6 +179,9 @@ const expectedTables = [
   'agent_instances', 'resource_leases', 'artifacts', 'usage_snapshots',
   'worktrees', 'checkpoints', 'conversation_turns', 'mission_runs', 'mission_commands',
   'turn_directives', 'orchestrator_settings',
+  'execution_threads', 'execution_sessions', 'worker_runs',
+  'continuation_barriers', 'continuation_dependencies', 'continuation_operations',
+  'permission_preferences', 'execution_policy_snapshots',
 ];
 const createdCount = (emptyDb.prepare(
   `SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name IN (${expectedTables.map(() => '?').join(', ')})`,
@@ -198,10 +201,102 @@ const expectedPerfIndexes = [
   'idx_task_attempts_mission',
   'idx_usage_snapshots_mission',
   'idx_team_roles_template_role',
+  'idx_worker_runs_parent',
+  'idx_worker_runs_status',
+  'idx_worker_runs_attempt',
+  'idx_worker_runs_legacy_source_key',
+  'idx_continuation_barriers_thread',
+  'idx_continuation_ops_status',
+  'idx_continuation_ops_barrier',
+  'idx_permission_prefs_workspace',
+  'idx_execution_sessions_thread',
+  'idx_execution_policy_snapshots_thread',
+  'idx_execution_policy_snapshots_worker',
 ];
 assert.equal((emptyDb.prepare(
   `SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'index' AND name IN (${expectedPerfIndexes.map(() => '?').join(', ')})`,
 ).get(...expectedPerfIndexes) as { count: number }).count, expectedPerfIndexes.length);
 emptyDb.close();
+
+// v30 -> v31 upgrade path: creates all 8 durable execution/policy tables without losing existing data, and is idempotent.
+{
+  const v30Db = new Database(':memory:');
+  migrateDatabase(v30Db as any);
+  v30Db.exec(`
+    PRAGMA foreign_keys = ON;
+    INSERT INTO workspaces (id, name, path, git_initialized, created_at, updated_at)
+      VALUES ('ws-30', 'WS 30', '/tmp/ws-30', 0, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+    INSERT INTO missions (id, workspace_id, title, created_at, updated_at)
+      VALUES ('mission-30', 'ws-30', 'Existing v30 mission', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+    DROP TABLE execution_policy_snapshots;
+    DROP TABLE permission_preferences;
+    DROP TABLE continuation_operations;
+    DROP TABLE continuation_dependencies;
+    DROP TABLE continuation_barriers;
+    DROP TABLE worker_runs;
+    DROP TABLE execution_sessions;
+    DROP TABLE execution_threads;
+    PRAGMA user_version = 30;
+  `);
+
+  migrateDatabase(v30Db as any);
+  migrateDatabase(v30Db as any);
+  assert.equal(v30Db.pragma('user_version', { simple: true }), 31);
+  assert.equal(
+    (v30Db.prepare("SELECT title FROM missions WHERE id = 'mission-30'").get() as { title: string }).title,
+    'Existing v30 mission',
+    'v30 -> v31 migration preserves existing mission data',
+  );
+
+  const v31Tables = [
+    'execution_threads', 'execution_sessions', 'worker_runs',
+    'continuation_barriers', 'continuation_dependencies', 'continuation_operations',
+    'permission_preferences', 'execution_policy_snapshots',
+  ];
+  assert.equal(
+    (v30Db.prepare(
+      `SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name IN (${v31Tables.map(() => '?').join(', ')})`,
+    ).get(...v31Tables) as { count: number }).count,
+    v31Tables.length,
+  );
+
+  // Verify foreign-key cascades & unique invariants on v31 tables.
+  v30Db.prepare(`INSERT INTO execution_threads
+    (id, workspace_id, runtime_type, created_at, updated_at)
+    VALUES ('thread-1', 'ws-30', 'codex', 'now', 'now')`).run();
+  v30Db.prepare(`INSERT INTO execution_sessions
+    (id, thread_id, runtime_type, transport, started_at)
+    VALUES ('sess-1', 'thread-1', 'codex', 'persistent-rpc', 'now')`).run();
+  v30Db.prepare(`INSERT INTO worker_runs
+    (id, parent_thread_id, attempt_id, name, canonical_role, runtime_type, created_at, updated_at)
+    VALUES ('wr-1', 'thread-1', 'att-1', 'Worker 1', 'researcher', 'codex', 'now', 'now'),
+           ('wr-2', 'thread-1', 'att-2', 'Worker 2', 'reviewer', 'claude_code', 'now', 'now')`).run();
+  v30Db.prepare(`INSERT INTO worker_runs
+    (id, parent_thread_id, attempt_id, name, canonical_role, runtime_type, legacy_source_key, created_at, updated_at)
+    VALUES ('wr-3', 'thread-1', 'att-3', 'Legacy 1', 'researcher', 'codex', 'legacy:1', 'now', 'now')`).run();
+  assert.throws(() => v30Db.prepare(`INSERT INTO worker_runs
+    (id, parent_thread_id, attempt_id, name, canonical_role, runtime_type, legacy_source_key, created_at, updated_at)
+    VALUES ('wr-4', 'thread-1', 'att-4', 'Legacy Dup', 'researcher', 'codex', 'legacy:1', 'now', 'now')`).run());
+
+  v30Db.prepare(`INSERT INTO continuation_barriers
+    (id, coordinator_thread_id, created_at, updated_at)
+    VALUES ('bar-1', 'thread-1', 'now', 'now')`).run();
+  v30Db.prepare(`INSERT INTO continuation_dependencies
+    (barrier_id, child_attempt_id) VALUES ('bar-1', 'att-1')`).run();
+  v30Db.prepare(`INSERT INTO continuation_operations
+    (id, barrier_id, coordinator_thread_id, generation, created_at, updated_at)
+    VALUES ('op-1', 'bar-1', 'thread-1', 1, 'now', 'now')`).run();
+  assert.throws(() => v30Db.prepare(`INSERT INTO continuation_operations
+    (id, barrier_id, coordinator_thread_id, generation, created_at, updated_at)
+    VALUES ('op-2', 'bar-1', 'thread-1', 1, 'now', 'now')`).run());
+
+  v30Db.prepare("DELETE FROM execution_threads WHERE id = 'thread-1'").run();
+  assert.equal((v30Db.prepare("SELECT COUNT(*) AS count FROM execution_sessions WHERE thread_id = 'thread-1'").get() as { count: number }).count, 0);
+  v30Db.prepare("DELETE FROM continuation_barriers WHERE id = 'bar-1'").run();
+  assert.equal((v30Db.prepare("SELECT COUNT(*) AS count FROM continuation_dependencies WHERE barrier_id = 'bar-1'").get() as { count: number }).count, 0);
+  assert.equal((v30Db.prepare("SELECT COUNT(*) AS count FROM continuation_operations WHERE barrier_id = 'bar-1'").get() as { count: number }).count, 0);
+
+  v30Db.close();
+}
 
 console.log('[PASS] migrations preserve data, backfill stable sequences, enforce uniqueness, and are idempotent');

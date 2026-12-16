@@ -12,10 +12,27 @@ import {
   type ManualAgentUsageSummary,
 } from './manual-provider-bridge';
 export type { ManualAgentActivitySummary, ManualAgentUsageSummary };
-import { ManualAntigravityBridge, type ManualToolArtifact, type ManualToolItem, type ManualToolSubagent } from './manual-antigravity-bridge';
+import {
+  ManualAntigravityBridge,
+  type ManualSwarmBoardMessage,
+  type ManualSwarmBoardResponse,
+  type ManualSwarmSummary,
+  type ManualToolArtifact,
+  type ManualToolItem,
+  type ManualToolSubagent,
+} from './manual-antigravity-bridge';
 export type { ManualToolArtifact, ManualToolItem, ManualToolSubagent };
 import { manualContentTitle, manualProviderName } from './manual-titles';
-import type { CodexPermissionMode } from '@atris-agent-code/domain';
+import {
+  extractReasoningFromModelSlug,
+  formatCleanModelDisplayName,
+  isFullAccessConfirmationValid,
+  type CodexPermissionMode,
+  type FullAccessConfirmationScope,
+} from '@atris-agent-code/domain';
+import type { AuthenticatedRequest } from './auth';
+import { ExecutionStore } from './execution-store';
+import { normalizeManualTool, sanitizeCommandSummary, sanitizePublicText } from './manual-tool-normalizer';
 import { isCodexPermissionMode } from './manual-codex-permissions';
 import { ManualCodexSessions } from './manual-codex-session';
 import { isOpenCodeV2 } from '../../runtime-host/src/adapters/opencode-v2';
@@ -27,7 +44,12 @@ import { configuredPlaywrightCommand } from './integration-connections';
 import { ManualChangeReview } from './manual-change-review';
 import { liveUndoSelection, type LiveProjectChanges } from './live-project-changes';
 import { DirectProjectReview } from './direct-project-review';
-import { ManualSubagentManager, mergeSwarmSummaries } from './manual-subagents';
+import {
+  ManualSubagentManager,
+  mergeSwarmSummaries,
+  type ScopedPendingWorkerApproval,
+  type WorkerApprovalDecisionBinding,
+} from './manual-subagents';
 
 export interface ManualAgent {
   id: string; conversationId: string; name: string; catalogId: string;
@@ -35,6 +57,7 @@ export interface ManualAgent {
   cwd: string; configDir: string; sharedProfile: boolean; createdAt: string;
   reasoning?: string;
   codexPermissionMode?: CodexPermissionMode;
+  policyRevision?: number;
   autoName?: boolean;
   nameSourceId?: string;
 }
@@ -45,6 +68,7 @@ export interface ManualMessage {
   role: 'user' | 'assistant' | 'tool';
   text: string;
   toolName?: string;
+  toolUseId?: string;
   failed?: boolean;
   question?: ManualQuestion;
   thinking?: string;
@@ -66,9 +90,87 @@ function resolveReasoning(value: unknown, descriptor: { supportedReasoning?: rea
   return value;
 }
 
+function buildSafeClaudeToolItem(
+  block: any,
+  fallbackId: string,
+): ManualToolItem {
+  const toolName = String(block.name || 'Tool');
+  const input = block.input && typeof block.input === 'object' && !Array.isArray(block.input)
+    ? block.input as Record<string, unknown>
+    : {};
+  const lower = toolName.toLowerCase();
+
+  // Arguments can contain credentials. Extract ONLY allowlisted structural metadata.
+  let safeArgs: Record<string, unknown> | undefined;
+  let subagent: ManualToolSubagent | undefined;
+
+  if (lower === 'read' || lower === 'read_file' || lower === 'edit' || lower === 'edit_file' || lower === 'write' || lower === 'write_file') {
+    const rawPath = typeof input.file_path === 'string'
+      ? input.file_path
+      : typeof input.path === 'string'
+        ? input.path
+        : '';
+    if (rawPath.trim()) {
+      const base = rawPath.includes('\\') ? path.win32.basename(rawPath.trim()) : path.basename(rawPath.trim());
+      if (base) safeArgs = { file_path: base };
+    }
+  } else if (lower === 'todowrite' || lower === 'todo_write') {
+    if (Array.isArray(input.todos)) {
+      safeArgs = {
+        todos: input.todos.map((entry: any) => (
+          entry && typeof entry === 'object'
+            ? { status: typeof entry.status === 'string' ? entry.status : undefined, completed: entry.completed === true }
+            : {}
+        )),
+      };
+    }
+  } else if (lower === 'agent' || lower === 'task') {
+    const rawRole = typeof input.subagent_type === 'string' && input.subagent_type.trim()
+      ? input.subagent_type.trim()
+      : typeof input.name === 'string' && input.name.trim()
+        ? input.name.trim()
+        : 'Subagent';
+    const rawModelInput = typeof input.model === 'string' && input.model.trim() ? input.model.trim() : undefined;
+    const rawModel = rawModelInput ? sanitizePublicText(rawModelInput, 80) : undefined;
+    const role = sanitizePublicText(rawRole, 60) || 'Subagent';
+    const modelDisplay = formatCleanModelDisplayName(rawModel);
+    const reasoningLevel = extractReasoningFromModelSlug(rawModel);
+    safeArgs = {
+      role,
+      ...(rawModel ? { model: modelDisplay || rawModel } : {}),
+    };
+    subagent = {
+      role,
+      typeName: role,
+      ...(modelDisplay ? { model: modelDisplay, modelDisplayName: modelDisplay } : {}),
+      ...(rawModel ? { modelId: rawModel } : {}),
+      ...(reasoningLevel ? { reasoningLevel } : {}),
+      runtimeType: 'claude_code',
+      origin: 'native',
+      authority: 'observed',
+      modelSource: rawModel ? 'requested' : 'unknown',
+      outcome: 'running',
+    };
+  }
+
+  const normalized = normalizeManualTool(toolName, safeArgs);
+  return {
+    id: String(block.id || fallbackId),
+    name: toolName,
+    summary: normalized.summary,
+    toolKind: normalized.toolKind,
+    labelKey: normalized.labelKey,
+    ...(normalized.labelParams ? { labelParams: normalized.labelParams } : {}),
+    ...(normalized.target ? { target: normalized.target } : {}),
+    status: 'running',
+    ...(subagent ? { subagent } : {}),
+  };
+}
+
 /** Only the exact provider session may contribute messages. Never infer identity from cwd/latest file. */
 export function parseManualTranscript(source: string, sessionId: string): ManualMessage[] {
   const messages = new Map<string, ManualMessage>();
+  const toolMessageIdByUseId = new Map<string, string>();
   for (const line of source.split('\n')) {
     let item: any;
     try { item = JSON.parse(line); } catch { continue; } // Last line can still be in flight.
@@ -85,25 +187,111 @@ export function parseManualTranscript(source: string, sessionId: string): Manual
         const questions = block.name === 'AskUserQuestion' && Array.isArray(block.input?.questions) ? block.input.questions : [];
         const question = questions.length && questions.every((entry: any) => typeof entry.question === 'string' && Array.isArray(entry.options))
           ? { id: String(block.id || id), questions: questions.map((entry: any) => ({ header: String(entry.header || ''), question: entry.question, options: entry.options.filter((option: any) => typeof option.label === 'string').map((option: any) => ({ label: option.label, description: typeof option.description === 'string' ? option.description : undefined })), multiple: Boolean(entry.multiSelect), custom: true })) } : undefined;
-        messages.set(id, { id, role: 'tool', text: 'Tool requested. Open Code for live output and any required approval.', toolName: String(block.name || 'Tool'), ...(question ? { question } : {}) });
+        const toolItem = buildSafeClaudeToolItem(block, id);
+        if (typeof block.id === 'string' && block.id) {
+          toolMessageIdByUseId.set(block.id, id);
+        }
+        messages.set(id, {
+          id,
+          role: 'tool',
+          text: 'Tool requested. Open Code for live output and any required approval.',
+          toolName: String(block.name || 'Tool'),
+          tools: [toolItem],
+          ...(question ? { question } : {}),
+        });
       } else if (block.type === 'tool_result') {
-        messages.set(id, { id, role: 'tool', text: block.is_error ? 'Tool failed. Inspect Code for details.' : 'Tool completed.', failed: Boolean(block.is_error) });
+        const isError = Boolean(block.is_error);
+        const useId = typeof block.tool_use_id === 'string' ? block.tool_use_id : '';
+        const targetMsgId = useId ? toolMessageIdByUseId.get(useId) : undefined;
+        if (targetMsgId) {
+          const prevMsg = messages.get(targetMsgId);
+          if (prevMsg?.tools?.[0]) {
+            const prevTool = prevMsg.tools[0];
+            prevMsg.tools = [{
+              ...prevTool,
+              status: isError ? 'failed' : 'completed',
+              ...(prevTool.subagent ? {
+                subagent: {
+                  ...prevTool.subagent,
+                  outcome: isError ? 'failed' : 'completed',
+                },
+              } : {}),
+            }];
+          }
+        }
+        messages.set(id, {
+          id,
+          role: 'tool',
+          text: isError ? 'Tool failed. Inspect Code for details.' : 'Tool completed.',
+          failed: isError,
+          ...(useId ? { toolUseId: useId } : {}),
+        });
       }
     });
   }
   return [...messages.values()];
 }
 
+function hasExecutionTables(sqlite: Database.Database): boolean {
+  const row = sqlite
+    .prepare(
+      "SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name IN ('worker_runs', 'continuation_barriers', 'continuation_operations', 'permission_preferences')",
+    )
+    .get() as { count: number } | undefined;
+  return Number(row?.count ?? 0) === 4;
+}
+
+function resolveAuthenticatedUserId(req: Request): string | undefined {
+  const authReq = req as AuthenticatedRequest & { atrisUser?: { id?: unknown } };
+  const sessionUser = authReq.atrisAuth?.session?.user?.id;
+  if (typeof sessionUser === 'string' && sessionUser.trim()) return sessionUser.trim();
+  const atrisUser = authReq.atrisUser?.id;
+  if (typeof atrisUser === 'string' && atrisUser.trim()) return atrisUser.trim();
+  return undefined;
+}
+
+function sanitizeWorkerApproval(approval: ScopedPendingWorkerApproval): ScopedPendingWorkerApproval {
+  return {
+    approvalId: approval.approvalId,
+    workspaceId: approval.workspaceId,
+    parentAgentId: approval.parentAgentId,
+    workerRunId: approval.workerRunId,
+    attemptId: approval.attemptId,
+    providerSessionId: approval.providerSessionId,
+    providerApprovalId: approval.providerApprovalId,
+    policyRevision: approval.policyRevision,
+    operationFingerprint: approval.operationFingerprint,
+    expiresAt: approval.expiresAt,
+    summary: sanitizePublicText(approval.summary, 240) || 'action',
+    status: approval.status,
+    createdAt: approval.createdAt,
+    ...(approval.decidedAt ? { decidedAt: approval.decidedAt } : {}),
+  };
+}
+
 export class ManualConversationStore {
   readonly codexSessions = new ManualCodexSessions();
   readonly openCodeSessions = new ManualOpenCodeV2Sessions();
+  readonly executionStore?: ExecutionStore;
   readonly subagents: ManualSubagentManager;
   readonly changeReview: ManualChangeReview;
   readonly projectReview: DirectProjectReview;
   private preparations = new Map<string, { workspaceId: string; job: Promise<ManualConversation> }>();
   private turnHints = new Map<string, { conversationId: string; workspaceId: string; at: number }>();
+  private readonly observedWorkerApprovals = new Map<string, ScopedPendingWorkerApproval>();
   constructor(private sqlite: Database.Database, private dataDir = path.dirname(sqlite.name), private live?: LiveProjectChanges, private fenced: (id: string) => boolean = () => false, runtime?: RuntimeHost) {
-    this.subagents = new ManualSubagentManager({ dataDir, runtimeHost: runtime });
+    this.executionStore = hasExecutionTables(sqlite) ? new ExecutionStore(sqlite) : undefined;
+    this.subagents = new ManualSubagentManager({
+      dataDir,
+      runtimeHost: runtime,
+      executionStore: this.executionStore,
+      enableApprovalQueue: true,
+      onApprovalRequested: (approval) => {
+        this.observedWorkerApprovals.set(approval.approvalId, approval);
+      },
+      resolveParentAccessById: (agentId) => this.resolveParentAccessModeById(agentId),
+      resolveParentContextById: (agentId) => this.resolveParentAuthoritativeContextById(agentId),
+    });
     this.changeReview = new ManualChangeReview(dataDir);
     this.projectReview = new DirectProjectReview(
       sqlite,
@@ -257,6 +445,33 @@ export class ManualConversationStore {
   agent(id: string): ManualAgent {
     const row = this.sqlite.prepare('SELECT record FROM manual_agent_sessions WHERE id = ?').get(id) as {record: string} | undefined;
     return row ? JSON.parse(row.record) : fail('Agent not found.', 404);
+  }
+  resolveParentAccessModeById(agentId: string): 'read-only' | 'workspace-write' | undefined {
+    const row = this.sqlite.prepare('SELECT record FROM manual_agent_sessions WHERE id = ?').get(agentId) as { record: string } | undefined;
+    if (!row) return undefined;
+    const agent = JSON.parse(row.record) as ManualAgent;
+    const mcpRow = this.sqlite.prepare('SELECT access FROM manual_mcp WHERE conversation_id = ?').get(agent.conversationId) as { access?: string } | undefined;
+    const liveCodexMode = this.codexSessions.get(agent.id)?.status?.()?.mode;
+    if (mcpRow?.access === 'read' || agent.codexPermissionMode === 'read-only' || liveCodexMode === 'read-only') {
+      return 'read-only';
+    }
+    return 'workspace-write';
+  }
+  resolveParentAuthoritativeContextById(agentId: string): {
+    maxAccessMode?: 'read-only' | 'workspace-write';
+    workspaceId?: string;
+    policyRevision?: number;
+  } | undefined {
+    const row = this.sqlite.prepare('SELECT record FROM manual_agent_sessions WHERE id = ?').get(agentId) as { record: string } | undefined;
+    if (!row) return undefined;
+    const agent = JSON.parse(row.record) as ManualAgent;
+    const conv = this.sqlite.prepare('SELECT workspace_id AS workspaceId FROM manual_conversations WHERE id = ?').get(agent.conversationId) as { workspaceId: string } | undefined;
+    const maxAccessMode = this.resolveParentAccessModeById(agentId);
+    return {
+      ...(maxAccessMode ? { maxAccessMode } : {}),
+      ...(conv?.workspaceId ? { workspaceId: conv.workspaceId } : {}),
+      policyRevision: typeof agent.policyRevision === 'number' && agent.policyRevision >= 1 ? agent.policyRevision : 1,
+    };
   }
   save(agent: ManualAgent): void {
     this.saveBatch([agent]);
@@ -447,7 +662,7 @@ export class ManualConversationStore {
   markMemoryProcessed(agentId: string, sourceId: string): void {
     this.sqlite.prepare('INSERT OR IGNORE INTO manual_memory_receipts VALUES (?, ?)').run(agentId, sourceId);
   }
-  readMessages(id: string): { supported: boolean; messages: ManualMessage[]; questions?: ManualQuestion[]; autoApprove?: {available: boolean; enabled: boolean; error?: string}; routeStatus?: {pending: boolean; error?: string}; inbox?: OpenCodeV2InboxItem[]; truncated: boolean; bound: boolean; loading?: boolean; naming?: ManualNamingUpdate } {
+  readMessages(id: string): { supported: boolean; messages: ManualMessage[]; questions?: ManualQuestion[]; workerApprovals?: ScopedPendingWorkerApproval[]; autoApprove?: {available: boolean; enabled: boolean; error?: string}; routeStatus?: {pending: boolean; error?: string}; inbox?: OpenCodeV2InboxItem[]; truncated: boolean; bound: boolean; loading?: boolean; naming?: ManualNamingUpdate } {
     const agent = this.agent(id);
     const openCodeSession = this.openCodeSessions.get(agent.id);
     const antigravityResult = agent.runtimeType === 'antigravity'
@@ -470,9 +685,11 @@ export class ManualConversationStore {
       : antigravityResult
         ? antigravityResult.questions
         : bridge.pendingQuestions(agent);
+    const workerApprovals = this.subagents.listPendingApprovals(agent.id).map(sanitizeWorkerApproval);
     return {
       ...result,
       questions,
+      ...(workerApprovals.length ? { workerApprovals } : {}),
       autoApprove: openCodeSession ? openCodeSession.autoApprove() : (agent.runtimeType === 'opencode' ? bridge.autoApprove(agent) : undefined),
       routeStatus: openCodeSession ? openCodeSession.routeStatus() : bridge.openCodeRouteStatus(agent),
       ...(openCodeSession ? { inbox: openCodeSession.inbox() } : {}),
@@ -527,13 +744,48 @@ export class ManualConversationStore {
       return updated;
     })();
   }
-  updateCodexPermissions(id: string, mode: unknown, expectedMode: unknown, fullAccessConfirmed: unknown): ManualAgent {
+  updateCodexPermissions(
+    id: string,
+    mode: unknown,
+    expectedMode: unknown,
+    _fullAccessConfirmed: unknown,
+    options?: { fullAccessConfirmation?: unknown; userId?: string },
+  ): ManualAgent {
     return this.sqlite.transaction(() => {
       const agent = this.agent(id);
       if (agent.runtimeType !== 'codex' || !isCodexPermissionMode(mode)) return fail('Invalid Codex permission mode.');
       if ((agent.codexPermissionMode || null) !== expectedMode) return fail('Permission preference changed elsewhere. Refresh before applying.', 409);
-      if (mode === 'full-access' && fullAccessConfirmed !== true) return fail('Confirm Full Access before applying this mode.');
-      const updated = {...agent, codexPermissionMode:mode};
+      const nextRevision = (typeof agent.policyRevision === 'number' && agent.policyRevision >= 1 ? agent.policyRevision : 1) + 1;
+      if (mode === 'full-access') {
+        const conversation = this.conversation(agent.conversationId);
+        if (
+          !options?.userId
+          || !isFullAccessConfirmationValid(
+            options.fullAccessConfirmation as Partial<FullAccessConfirmationScope> | undefined,
+            {
+              userId: options.userId,
+              workspaceId: conversation.workspaceId,
+              sessionId: agent.id,
+              runtimeType: 'codex',
+              policyRevision: nextRevision,
+              scope: 'manual',
+            },
+          )
+        ) {
+          return fail('Scoped full_access confirmation is missing or invalid for this user, workspace, session, runtime, revision, and scope.');
+        }
+      }
+      const updated: ManualAgent = { ...agent, codexPermissionMode: mode, policyRevision: nextRevision };
+      this.sqlite.prepare('UPDATE manual_agent_sessions SET record = ? WHERE id = ?').run(JSON.stringify(updated), id);
+      return updated;
+    })();
+  }
+  downgradePersistedCodexFullAccess(id: string): ManualAgent {
+    return this.sqlite.transaction(() => {
+      const agent = this.agent(id);
+      if (agent.codexPermissionMode !== 'full-access') return agent;
+      const nextRevision = (typeof agent.policyRevision === 'number' && agent.policyRevision >= 1 ? agent.policyRevision : 1) + 1;
+      const updated: ManualAgent = { ...agent, codexPermissionMode: 'ask-for-approval', policyRevision: nextRevision };
       this.sqlite.prepare('UPDATE manual_agent_sessions SET record = ? WHERE id = ?').run(JSON.stringify(updated), id);
       return updated;
     })();
@@ -744,15 +996,405 @@ function readAgentMessages(agent: ManualAgent, bridge: ManualProviderBridge) {
     return { supported: true, messages: parseManualTranscript(tail.source, agent.providerSessionId), truncated: tail.truncated, bound: true };
 }
 
+function sanitizeLabelParams(
+  params: Record<string, string | number> | undefined,
+): Record<string, string | number> | undefined {
+  if (!params || typeof params !== 'object') return undefined;
+  const out: Record<string, string | number> = {};
+  let hasEntry = false;
+  for (const [k, v] of Object.entries(params)) {
+    if (typeof v === 'number' && Number.isFinite(v)) {
+      out[k] = v;
+      hasEntry = true;
+    } else if (typeof v === 'string') {
+      const safe = sanitizePublicText(v, 120);
+      if (safe !== undefined) {
+        out[k] = safe;
+        hasEntry = true;
+      }
+    }
+  }
+  return hasEntry ? out : undefined;
+}
+
+function sanitizeSnapshotSubagent(sub: ManualToolSubagent): ManualToolSubagent {
+  const role = sub.role ? sanitizePublicText(sub.role, 80) : undefined;
+  const typeName = sub.typeName ? sanitizePublicText(sub.typeName, 80) : undefined;
+  const model = sub.model ? sanitizePublicText(sub.model, 80) : undefined;
+  const modelId = sub.modelId ? sanitizePublicText(sub.modelId, 120) : undefined;
+  const modelDisplayName = sub.modelDisplayName ? sanitizePublicText(sub.modelDisplayName, 80) : undefined;
+  const reasoningLevel = sub.reasoningLevel ? sanitizePublicText(sub.reasoningLevel, 40) : undefined;
+  return {
+    ...(sub.conversationId ? { conversationId: sub.conversationId } : {}),
+    ...(role ? { role } : {}),
+    ...(typeName ? { typeName } : {}),
+    ...(model ? { model } : {}),
+    ...(sub.runtimeType ? { runtimeType: sub.runtimeType } : {}),
+    ...(modelId ? { modelId } : {}),
+    ...(modelDisplayName ? { modelDisplayName } : {}),
+    ...(reasoningLevel ? { reasoningLevel } : {}),
+    ...(sub.modelSource ? { modelSource: sub.modelSource } : {}),
+    ...(sub.origin ? { origin: sub.origin } : {}),
+    ...(sub.authority ? { authority: sub.authority } : {}),
+    ...(sub.outcome ? { outcome: sub.outcome } : {}),
+  };
+}
+
+function sanitizeSnapshotArtifact(artifact: ManualToolArtifact): ManualToolArtifact {
+  const safePath = sanitizePublicText(artifact.path, 500) || '';
+  const safeTitle = sanitizePublicText(artifact.title, 160) || 'artifact.md';
+  const safeSummary = artifact.summary ? sanitizePublicText(artifact.summary, 400) : undefined;
+  const safeContent = typeof artifact.content === 'string'
+    ? (sanitizePublicText(artifact.content, artifact.content.length + 64) ?? '')
+    : undefined;
+  return {
+    path: safePath,
+    title: safeTitle,
+    ...(safeSummary ? { summary: safeSummary } : {}),
+    ...(safeContent !== undefined ? { content: safeContent } : {}),
+    ...(artifact.requestFeedback !== undefined ? { requestFeedback: Boolean(artifact.requestFeedback) } : {}),
+  };
+}
+
+function sanitizeSnapshotQuestion(q: ManualQuestion): ManualQuestion {
+  const deliveryError = q.deliveryError ? sanitizePublicText(q.deliveryError, 400) : undefined;
+  return {
+    id: q.id,
+    questions: (q.questions || []).map((entry) => ({
+      header: sanitizePublicText(entry.header, 160) ?? '',
+      question: sanitizePublicText(entry.question, 2_000) ?? '',
+      options: (entry.options || []).map((opt) => {
+        const description = opt.description !== undefined
+          ? sanitizePublicText(opt.description, 500)
+          : undefined;
+        return {
+          label: sanitizePublicText(opt.label, 240) ?? '',
+          ...(description !== undefined ? { description } : {}),
+        };
+      }),
+      ...(entry.multiple !== undefined ? { multiple: Boolean(entry.multiple) } : {}),
+      ...(entry.custom !== undefined ? { custom: Boolean(entry.custom) } : {}),
+    })),
+    ...(deliveryError !== undefined ? { deliveryError } : {}),
+  };
+}
+
+function sanitizeSnapshotSwarm(swarm: ManualSwarmSummary): ManualSwarmSummary {
+  const title = swarm.title ? sanitizePublicText(swarm.title, 160) : undefined;
+  const goal = swarm.goal
+    ? {
+        title: sanitizePublicText(swarm.goal.title, 200) ?? '',
+        line: sanitizePublicText(swarm.goal.line, 400) ?? '',
+      }
+    : undefined;
+  const threads = swarm.threads?.map((thread) => ({
+    ...thread,
+    title: sanitizePublicText(thread.title, 200) ?? '',
+    ...(thread.goal !== undefined ? { goal: sanitizePublicText(thread.goal, 400) ?? '' } : {}),
+    tasks: (thread.tasks || []).map((task) => sanitizePublicText(task, 240) ?? ''),
+  }));
+  const members = (swarm.members || []).map((member) => {
+    const statusMessage = member.statusMessage !== undefined ? sanitizePublicText(member.statusMessage, 240) : undefined;
+    const task = member.task !== undefined ? sanitizePublicText(member.task, 400) : undefined;
+    const error = member.error !== undefined ? sanitizePublicText(member.error, 400) : undefined;
+    const threadTitle = member.threadTitle !== undefined ? sanitizePublicText(member.threadTitle, 200) : undefined;
+    return {
+      ...member,
+      name: sanitizePublicText(member.name, 120) ?? member.name,
+      ...(statusMessage !== undefined ? { statusMessage } : {}),
+      ...(task !== undefined ? { task } : {}),
+      ...(error !== undefined ? { error } : {}),
+      ...(threadTitle !== undefined ? { threadTitle } : {}),
+    };
+  });
+  return {
+    ...swarm,
+    ...(title !== undefined ? { title } : {}),
+    ...(goal ? { goal } : {}),
+    ...(threads ? { threads } : {}),
+    members,
+  };
+}
+
+function sanitizeBoardMessage(msg: ManualSwarmBoardMessage): ManualSwarmBoardMessage {
+  return {
+    ...msg,
+    agent: sanitizePublicText(msg.agent, 120) ?? 'agent',
+    text: sanitizePublicText(msg.text, 8_000) ?? '',
+  };
+}
+
+function sanitizeBoardResponse(board: ManualSwarmBoardResponse): ManualSwarmBoardResponse {
+  return {
+    ...board,
+    messages: board.messages.map(sanitizeBoardMessage),
+  };
+}
+
+function sanitizeSnapshotTool(tool: ManualToolItem): ManualToolItem {
+  const fallback = (!tool.toolKind || !tool.labelKey)
+    ? normalizeManualTool(tool.name, undefined, tool.summary)
+    : undefined;
+  const safeName = sanitizePublicText(tool.name, 120) || 'Tool';
+  const toolKind = tool.toolKind || fallback?.toolKind;
+  const isCommand = toolKind === 'command';
+  const isStatusCommand = safeName.toLowerCase() === 'command_status' || tool.labelKey === 'tool.command.status';
+  const summary = isCommand
+    ? sanitizeCommandSummary(tool.summary, isStatusCommand)
+    : (sanitizePublicText(tool.summary, 160) || fallback?.summary || safeName);
+  const detail = isCommand ? undefined : sanitizePublicText(tool.detail, 240);
+  const output = sanitizePublicText(tool.output, 4000);
+  const target = isCommand ? undefined : (sanitizePublicText(tool.target, 120) || fallback?.target);
+  const labelKey = isCommand
+    ? (isStatusCommand ? 'tool.command.status' : 'tool.command')
+    : (tool.labelKey || fallback?.labelKey);
+  const labelParams = isCommand ? undefined : sanitizeLabelParams(tool.labelParams ?? fallback?.labelParams);
+  const mcpServer = tool.mcpServer ? sanitizePublicText(tool.mcpServer, 80) : undefined;
+  const mcpTool = tool.mcpTool ? sanitizePublicText(tool.mcpTool, 120) : undefined;
+  const subagent = tool.subagent ? sanitizeSnapshotSubagent(tool.subagent) : undefined;
+  const artifact = tool.artifact ? sanitizeSnapshotArtifact(tool.artifact) : undefined;
+  return {
+    id: tool.id,
+    name: safeName,
+    summary,
+    ...(detail ? { detail } : {}),
+    ...(output ? { output } : {}),
+    status: tool.status,
+    ...(mcpServer ? { mcpServer } : {}),
+    ...(mcpTool ? { mcpTool } : {}),
+    ...(tool.toolCategory ? { toolCategory: tool.toolCategory } : {}),
+    ...(toolKind ? { toolKind } : {}),
+    ...(labelKey ? { labelKey } : {}),
+    ...(labelParams ? { labelParams } : {}),
+    ...(target ? { target } : {}),
+    ...(subagent ? { subagent } : {}),
+    ...(artifact ? { artifact } : {}),
+  };
+}
+
+function sanitizeSnapshotMessage(msg: ManualMessage): ManualMessage {
+  const thinking = msg.thinking ? sanitizePublicText(msg.thinking) : undefined;
+  const tools = msg.tools?.length ? msg.tools.map(sanitizeSnapshotTool) : undefined;
+  const safeText = msg.role === 'tool'
+    ? (sanitizePublicText(msg.text, 500) ?? '')
+    : (sanitizePublicText(msg.text) ?? '');
+  const toolName = msg.toolName ? sanitizePublicText(msg.toolName, 120) : undefined;
+  const model = msg.model ? sanitizePublicText(msg.model, 120) : undefined;
+  const question = msg.question ? sanitizeSnapshotQuestion(msg.question) : undefined;
+  return {
+    id: msg.id,
+    role: msg.role,
+    text: safeText,
+    ...(toolName ? { toolName } : {}),
+    ...(msg.failed !== undefined ? { failed: msg.failed } : {}),
+    ...(question ? { question } : {}),
+    ...(thinking ? { thinking } : {}),
+    ...(msg.thinkingTokens !== undefined ? { thinkingTokens: msg.thinkingTokens } : {}),
+    ...(tools ? { tools } : {}),
+    ...(model ? { model } : {}),
+  };
+}
+
+function applyToolOutcome(tool: ManualToolItem, failed: boolean | undefined): void {
+  if (failed === true) {
+    tool.status = 'failed';
+    if (tool.subagent) tool.subagent = { ...tool.subagent, outcome: 'failed' };
+  } else if (failed === false && tool.status === 'running') {
+    tool.status = 'completed';
+    if (tool.subagent && tool.subagent.outcome === 'running') {
+      tool.subagent = { ...tool.subagent, outcome: 'completed' };
+    }
+  }
+}
+
+function cloneToolItem(tool: ManualToolItem): ManualToolItem {
+  return {
+    ...tool,
+    ...(tool.labelParams ? { labelParams: { ...tool.labelParams } } : {}),
+    ...(tool.subagent ? { subagent: { ...tool.subagent } } : {}),
+    ...(tool.artifact ? { artifact: { ...tool.artifact } } : {}),
+  };
+}
+
+function foldRoleToolRuns(prefixMessages: ManualMessage[]): ManualMessage[] {
+  const folded: ManualMessage[] = [];
+  let i = 0;
+  while (i < prefixMessages.length) {
+    const current = prefixMessages[i];
+    if (current.role !== 'tool') {
+      folded.push({
+        ...current,
+        ...(current.tools ? { tools: current.tools.map(cloneToolItem) } : {}),
+      });
+      i += 1;
+      continue;
+    }
+
+    const run: ManualMessage[] = [];
+    while (i < prefixMessages.length && prefixMessages[i].role === 'tool') {
+      run.push(prefixMessages[i]);
+      i += 1;
+    }
+
+    const prev = folded.at(-1);
+    const next = prefixMessages[i];
+    const prevTools = prev && prev.role === 'assistant' ? prev.tools : undefined;
+    const foldedTools: ManualToolItem[] = [];
+
+    const pushUniqueFoldedTool = (candidate: ManualToolItem) => {
+      const inPrev = prevTools?.find((t) => t.id === candidate.id);
+      if (inPrev) {
+        if (candidate.status === 'failed') applyToolOutcome(inPrev, true);
+        else if (candidate.status === 'completed') applyToolOutcome(inPrev, false);
+        return;
+      }
+      const inFolded = foldedTools.find((t) => t.id === candidate.id);
+      if (inFolded) {
+        if (candidate.status === 'failed') applyToolOutcome(inFolded, true);
+        else if (candidate.status === 'completed') applyToolOutcome(inFolded, false);
+        return;
+      }
+      foldedTools.push(candidate);
+    };
+
+    for (const toolMsg of run) {
+      if (toolMsg.tools && toolMsg.tools.length > 0) {
+        for (const existing of toolMsg.tools) {
+          const nextStatus: ManualToolItem['status'] = toolMsg.failed === true
+            ? 'failed'
+            : toolMsg.failed === false
+              ? (existing.status === 'failed' ? 'failed' : 'completed')
+              : existing.status;
+          pushUniqueFoldedTool({
+            ...cloneToolItem(existing),
+            status: nextStatus,
+            ...(existing.subagent
+              ? {
+                  subagent: {
+                    ...existing.subagent,
+                    outcome: toolMsg.failed === true
+                      ? 'failed'
+                      : toolMsg.failed === false && existing.subagent.outcome === 'running'
+                        ? 'completed'
+                        : existing.subagent.outcome,
+                  },
+                }
+              : {}),
+          });
+        }
+        continue;
+      }
+
+      if (toolMsg.toolUseId) {
+        const matched = foldedTools.find((t) => t.id === toolMsg.toolUseId)
+          || prevTools?.find((t) => t.id === toolMsg.toolUseId);
+        if (matched) {
+          applyToolOutcome(matched, toolMsg.failed);
+          continue;
+        }
+        const unresolvedStatus: ManualToolItem['status'] = toolMsg.failed === true
+          ? 'failed'
+          : toolMsg.failed === false
+            ? 'completed'
+            : 'running';
+        // An explicit call ID that is absent from this run must never fall back to mutating the last tool.
+        if (toolMsg.toolName) {
+          const normalized = normalizeManualTool(toolMsg.toolName);
+          pushUniqueFoldedTool({
+            id: toolMsg.toolUseId,
+            name: toolMsg.toolName,
+            summary: normalized.summary,
+            toolKind: normalized.toolKind,
+            labelKey: normalized.labelKey,
+            ...(normalized.labelParams ? { labelParams: normalized.labelParams } : {}),
+            ...(normalized.target ? { target: normalized.target } : {}),
+            status: unresolvedStatus,
+          });
+        } else {
+          const normalized = normalizeManualTool('Tool');
+          pushUniqueFoldedTool({
+            id: toolMsg.toolUseId,
+            name: 'Tool',
+            summary: toolMsg.failed === true ? 'Tool failed' : toolMsg.failed === false ? 'Tool completed' : 'Tool running',
+            toolKind: normalized.toolKind,
+            labelKey: normalized.labelKey,
+            status: unresolvedStatus,
+          });
+        }
+        continue;
+      }
+
+      const fallbackStatus: ManualToolItem['status'] = toolMsg.failed === true
+        ? 'failed'
+        : toolMsg.failed === false
+          ? 'completed'
+          : 'running';
+      if (toolMsg.toolName) {
+        const normalized = normalizeManualTool(toolMsg.toolName);
+        pushUniqueFoldedTool({
+          id: toolMsg.id,
+          name: toolMsg.toolName,
+          summary: normalized.summary,
+          toolKind: normalized.toolKind,
+          labelKey: normalized.labelKey,
+          ...(normalized.labelParams ? { labelParams: normalized.labelParams } : {}),
+          ...(normalized.target ? { target: normalized.target } : {}),
+          status: fallbackStatus,
+        });
+      } else if (foldedTools.length > 0) {
+        applyToolOutcome(foldedTools[foldedTools.length - 1], toolMsg.failed);
+      } else {
+        const normalized = normalizeManualTool('Tool');
+        pushUniqueFoldedTool({
+          id: toolMsg.id,
+          name: 'Tool',
+          summary: toolMsg.failed === true ? 'Tool failed' : toolMsg.failed === false ? 'Tool completed' : 'Tool running',
+          toolKind: normalized.toolKind,
+          labelKey: normalized.labelKey,
+          status: fallbackStatus,
+        });
+      }
+    }
+
+    if (!foldedTools.length) continue;
+
+    if (next && next.role === 'assistant') {
+      const mergedTools: ManualToolItem[] = [];
+      const seenIds = new Set<string>();
+      for (const tool of [...foldedTools, ...(next.tools ? next.tools.map(cloneToolItem) : [])]) {
+        if (seenIds.has(tool.id)) continue;
+        seenIds.add(tool.id);
+        mergedTools.push(tool);
+      }
+      folded.push({
+        ...next,
+        tools: mergedTools,
+      });
+      i += 1;
+    } else if (prev && prev.role === 'assistant') {
+      prev.tools = [...(prev.tools || []), ...foldedTools];
+    }
+  }
+  return folded;
+}
+
 function sendPaginatedChatSnapshot(
   res: Response,
   metadata: Record<string, unknown>,
   messages: ManualMessage[],
   options: { anchor?: string; older?: boolean; known?: string },
 ) {
-  const visible = messages.filter(message => message.role !== 'tool');
-  const latest = visible.at(-1);
-  const recentTools = latest ? messages.slice(messages.lastIndexOf(latest) + 1) : [];
+  let lastVisibleIdx = -1;
+  for (let idx = messages.length - 1; idx >= 0; idx -= 1) {
+    if (messages[idx].role !== 'tool') {
+      lastVisibleIdx = idx;
+      break;
+    }
+  }
+  const rawRecentTools = lastVisibleIdx >= 0 ? messages.slice(lastVisibleIdx + 1) : [];
+  const prefixMessages = lastVisibleIdx >= 0 ? messages.slice(0, lastVisibleIdx + 1) : [];
+  const visible = foldRoleToolRuns(prefixMessages);
+  const recentTools = rawRecentTools.map(sanitizeSnapshotMessage);
   const pageSize = 30;
   const tailStart = Math.max(0, visible.length - pageSize);
   // Provider journals can append, backfill, or evict old records between polls.
@@ -766,9 +1408,13 @@ function sendPaginatedChatSnapshot(
     hasUser = true;
     memory.update(JSON.stringify([message.id, message.text]));
   }
+  const rawQuestions = Array.isArray(metadata.questions) ? (metadata.questions as ManualQuestion[]) : undefined;
+  const rawSwarm = metadata.swarm as ManualSwarmSummary | undefined;
   const snapshot = {
     ...metadata,
-    messages: visible.slice(start),
+    ...(rawQuestions ? { questions: rawQuestions.map(sanitizeSnapshotQuestion) } : {}),
+    ...(rawSwarm ? { swarm: sanitizeSnapshotSwarm(rawSwarm) } : {}),
+    messages: visible.slice(start).map(sanitizeSnapshotMessage),
     recentTools,
     hasOlder: start > 0,
     memoryRevision: hasUser ? memory.digest('hex') : undefined,
@@ -783,6 +1429,7 @@ function sendPaginatedChatSnapshot(
 export function installManualConversations(app: Application, sqlite: Database.Database, runtime: RuntimeHost, dataDir = path.dirname(sqlite.name), live?: LiveProjectChanges, fenced?: (id: string) => boolean): ManualConversationStore {
   const store = new ManualConversationStore(sqlite, dataDir, live, fenced, runtime);
   manualCoordination.setSubagentManager(store.subagents);
+  manualCoordination.setParentContextResolver((agentId) => store.resolveParentAuthoritativeContextById(agentId));
   const bridge = new ManualProviderBridge(dataDir);
   const route = (handler: (req: Request, res: Response) => unknown) => (req: Request, res: Response) => {
     Promise.resolve().then(() => handler(req, res)).catch((error) => res.status(error.status || 500).json({ error: error.message || 'Manual session operation failed.' }));
@@ -791,7 +1438,8 @@ export function installManualConversations(app: Application, sqlite: Database.Da
   const resolveParentAccess = (agent: ManualAgent): { maxAccessMode: 'read-only' | 'workspace-write'; mcpAccess?: string } => {
     const row = sqlite.prepare('SELECT access FROM manual_mcp WHERE conversation_id = ?').get(agent.conversationId) as { access?: string } | undefined;
     const mcpAccess = row?.access;
-    const maxAccessMode: 'read-only' | 'workspace-write' = mcpAccess === 'read' || agent.codexPermissionMode === 'read-only'
+    const liveCodexMode = store.codexSessions.get(agent.id)?.status?.()?.mode;
+    const maxAccessMode: 'read-only' | 'workspace-write' = mcpAccess === 'read' || agent.codexPermissionMode === 'read-only' || liveCodexMode === 'read-only'
       ? 'read-only'
       : 'workspace-write';
     return { maxAccessMode, mcpAccess };
@@ -966,15 +1614,61 @@ export function installManualConversations(app: Application, sqlite: Database.Da
     }
     if (agent.runtimeType === 'codex') {
       await verifyManualCodexCompatibility(installation.path);
-      args = bridge.prepareCodex(agent, true);
+      const authenticatedUserId = resolveAuthenticatedUserId(req);
+      const currentPolicyRevision = typeof agent.policyRevision === 'number' && agent.policyRevision >= 1 ? agent.policyRevision : 1;
+      let launchAgent = agent;
+      let launchMode = agent.codexPermissionMode || 'ask-for-approval';
+      if (launchMode === 'full-access') {
+        const confirmed = isFullAccessConfirmationValid(
+          req.body?.fullAccessConfirmation as Partial<FullAccessConfirmationScope> | undefined,
+          {
+            userId: authenticatedUserId ?? '',
+            workspaceId: conversation.workspaceId,
+            sessionId: agent.id,
+            runtimeType: 'codex',
+            policyRevision: currentPolicyRevision,
+            scope: 'manual',
+          },
+        );
+        if (!confirmed) {
+          launchMode = 'ask-for-approval';
+          launchAgent = store.downgradePersistedCodexFullAccess(agent.id);
+        }
+      }
+      args = bridge.prepareCodex(launchAgent, true);
       if (store.codexSessions.get(agent.id)) return fail('A Codex terminal is already open or starting for this agent.', 409);
-      const { maxAccessMode, mcpAccess } = resolveParentAccess(agent);
-      const coordination = manualCoordination.isConfigured() ? manualCoordination.issue({ ...agent, maxAccessMode, mcpAccess }) : undefined;
+      const { maxAccessMode, mcpAccess } = resolveParentAccess(launchAgent);
+      const effectivePolicyRevision = typeof launchAgent.policyRevision === 'number' && launchAgent.policyRevision >= 1
+        ? launchAgent.policyRevision
+        : currentPolicyRevision;
+      const coordination = manualCoordination.isConfigured()
+        ? manualCoordination.issue({
+            ...launchAgent,
+            workspaceId: conversation.workspaceId,
+            policyRevision: effectivePolicyRevision,
+            maxAccessMode,
+            mcpAccess,
+          })
+        : undefined;
       let endpoint: Awaited<ReturnType<typeof store.codexSessions.create>>;
       try {
-        endpoint = await store.codexSessions.create(agent.id, {executable:installation.path, cwd:agent.cwd, env, model:agent.model, reasoning:agent.reasoning, coordination, playwright:configuredPlaywrightCommand(sqlite),
+        endpoint = await store.codexSessions.create(agent.id, {
+          executable: installation.path,
+          cwd: agent.cwd,
+          env,
+          model: agent.model,
+          reasoning: agent.reasoning,
+          coordination,
+          playwright: configuredPlaywrightCommand(sqlite),
           onClosed: () => { if (coordination) manualCoordination.revokeToken(coordination.token); },
-          mode:agent.codexPermissionMode || 'ask-for-approval', onThread:(threadId, filename) => bridge.bindCodexRuntime(agent, threadId, filename)});
+          mode: launchMode,
+          ...(authenticatedUserId ? { userId: authenticatedUserId } : {}),
+          workspaceId: conversation.workspaceId,
+          sessionId: agent.id,
+          policyRevision: effectivePolicyRevision,
+          scope: 'manual',
+          onThread: (threadId, filename) => bridge.bindCodexRuntime(launchAgent, threadId, filename),
+        } as Parameters<typeof store.codexSessions.create>[1]);
       } catch (error) { if (coordination) manualCoordination.revokeToken(coordination.token); throw error; }
       args.push('--remote', endpoint.url, '--remote-auth-token-env', 'ATRIS_CODEX_REMOTE_TOKEN', '--cd', agent.cwd);
       env.ATRIS_CODEX_REMOTE_TOKEN = endpoint.token;
@@ -984,7 +1678,10 @@ export function installManualConversations(app: Application, sqlite: Database.Da
       if (isOpenCodeV2(installation.version)) {
         if (store.openCodeSessions.get(agent.id)) return fail('An OpenCode terminal is already open or starting for this agent.', 409);
         const { maxAccessMode, mcpAccess } = resolveParentAccess(agent);
-        const grant = manualCoordination.isConfigured() ? manualCoordination.issue({ ...agent, maxAccessMode, mcpAccess }) : undefined;
+        const policyRevision = typeof agent.policyRevision === 'number' && agent.policyRevision >= 1 ? agent.policyRevision : 1;
+        const grant = manualCoordination.isConfigured()
+          ? manualCoordination.issue({ ...agent, workspaceId: conversation.workspaceId, policyRevision, maxAccessMode, mcpAccess })
+          : undefined;
         let endpoint: Awaited<ReturnType<typeof store.openCodeSessions.create>>;
         try {
           endpoint = await store.openCodeSessions.create(agent.id, {
@@ -1016,8 +1713,15 @@ export function installManualConversations(app: Application, sqlite: Database.Da
       const prepared = bridge.prepareOpenCode(agent, installation.version); args = prepared.args; Object.assign(env, prepared.env);
     }
     const { maxAccessMode: defaultMaxAccessMode, mcpAccess: defaultMcpAccess } = resolveParentAccess(agent);
+    const defaultPolicyRevision = typeof agent.policyRevision === 'number' && agent.policyRevision >= 1 ? agent.policyRevision : 1;
     const grant = agent.runtimeType !== 'codex' && manualCoordination.isConfigured()
-      ? manualCoordination.issue({ ...agent, maxAccessMode: defaultMaxAccessMode, mcpAccess: defaultMcpAccess })
+      ? manualCoordination.issue({
+          ...agent,
+          workspaceId: conversation.workspaceId,
+          policyRevision: defaultPolicyRevision,
+          maxAccessMode: defaultMaxAccessMode,
+          mcpAccess: defaultMcpAccess,
+        })
       : undefined;
     try {
       const coordination = grant ? prepareManualCoordination(agent, dataDir, grant, installation.version) : undefined;
@@ -1130,10 +1834,10 @@ export function installManualConversations(app: Application, sqlite: Database.Da
       : { messages: [], totalCount: 0, hasMore: false };
     const managedBoard = store.subagents.readSwarmBoard(agent.id, { limit: 200 });
     if (!nativeBoard.messages.length) {
-      return res.json(store.subagents.readSwarmBoard(agent.id, { beforeSeq, limit }));
+      return res.json(sanitizeBoardResponse(store.subagents.readSwarmBoard(agent.id, { beforeSeq, limit })));
     }
     if (!managedBoard.messages.length) {
-      return res.json(new ManualAntigravityBridge(dataDir).readSwarmBoard(agent, { beforeSeq, limit }));
+      return res.json(sanitizeBoardResponse(new ManualAntigravityBridge(dataDir).readSwarmBoard(agent, { beforeSeq, limit })));
     }
     const tagged = [
       ...nativeBoard.messages.map((msg) => ({
@@ -1158,16 +1862,53 @@ export function installManualConversations(app: Application, sqlite: Database.Da
     const effectiveLimit = Math.min(200, Math.max(1, Math.floor(limit ?? 50)));
     const filtered = beforeSeq !== undefined ? combined.filter((msg) => msg.seq < beforeSeq!) : combined;
     const page = filtered.slice(-effectiveLimit);
-    res.json({
+    res.json(sanitizeBoardResponse({
       messages: page,
       totalCount: nativeBoard.totalCount + managedBoard.totalCount,
       hasMore: filtered.length > page.length || nativeBoard.hasMore || managedBoard.hasMore,
       ...(page.length ? { oldestSeq: page[0].seq } : {}),
       ...(combined.length ? { latestSeq: combined[combined.length - 1].seq } : {}),
+    }));
+  }));
+  app.get('/api/manual/agents/:id/subagents/approvals', route((req, res) => {
+    const agent = store.agent(idParam(req, 'id'));
+    res.set('Cache-Control', 'no-store');
+    res.json({
+      parentAgentId: agent.id,
+      approvals: store.subagents.listPendingApprovals(agent.id).map(sanitizeWorkerApproval),
     });
+  }));
+  app.post('/api/manual/agents/:id/subagents/approvals/:approvalId/decide', route(async (req, res) => {
+    const agent = store.agent(idParam(req, 'id'));
+    const conversation = store.conversation(agent.conversationId);
+    const approvalId = idParam(req, 'approvalId');
+    const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body))
+      ? (req.body as Record<string, unknown>)
+      : {};
+    const decision = body.decision;
+    if (decision !== 'approved' && decision !== 'rejected') {
+      return fail("Approval decision must be 'approved' or 'rejected'.", 400);
+    }
+    const rawBinding = (body.expectedBinding && typeof body.expectedBinding === 'object' && !Array.isArray(body.expectedBinding)
+      ? body.expectedBinding
+      : body.binding && typeof body.binding === 'object' && !Array.isArray(body.binding)
+        ? body.binding
+        : body) as Partial<WorkerApprovalDecisionBinding>;
+    if (rawBinding.workspaceId !== undefined && rawBinding.workspaceId !== conversation.workspaceId) {
+      throw Object.assign(new Error('Approval workspace binding mismatch.'), { status: 409, code: 'APPROVAL_BINDING_MISMATCH' });
+    }
+    if (rawBinding.parentAgentId !== undefined && rawBinding.parentAgentId !== agent.id) {
+      throw Object.assign(new Error('Approval parentAgentId binding mismatch.'), { status: 409, code: 'APPROVAL_BINDING_MISMATCH' });
+    }
+    if (rawBinding.approvalId !== undefined && rawBinding.approvalId !== approvalId) {
+      throw Object.assign(new Error('Approval ID binding mismatch.'), { status: 409, code: 'APPROVAL_BINDING_MISMATCH' });
+    }
+    const decided = await store.subagents.decideWorkerApproval(agent.id, approvalId, decision, rawBinding);
+    res.json(sanitizeWorkerApproval(decided));
   }));
   app.post('/api/manual/agents/:id/subagents/:subagentId/messages', route(async (req, res) => {
     const agent = store.agent(idParam(req, 'id'));
+    const conversation = store.conversation(agent.conversationId);
     const subagentId = idParam(req, 'subagentId');
     const content = required(req.body?.content, 'message content', 20_000);
     const { maxAccessMode } = resolveParentAccess(agent);
@@ -1179,6 +1920,8 @@ export function installManualConversations(app: Application, sqlite: Database.Da
         runtimeType: agent.runtimeType,
         model: agent.model,
         maxAccessMode,
+        workspaceId: conversation.workspaceId,
+        policyRevision: typeof agent.policyRevision === 'number' && agent.policyRevision >= 1 ? agent.policyRevision : 1,
       },
       subagentId,
       content,
@@ -1221,7 +1964,24 @@ export function installManualConversations(app: Application, sqlite: Database.Da
     });
   }));
   app.patch('/api/manual/agents/:id/permissions', route((req, res) => {
-    res.json(store.updateCodexPermissions(idParam(req, 'id'), req.body?.mode, req.body?.expectedMode, req.body?.fullAccessConfirmed));
+    const authenticatedUserId = resolveAuthenticatedUserId(req);
+    const updated = store.updateCodexPermissions(
+      idParam(req, 'id'),
+      req.body?.mode,
+      req.body?.expectedMode,
+      req.body?.fullAccessConfirmed,
+      {
+        ...(req.body?.fullAccessConfirmation !== undefined ? { fullAccessConfirmation: req.body.fullAccessConfirmation } : {}),
+        ...(authenticatedUserId ? { userId: authenticatedUserId } : {}),
+      },
+    );
+    const conversation = store.conversation(updated.conversationId);
+    manualCoordination.updateAgentPolicyContext(updated.id, {
+      maxAccessMode: resolveParentAccess(updated).maxAccessMode,
+      workspaceId: conversation.workspaceId,
+      policyRevision: updated.policyRevision ?? 1,
+    });
+    res.json(updated);
   }));
   app.get('/api/manual/agents/:id/permissions/live', route((req, res) => {
     const agent = store.agent(idParam(req, 'id'));
@@ -1234,7 +1994,51 @@ export function installManualConversations(app: Application, sqlite: Database.Da
     if ((agent.codexPermissionMode || null) !== req.body?.expectedMode) return fail('Permission preference changed elsewhere. Refresh before applying.', 409);
     const session = store.codexSessions.get(agent.id);
     if (!session) return fail('Reopen this agent once to enable live permissions.', 409);
-    res.json(await session.apply(req.body || {}));
+    const conversation = store.conversation(agent.conversationId);
+    const authenticatedUserId = resolveAuthenticatedUserId(req);
+    const serverPolicyRevision = typeof agent.policyRevision === 'number' && agent.policyRevision >= 1 ? agent.policyRevision : 1;
+    if (req.body?.mode === 'full-access') {
+      if (
+        !authenticatedUserId
+        || !isFullAccessConfirmationValid(
+          req.body?.fullAccessConfirmation as Partial<FullAccessConfirmationScope> | undefined,
+          {
+            userId: authenticatedUserId,
+            workspaceId: conversation.workspaceId,
+            sessionId: agent.id,
+            runtimeType: 'codex',
+            policyRevision: serverPolicyRevision,
+            scope: 'manual',
+          },
+        )
+      ) {
+        return fail('Scoped full_access confirmation is missing or invalid for this user, workspace, session, runtime, revision, and scope.', 400);
+      }
+    }
+    const applied = await session.apply({
+      mode: req.body?.mode,
+      runtimeId: req.body?.runtimeId,
+      threadId: req.body?.threadId,
+      revision: req.body?.revision,
+      fullAccessConfirmed: req.body?.fullAccessConfirmed,
+      ...(req.body?.fullAccessConfirmation !== undefined ? { fullAccessConfirmation: req.body.fullAccessConfirmation } : {}),
+      ...(authenticatedUserId ? { userId: authenticatedUserId } : {}),
+      workspaceId: conversation.workspaceId,
+      sessionId: agent.id,
+      policyRevision: serverPolicyRevision,
+      scope: 'manual',
+    });
+    const dbAccess = resolveParentAccess(agent).maxAccessMode;
+    const effectiveMode: 'read-only' | 'workspace-write' =
+      dbAccess === 'read-only' || applied.mode === 'read-only'
+        ? 'read-only'
+        : 'workspace-write';
+    manualCoordination.updateAgentPolicyContext(agent.id, {
+      maxAccessMode: effectiveMode,
+      workspaceId: conversation.workspaceId,
+      policyRevision: serverPolicyRevision,
+    });
+    res.json(applied);
   }));
   app.delete('/api/manual/agents/:id/codex-runtime', route(async (req, res) => {
     const agent = store.agent(idParam(req, 'id'));

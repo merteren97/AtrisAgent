@@ -4,26 +4,31 @@ import path from 'path';
 import type { ChildProcess } from 'child_process';
 import type { LocalEventBus } from '@atris-agent-code/event-bus';
 import type { AgentEvent, QuestionAsked } from '@atris-agent-code/event-schema';
-import type {
-  RuntimeAdapter,
-  CapabilitySnapshot,
-  StartSessionRequest,
-  AgentInput,
-  ApprovalDecision,
-  UsageSnapshot,
-  ModelDescriptor,
-  AccountProfile,
-  AccountProfileStatus,
-  AgentSession,
-  RuntimeType,
-  AgentRole,
-  InstallationStatus,
-  AuthMethodDescriptor,
-  AuthInitiationResult,
-  AuthPollResult,
-  CodexPermissionMode,
-  ProviderAttachment,
-  RuntimeAdapterCapabilities,
+import {
+  isStrictReadOnlyRole,
+  resolveEffectiveAccessMode,
+  type AccountProfile,
+  type AccountProfileStatus,
+  type AgentInput,
+  type AgentRole,
+  type AgentSession,
+  type ApprovalDecision,
+  type AuthInitiationResult,
+  type AuthMethodDescriptor,
+  type AuthPollResult,
+  type CapabilitySnapshot,
+  type CodexPermissionMode,
+  type EffectiveAccessMode,
+  type FullAccessConfirmationScope,
+  type InstallationStatus,
+  type ModelDescriptor,
+  type ProviderAttachment,
+  type RuntimeAdapter,
+  type RuntimeAdapterCapabilities,
+  type RuntimeType,
+  type StartSessionRequest,
+  type UnifiedPermissionMode,
+  type UsageSnapshot,
 } from '@atris-agent-code/domain';
 import { terminateProcessTree } from '../runtime-utils';
 
@@ -36,8 +41,15 @@ export interface SpawnAgentOptions {
   prompt: string;
   role?: AgentRole | string;
   accessMode?: 'read-only' | 'workspace-write';
+  /** Server-authorized exception allowing write access for non-builder roles (never populated from model args). */
+  explicitWriteGrant?: boolean;
   /** Opt-in planning preferences, applied when spawning the next turn. */
   planningControls?: { codexPermissionMode?: CodexPermissionMode };
+  permissionMode?: UnifiedPermissionMode;
+  fullAccessConfirmation?: FullAccessConfirmationScope;
+  /** Server-authoritative scope that any fullAccessConfirmation must independently match. */
+  expectedFullAccessScope?: Partial<Omit<FullAccessConfirmationScope, 'confirmed' | 'confirmedAt'>>;
+  policyRevision?: number;
   model?: string;
   reasoningLevel?: string;
   isolated?: boolean;
@@ -205,7 +217,26 @@ export interface SessionContinuityCapabilities {
 }
 
 export function isReadOnlyAgentRole(role?: string): boolean {
-  return ['orchestrator', 'reviewer', 'researcher', 'qa'].includes(String(role || '').toLowerCase());
+  return isStrictReadOnlyRole(role);
+}
+
+/**
+ * Resolves the effective adapter access mode with positive-grant role enforcement.
+ * Read-only and unknown roles are clamped to `'read-only'` even if `accessMode: 'workspace-write'`
+ * is supplied, unless a server-authorized `explicitWriteGrant` or `planning_only` scope is active.
+ */
+export function resolveAdapterAccessMode(
+  options: Pick<SpawnAgentOptions, 'role' | 'accessMode' | 'planningScope' | 'explicitWriteGrant'>,
+): EffectiveAccessMode {
+  const explicitWriteGrant = Boolean(
+    options.explicitWriteGrant || options.planningScope?.mode === 'planning_only',
+  );
+  const resolved = resolveEffectiveAccessMode({
+    role: options.role,
+    requestedAccessMode: options.accessMode,
+    explicitWriteGrant,
+  });
+  return resolved.allowed ? resolved.accessMode : 'read-only';
 }
 
 export abstract class BaseRuntimeAdapter implements RuntimeAdapter {

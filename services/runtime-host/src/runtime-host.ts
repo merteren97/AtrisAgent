@@ -32,6 +32,7 @@ import {
   mergeAgentProfiles,
   parseAgentProfile,
   resolveAgentProfile,
+  trustProfileToUnifiedPermissionMode,
 } from '@atris-agent-code/domain';
 import type { WorkspaceManager } from '@atris-agent-code/workspace-manager';
 import {
@@ -55,6 +56,7 @@ import { ModelCatalogService } from './model-catalog-service';
 import { Scheduler, type ResolvedRuntimeRoute } from './scheduler';
 import { ExternalWorker, externalWorkerLink, type ExternalWorkerDispatch } from './external-worker';
 import { classifyRuntimeFailure } from './runtime-failure';
+import { translatePermissionForRuntime } from './permission-translator';
 import { runCommand } from './runtime-utils';
 
 export interface MissionRoutingPreference {
@@ -1383,6 +1385,26 @@ export class RuntimeHost {
         throw new Error(`Mission ${event.missionId} was cancelled before task ${event.taskId} spawned.`);
       }
       const attachments = Array.isArray(eventRecord.attachments) ? (eventRecord.attachments as any[]) : undefined;
+      const requestedPermissionMode = executionAccess.accessMode === 'read-only'
+        ? 'read_only'
+        : trustProfileToUnifiedPermissionMode(effectiveTrustProfile);
+      const translatedPermission = translatePermissionForRuntime({
+        runtimeType: (adapter instanceof ExternalWorker ? 'openai_compatible' : adapter.runtimeType) as RuntimeType,
+        role: executionAccess.role,
+        permissionMode: requestedPermissionMode,
+        accessMode: executionAccess.accessMode,
+        trustProfile: effectiveTrustProfile,
+        isolated: executionAccess.requiresIsolatedWorktree,
+        worktreePath: execution.worktreePath,
+        cwd: execution.cwd,
+        enableCoordinationMcp: true,
+        capabilities: {
+          nativeSubAgent: 'nativeSubAgent' in runtimeCapabilities ? Boolean((runtimeCapabilities as { nativeSubAgent?: boolean }).nativeSubAgent) : false,
+          interactiveApproval: runtimeCapabilities.interactiveApproval,
+        },
+        profileCapabilities: agentProfile.capabilities,
+        isChildWorker: true,
+      });
       let session: AgentSession;
       try {
         session = await adapter.spawnAgent({
@@ -1394,6 +1416,8 @@ export class RuntimeHost {
           prompt,
           role: executionAccess.role,
           accessMode: executionAccess.accessMode,
+          permissionMode: translatedPermission.effectivePolicy.effectiveMode,
+          policyRevision: translatedPermission.effectivePolicy.revision,
           model: route.model?.runtimeModelId,
           reasoningLevel: route.reasoningLevel,
           profileId: route.profile?.id,

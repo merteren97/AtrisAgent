@@ -6,14 +6,25 @@ import {
   decodePairing,
   encodePairing,
   EncryptedChannel,
+  hasMobileCapability,
+  MOBILE_V1_CAPABILITIES,
   parsePromptAttachments,
+  redactPublicText,
   RemoteAgentCommands,
   RemoteClient,
   RemoteHost,
+  sanitizePublicLabelKey,
+  sanitizePublicToolName,
   stripAnsi,
   truncateUtf8,
   utf8ByteLength,
   type DeviceConnection,
+  type MobileCapability,
+  type MobileEffectivePermissionV1,
+  type MobileThreadActivityV1,
+  type MobileWorkerApprovalDecisionResultV1,
+  type MobileWorkerApprovalsV1,
+  type MobileWorkersSummaryV1,
   type SocketLike,
 } from './index';
 
@@ -271,4 +282,196 @@ test('mobile-types helpers strip ANSI, parse attachments, and budget/truncate UT
   assert.equal(fromEnd.truncated, true);
   assert.ok(fromEnd.byteLength <= 22);
   assert.deepEqual(fromEnd.items, ['charlie', 'delta']);
+});
+
+test('mobile-types v1 capabilities, DTO shapes, and redactPublicText preserve backward compatibility', () => {
+  const legacyCaps: MobileCapability[] = [
+    'chatSnapshot',
+    'steer',
+    'swarm',
+    'changes',
+    'missionGraph',
+    'planningBoard',
+    'planChat',
+    'planHandoff',
+    'createConversation',
+  ];
+  assert.equal(legacyCaps.length, 9);
+  assert.deepEqual(
+    [...MOBILE_V1_CAPABILITIES],
+    ['thread.activity.v1', 'workers.summary.v1', 'permissions.effective.v1', 'workers.approval.v1'],
+  );
+
+  const negotiated = [...legacyCaps, ...MOBILE_V1_CAPABILITIES];
+  for (const cap of negotiated) {
+    assert.equal(hasMobileCapability(negotiated, cap), true);
+  }
+  assert.equal(hasMobileCapability(legacyCaps, 'thread.activity.v1'), false);
+  assert.equal(hasMobileCapability(undefined, 'workers.summary.v1'), false);
+  assert.equal(hasMobileCapability(null, 'permissions.effective.v1'), false);
+
+  const redacted = redactPublicText(
+    '\x1b[31mcurl -H "Authorization: Bearer tok_super_secret" https://user:pw123@api.example.com api_key=sk-1234567890abcdef token: secret_val\x1b[0m',
+    512,
+  );
+  assert.ok(!redacted.includes('tok_super_secret'));
+  assert.ok(!redacted.includes('pw123'));
+  assert.ok(!redacted.includes('sk-1234567890abcdef'));
+  assert.ok(!redacted.includes('secret_val'));
+  assert.ok(redacted.includes('Bearer [REDACTED]'));
+  assert.ok(redacted.includes('https://user:[REDACTED]@api.example.com'));
+
+  const activity: MobileThreadActivityV1 = {
+    scope: 'manual',
+    targetId: 'agent-1',
+    items: [
+      {
+        id: 'act-1',
+        sequence: 1,
+        kind: 'read',
+        labelKey: 'tool.read',
+        labelParams: { target: 'app.ts' },
+        target: 'app.ts',
+        status: 'completed',
+      },
+    ],
+  };
+  assert.equal(activity.items[0].kind, 'read');
+
+  const workers: MobileWorkersSummaryV1 = {
+    scope: 'mission',
+    targetId: 'mission-1',
+    workers: [
+      {
+        id: 'w-1',
+        name: 'Builder',
+        role: 'builder',
+        runtimeType: 'codex',
+        modelDisplayName: 'GPT-5',
+        origin: 'managed',
+        authority: 'controlled',
+        status: 'working',
+        isolation: 'worktree',
+        cleanedUp: false,
+      },
+    ],
+  };
+  assert.equal(workers.workers[0].origin, 'managed');
+
+  const permission: MobileEffectivePermissionV1 = {
+    scopeKey: 'manual:agent-1',
+    runtimeType: 'codex',
+    requestedMode: 'supervised',
+    effectiveMode: 'supervised',
+    enforcement: 'verified',
+    files: 'workspace-write',
+    commands: 'restricted',
+    approvals: 'user',
+    remoteApproval: true,
+    limitations: [],
+  };
+  assert.equal(permission.remoteApproval, true);
+
+  const approvals: MobileWorkerApprovalsV1 = {
+    parentAgentId: 'agent-1',
+    approvals: [
+      {
+        approvalId: 'apr-1',
+        workerId: 'w-1',
+        workerName: 'Builder',
+        runtimeType: 'codex',
+        workspaceId: 'ws-1',
+        parentAgentId: 'agent-1',
+        attemptId: 'att-1',
+        policyRevision: 1,
+        approvalType: 'command',
+        summary: 'Run unit tests',
+        requestedAt: '2026-12-16T00:00:00Z',
+        expiresAt: '2026-12-16T00:05:00Z',
+      },
+    ],
+  };
+  assert.equal(approvals.approvals[0].approvalId, 'apr-1');
+
+  const decisionResult: MobileWorkerApprovalDecisionResultV1 = {
+    ok: true,
+    approvalId: 'apr-1',
+    decision: 'approved',
+  };
+  assert.equal(decisionResult.decision, 'approved');
+});
+
+test('redactPublicText redacts multiline PEM blocks, quoted JSON secrets, and boundary-spanning credentials before truncation', () => {
+  const pemInput = [
+    'Failed loading key:',
+    '-----BEGIN RSA PRIVATE KEY-----',
+    'MIIEowIBAAKCAQEA_SUPER_SECRET_LINE_1',
+    'MIIEowIBAAKCAQEA_SUPER_SECRET_LINE_2',
+    '-----END RSA PRIVATE KEY-----',
+    'afterwards',
+  ].join('\n');
+  const redactedPem = redactPublicText(pemInput, 120);
+  assert.equal(redactedPem.includes('SUPER_SECRET_LINE'), false);
+  assert.equal(redactedPem.includes('BEGIN RSA PRIVATE KEY'), false);
+  assert.equal(redactedPem, 'Failed loading key: [REDACTED] afterwards');
+
+  // Unclosed truncated PEM header must redact through end-of-input rather than leaking lines.
+  const unclosedPem = 'Key:\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE_LEAK_BODY';
+  const redactedUnclosed = redactPublicText(unclosedPem, 240);
+  assert.equal(redactedUnclosed.includes('LEAK_BODY'), false);
+  assert.equal(redactedUnclosed, 'Key: [REDACTED]');
+
+  // Quoted JSON secret values across multiline whitespace
+  const jsonInput = `{
+    "api_key": "json-secret-api-key-val",
+    "api-key": "json-hyphen-key",
+    "token": "json-tok-val",
+    "secret": "json-sec-val",
+    "password": "json-pw-val",
+    "authorization": "Bearer json-auth-val",
+    "access_token": "json-access-tok",
+    "refresh-token": "json-refresh-tok",
+    "note": "safe-value"
+  }`;
+  const redactedJson = redactPublicText(jsonInput, 512);
+  for (const forbidden of [
+    'json-secret-api-key-val',
+    'json-hyphen-key',
+    'json-tok-val',
+    'json-sec-val',
+    'json-pw-val',
+    'json-auth-val',
+    'json-access-tok',
+    'json-refresh-tok',
+  ]) {
+    assert.equal(redactedJson.includes(forbidden), false, `Leaked JSON secret: ${forbidden}`);
+  }
+  assert.ok(redactedJson.includes('"note": "safe-value"'));
+
+  // Synthetic credentials positioned right across the truncation boundary must be fully redacted BEFORE truncation.
+  for (const synth of [
+    'sk-proj1234567890abcdef',
+    'ghp_1234567890abcdefghij',
+    'gho_1234567890abcdefghij',
+    'AIzaSyD1234567890abcdef',
+    'xoxb-1234567890-abcdef',
+    'Bearer boundary_bearer_secret_999',
+  ]) {
+    const prefix = 'p'.repeat(42);
+    const bounded = redactPublicText(`${prefix} ${synth} tail`, 50);
+    assert.equal(bounded.includes(synth.slice(0, 12)), false, `Partial credential leaked at boundary for ${synth}: ${bounded}`);
+    assert.equal(bounded.includes(synth), false);
+  }
+
+  // Identifier validators
+  assert.equal(sanitizePublicLabelKey('tool.command'), 'tool.command');
+  assert.equal(sanitizePublicLabelKey('mission.turn_1-a'), 'mission.turn_1-a');
+  assert.equal(sanitizePublicLabelKey('tool Bearer sk-1234567890'), 'tool.unknown');
+  assert.equal(sanitizePublicLabelKey('x'.repeat(65)), 'tool.unknown');
+  assert.equal(sanitizePublicLabelKey(undefined, 'tool.read'), 'tool.read');
+
+  assert.equal(sanitizePublicToolName('mcp:github.search_code-v1'), 'mcp:github.search_code-v1');
+  assert.equal(sanitizePublicToolName('bad tool Bearer secret'), undefined);
+  assert.equal(sanitizePublicToolName('tool/../../secret'), undefined);
+  assert.equal(sanitizePublicToolName('t'.repeat(65)), undefined);
 });

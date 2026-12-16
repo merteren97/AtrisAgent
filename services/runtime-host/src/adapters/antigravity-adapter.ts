@@ -1,4 +1,5 @@
 import os from 'os';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -24,8 +25,15 @@ import type {
   AgentRole,
   RuntimeAdapterCapabilities,
 } from '@atris-agent-code/domain';
-import { appendStagedAttachmentsToPrompt, BaseRuntimeAdapter, isReadOnlyAgentRole, stageWorkspaceAttachments, type SpawnAgentOptions } from './base-adapter';
+import { appendStagedAttachmentsToPrompt, BaseRuntimeAdapter, resolveAdapterAccessMode, stageWorkspaceAttachments, type SessionContinuityCapabilities, type SpawnAgentOptions } from './base-adapter';
+import { translatePermissionForRuntime } from '../permission-translator';
 import { parseAntigravityStreamLine } from './antigravity-stream';
+import {
+  AntigravityStreamTransport,
+  MAX_TURN_OUTPUT_CHARS,
+  canonicalizeAntigravityCwd,
+  hasCompleteAntigravityContext,
+} from './antigravity-stream-transport';
 import { resolveAntigravityPrintTimeout } from '../antigravity-run-policy';
 
 /** The Windows installer may update PATH after the desktop/sidecar has started. */
@@ -55,6 +63,7 @@ import {
   createAntigravityMcpOverlay,
   prepareControlPlaneSession,
   revokeControlPlaneAgent,
+  type PreparedControlPlaneSession,
 } from '../control-plane';
 import {
   findExecutable,
@@ -89,10 +98,81 @@ interface AntigravityCliOptions {
   supportsSandbox: boolean;
   supportsMode: boolean;
   supportsPrintTimeout: boolean;
+  supportsAutoMode: boolean;
+  supportsDangerouslySkipPermissions: boolean;
+  supportsInputStreamJson: boolean;
+}
+
+export type AntigravitySpawnOptions = SpawnAgentOptions & {
+  preferPersistentTransport?: boolean;
+};
+
+interface PersistentSessionEntry {
+  transport: AntigravityStreamTransport;
+  controlPlaneSessionId?: string;
+  controlPlaneKey: string;
+  modelRoute: string;
+  role: string;
+  missionId: string;
+  preserveProviderSession: boolean;
+  overlayCleanup?: () => void;
+  attachmentCleanup?: () => void;
+  setActiveTurnSession: (sessionId: string | undefined) => void;
+}
+
+interface ReusablePersistentEntry {
+  transport: AntigravityStreamTransport;
+  controlPlaneSessionId?: string;
+  controlPlaneKey: string;
+  modelRoute: string;
+  role: string;
+  missionId: string;
+  overlayCleanup?: () => void;
+  setActiveTurnSession: (sessionId: string | undefined) => void;
+}
+
+function buildAntigravityControlPlaneKey(
+  options: Pick<SpawnAgentOptions, 'missionId' | 'taskId' | 'role' | 'enableCoordinationMcp' | 'planningScope'>,
+  controlPlane: PreparedControlPlaneSession | undefined,
+  agentInstanceId: string,
+): string {
+  if (!controlPlane) {
+    if (!options.planningScope && options.enableCoordinationMcp === false) {
+      return 'none';
+    }
+    const digest = createHash('sha256')
+      .update(JSON.stringify({
+        missionId: options.missionId,
+        taskId: options.taskId,
+        agentInstanceId,
+        role: String(options.role || 'builder'),
+        planningScope: options.planningScope ?? null,
+      }))
+      .digest('hex')
+      .slice(0, 24);
+    return options.planningScope ? `plan:${digest}` : `unconfigured:${digest}`;
+  }
+  const digest = createHash('sha256')
+    .update(JSON.stringify({
+      missionId: options.missionId,
+      taskId: options.taskId,
+      agentInstanceId,
+      role: String(options.role || 'builder'),
+      endpoint: controlPlane.endpoint,
+      serverName: controlPlane.serverName,
+      planningScope: controlPlane.planningScope ?? null,
+      token: controlPlane.token,
+      runtimeToken: controlPlane.runtimeToken ?? null,
+    }))
+    .digest('hex')
+    .slice(0, 24);
+  return `grant:${digest}`;
 }
 
 const ALL_ROLES: AgentRole[] = ['orchestrator', 'builder', 'reviewer', 'researcher', 'qa'];
 const MAX_STDERR_CHARS = 8_000;
+const MAX_STREAM_EVENT_QUEUE = 4_096;
+const REDACT_BOUNDARY_WINDOW_CHARS = 256;
 const MAX_STREAM_LINE_CHARS = 2 * 1024 * 1024;
 const TERMINAL_EXIT_GRACE_MS = 750;
 const TERMINAL_FORCE_KILL_MS = 3_000;
@@ -289,10 +369,16 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
   private sessionOverlays = new Map<string, () => void>();
   private sessionReleaseHandlers = new Map<string, () => void>();
   private liveModelFamilies: AntigravityCliModelFamily[] = [];
+  private cliOptionsByProfile = new Map<string, AntigravityCliOptions>();
+  private persistentSessionTransports = new Map<string, PersistentSessionEntry>();
+  private reusablePersistentTransports = new Map<string, ReusablePersistentEntry>();
   private cliOptions: AntigravityCliOptions = {
     supportsSandbox: false,
     supportsMode: false,
     supportsPrintTimeout: false,
+    supportsAutoMode: false,
+    supportsDangerouslySkipPermissions: false,
+    supportsInputStreamJson: false,
   };
   private lastVerification?: { status: AccountProfileStatus; checkedAt: number; activeModel?: string; message?: string };
 
@@ -307,12 +393,160 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
     super(eventBus);
   }
 
+  getSessionTransport(sessionId: string): 'persistent-jsonl' | 'print' | undefined {
+    if (this.persistentSessionTransports.has(sessionId)) return 'persistent-jsonl';
+    if (this.activeSessions.has(sessionId)) return 'print';
+    return undefined;
+  }
+
+  hasPersistentStreamJsonSupport(profileId = 'default'): boolean {
+    return (this.cliOptionsByProfile.get(profileId) || this.cliOptions).supportsInputStreamJson;
+  }
+
+  override isSessionAlive(sessionId: string): boolean {
+    const persistent = this.persistentSessionTransports.get(sessionId);
+    if (persistent) {
+      return persistent.transport.isAlive && this.activeSessions.has(sessionId);
+    }
+    return super.isSessionAlive(sessionId);
+  }
+
+  override async probeProviderSession(
+    providerSessionId: string,
+    context?: {
+      profileId?: string;
+      accountProfileId?: string;
+      cwd?: string;
+      policyFingerprint?: string;
+      model?: string;
+      role?: string;
+      missionId?: string;
+      controlPlaneKey?: string;
+      controlPlaneEnabled?: boolean;
+    },
+  ): Promise<boolean> {
+    if (typeof providerSessionId !== 'string' || !providerSessionId.trim()) return false;
+    const key = providerSessionId.trim();
+    const entry = this.reusablePersistentTransports.get(key);
+    if (!entry || !entry.transport.isAlive) {
+      if (entry) this.reusablePersistentTransports.delete(key);
+      return false;
+    }
+    if (!hasCompleteAntigravityContext({
+      profileId: entry.transport.profileId,
+      canonicalCwd: entry.transport.canonicalCwd,
+      policyFingerprint: entry.transport.policyFingerprint,
+      model: entry.transport.model,
+      role: entry.transport.role,
+      missionId: entry.transport.missionId,
+      controlPlaneKey: entry.transport.controlPlaneKey,
+    })) {
+      return false;
+    }
+    if (!context) return false;
+
+    const profileFromOption = typeof context.profileId === 'string' ? context.profileId.trim() : '';
+    const accountFromOption = typeof context.accountProfileId === 'string' ? context.accountProfileId.trim() : '';
+    if (profileFromOption && accountFromOption && profileFromOption !== accountFromOption) {
+      return false;
+    }
+    const expectedProfile = accountFromOption || profileFromOption;
+    if (!expectedProfile) return false;
+    if (typeof context.cwd !== 'string' || !context.cwd.trim()) return false;
+    if (typeof context.policyFingerprint !== 'string' || !context.policyFingerprint.trim()) return false;
+
+    const rawControlPlaneKey = typeof context.controlPlaneKey === 'string' ? context.controlPlaneKey.trim() : '';
+    let expectedControlPlaneKey: string;
+    if (rawControlPlaneKey) {
+      if (context.controlPlaneEnabled === false && rawControlPlaneKey !== 'none') return false;
+      if (context.controlPlaneEnabled === true && rawControlPlaneKey === 'none') return false;
+      expectedControlPlaneKey = rawControlPlaneKey;
+    } else if (context.controlPlaneEnabled === false) {
+      expectedControlPlaneKey = 'none';
+    } else {
+      return false;
+    }
+
+    if (
+      entry.transport.profileId !== expectedProfile
+      || entry.transport.canonicalCwd !== canonicalizeAntigravityCwd(context.cwd)
+      || entry.transport.policyFingerprint !== context.policyFingerprint
+      || entry.controlPlaneKey !== expectedControlPlaneKey
+      || entry.transport.controlPlaneKey !== expectedControlPlaneKey
+    ) {
+      return false;
+    }
+    if (context.model !== undefined) {
+      const model = typeof context.model === 'string' ? context.model.trim() : '';
+      if (!model || entry.modelRoute !== model || entry.transport.model !== model) return false;
+    }
+    if (context.role !== undefined) {
+      const role = typeof context.role === 'string' ? context.role.trim() : '';
+      if (!role || entry.role !== role || entry.transport.role !== role) return false;
+    }
+    if (context.missionId !== undefined) {
+      const missionId = typeof context.missionId === 'string' ? context.missionId.trim() : '';
+      if (!missionId || entry.missionId !== missionId || entry.transport.missionId !== missionId) return false;
+    }
+    return true;
+  }
+
+  override async releaseProviderSession(providerSessionId: string): Promise<void> {
+    const key = typeof providerSessionId === 'string' ? providerSessionId.trim() : '';
+    if (!key) return;
+    const entry = this.reusablePersistentTransports.get(key);
+    this.reusablePersistentTransports.delete(key);
+    if (!entry) return;
+    await entry.transport.close().catch(() => entry.transport.cancel().catch(() => undefined));
+    entry.overlayCleanup?.();
+    if (entry.controlPlaneSessionId) {
+      revokeControlPlaneAgent(entry.controlPlaneSessionId);
+    }
+  }
+
   override async cancel(sessionId: string): Promise<void> {
+    this.markSessionCancelled(sessionId);
+    const persistent = this.persistentSessionTransports.get(sessionId);
+    if (persistent) {
+      this.persistentSessionTransports.delete(sessionId);
+      persistent.setActiveTurnSession(undefined);
+      for (const [providerId, reusable] of this.reusablePersistentTransports.entries()) {
+        if (reusable.transport === persistent.transport) {
+          this.reusablePersistentTransports.delete(providerId);
+        }
+      }
+      await persistent.transport.cancel('Antigravity session cancelled').catch(() => undefined);
+      persistent.attachmentCleanup?.();
+      persistent.overlayCleanup?.();
+      if (persistent.controlPlaneSessionId) {
+        revokeControlPlaneAgent(persistent.controlPlaneSessionId);
+      }
+      this.cleanupSessionState(sessionId);
+      return;
+    }
     await super.cancel(sessionId);
     this.cleanupSessionState(sessionId);
   }
 
   override async shutdown(): Promise<void> {
+    const persistentEntries = [
+      ...this.persistentSessionTransports.values(),
+      ...this.reusablePersistentTransports.values(),
+    ];
+    this.persistentSessionTransports.clear();
+    this.reusablePersistentTransports.clear();
+    const seenTransports = new Set<AntigravityStreamTransport>();
+    await Promise.all(
+      persistentEntries.map(async (entry) => {
+        if (!seenTransports.has(entry.transport)) {
+          seenTransports.add(entry.transport);
+          await entry.transport.cancel('Antigravity adapter shutting down').catch(() => undefined);
+        }
+        if ('attachmentCleanup' in entry && typeof entry.attachmentCleanup === 'function') entry.attachmentCleanup();
+        entry.overlayCleanup?.();
+        if (entry.controlPlaneSessionId) revokeControlPlaneAgent(entry.controlPlaneSessionId);
+      }),
+    );
     await super.shutdown();
     this.cleanupAllSessionState();
   }
@@ -335,17 +569,24 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
     }
   }
 
+  override getSessionContinuityCapabilities(): SessionContinuityCapabilities {
+    return {
+      reuseWhileAlive: this.cliOptions.supportsInputStreamJson,
+      resumeAfterRestart: false,
+    };
+  }
+
   override getAdapterCapabilities(): RuntimeAdapterCapabilities {
     return {
       liveSteer: false,
       interactiveApproval: false,
       sessionResume: false,
-      reuseWhileAlive: false,
+      reuseWhileAlive: this.cliOptions.supportsInputStreamJson,
       nativeAttachments: false,
     };
   }
 
-  async probeCapabilities(): Promise<CapabilitySnapshot> {
+  async probeCapabilities(profileId = 'default'): Promise<CapabilitySnapshot> {
     const install = await this.discoverInstallation();
     if (!install.installed) return this.emptyCapabilities();
     let help = '';
@@ -358,9 +599,13 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
       supportsSandbox: /(?:^|\s)--sandbox(?:\s|=|,|$)/.test(help),
       supportsMode: /(?:^|\s)--mode(?:\s|=|,|$)/.test(help),
       supportsPrintTimeout: /(?:^|\s)--print-timeout(?:\s|=|,|$)/.test(help),
+      supportsAutoMode: /(?:--mode[^\r\n]*\bauto\b|choices:[^\r\n]*\bauto\b|accept-edits[^\r\n]*\bauto\b|\bauto\b[^\r\n]*accept-edits)/i.test(help),
+      supportsDangerouslySkipPermissions: /(?:^|\s)--dangerously-skip-permissions(?:\s|=|,|$)/.test(help),
+      supportsInputStreamJson: /(?:^|\s)--input-format(?:\s|=|,|$)/.test(help) && /stream-json/.test(help),
     };
+    this.cliOptionsByProfile.set(profileId || 'default', this.cliOptions);
     return {
-      structuredEventStreaming: /stream-json/.test(help) && /--print|-p\b/.test(help),
+      structuredEventStreaming: /stream-json/.test(help) && (/--print|-p\b/.test(help) || this.cliOptions.supportsInputStreamJson),
       sessionResume: /--continue|-c\b|--conversation/.test(help),
       modelSelection: /--model\b/.test(help),
       reasoningControl: /--effort\b/.test(help),
@@ -714,6 +959,22 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
   }
 
   async sendInput(sessionId: string, input: AgentInput): Promise<void> {
+    const persistent = this.persistentSessionTransports.get(sessionId);
+    if (persistent) {
+      if (!persistent.transport.isAlive) {
+        throw new Error(`Antigravity session ${sessionId} is not interactive.`);
+      }
+      await persistent.transport.sendTurn(input.content, {
+        profileId: persistent.transport.profileId,
+        policyFingerprint: persistent.transport.policyFingerprint,
+        model: persistent.transport.model,
+        role: persistent.transport.role,
+        missionId: persistent.transport.missionId,
+        controlPlaneKey: persistent.transport.controlPlaneKey,
+        onLine: (line) => this.handleStreamLine(sessionId, line),
+      });
+      return;
+    }
     const child = this.activeProcesses.get(sessionId);
     if (!child?.stdin || child.killed || child.stdin.destroyed || child.stdin.writableEnded) throw new Error(`Antigravity session ${sessionId} is not interactive.`);
     child.stdin.write(`${input.content}\n`);
@@ -725,6 +986,9 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
     let wake: (() => void) | undefined;
     const unsubscribe = this.eventBus.on('*', (event) => {
       if ((event as any).agentInstanceId !== sessionId) return;
+      if (queue.length >= MAX_STREAM_EVENT_QUEUE) {
+        queue.shift();
+      }
       queue.push(event); wake?.(); wake = undefined;
     });
     try {
@@ -762,8 +1026,8 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
     return resolveAntigravityCliRoute(families, model, reasoning);
   }
 
-  async spawnAgent(options: SpawnAgentOptions): Promise<AgentSession> {
-    const capabilities = await this.probeCapabilities();
+  async spawnAgent(options: AntigravitySpawnOptions): Promise<AgentSession> {
+    const capabilities = await this.probeCapabilities(options.profileId);
     if (!capabilities.structuredEventStreaming) {
       throw new Error('Antigravity 1.1.8 or newer with print-mode `stream-json` is required for background agents.');
     }
@@ -779,12 +1043,51 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
     }
     // Validate before allocating control-plane resources or starting a process.
     const selection = await this.resolveRequestedModelRoute(install.path, model, options.reasoningLevel);
+    const requestedProfileId = options.profileId || 'default';
+    const cliOpts = this.cliOptionsByProfile.get(requestedProfileId) || this.cliOptions;
+    const wantsPersistent = Boolean(
+      options.preferPersistentTransport
+      || (cliOpts.supportsInputStreamJson && options.preserveProviderSession),
+    );
+    if (wantsPersistent && cliOpts.supportsInputStreamJson) {
+      try {
+        return await this.spawnPersistentAgent(install.path, options, selection, capabilities, cliOpts);
+      } catch (error) {
+        if (!(error as { persistentStartupFailed?: boolean })?.persistentStartupFailed) {
+          throw error;
+        }
+      }
+    }
     const sessionId = options.sessionId || crypto.randomUUID();
     const workspaceCwd = options.worktreePath || options.cwd || process.cwd();
     const controlPlane = prepareControlPlaneSession(options, sessionId);
     const overlay = createAntigravityMcpOverlay(controlPlane, sessionId, workspaceCwd);
     const cwd = overlay?.cwd || workspaceCwd;
-    const isReadOnly = isReadOnlyAgentRole(options.role) && options.accessMode !== 'workspace-write';
+    const translated = translatePermissionForRuntime({
+      runtimeType: 'antigravity',
+      transport: 'print',
+      role: options.role,
+      permissionMode: options.permissionMode,
+      accessMode: options.accessMode,
+      explicitWriteGrant: options.explicitWriteGrant,
+      planningScope: options.planningScope,
+      planningControls: options.planningControls,
+      trustProfile: options.trustProfile,
+      fullAccessConfirmation: options.fullAccessConfirmation,
+      expectedFullAccessScope: options.expectedFullAccessScope,
+      sessionId,
+      policyRevision: options.policyRevision,
+      isolated: options.isolated,
+      worktreePath: options.worktreePath,
+      cwd: workspaceCwd,
+      capabilities: {
+        supportsAutoMode: this.cliOptions.supportsAutoMode,
+        supportsDangerouslySkipPermissions: this.cliOptions.supportsDangerouslySkipPermissions,
+        nativeSubAgent: capabilities.nativeSubAgent,
+      },
+      enableCoordinationMcp: options.enableCoordinationMcp,
+    });
+    const isReadOnly = translated.effectivePolicy.effectiveMode === 'read_only';
     const stagedAttachments = stageWorkspaceAttachments(workspaceCwd, options.attachments, {
       readOnly: isReadOnly,
       sessionId,
@@ -803,9 +1106,7 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
       prompt,
       '--output-format',
       'stream-json',
-      '--sandbox',
-      '--mode',
-      resolveAntigravityExecutionMode(options.accessMode),
+      ...translated.antigravity!.cliArgs,
     ];
     if (this.cliOptions.supportsPrintTimeout) args.push('--print-timeout', printTimeout);
     const addedDirs = new Set<string>();
@@ -886,8 +1187,8 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
     const appendStderrChunk = (text: string) => {
       if (!text) return;
       const previous = this.stderrBuffers.get(sessionId) || '';
-      const next = `${previous}${redactSecrets(text)}`;
-      this.stderrBuffers.set(sessionId, next.slice(-MAX_STDERR_CHARS));
+      const redacted = redactSecrets(`${previous}${text}`);
+      this.stderrBuffers.set(sessionId, redacted.slice(-MAX_STDERR_CHARS));
     };
 
     const flushBufferedOutput = () => {
@@ -971,6 +1272,317 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
       finalizeNativeSession(code, signal);
     });
     return session;
+  }
+
+  private async spawnPersistentAgent(
+    executable: string,
+    options: AntigravitySpawnOptions,
+    selection: AntigravityCliRoute,
+    capabilities: CapabilitySnapshot,
+    cliOpts: AntigravityCliOptions,
+  ): Promise<AgentSession> {
+    const sessionId = options.sessionId || crypto.randomUUID();
+    const profileId = (options.profileId || 'default').trim();
+    const workspaceCwd = options.worktreePath || options.cwd || process.cwd();
+    const canonicalCwd = canonicalizeAntigravityCwd(workspaceCwd);
+    const role = String(options.role || 'builder').trim();
+    const missionId = typeof options.missionId === 'string' ? options.missionId.trim() : '';
+    const modelRoute = (selection.modelRoute || 'antigravity-active-route').trim();
+
+    const translated = translatePermissionForRuntime({
+      runtimeType: 'antigravity',
+      transport: 'persistent-jsonl',
+      role: options.role,
+      permissionMode: options.permissionMode,
+      accessMode: options.accessMode,
+      explicitWriteGrant: options.explicitWriteGrant,
+      planningScope: options.planningScope,
+      planningControls: options.planningControls,
+      trustProfile: options.trustProfile,
+      fullAccessConfirmation: options.fullAccessConfirmation,
+      expectedFullAccessScope: options.expectedFullAccessScope,
+      sessionId,
+      policyRevision: options.policyRevision,
+      isolated: options.isolated,
+      worktreePath: options.worktreePath,
+      cwd: workspaceCwd,
+      capabilities: {
+        supportsAutoMode: cliOpts.supportsAutoMode,
+        supportsDangerouslySkipPermissions: cliOpts.supportsDangerouslySkipPermissions,
+        nativeSubAgent: capabilities.nativeSubAgent,
+      },
+      enableCoordinationMcp: options.enableCoordinationMcp,
+    });
+    const isReadOnly = translated.effectivePolicy.effectiveMode === 'read_only';
+    const stagedAttachments = stageWorkspaceAttachments(workspaceCwd, options.attachments, {
+      readOnly: isReadOnly,
+      sessionId,
+    });
+
+    const requestedControlPlane = prepareControlPlaneSession(options, sessionId);
+    const controlPlaneKey = buildAntigravityControlPlaneKey(options, requestedControlPlane, sessionId);
+
+    const providerKey = options.providerSessionId?.trim();
+    const reusableCandidate = providerKey
+      ? this.reusablePersistentTransports.get(providerKey)
+      : undefined;
+    const canReuse = Boolean(
+      reusableCandidate
+      && reusableCandidate.transport.matchesContext({
+        profileId,
+        canonicalCwd,
+        policyFingerprint: translated.policyFingerprint,
+        model: modelRoute,
+        role,
+        missionId,
+        controlPlaneKey,
+      })
+      && reusableCandidate.controlPlaneKey === controlPlaneKey
+      && reusableCandidate.modelRoute === modelRoute
+      && reusableCandidate.role === role
+      && reusableCandidate.missionId === missionId,
+    );
+
+    if (reusableCandidate && !canReuse) {
+      this.reusablePersistentTransports.delete(providerKey!);
+      await reusableCandidate.transport.close().catch(() => reusableCandidate.transport.cancel().catch(() => undefined));
+      reusableCandidate.overlayCleanup?.();
+      if (reusableCandidate.controlPlaneSessionId) {
+        revokeControlPlaneAgent(reusableCandidate.controlPlaneSessionId);
+      }
+    }
+
+    let transport: AntigravityStreamTransport;
+    let controlPlane: ReturnType<typeof prepareControlPlaneSession>;
+    let controlPlaneSessionId: string | undefined;
+    let overlayCleanup: (() => void) | undefined;
+    let overlayCwd: string | undefined;
+    let setActiveTurnSession: (activeId: string | undefined) => void;
+
+    if (canReuse && reusableCandidate) {
+      this.reusablePersistentTransports.delete(providerKey!);
+      if (requestedControlPlane) {
+        revokeControlPlaneAgent(sessionId);
+      }
+      transport = reusableCandidate.transport;
+      controlPlaneSessionId = reusableCandidate.controlPlaneSessionId;
+      overlayCleanup = reusableCandidate.overlayCleanup;
+      setActiveTurnSession = reusableCandidate.setActiveTurnSession;
+    } else {
+      controlPlane = requestedControlPlane;
+      const overlay = createAntigravityMcpOverlay(controlPlane, sessionId, workspaceCwd);
+      controlPlaneSessionId = controlPlane ? sessionId : undefined;
+      overlayCleanup = overlay?.cleanup;
+      overlayCwd = overlay?.cwd;
+
+      const args = [...translated.antigravity!.cliArgs];
+      const addedDirs = new Set<string>();
+      if (overlay) {
+        args.push(...overlay.extraArgs);
+        addedDirs.add(path.resolve(workspaceCwd));
+      }
+      const extraReadableRoots = [
+        ...(options.readableRoots || []),
+        ...(isReadOnly && stagedAttachments.stageDir ? [stagedAttachments.stageDir] : []),
+      ];
+      for (const root of extraReadableRoots) {
+        if (!root) continue;
+        const resolvedRoot = path.resolve(root);
+        if (addedDirs.has(resolvedRoot) || (!overlay && resolvedRoot === path.resolve(workspaceCwd))) continue;
+        addedDirs.add(resolvedRoot);
+        args.push('--add-dir', root);
+      }
+      args.push(...selection.args);
+
+      let activeTurnSessionId: string | undefined;
+      setActiveTurnSession = (nextSessionId: string | undefined) => {
+        activeTurnSessionId = nextSessionId;
+      };
+
+      transport = new AntigravityStreamTransport({
+        executable,
+        args,
+        cwd: overlay?.cwd || workspaceCwd,
+        canonicalCwd,
+        profileId,
+        policyFingerprint: translated.policyFingerprint,
+        model: modelRoute,
+        role,
+        missionId,
+        controlPlaneKey,
+        env: {
+          ...sanitizedChildEnv(process.env),
+          GIT_OPTIONAL_LOCKS: '0',
+          ...options.env,
+          ...controlPlaneEnv(controlPlane),
+        },
+        spawnProcess: this.spawnProcess,
+        onStderr: (chunk) => {
+          if (!activeTurnSessionId || !chunk) return;
+          const previous = this.stderrBuffers.get(activeTurnSessionId) || '';
+          this.stderrBuffers.set(activeTurnSessionId, `${previous}${redactSecrets(chunk)}`.slice(-MAX_STDERR_CHARS));
+        },
+        onTerminal: (outcome) => {
+          for (const [providerId, entry] of this.reusablePersistentTransports.entries()) {
+            if (entry.transport === transport) {
+              this.reusablePersistentTransports.delete(providerId);
+              entry.overlayCleanup?.();
+              if (entry.controlPlaneSessionId) revokeControlPlaneAgent(entry.controlPlaneSessionId);
+            }
+          }
+          if (!activeTurnSessionId) return;
+          const targetSessionId = activeTurnSessionId;
+          if (outcome.kind === 'failed' && this.persistentSessionTransports.has(targetSessionId)) {
+            this.finalizePersistentTurn(targetSessionId, {
+              kind: 'failed',
+              error: outcome.error,
+              exitCode: outcome.exitCode,
+            });
+          }
+        },
+      });
+
+      try {
+        await transport.start();
+      } catch (error) {
+        stagedAttachments.cleanup();
+        overlayCleanup?.();
+        if (controlPlaneSessionId) revokeControlPlaneAgent(controlPlaneSessionId);
+        throw Object.assign(
+          error instanceof Error ? error : new Error(String(error)),
+          { persistentStartupFailed: true },
+        );
+      }
+    }
+
+    const overlayGuidance = overlayCwd
+      ? `IMPORTANT: Your process starts in a temporary MCP overlay directory (${overlayCwd}), not the repository. Always read, edit, search, and run commands inside your assigned workspace/worktree directory: ${workspaceCwd}`
+      : undefined;
+    const basePrompt = overlayGuidance ? `${options.prompt}\n\n${overlayGuidance}` : options.prompt;
+    const prompt = appendStagedAttachmentsToPrompt(
+      canReuse ? basePrompt : appendControlPlaneInstructions(basePrompt, controlPlane, workspaceCwd),
+      stagedAttachments.staged,
+    );
+
+    const session: AgentSession = {
+      id: sessionId,
+      agentInstanceId: sessionId,
+      runtimeSessionId: transport.sessionId || (canReuse ? options.providerSessionId || '' : ''),
+      startedAt: new Date().toISOString(),
+      endedAt: null,
+    };
+
+    setActiveTurnSession(sessionId);
+    this.activeSessions.set(sessionId, session);
+    this.sessionContext.set(sessionId, { missionId: options.missionId, taskId: options.taskId });
+    this.terminalSessions.delete(sessionId);
+    this.publishedTerminalSessions.delete(sessionId);
+    this.pendingTerminalBySession.delete(sessionId);
+    this.clearSoftTerminalCandidate(sessionId);
+    this.clearTerminalRelease(sessionId);
+    this.lastOutputBySession.delete(sessionId);
+    this.accumulatedOutputBySession.delete(sessionId);
+    this.activeToolCallsBySession.delete(sessionId);
+    this.activeSubagentsBySession.delete(sessionId);
+    this.stderrBuffers.delete(sessionId);
+    this.persistentSessionTransports.set(sessionId, {
+      transport,
+      controlPlaneSessionId,
+      controlPlaneKey,
+      modelRoute,
+      role,
+      missionId,
+      preserveProviderSession: Boolean(options.preserveProviderSession),
+      overlayCleanup,
+      attachmentCleanup: stagedAttachments.cleanup,
+      setActiveTurnSession,
+    });
+
+    this.emitEvent({
+      id: crypto.randomUUID(),
+      type: 'agent_started',
+      missionId: options.missionId,
+      agentInstanceId: sessionId,
+      role: String(options.role || 'builder'),
+      model: selection.modelRoute || 'Antigravity active model',
+      taskId: options.taskId,
+      workspaceMode: options.isolated ? 'isolated_worktree' : options.role === 'orchestrator' ? 'shared' : 'read_only',
+      timestamp: new Date().toISOString(),
+    });
+
+    void transport.sendTurn(prompt, {
+      profileId,
+      cwd: workspaceCwd,
+      policyFingerprint: translated.policyFingerprint,
+      model: modelRoute,
+      role,
+      missionId,
+      controlPlaneKey,
+      onLine: (line) => this.handleStreamLine(sessionId, line),
+    }).catch((error) => {
+      if (this.persistentSessionTransports.has(sessionId) && !this.isSessionCancelled(sessionId)) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.finalizePersistentTurn(sessionId, { kind: 'failed', error: redactSecrets(message) });
+      }
+    });
+
+    return session;
+  }
+
+  private finalizePersistentTurn(sessionId: string, outcome: PendingTerminalOutcome): void {
+    const entry = this.persistentSessionTransports.get(sessionId);
+    if (!entry) return;
+    this.persistentSessionTransports.delete(sessionId);
+    entry.setActiveTurnSession(undefined);
+
+    const context = this.sessionContext.get(sessionId);
+    const session = this.activeSessions.get(sessionId);
+    if (session) session.endedAt = new Date().toISOString();
+
+    entry.attachmentCleanup?.();
+
+    this.clearSoftTerminalCandidate(sessionId);
+    this.clearTerminalRelease(sessionId);
+    this.activeSessions.delete(sessionId);
+    this.sessionContext.delete(sessionId);
+    this.stderrBuffers.delete(sessionId);
+    this.lastOutputBySession.delete(sessionId);
+    this.accumulatedOutputBySession.delete(sessionId);
+    this.activeToolCallsBySession.delete(sessionId);
+    this.activeSubagentsBySession.delete(sessionId);
+    this.pendingTerminalBySession.delete(sessionId);
+    this.terminalSessions.delete(sessionId);
+
+    if (outcome.kind === 'completed' && entry.preserveProviderSession && entry.transport.isAlive && !this.isSessionCancelled(sessionId)) {
+      const providerId = entry.transport.sessionId || session?.runtimeSessionId || sessionId;
+      this.reusablePersistentTransports.set(providerId, {
+        transport: entry.transport,
+        controlPlaneSessionId: entry.controlPlaneSessionId,
+        controlPlaneKey: entry.controlPlaneKey,
+        modelRoute: entry.modelRoute,
+        role: entry.role,
+        missionId: entry.missionId,
+        overlayCleanup: entry.overlayCleanup,
+        setActiveTurnSession: entry.setActiveTurnSession,
+      });
+    } else {
+      for (const [providerId, reusable] of this.reusablePersistentTransports.entries()) {
+        if (reusable.transport === entry.transport) {
+          this.reusablePersistentTransports.delete(providerId);
+        }
+      }
+      void entry.transport.close().catch(() => entry.transport.cancel().catch(() => undefined));
+      entry.overlayCleanup?.();
+      if (entry.controlPlaneSessionId) {
+        revokeControlPlaneAgent(entry.controlPlaneSessionId);
+      }
+    }
+
+    if (context) {
+      this.emitTerminalOutcome(sessionId, context, outcome);
+    }
+    this.clearSessionCancellation(sessionId);
+    this.publishedTerminalSessions.delete(sessionId);
   }
 
   private handleStreamLine(sessionId: string, line: string): void {
@@ -1100,6 +1712,10 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
       return;
     }
     if (parsed.kind === 'result') {
+      const session = this.activeSessions.get(sessionId);
+      if (session && parsed.conversationId && !session.runtimeSessionId) {
+        session.runtimeSessionId = parsed.conversationId;
+      }
       this.recordProviderUsage(sessionId, parsed.raw);
       if (this.terminalSessions.has(sessionId)) return;
       if (!parsed.success) {
@@ -1123,8 +1739,11 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
         }
       }
       const finalAccumulated = this.accumulatedOutputBySession.get(sessionId) || '';
-      const finalResult = (parsed.content && parsed.content.length >= finalAccumulated.length
-        ? parsed.content
+      const redactedResult = parsed.content
+        ? redactSecrets(parsed.content).slice(0, MAX_TURN_OUTPUT_CHARS)
+        : '';
+      const finalResult = (redactedResult && redactedResult.length >= finalAccumulated.length
+        ? redactedResult
         : finalAccumulated) || this.lastOutputBySession.get(sessionId) || 'Antigravity task completed';
       this.recordTerminalOutcome(sessionId, {
         kind: 'completed',
@@ -1137,16 +1756,31 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
     const prev = this.accumulatedOutputBySession.get(sessionId) || '';
     let next: string;
     if (isDelta) {
-      next = prev + content;
+      if (prev.length >= MAX_TURN_OUTPUT_CHARS) {
+        next = prev;
+      } else {
+        const prefixEnd = Math.max(0, prev.length - REDACT_BOUNDARY_WINDOW_CHARS);
+        const combined = prev.slice(0, prefixEnd) + redactSecrets(prev.slice(prefixEnd) + content);
+        next = combined.length <= MAX_TURN_OUTPUT_CHARS ? combined : combined.slice(0, MAX_TURN_OUTPUT_CHARS);
+      }
     } else if (!prev || content.startsWith(prev)) {
-      next = content;
+      const redacted = redactSecrets(content);
+      next = redacted.length <= MAX_TURN_OUTPUT_CHARS ? redacted : redacted.slice(0, MAX_TURN_OUTPUT_CHARS);
     } else if (prev.endsWith(content)) {
       next = prev;
+    } else if (prev.length >= MAX_TURN_OUTPUT_CHARS) {
+      next = prev;
     } else {
-      next = prev + content;
+      const prefixEnd = Math.max(0, prev.length - REDACT_BOUNDARY_WINDOW_CHARS);
+      const combined = prev.slice(0, prefixEnd) + redactSecrets(prev.slice(prefixEnd) + content);
+      next = combined.length <= MAX_TURN_OUTPUT_CHARS ? combined : combined.slice(0, MAX_TURN_OUTPUT_CHARS);
     }
     this.accumulatedOutputBySession.set(sessionId, next);
-    this.lastOutputBySession.set(sessionId, content);
+    const boundedLast = redactSecrets(content);
+    this.lastOutputBySession.set(
+      sessionId,
+      boundedLast.length <= MAX_TURN_OUTPUT_CHARS ? boundedLast : boundedLast.slice(-MAX_TURN_OUTPUT_CHARS),
+    );
   }
 
   private clearSoftTerminalCandidate(sessionId: string): void {
@@ -1207,6 +1841,7 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
   }
 
   private scheduleSoftTerminalCandidate(sessionId: string, result: string): void {
+    if (this.persistentSessionTransports.has(sessionId)) return;
     this.clearSoftTerminalCandidate(sessionId);
     const effectiveText = this.accumulatedOutputBySession.get(sessionId) || result;
     if (hasPendingPlanUpdateOutput(effectiveText)) return;
@@ -1266,6 +1901,10 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
     this.clearSoftTerminalCandidate(sessionId);
     this.terminalSessions.add(sessionId);
     this.pendingTerminalBySession.set(sessionId, outcome);
+    if (this.persistentSessionTransports.has(sessionId)) {
+      this.finalizePersistentTurn(sessionId, outcome);
+      return;
+    }
     if (requestShutdown) {
       this.requestTerminalProcessShutdown(sessionId);
       this.scheduleTerminalRelease(sessionId);

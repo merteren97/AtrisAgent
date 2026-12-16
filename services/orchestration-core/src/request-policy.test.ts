@@ -118,7 +118,7 @@ const parsedPromptDriven = parseSupervisorDecision(
   },
 );
 assert.ok(parsedPromptDriven);
-assert.equal(parsedPromptDriven.skipAutoQualityGates, true);
+assert.equal((parsedPromptDriven as { skipAutoQualityGates?: unknown }).skipAutoQualityGates, undefined, 'Model JSON cannot grant skipAutoQualityGates authority');
 assert.equal(parsedPromptDriven.delegations?.[0]?.routePreference?.modelCatalogId, 'codex:acc-codex:gpt-5.2-codex');
 assert.equal(parsedPromptDriven.delegations?.[0]?.routePreference?.reasoningLevel, 'medium');
 
@@ -126,8 +126,15 @@ const promptDrivenPlan = decisionToTaskPlan(parsedPromptDriven, {
   orchestrationMode: 'prompt_driven',
   routingDefaults: { worker: { modelCatalogId: 'antigravity:acc-agy:gemini-4-neon-high' } },
 });
-assert.equal(promptDrivenPlan.length, 1, 'skipAutoQualityGates in prompt_driven mode preserves only requested worker');
+assert.equal(promptDrivenPlan.length, 3, 'Model JSON skipAutoQualityGates cannot suppress mandatory Reviewer/QA gates');
 assert.equal(promptDrivenPlan[0].routePreference?.modelCatalogId, 'codex:acc-codex:gpt-5.2-codex', 'prompt_driven mode does not let fixed routingDefaults override prompt route');
+
+const serverAuthorizedReducedPlan = decisionToTaskPlan(parsedPromptDriven, {
+  orchestrationMode: 'prompt_driven',
+  skipAutoQualityGates: true,
+  routingDefaults: { worker: { modelCatalogId: 'antigravity:acc-agy:gemini-4-neon-high' } },
+});
+assert.equal(serverAuthorizedReducedPlan.length, 1, 'Explicit server-side skipAutoQualityGates option can still relax auto gates');
 
 // End-to-end OrchestratorV2 single-agent execution in prompt_driven mode when prompt does not mention orchestration
 async function verifyDirectSingleAgentFlow() {

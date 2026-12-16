@@ -410,3 +410,134 @@ export function resolveModelRouteHint(
     suggestions: buildSuggestions(searchPool),
   };
 }
+
+export interface ExecutableRouteCandidate extends ModelRouteCandidate {
+  available?: boolean;
+  suitableRoles?: readonly string[];
+}
+
+export interface ExecutableRouteValidationRequest {
+  catalogId?: string | null;
+  requiredRole?: AgentRole | string;
+  requiredRoles?: ReadonlyArray<AgentRole | string>;
+  reasoningLevel?: string;
+  /** Allows the synthetic Antigravity active-route entry when runtime validates it at spawn. */
+  allowAntigravityActiveRoute?: boolean;
+}
+
+export type ExecutableRouteValidationFailureReason =
+  | 'missing_catalog_id'
+  | 'not_found'
+  | 'unavailable'
+  | 'unverified_route'
+  | 'unsupported_role';
+
+export type ExecutableRouteValidationResult =
+  | {
+      ok: true;
+      model: ExecutableRouteCandidate;
+      reasoningLevel?: CanonicalReasoning;
+    }
+  | {
+      ok: false;
+      reason: ExecutableRouteValidationFailureReason;
+      error: string;
+    };
+
+/**
+ * Strictly validates that a concrete model route catalogId exists, is verified
+ * available (failing closed on `availability === 'unknown'` cached routes),
+ * and supports every required canonical role.
+ */
+export function validateExecutableRoute(
+  request: ExecutableRouteValidationRequest,
+  catalog: readonly ExecutableRouteCandidate[],
+): ExecutableRouteValidationResult {
+  const catalogId = request.catalogId?.trim() || '';
+  if (!catalogId) {
+    return {
+      ok: false,
+      reason: 'missing_catalog_id',
+      error: 'Model route catalogId is required.',
+    };
+  }
+
+  const candidate = catalog.find((item) => item.catalogId === catalogId);
+  if (!candidate) {
+    return {
+      ok: false,
+      reason: 'not_found',
+      error: `Model route "${catalogId}" was not found in the connected model catalog.`,
+    };
+  }
+
+  const isAntigravityActiveRoute = Boolean(
+    request.allowAntigravityActiveRoute
+    && candidate.runtimeId === 'antigravity'
+    && candidate.runtimeModelId === 'antigravity-active-route',
+  );
+
+  if (candidate.available === false
+    || candidate.availability === 'unavailable'
+    || candidate.availability === 'rate_limited'
+    || candidate.availability === 'deprecated') {
+    return {
+      ok: false,
+      reason: 'unavailable',
+      error: `Model route "${formatRuntimeCliLabel(candidate.runtimeId)} · ${candidate.displayName}" is unavailable (${candidate.availability || 'disabled'}).`,
+    };
+  }
+
+  if (candidate.availability === 'unknown' && !isAntigravityActiveRoute) {
+    return {
+      ok: false,
+      reason: 'unverified_route',
+      error: `Model route "${formatRuntimeCliLabel(candidate.runtimeId)} · ${candidate.displayName}" is a cached unverified route and cannot run until verified.`,
+    };
+  }
+
+  const hasVerifiedAvailability = candidate.available === true || candidate.availability === 'available';
+  if (!hasVerifiedAvailability && !(isAntigravityActiveRoute && candidate.availability === 'unknown')) {
+    return {
+      ok: false,
+      reason: 'unverified_route',
+      error: `Model route "${formatRuntimeCliLabel(candidate.runtimeId)} · ${candidate.displayName}" has unverified availability and cannot run until verified.`,
+    };
+  }
+
+  const requiredRoles = Array.from(new Set([
+    ...(request.requiredRole ? [request.requiredRole] : []),
+    ...(request.requiredRoles || []),
+  ].map((role) => role.trim().toLowerCase()).filter(Boolean)));
+
+  if (requiredRoles.length > 0) {
+    const candidateRoles = Array.from(new Set([
+      ...(candidate.suitableRoles || []),
+      ...(candidate.supportedRoles || []),
+    ].map((role) => role.trim().toLowerCase()).filter(Boolean)));
+
+    if (candidateRoles.length === 0) {
+      return {
+        ok: false,
+        reason: 'unsupported_role',
+        error: `Model route "${formatRuntimeCliLabel(candidate.runtimeId)} · ${candidate.displayName}" does not declare supported roles for "${requiredRoles[0]}".`,
+      };
+    }
+
+    const missingRole = requiredRoles.find((role) => !candidateRoles.includes(role));
+    if (missingRole) {
+      return {
+        ok: false,
+        reason: 'unsupported_role',
+        error: `Model route "${formatRuntimeCliLabel(candidate.runtimeId)} · ${candidate.displayName}" does not support role "${missingRole}".`,
+      };
+    }
+  }
+
+  const requestedReasoning = normalizeReasoningHint(request.reasoningLevel);
+  return {
+    ok: true,
+    model: candidate,
+    reasoningLevel: pickReasoning(requestedReasoning, candidate),
+  };
+}

@@ -1,3 +1,4 @@
+import { formatRuntimeCliLabel, normalizeRuntimeTypeHint } from '@atris-agent-code/domain';
 import type { DiscoveredModel } from '@/stores/account-store';
 
 export const AGENT_ROLES = ['Orchestrator', 'Builder', 'Reviewer', 'Researcher', 'QA'] as const;
@@ -14,22 +15,39 @@ export interface AgentDirective {
   dynamicAgent: boolean;
   matchedBy?: 'explicit-model' | 'catalog-name' | 'runtime-id';
   modelError?: string;
+  cliHint?: string;
+  ambiguousCandidateIds?: string[];
 }
 
-const ROLE_ALIASES: Array<[RegExp, AgentRoleLabel]> = [
-  [/(?:^|\s)@(orchestrator|orkestrator|master|coordinator)\b/i, 'Orchestrator'],
-  [/(?:^|\s)@(builder|developer|gelistirici|geliştirici|coder|kodlayici|kodlayıcı)\b/i, 'Builder'],
-  [/(?:^|\s)@(reviewer|review|inceleyici|denetci|denetçi)\b/i, 'Reviewer'],
-  [/(?:^|\s)@(researcher|research|arastirmaci|araştırmacı)\b/i, 'Researcher'],
-  [/(?:^|\s)@(qa|tester|testci|testçi)\b/i, 'QA'],
-  [/\b(orchestrator|orkestrator|master|coordinator)\s+(?:agent|ajan|olarak)\b/i, 'Orchestrator'],
-  [/\b(builder|developer|gelistirici|geliştirici|coder|kodlayici|kodlayıcı)\s+(?:agent|ajan|olarak)\b/i, 'Builder'],
-  [/\b(reviewer|review|inceleyici|denetci|denetçi)\s+(?:agent|ajan|olarak)\b/i, 'Reviewer'],
-  [/\b(researcher|research|arastirmaci|araştırmacı)\s+(?:agent|ajan|olarak)\b/i, 'Researcher'],
-  [/\b(qa|tester|testci|testçi)\s+(?:agent|ajan|olarak)\b/i, 'QA'],
-];
+export interface ParseAgentDirectiveOptions {
+  preferredRuntimeType?: string;
+}
 
-const DYNAMIC_AGENT_TRIGGER = /(?:^\/agent\b|\bsub[\s-]?agent\b|\balt\s+ajan\b|\buzman\s+ajan\b|\bajan\s+olarak\b|\bagent\s+olarak\b|\bmodel(?:i|ini)?\s+(?:calistir|çalıştır|baslat|başlat)\b)/i;
+const ROLE_ALIAS_MAP: Record<string, AgentRoleLabel> = {
+  orchestrator: 'Orchestrator',
+  orkestrator: 'Orchestrator',
+  master: 'Orchestrator',
+  coordinator: 'Orchestrator',
+  builder: 'Builder',
+  developer: 'Builder',
+  gelistirici: 'Builder',
+  coder: 'Builder',
+  kodlayici: 'Builder',
+  reviewer: 'Reviewer',
+  review: 'Reviewer',
+  inceleyici: 'Reviewer',
+  denetci: 'Reviewer',
+  researcher: 'Researcher',
+  research: 'Researcher',
+  arastirmaci: 'Researcher',
+  qa: 'QA',
+  tester: 'QA',
+  testci: 'QA',
+};
+
+const ROLE_TOKEN = '(orchestrator|orkestrator|master|coordinator|builder|developer|gelistirici|geliştirici|coder|kodlayici|kodlayıcı|reviewer|review|inceleyici|denetci|denetçi|researcher|research|arastirmaci|araştırmacı|qa|tester|testci|testçi)';
+const LEADING_ROLE_PATTERN = new RegExp(`^@${ROLE_TOKEN}\\b`, 'i');
+const COMMAND_ROLE_PATTERN = new RegExp(`(?:^|\\s)@${ROLE_TOKEN}\\b`, 'i');
 const REASONING_LEVELS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 
 type ModelKey = { value: string; source: 'catalog-name' | 'runtime-id' };
@@ -49,23 +67,35 @@ function normalize(value: string): string {
     .trim();
 }
 
-function findRole(input: string): AgentRoleLabel | undefined {
-  for (const [pattern, role] of ROLE_ALIASES) {
-    if (pattern.test(input)) return role;
-  }
-  return undefined;
+function mapRoleAlias(raw?: string): AgentRoleLabel | undefined {
+  if (!raw) return undefined;
+  return ROLE_ALIAS_MAP[normalize(raw)];
 }
 
-function findCommand(input: string): ChatCommand | undefined {
-  const match = input.trimStart().match(/^\/(plan|agent|review|summarize)\b/i);
-  if (match) return match[1].toLowerCase() as ChatCommand;
-  if (/\b(?:review|incele|denetle|kod\s+incelemesi)\b/i.test(input) && /\b(?:ajan|agent|sub[\s-]?agent)\b/i.test(input)) return 'review';
-  if (/\b(?:summarize|ozetle|özetle)\b/i.test(input) && /\b(?:ajan|agent|mission|gorev|görev)\b/i.test(input)) return 'summarize';
-  return undefined;
+function findLeadingCommand(input: string): { command?: ChatCommand; rest: string } {
+  const trimmed = input.trimStart();
+  const match = trimmed.match(/^\/(delegate|agent|plan|review|summarize)\b/i);
+  if (!match) return { rest: trimmed };
+  const raw = match[1].toLowerCase();
+  return {
+    command: raw === 'delegate' ? 'agent' : (raw as ChatCommand),
+    rest: trimmed.slice(match[0].length).trimStart(),
+  };
+}
+
+function findLeadingRole(trimmed: string, afterCommand: string, command?: ChatCommand): AgentRoleLabel | undefined {
+  if (command) {
+    return mapRoleAlias(afterCommand.match(COMMAND_ROLE_PATTERN)?.[1]);
+  }
+  return mapRoleAlias(trimmed.match(LEADING_ROLE_PATTERN)?.[1]);
 }
 
 function hasTeamWideModelIntent(input: string, namedModel: boolean): boolean {
+  if (/\?\s*$/.test(input.trim())) return false;
   const value = ` ${normalize(input)} `;
+  if (/^\s*(?:how|what|why|when|where|which|compare|explain|review|nasil|nedir|neden|niye|hangi|karsilastir|acikla)\b/.test(value.trimStart()) && !explicitModelQuery(input)) {
+    return false;
+  }
   const mentionsTeam = /\b(?:all|every)\s+(?:the\s+)?(?:subagents?|sub\s+agents?|child\s+agents?|mission\s+agents?|agents?)\b/.test(value)
     || /\b(?:subagents|sub\s+agents|child\s+agents|sub\s*agent\s+lar\w*|sub\s*engine\s+lar\w*)\b/.test(value)
     || /\b(?:tum|butun|her)\s+(?:alt\s+ajanlar?|ajanlar?)\b/.test(value)
@@ -83,6 +113,7 @@ function hasTeamWideModelIntent(input: string, namedModel: boolean): boolean {
 // remain conversation content, never hidden execution settings.
 function instructionText(input: string): string {
   return input.replace(/```[\s\S]*?```/g, ' ')
+    .replace(/~~~[\s\S]*?~~~/g, ' ')
     .replace(/`[^`]*`/g, ' ')
     .replace(/^\s*>.*$/gm, ' ')
     .replace(/(?:^|\s)["“][^"”]*["”]/g, ' ')
@@ -116,8 +147,65 @@ function explicitModelQuery(input: string): string | undefined {
   if (quoted) return quoted;
   const flag = input.match(/--model(?:=|\s+)([a-z0-9._:/-]+)/i)?.[1]?.trim();
   if (flag) return flag;
-  const unquoted = input.match(/(?:model|model-id|modelid)\s*[:=]\s*([^,\n]+?)(?=\s+(?:reasoning|effort|dusunme|düşünme)\s*(?:level|seviyesi)?\s*[:=]|\s+@\w+|$)/i)?.[1]?.trim();
+  const unquoted = input.match(/(?:model|model-id|modelid)\s*[:=]\s*([^,\n]+?)(?=\s+(?:reasoning|effort|dusunme|düşünme)\s*(?:level|seviyesi)?\s*[:=]|\s+(?:cli|runtime)\s*[:=]|\s+--(?:cli|model)|\s+@\w+|\s+(?:on|via|with|using)\s+(?:codex|antigravity|agy|opencode|claude)|$)/i)?.[1]?.trim();
   return unquoted || undefined;
+}
+
+function isExecutableModel(model: DiscoveredModel): boolean {
+  if (!model.available) return false;
+  if (model.availability === undefined || model.availability === 'available') return true;
+  return model.runtimeType === 'antigravity' && model.runtimeModelId === 'antigravity-active-route';
+}
+
+function formatUnrecognizedCliError(explicitCli: string): string {
+  return `Unrecognized CLI "${explicitCli}". Choose one of: Antigravity, Codex, Claude Code, OpenCode.`;
+}
+
+function extractCliHint(
+  input: string,
+  matchedText?: string,
+): { cliHint?: string; invalidExplicitCli?: string } {
+  const explicitQuoted = input.match(/(?:^|[\s,;])(?:cli|runtime)\s*[:=]\s*(["'])([^"'\n]+)\1/i)?.[2]?.trim();
+  const explicitUnquoted = input.match(/(?:^|[\s,;])(?:cli|runtime)\s*[:=]\s*([^"'\s,;\n]+)/i)?.[1]?.trim();
+  const flagQuoted = input.match(/(?:^|[\s,;])--cli(?:=|\s+)(["'])([^"'\n]+)\1/i)?.[2]?.trim();
+  const flagUnquoted = input.match(/(?:^|[\s,;])--cli(?:=|\s+)([a-z0-9._-]+)/i)?.[1]?.trim();
+  const explicitCli = explicitQuoted || explicitUnquoted || flagQuoted || flagUnquoted;
+  if (explicitCli) {
+    const resolved = normalizeRuntimeTypeHint(explicitCli);
+    if (!resolved) return { invalidExplicitCli: explicitCli };
+    return { cliHint: resolved };
+  }
+
+  // Strip the matched model phrase so model families like "Claude Opus" do not
+  // masquerade as an explicit Claude Code CLI filter unless a CLI cue remains.
+  let surface = input;
+  if (matchedText) {
+    const escaped = matchedText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    surface = surface.replace(new RegExp(escaped, 'gi'), ' ');
+  }
+  const cue = surface.match(/\b(codex(?:\s+cli)?|antigravity(?:\s+cli)?|agy(?:\s+cli)?|open\s*code(?:\s+cli)?|claude\s+code(?:\s+cli)?|claude\s+cli|openai\s+compatible|local\s*\/?\s*api)\b/i)?.[1]
+    || surface.match(/\b(?:on|via|with|using|from)\s+(claude)\b/i)?.[1]
+    || surface.match(/\b(claude)\s+(?:ile|uzerinden|üzerinden)\b/i)?.[1]
+    || surface.match(/(?:^|\s)(claude)(?=\s|$)/i)?.[1];
+  return { cliHint: cue ? normalizeRuntimeTypeHint(cue) : undefined };
+}
+
+function formatRouteOption(model: DiscoveredModel, sameCliDuplicate: boolean): string {
+  const cli = model.runtimeType ? formatRuntimeCliLabel(model.runtimeType) : '';
+  if (!cli) return model.accountName ? `${model.name} (${model.accountName})` : model.name;
+  if (sameCliDuplicate && model.accountName) return `${cli} (${model.accountName}) · ${model.name}`;
+  return `${cli} · ${model.name}`;
+}
+
+function formatAmbiguousRoutesError(matches: DiscoveredModel[]): string {
+  const runtimeCounts = new Map<string, number>();
+  for (const match of matches) {
+    const key = match.runtimeType || 'unknown';
+    runtimeCounts.set(key, (runtimeCounts.get(key) || 0) + 1);
+  }
+  const hasSameCliDuplicate = [...runtimeCounts.values()].some((count) => count > 1);
+  const optionsText = matches.map((match) => formatRouteOption(match, hasSameCliDuplicate)).join(' vs ');
+  return `Multiple connected routes match this model (${optionsText}). Specify the CLI in your directive.`;
 }
 
 function modelKeys(model: DiscoveredModel): ModelKey[] {
@@ -131,18 +219,75 @@ function modelKeys(model: DiscoveredModel): ModelKey[] {
     .filter((item) => item.value.length >= 4);
 }
 
-function findModel(input: string, models: DiscoveredModel[]): Pick<AgentDirective, 'modelCatalogId' | 'modelName' | 'matchedBy' | 'modelError'> {
+function findModel(
+  input: string,
+  models: DiscoveredModel[],
+  preferredRuntimeType?: string,
+): Pick<AgentDirective, 'modelCatalogId' | 'modelName' | 'matchedBy' | 'modelError' | 'cliHint' | 'ambiguousCandidateIds'> {
   const explicitQuery = explicitModelQuery(input);
-  const resolve = (matches: DiscoveredModel[], source: AgentDirective['matchedBy']) => {
-    const available = [...new Map(matches.filter((model) => model.available).map((model) => [model.catalogId, model])).values()];
-    if (available.length > 1) return { modelError: 'This model matches multiple connected routes. Specify its exact catalog ID.' };
-    if (available.length === 0) return { modelError: 'The requested model is unavailable. Connect its account or choose an available model.' };
-    return { modelCatalogId: available[0].catalogId, modelName: available[0].name, matchedBy: source };
+  const resolve = (
+    matches: DiscoveredModel[],
+    source: AgentDirective['matchedBy'],
+    matchedSurface?: string,
+  ): Pick<AgentDirective, 'modelCatalogId' | 'modelName' | 'matchedBy' | 'modelError' | 'cliHint' | 'ambiguousCandidateIds'> => {
+    const available = [...new Map(matches.filter(isExecutableModel).map((model) => [model.catalogId, model])).values()];
+    const { cliHint, invalidExplicitCli } = extractCliHint(input, matchedSurface);
+    if (invalidExplicitCli) {
+      return {
+        modelError: formatUnrecognizedCliError(invalidExplicitCli),
+      };
+    }
+
+    if (available.length === 0) {
+      if (cliHint) {
+        return {
+          modelError: `No available ${formatRuntimeCliLabel(cliHint)} route matches the requested model. Connect that CLI or choose a connected route.`,
+          cliHint,
+        };
+      }
+      return { modelError: 'The requested model is unavailable. Connect its account or choose an available model.' };
+    }
+
+    let narrowed = available;
+    if (cliHint) {
+      const byCli = available.filter((model) => model.runtimeType === cliHint);
+      if (byCli.length === 0) {
+        return {
+          modelError: `No available ${formatRuntimeCliLabel(cliHint)} route matches the requested model. Connect that CLI or choose a connected route.`,
+          cliHint,
+        };
+      }
+      if (byCli.length === 1) {
+        return { modelCatalogId: byCli[0].catalogId, modelName: byCli[0].name, matchedBy: source, cliHint };
+      }
+      narrowed = byCli;
+    } else {
+      if (available.length === 1) {
+        return { modelCatalogId: available[0].catalogId, modelName: available[0].name, matchedBy: source };
+      }
+      if (preferredRuntimeType) {
+        const byCoordinatorCli = available.filter((model) => model.runtimeType === preferredRuntimeType);
+        if (byCoordinatorCli.length === 1) {
+          return { modelCatalogId: byCoordinatorCli[0].catalogId, modelName: byCoordinatorCli[0].name, matchedBy: source };
+        }
+      }
+    }
+
+    return {
+      modelError: formatAmbiguousRoutesError(narrowed),
+      cliHint,
+      ambiguousCandidateIds: narrowed.map((model) => model.catalogId),
+    };
   };
+
   if (explicitQuery) {
     const query = normalize(explicitQuery);
     const catalogMatch = models.filter((model) => model.catalogId === explicitQuery);
-    return resolve(catalogMatch.length ? catalogMatch : models.filter((model) => modelKeys(model).some((key) => key.value === query)), 'explicit-model');
+    return resolve(
+      catalogMatch.length ? catalogMatch : models.filter((model) => modelKeys(model).some((key) => key.value === query)),
+      'explicit-model',
+      explicitQuery,
+    );
   }
 
   const normalizedInput = ` ${normalize(input)} `;
@@ -151,29 +296,48 @@ function findModel(input: string, models: DiscoveredModel[]): Pick<AgentDirectiv
     .sort((a, b) => b.value.length - a.value.length);
 
   const match = candidates.find((candidate) => normalizedInput.includes(` ${candidate.value} `));
-  if (!match) return {};
-  return resolve(candidates.filter((candidate) => candidate.value.length === match.value.length
-    && normalizedInput.includes(` ${candidate.value} `)).map((candidate) => candidate.model), match.source);
+  if (!match) {
+    const { invalidExplicitCli } = extractCliHint(input);
+    if (invalidExplicitCli) {
+      return { modelError: formatUnrecognizedCliError(invalidExplicitCli) };
+    }
+    return {};
+  }
+  return resolve(
+    candidates.filter((candidate) => candidate.value.length === match.value.length
+      && normalizedInput.includes(` ${candidate.value} `)).map((candidate) => candidate.model),
+    match.source,
+    match.value,
+  );
 }
 
 export function parseAgentDirective(
   input: string,
   models: DiscoveredModel[],
   selectedRole: string = 'Orchestrator',
+  options?: ParseAgentDirectiveOptions,
 ): AgentDirective {
   input = instructionText(input);
   if (isNegatedInstruction(input)) return { teamWideModel: false, dynamicAgent: false };
-  const command = findCommand(input);
-  const explicitRole = findRole(input);
-  const matchedModel = findModel(input, models);
+  const { command, rest } = findLeadingCommand(input);
+  const explicitRole = findLeadingRole(input.trimStart(), rest, command);
+  const teamWideCandidate = hasTeamWideModelIntent(input, true);
+  const hasExplicitModel = Boolean(explicitModelQuery(input));
+  const shouldResolveModel = command === 'agent'
+    || Boolean(explicitRole)
+    || teamWideCandidate
+    || (Boolean(command) && hasExplicitModel);
+
+  const matchedModel = shouldResolveModel
+    ? findModel(input, models, options?.preferredRuntimeType)
+    : {};
   const teamWideModel = hasTeamWideModelIntent(input, Boolean(matchedModel.modelCatalogId || matchedModel.modelError));
   const sameModel = /\b(?:same|ayni)\s+(?:selected\s+|secili\s+)?model\w*\b/.test(normalize(input));
   if (teamWideModel && !sameModel && !matchedModel.modelCatalogId && !matchedModel.modelError) {
-    matchedModel.modelError = 'The requested subagent model was not found. Specify an available model by its exact name or catalog ID.';
+    matchedModel.modelError = 'The requested subagent model was not found. Specify an available connected model name.';
   }
   const dynamicAgent = command === 'agent'
-    || (!teamWideModel && DYNAMIC_AGENT_TRIGGER.test(input))
-    || Boolean(!teamWideModel && explicitRole && matchedModel.modelCatalogId);
+    || Boolean(!teamWideModel && explicitRole && (matchedModel.modelCatalogId || matchedModel.modelError));
 
   let targetRole = teamWideModel ? undefined : explicitRole;
   if (!targetRole && command === 'review') targetRole = 'Reviewer';
@@ -188,7 +352,7 @@ export function parseAgentDirective(
     command: command || (dynamicAgent ? 'agent' : undefined),
     targetRole,
     teamWideModel,
-    reasoningLevel: findReasoning(input),
+    reasoningLevel: (command || explicitRole || teamWideModel) ? findReasoning(input) : undefined,
     dynamicAgent,
     ...matchedModel,
   };

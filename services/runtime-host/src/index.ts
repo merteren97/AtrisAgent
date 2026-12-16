@@ -46,3 +46,19 @@ export type {
   RuntimeControlPlaneBridgeConfig,
   PreparedControlPlaneSession,
 } from './control-plane';
+export {
+  translatePermissionForRuntime,
+  getRuntimeApprovalCapabilities,
+} from './permission-translator';
+export type {
+  PermissionTranslationInput,
+  PermissionTranslationCapabilities,
+  TranslatedRuntimePermission,
+  CodexTranslatedPermission,
+  AntigravityTranslatedPermission,
+  ClaudeCodeTranslatedPermission,
+  OpenCodeTranslatedPermission,
+  ClaudeCliPermissionMode,
+  OpenCodePermissionAction,
+  OpenCodePermissionRuleMap,
+} from './permission-translator';

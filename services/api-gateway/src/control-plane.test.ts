@@ -1,11 +1,27 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import express from 'express';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { migrateDatabase, type AtrisDatabase } from '@atris-agent-code/database';
 import * as schema from '@atris-agent-code/database';
-import type { AtrisDatabase } from '@atris-agent-code/database';
 import { LocalEventBus } from '@atris-agent-code/event-bus';
 import { CoordinationMCP } from '@atris-agent-code/coordination-mcp';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { ControlPlaneGrantRegistry } from './control-plane-grants';
-import { dispatchControlPlaneTool, type ControlPlaneServices } from './control-plane-router';
+import {
+  dispatchControlPlaneTool,
+  installControlPlaneRoutes,
+  resolveCandidateRevision,
+  type ControlPlaneServices,
+  type PlanBoardUpdateRecord,
+} from './control-plane-router';
+import { ExecutionStore } from './execution-store';
 
 async function runTests() {
   console.log('--- Starting Native CLI Control Plane Tests ---');
@@ -692,6 +708,1018 @@ async function runTests() {
     crossMissionArtifactStatus = error?.status || 0;
   }
   assert(crossMissionArtifactStatus === 403, 'artifact_read rejects cross-mission artifact access with 403');
+
+  // 11. request_workspace_apply (SEC-04: orchestrator-only, revision verification, quality gate verification, deterministic apply callback)
+  const applyCandidateId = 'builder-task-apply';
+  const applyReviewerId = 'reviewer-task-apply';
+  const applyQaId = 'qa-task-apply';
+  const otherMissionCandidateId = 'other-mission-candidate';
+  const currentRevisionSha = 'abc1234567890def1234567890abc1234567890de';
+
+  tasks.set(otherMissionCandidateId, {
+    id: otherMissionCandidateId,
+    missionId: otherMissionId,
+    planId: 'other-plan',
+    title: 'Foreign candidate',
+    status: 'done',
+    assignedRole: 'builder',
+    revision: currentRevisionSha,
+  });
+
+  tasks.set(applyCandidateId, {
+    id: applyCandidateId,
+    missionId,
+    planId: 'plan-apply',
+    title: 'Implement verified guard',
+    description: 'Verified candidate',
+    status: 'done',
+    priority: 'high',
+    assignedAgentId: 'builder-agent-apply',
+    assignedRole: 'builder',
+    requiredCapabilities: [],
+    dependsOn: [],
+    worktreeId: '/virtual/worktree/apply',
+    revision: currentRevisionSha,
+    createdAt: now,
+    updatedAt: now,
+    completedAt: now,
+  });
+
+  // Non-orchestrator cannot invoke request_workspace_apply (403)
+  let nonOrchApplyStatus = 0;
+  try {
+    await dispatchControlPlaneTool(services, reviewerGrant, 'request_workspace_apply', {
+      candidateId: applyCandidateId,
+      expectedRevision: currentRevisionSha,
+      summary: 'Attempt apply from reviewer',
+    });
+  } catch (error: any) {
+    nonOrchApplyStatus = error?.status || 0;
+  }
+  assert(nonOrchApplyStatus === 403, 'request_workspace_apply rejects non-orchestrator callers with 403');
+
+  // Cross-mission candidate rejected (403)
+  let crossMissionApplyStatus = 0;
+  try {
+    await dispatchControlPlaneTool(services, parentGrant!, 'request_workspace_apply', {
+      candidateId: otherMissionCandidateId,
+      expectedRevision: currentRevisionSha,
+    });
+  } catch (error: any) {
+    crossMissionApplyStatus = error?.status || 0;
+  }
+  assert(crossMissionApplyStatus === 403, 'request_workspace_apply rejects cross-mission candidate with 403');
+
+  // Stale expectedRevision rejected (409 STALE_CANDIDATE_REVISION)
+  let staleRevError: any = null;
+  try {
+    await dispatchControlPlaneTool(services, parentGrant!, 'request_workspace_apply', {
+      candidateId: applyCandidateId,
+      expectedRevision: 'deadbeef00000000000000000000000000000000',
+    });
+  } catch (error: any) {
+    staleRevError = error;
+  }
+  assert(
+    staleRevError?.status === 409 && staleRevError?.code === 'STALE_CANDIDATE_REVISION',
+    'request_workspace_apply rejects stale expectedRevision with 409 STALE_CANDIDATE_REVISION',
+  );
+
+  // Missing reviewer / incomplete QA gate rejected (409 QUALITY_GATE_INCOMPLETE)
+  let missingGateError: any = null;
+  try {
+    await dispatchControlPlaneTool(services, parentGrant!, 'request_workspace_apply', {
+      candidateId: applyCandidateId,
+      expectedRevision: currentRevisionSha,
+    });
+  } catch (error: any) {
+    missingGateError = error;
+  }
+  assert(
+    missingGateError?.status === 409 && missingGateError?.code === 'QUALITY_GATE_INCOMPLETE',
+    'request_workspace_apply rejects missing reviewer gate with 409 QUALITY_GATE_INCOMPLETE',
+  );
+
+  // Add done reviewer for an OLDER revision + running QA -> still rejected with 409 QUALITY_GATE_INCOMPLETE
+  tasks.set(applyReviewerId, {
+    id: applyReviewerId,
+    missionId,
+    planId: 'plan-apply',
+    title: 'Review verified guard',
+    status: 'done',
+    assignedRole: 'reviewer',
+    dependsOn: [applyCandidateId],
+    reviewedRevision: 'oldrev0000000000000000000000000000000000',
+    createdAt: now,
+    updatedAt: now,
+    completedAt: now,
+  });
+  tasks.set(applyQaId, {
+    id: applyQaId,
+    missionId,
+    planId: 'plan-apply',
+    title: 'QA verified guard',
+    status: 'running',
+    assignedRole: 'qa',
+    dependsOn: [applyReviewerId],
+    createdAt: now,
+    updatedAt: now,
+    completedAt: null,
+  });
+
+  let staleReviewGateError: any = null;
+  try {
+    await dispatchControlPlaneTool(services, parentGrant!, 'request_workspace_apply', {
+      candidateId: applyCandidateId,
+      expectedRevision: currentRevisionSha,
+    });
+  } catch (error: any) {
+    staleReviewGateError = error;
+  }
+  assert(
+    staleReviewGateError?.status === 409 && staleReviewGateError?.code === 'QUALITY_GATE_INCOMPLETE',
+    'request_workspace_apply rejects reviewer/QA bound to older revision or incomplete status with 409 QUALITY_GATE_INCOMPLETE',
+  );
+
+  // Update reviewer to matching revision and QA to done against currentRevisionSha -> passes to deterministic apply callback
+  tasks.set(applyReviewerId, {
+    ...tasks.get(applyReviewerId),
+    reviewedRevision: currentRevisionSha,
+  });
+  tasks.set(applyQaId, {
+    ...tasks.get(applyQaId),
+    status: 'done',
+    reviewedRevision: currentRevisionSha,
+    completedAt: now,
+  });
+
+  const applyCallbackCalls: any[] = [];
+  const applyServices: ControlPlaneServices = {
+    ...services,
+    requestWorkspaceApply: async (input) => {
+      applyCallbackCalls.push(input);
+      return { status: 'queued_for_approval', approvalId: 'apply-approval-1' };
+    },
+  };
+  const applyRes = await dispatchControlPlaneTool(applyServices, parentGrant!, 'request_workspace_apply', {
+    candidateId: applyCandidateId,
+    expectedRevision: currentRevisionSha,
+    summary: 'All tests and review passed',
+  }) as any;
+  assert(
+    applyRes.requested === true
+      && applyRes.approvalId === 'apply-approval-1'
+      && applyCallbackCalls.length === 1
+      && applyCallbackCalls[0].missionId === missionId
+      && applyCallbackCalls[0].candidateId === applyCandidateId
+      && applyCallbackCalls[0].expectedRevision === currentRevisionSha
+      && applyCallbackCalls[0].summary === 'All tests and review passed',
+    'request_workspace_apply forwards verified candidate + revision to deterministic requestWorkspaceApply callback',
+  );
+
+  // Without injected callback, emits approval_requested instead of merging directly
+  let applyApprovalEvent: any = null;
+  const unsubApplyEvt = eventBus.on('approval_requested', (evt) => {
+    if (evt.approvalType === 'apply') applyApprovalEvent = evt;
+  });
+  const fallbackApplyRes = await dispatchControlPlaneTool(services, parentGrant!, 'request_workspace_apply', {
+    candidateId: applyCandidateId,
+    expectedRevision: currentRevisionSha,
+    summary: 'Emit apply approval request',
+  }) as any;
+  unsubApplyEvt();
+  assert(
+    fallbackApplyRes.requested === true
+      && fallbackApplyRes.status === 'pending_approval'
+      && applyApprovalEvent?.taskId === applyCandidateId
+      && applyApprovalEvent?.args?.expectedRevision === currentRevisionSha
+      && applyApprovalEvent?.candidateBinding?.candidateId === applyCandidateId
+      && applyApprovalEvent?.candidateBinding?.expectedRevision === currentRevisionSha
+      && applyApprovalEvent?.candidateBinding?.planId === 'plan-apply',
+    'request_workspace_apply emits apply approval_requested event with immutable candidateBinding when no custom callback is supplied',
+  );
+
+  // P1-03: Empty QA collection -> 409 QUALITY_GATE_INCOMPLETE
+  const missingQaCandidateId = 'builder-missing-qa';
+  const missingQaReviewerId = 'reviewer-missing-qa';
+  tasks.set(missingQaCandidateId, {
+    id: missingQaCandidateId,
+    missionId,
+    planId: 'plan-missing-qa',
+    title: 'Candidate without QA',
+    status: 'done',
+    assignedRole: 'builder',
+    worktreeId: '/virtual/worktree/missing-qa',
+    revision: currentRevisionSha,
+    createdAt: now,
+    updatedAt: now,
+    completedAt: now,
+  });
+  tasks.set(missingQaReviewerId, {
+    id: missingQaReviewerId,
+    missionId,
+    planId: 'plan-missing-qa',
+    title: 'Reviewer without QA',
+    status: 'done',
+    assignedRole: 'reviewer',
+    dependsOn: [missingQaCandidateId],
+    reviewedRevision: currentRevisionSha,
+    createdAt: now,
+    updatedAt: now,
+    completedAt: now,
+  });
+  let emptyQaError: any = null;
+  try {
+    await dispatchControlPlaneTool(services, parentGrant!, 'request_workspace_apply', {
+      candidateId: missingQaCandidateId,
+      expectedRevision: currentRevisionSha,
+    });
+  } catch (error: any) {
+    emptyQaError = error;
+  }
+  assert(
+    emptyQaError?.status === 409 && emptyQaError?.code === 'QUALITY_GATE_INCOMPLETE',
+    'request_workspace_apply rejects candidate with missing QA gate (409 QUALITY_GATE_INCOMPLETE)',
+  );
+
+  // P1-03: Unrelated plan-wide Reviewer/QA tasks cannot substitute for candidate-linked gates
+  const unlinkedCandidateId = 'builder-unlinked-gates';
+  const otherBuilderId = 'builder-other-lane';
+  const otherReviewerId = 'reviewer-other-lane';
+  const otherQaId = 'qa-other-lane';
+  tasks.set(unlinkedCandidateId, {
+    id: unlinkedCandidateId,
+    missionId,
+    planId: 'plan-unlinked',
+    title: 'Candidate without linked gates',
+    status: 'done',
+    assignedRole: 'builder',
+    worktreeId: '/virtual/worktree/unlinked',
+    revision: currentRevisionSha,
+    createdAt: now,
+    updatedAt: now,
+    completedAt: now,
+  });
+  tasks.set(otherBuilderId, {
+    id: otherBuilderId,
+    missionId,
+    planId: 'plan-unlinked',
+    title: 'Other candidate in same plan',
+    status: 'done',
+    assignedRole: 'builder',
+    worktreeId: '/virtual/worktree/other-lane',
+    revision: currentRevisionSha,
+    createdAt: now,
+    updatedAt: now,
+    completedAt: now,
+  });
+  tasks.set(otherReviewerId, {
+    id: otherReviewerId,
+    missionId,
+    planId: 'plan-unlinked',
+    title: 'Unrelated Reviewer',
+    status: 'done',
+    assignedRole: 'reviewer',
+    dependsOn: [otherBuilderId],
+    reviewedRevision: currentRevisionSha,
+    createdAt: now,
+    updatedAt: now,
+    completedAt: now,
+  });
+  tasks.set(otherQaId, {
+    id: otherQaId,
+    missionId,
+    planId: 'plan-unlinked',
+    title: 'Unrelated QA',
+    status: 'done',
+    assignedRole: 'qa',
+    dependsOn: [otherReviewerId],
+    reviewedRevision: currentRevisionSha,
+    createdAt: now,
+    updatedAt: now,
+    completedAt: now,
+  });
+  let unlinkedGateError: any = null;
+  try {
+    await dispatchControlPlaneTool(services, parentGrant!, 'request_workspace_apply', {
+      candidateId: unlinkedCandidateId,
+      expectedRevision: currentRevisionSha,
+    });
+  } catch (error: any) {
+    unlinkedGateError = error;
+  }
+  assert(
+    unlinkedGateError?.status === 409 && unlinkedGateError?.code === 'QUALITY_GATE_INCOMPLETE',
+    'request_workspace_apply rejects unrelated plan-wide Reviewer/QA tasks with 409 QUALITY_GATE_INCOMPLETE',
+  );
+
+  // P1-03: Candidate-linked Reviewer/QA with missing revision evidence (even with later completedAt) -> 409 QUALITY_GATE_INCOMPLETE
+  const missingRevCandidateId = 'builder-missing-gate-rev';
+  const missingRevReviewerId = 'reviewer-missing-gate-rev';
+  const missingRevQaId = 'qa-missing-gate-rev';
+  const laterIso = new Date(Date.now() + 60_000).toISOString();
+  tasks.set(missingRevCandidateId, {
+    id: missingRevCandidateId,
+    missionId,
+    planId: 'plan-missing-rev',
+    title: 'Candidate with un-evidenced gates',
+    status: 'done',
+    assignedRole: 'builder',
+    worktreeId: '/virtual/worktree/missing-rev',
+    revision: currentRevisionSha,
+    createdAt: now,
+    updatedAt: now,
+    completedAt: now,
+  });
+  tasks.set(missingRevReviewerId, {
+    id: missingRevReviewerId,
+    missionId,
+    planId: 'plan-missing-rev',
+    title: 'Reviewer without revision evidence',
+    status: 'done',
+    assignedRole: 'reviewer',
+    dependsOn: [missingRevCandidateId],
+    createdAt: now,
+    updatedAt: laterIso,
+    completedAt: laterIso,
+  });
+  tasks.set(missingRevQaId, {
+    id: missingRevQaId,
+    missionId,
+    planId: 'plan-missing-rev',
+    title: 'QA without revision evidence',
+    status: 'done',
+    assignedRole: 'qa',
+    dependsOn: [missingRevReviewerId],
+    createdAt: now,
+    updatedAt: laterIso,
+    completedAt: laterIso,
+  });
+  let missingGateRevError: any = null;
+  try {
+    await dispatchControlPlaneTool(services, parentGrant!, 'request_workspace_apply', {
+      candidateId: missingRevCandidateId,
+      expectedRevision: currentRevisionSha,
+    });
+  } catch (error: any) {
+    missingGateRevError = error;
+  }
+  assert(
+    missingGateRevError?.status === 409 && missingGateRevError?.code === 'QUALITY_GATE_INCOMPLETE',
+    'request_workspace_apply rejects Reviewer/QA without explicit revision evidence despite later timestamps',
+  );
+
+  // P1-04 & P0-02: Real Git worktree dirty check + immutable binding metadata
+  const execFileAsync = promisify(execFile);
+  const gitWorktreeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atris-cp-git-'));
+  try {
+    await execFileAsync('git', ['init'], { cwd: gitWorktreeDir, windowsHide: true });
+    await execFileAsync('git', ['config', 'user.email', 'test@atris.local'], { cwd: gitWorktreeDir, windowsHide: true });
+    await execFileAsync('git', ['config', 'user.name', 'Atris Test'], { cwd: gitWorktreeDir, windowsHide: true });
+    fs.writeFileSync(path.join(gitWorktreeDir, 'feature.ts'), 'export const v = 1;\n');
+    await execFileAsync('git', ['add', 'feature.ts'], { cwd: gitWorktreeDir, windowsHide: true });
+    await execFileAsync('git', ['commit', '-m', 'rev1'], { cwd: gitWorktreeDir, windowsHide: true });
+    const rev1 = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: gitWorktreeDir, windowsHide: true })).stdout.trim();
+
+    const gitCandidateId = 'builder-git-dirty';
+    const gitReviewerId = 'reviewer-git-dirty';
+    const gitQaId = 'qa-git-dirty';
+    tasks.set(gitCandidateId, {
+      id: gitCandidateId,
+      missionId,
+      planId: 'plan-git-apply',
+      title: 'Real Git candidate',
+      status: 'done',
+      assignedRole: 'builder',
+      worktreeId: gitWorktreeDir,
+      revision: rev1, // Stale metadata must not mask dirty or newer commits on disk
+      createdAt: now,
+      updatedAt: now,
+      completedAt: now,
+    });
+    tasks.set(gitReviewerId, {
+      id: gitReviewerId,
+      missionId,
+      planId: 'plan-git-apply',
+      title: 'Git Reviewer',
+      status: 'done',
+      assignedRole: 'reviewer',
+      dependsOn: [gitCandidateId],
+      reviewedRevision: rev1,
+      createdAt: now,
+      updatedAt: now,
+      completedAt: now,
+    });
+    tasks.set(gitQaId, {
+      id: gitQaId,
+      missionId,
+      planId: 'plan-git-apply',
+      title: 'Git QA',
+      status: 'done',
+      assignedRole: 'qa',
+      dependsOn: [gitReviewerId],
+      reviewedRevision: rev1,
+      createdAt: now,
+      updatedAt: now,
+      completedAt: now,
+    });
+
+    // Make uncommitted edit in gitWorktreeDir
+    fs.writeFileSync(path.join(gitWorktreeDir, 'feature.ts'), 'export const v = 2; // dirty\n');
+    let dirtyErr: any = null;
+    try {
+      await dispatchControlPlaneTool(services, parentGrant!, 'request_workspace_apply', {
+        candidateId: gitCandidateId,
+        expectedRevision: rev1,
+      });
+    } catch (error: any) {
+      dirtyErr = error;
+    }
+    assert(
+      dirtyErr?.status === 409 && dirtyErr?.code === 'DIRTY_CANDIDATE_WORKTREE',
+      'request_workspace_apply rejects dirty Git candidate worktree with 409 DIRTY_CANDIDATE_WORKTREE',
+    );
+
+    // Commit change -> rev2; stale rev1 must be rejected even though task.revision still says rev1
+    await execFileAsync('git', ['add', 'feature.ts'], { cwd: gitWorktreeDir, windowsHide: true });
+    await execFileAsync('git', ['commit', '-m', 'rev2'], { cwd: gitWorktreeDir, windowsHide: true });
+    const rev2 = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: gitWorktreeDir, windowsHide: true })).stdout.trim();
+
+    let staleAfterCommitErr: any = null;
+    try {
+      await dispatchControlPlaneTool(services, parentGrant!, 'request_workspace_apply', {
+        candidateId: gitCandidateId,
+        expectedRevision: rev1,
+      });
+    } catch (error: any) {
+      staleAfterCommitErr = error;
+    }
+    assert(
+      staleAfterCommitErr?.status === 409 && staleAfterCommitErr?.code === 'STALE_CANDIDATE_REVISION',
+      'request_workspace_apply inspects live Git HEAD rather than stale task.revision metadata',
+    );
+
+    // Update Reviewer and QA to rev2 -> clean apply succeeds with immutable binding
+    tasks.set(gitReviewerId, { ...tasks.get(gitReviewerId), reviewedRevision: rev2 });
+    tasks.set(gitQaId, { ...tasks.get(gitQaId), reviewedRevision: rev2 });
+    const gitServices: ControlPlaneServices = {
+      ...services,
+      workspaceManager: {
+        ...workspaceManager,
+        async getMission(id: string) {
+          return id === missionId
+            ? { id, planId: 'plan-git-apply', activeRunId: 'run-git-apply', title: 'Control plane test', status: 'running', executionMode: 'balanced' }
+            : null;
+        },
+      },
+    };
+    let gitApplyEvt: any = null;
+    const unsubGitEvt = eventBus.on('approval_requested', (evt) => {
+      if (evt.approvalType === 'apply') gitApplyEvt = evt;
+    });
+    const gitApplyRes = await dispatchControlPlaneTool(gitServices, parentGrant!, 'request_workspace_apply', {
+      candidateId: gitCandidateId,
+      expectedRevision: rev2,
+      summary: 'Clean committed candidate',
+    }) as any;
+    unsubGitEvt();
+    assert(
+      gitApplyRes.requested === true
+        && gitApplyRes.planId === 'plan-git-apply'
+        && gitApplyRes.runId === 'run-git-apply'
+        && gitApplyEvt?.candidateBinding?.candidateId === gitCandidateId
+        && gitApplyEvt?.candidateBinding?.expectedRevision === rev2
+        && gitApplyEvt?.candidateBinding?.planId === 'plan-git-apply'
+        && gitApplyEvt?.candidateBinding?.runId === 'run-git-apply',
+      'request_workspace_apply binds { candidateId, expectedRevision, planId, runId } onto emitted apply approval',
+    );
+  } finally {
+    fs.rmSync(gitWorktreeDir, { recursive: true, force: true });
+  }
+
+  // P1-03: Reject prose-only revision claims in resultSummary/output/result/arbitrary artifact content
+  {
+    const proseCandidateId = 'builder-prose-gate';
+    const proseReviewerId = 'reviewer-prose-gate';
+    const proseQaId = 'qa-prose-gate';
+    tasks.set(proseCandidateId, {
+      id: proseCandidateId,
+      missionId,
+      planId: 'plan-prose-gate',
+      title: 'Prose gate test candidate',
+      status: 'done',
+      assignedRole: 'builder',
+      worktreeId: '/virtual/worktree/prose-gate',
+      revision: currentRevisionSha,
+      createdAt: now,
+      updatedAt: now,
+      completedAt: now,
+    });
+    tasks.set(proseReviewerId, {
+      id: proseReviewerId,
+      missionId,
+      planId: 'plan-prose-gate',
+      title: 'Prose-only Reviewer',
+      status: 'done',
+      assignedRole: 'reviewer',
+      dependsOn: [proseCandidateId],
+      resultSummary: JSON.stringify({ reviewedRevision: currentRevisionSha }),
+      output: `{"reviewedRevision":"${currentRevisionSha}"}`,
+      result: `{"targetRevision":"${currentRevisionSha}"}`,
+      createdAt: now,
+      updatedAt: now,
+      completedAt: now,
+    });
+    tasks.set(proseQaId, {
+      id: proseQaId,
+      missionId,
+      planId: 'plan-prose-gate',
+      title: 'Prose-only QA',
+      status: 'done',
+      assignedRole: 'qa',
+      dependsOn: [proseReviewerId],
+      resultSummary: `All checks passed for {"candidateRevision":"${currentRevisionSha}"}`,
+      createdAt: now,
+      updatedAt: now,
+      completedAt: now,
+    });
+    const proseServices: ControlPlaneServices = {
+      ...services,
+      workspaceManager: {
+        ...workspaceManager,
+        async listTaskAttempts(taskId: string) {
+          return [{
+            id: `att-${taskId}`,
+            taskId,
+            attemptNumber: 1,
+            status: 'completed',
+            resultSummary: JSON.stringify({ reviewedRevision: currentRevisionSha }),
+          }];
+        },
+        async listArtifacts(_mId: string, opts?: { taskId?: string }) {
+          return [{
+            id: `art-${opts?.taskId}`,
+            missionId,
+            taskId: opts?.taskId,
+            type: 'log',
+            name: 'Model output',
+            content: JSON.stringify({ reviewedRevision: currentRevisionSha }),
+            metadataJson: { reviewedRevision: currentRevisionSha },
+          }];
+        },
+      } as any,
+    };
+
+    let proseErr: any = null;
+    try {
+      await dispatchControlPlaneTool(proseServices, parentGrant!, 'request_workspace_apply', {
+        candidateId: proseCandidateId,
+        expectedRevision: currentRevisionSha,
+      });
+    } catch (error: any) {
+      proseErr = error;
+    }
+    assert(
+      proseErr?.status === 409 && proseErr?.code === 'QUALITY_GATE_INCOMPLETE',
+      'P1-03: request_workspace_apply rejects model prose and non-review-pack artifacts as gate revision evidence',
+    );
+
+    // Server-recorded attempt/review-pack metadata is accepted
+    const serverServices: ControlPlaneServices = {
+      ...services,
+      workspaceManager: {
+        ...workspaceManager,
+        async listTaskAttempts(taskId: string) {
+          if (taskId === proseReviewerId) {
+            return [{
+              id: `att-${taskId}`,
+              taskId,
+              attemptNumber: 1,
+              status: 'completed',
+              reviewPack: { headCommitSha: currentRevisionSha },
+            }];
+          }
+          return [];
+        },
+        async listArtifacts(_mId: string, opts?: { taskId?: string }) {
+          if (opts?.taskId === proseQaId) {
+            return [{
+              id: `art-${opts?.taskId}`,
+              missionId,
+              taskId: opts?.taskId,
+              type: 'review_pack',
+              name: 'Server Review Pack',
+              metadataJson: { kind: 'review_pack', reviewedRevision: currentRevisionSha },
+            }];
+          }
+          return [];
+        },
+      } as any,
+    };
+    const serverRes = await dispatchControlPlaneTool(serverServices, parentGrant!, 'request_workspace_apply', {
+      candidateId: proseCandidateId,
+      expectedRevision: currentRevisionSha,
+    }) as any;
+    assert(
+      serverRes?.requested === true && serverRes?.candidateId === proseCandidateId,
+      'P1-03: request_workspace_apply accepts authoritative server attempt reviewPack and review_pack artifact metadata',
+    );
+  }
+
+  // P1-04: Non-Git candidate revision digest covers canonical paths + modes + exact raw bytes (never lossy line-membership diff)
+  {
+    const nonGitDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atris-cp-nongit-'));
+    try {
+      fs.mkdirSync(path.join(nonGitDir, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(nonGitDir, 'src', 'order.txt'), 'line-1\nline-2\n');
+      const nonGitCandidateId = 'builder-nongit';
+      const nonGitReviewerId = 'reviewer-nongit';
+      const nonGitQaId = 'qa-nongit';
+      tasks.set(nonGitCandidateId, {
+        id: nonGitCandidateId,
+        missionId,
+        planId: 'plan-nongit',
+        title: 'Non-Git candidate',
+        status: 'done',
+        assignedRole: 'builder',
+        worktreeId: nonGitDir,
+        createdAt: now,
+        updatedAt: now,
+        completedAt: now,
+      });
+      const nonGitServices: ControlPlaneServices = {
+        ...services,
+        workspaceManager: {
+          ...workspaceManager,
+          // Simulate a stale/lossy buildTaskReviewPack contentHash; resolveCandidateRevision MUST ignore it on disk
+          async buildTaskReviewPack() {
+            return { contentHash: 'stale-lossy-pack-hash' };
+          },
+        } as any,
+      };
+
+      const revBeforeReorder = await resolveCandidateRevision(nonGitServices, missionId, tasks.get(nonGitCandidateId));
+      assert(
+        Boolean(revBeforeReorder) && revBeforeReorder !== 'stale-lossy-pack-hash',
+        'P1-04: non-Git candidate revision ignores lossy buildTaskReviewPack hash on disk',
+      );
+
+      // Reorder identical lines -> line-membership diff would not see a change, but byte digest MUST change
+      fs.writeFileSync(path.join(nonGitDir, 'src', 'order.txt'), 'line-2\nline-1\n');
+      const revAfterReorder = await resolveCandidateRevision(nonGitServices, missionId, tasks.get(nonGitCandidateId));
+      assert(
+        Boolean(revAfterReorder) && revAfterReorder !== revBeforeReorder,
+        'P1-04: non-Git candidate digest changes when identical lines are reordered',
+      );
+
+      tasks.set(nonGitReviewerId, {
+        id: nonGitReviewerId,
+        missionId,
+        planId: 'plan-nongit',
+        title: 'Non-Git Reviewer',
+        status: 'done',
+        assignedRole: 'reviewer',
+        dependsOn: [nonGitCandidateId],
+        reviewedRevision: revBeforeReorder,
+        createdAt: now,
+        updatedAt: now,
+        completedAt: now,
+      });
+      tasks.set(nonGitQaId, {
+        id: nonGitQaId,
+        missionId,
+        planId: 'plan-nongit',
+        title: 'Non-Git QA',
+        status: 'done',
+        assignedRole: 'qa',
+        dependsOn: [nonGitReviewerId],
+        reviewedRevision: revBeforeReorder,
+        createdAt: now,
+        updatedAt: now,
+        completedAt: now,
+      });
+
+      let reorderStaleErr: any = null;
+      try {
+        await dispatchControlPlaneTool(nonGitServices, parentGrant!, 'request_workspace_apply', {
+          candidateId: nonGitCandidateId,
+          expectedRevision: revBeforeReorder,
+        });
+      } catch (error: any) {
+        reorderStaleErr = error;
+      }
+      assert(
+        reorderStaleErr?.status === 409 && reorderStaleErr?.code === 'STALE_CANDIDATE_REVISION',
+        'P1-04: request_workspace_apply rejects stale non-Git revision after line reordering with 409 STALE_CANDIDATE_REVISION',
+      );
+    } finally {
+      fs.rmSync(nonGitDir, { recursive: true, force: true });
+    }
+  }
+
+  // P4: Continuation barrier & plan board control-plane routes + MCP bridge
+  {
+    const execSqlite = new Database(':memory:');
+    execSqlite.pragma('foreign_keys = ON');
+    migrateDatabase(execSqlite as any);
+    const executionStore = new ExecutionStore(execSqlite);
+    executionStore.upsertExecutionThread({
+      id: parentAgentId,
+      workspaceId: 'ws-cp',
+      missionId,
+      mode: 'orchestrator',
+      transport: 'persistent-rpc',
+      runtimeType: 'codex',
+      status: 'running',
+      generation: 1,
+    });
+    executionStore.upsertExecutionThread({
+      id: 'coord-other-mission-thread',
+      workspaceId: 'ws-cp',
+      missionId: otherMissionId,
+      mode: 'orchestrator',
+      transport: 'persistent-rpc',
+      runtimeType: 'codex',
+      status: 'running',
+      generation: 1,
+    });
+    executionStore.upsertExecutionThread({
+      id: 'coord-sibling-same-mission',
+      workspaceId: 'ws-cp',
+      missionId,
+      mode: 'orchestrator',
+      transport: 'persistent-rpc',
+      runtimeType: 'codex',
+      status: 'running',
+      generation: 1,
+    });
+
+    executionStore.recordWorkerRun({
+      id: 'wr-mcp-1',
+      parentThreadId: parentAgentId,
+      missionId,
+      attemptId: 'att-mcp-1',
+      name: 'MCP Worker 1',
+      canonicalRole: 'builder',
+      runtimeType: 'codex',
+      status: 'running',
+    });
+    executionStore.recordWorkerRun({
+      id: 'wr-mcp-2',
+      parentThreadId: parentAgentId,
+      missionId,
+      attemptId: 'att-mcp-2',
+      name: 'MCP Worker 2',
+      canonicalRole: 'researcher',
+      runtimeType: 'codex',
+      status: 'running',
+    });
+    executionStore.recordWorkerRun({
+      id: 'wr-foreign-mission',
+      parentThreadId: 'coord-other-mission-thread',
+      missionId: otherMissionId,
+      attemptId: 'att-other-mission',
+      name: 'Foreign Mission Worker',
+      canonicalRole: 'builder',
+      runtimeType: 'codex',
+      status: 'running',
+    });
+    executionStore.recordWorkerRun({
+      id: 'wr-sibling-thread',
+      parentThreadId: 'coord-sibling-same-mission',
+      missionId,
+      attemptId: 'att-sibling-thread',
+      name: 'Sibling Thread Worker',
+      canonicalRole: 'builder',
+      runtimeType: 'codex',
+      status: 'running',
+    });
+
+    const boardUpdates: PlanBoardUpdateRecord[] = [];
+    const barrierCallbackResults: any[] = [];
+    const emittedBoardEvents: any[] = [];
+    const unsubBoard = eventBus.on('plan_revised', (event) => {
+      emittedBoardEvents.push(event);
+    });
+
+    const cpApp = express();
+    cpApp.use(express.json());
+    installControlPlaneRoutes(cpApp, {
+      ...services,
+      executionStore,
+      onContinuationBarrierRegistered: (result) => {
+        barrierCallbackResults.push(result);
+      },
+      onPlanBoardUpdate: (update) => {
+        boardUpdates.push(update);
+      },
+    });
+    const cpServer = cpApp.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve) => cpServer.once('listening', resolve));
+    const cpAddr = cpServer.address();
+    if (!cpAddr || typeof cpAddr === 'string') throw new Error('Control-plane test HTTP server failed to bind.');
+    const cpOrigin = `http://127.0.0.1:${cpAddr.port}`;
+    const mcpClient = new Client({ name: 'cp-v4-test', version: '1.0.0' });
+
+    try {
+      // Non-orchestrator rejected with 403 on both routes
+      const resBarrierNonOrch = await fetch(`${cpOrigin}/internal/control-plane/continuation-barrier`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${researcherToken.token}` },
+        body: JSON.stringify({
+          coordinatorThreadId: parentAgentId,
+          childAttemptIds: ['att-1'],
+          condition: 'all-terminal',
+        }),
+      });
+      assert(resBarrierNonOrch.status === 403, 'POST /internal/control-plane/continuation-barrier rejects non-orchestrator with 403');
+
+      const resBoardNonOrch = await fetch(`${cpOrigin}/internal/control-plane/plan-board`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${researcherToken.token}` },
+        body: JSON.stringify({ items: [{ title: 'Should fail' }], summary: 'nope' }),
+      });
+      assert(resBoardNonOrch.status === 403, 'POST /internal/control-plane/plan-board rejects non-orchestrator with 403');
+
+      // Cross-mission coordinatorThreadId rejected with 403
+      const resBarrierCrossMission = await fetch(`${cpOrigin}/internal/control-plane/continuation-barrier`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${issued.token}` },
+        body: JSON.stringify({
+          coordinatorThreadId: 'coord-other-mission-thread',
+          childAttemptIds: ['att-1'],
+          condition: 'all-terminal',
+        }),
+      });
+      assert(resBarrierCrossMission.status === 403, 'POST /internal/control-plane/continuation-barrier rejects cross-mission thread ID with 403');
+
+      // Unknown coordinatorThreadId rejected with 403
+      const resBarrierUnknownThread = await fetch(`${cpOrigin}/internal/control-plane/continuation-barrier`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${issued.token}` },
+        body: JSON.stringify({
+          coordinatorThreadId: 'coord-missing',
+          childAttemptIds: ['att-1'],
+        }),
+      });
+      assert(resBarrierUnknownThread.status === 403, 'POST /internal/control-plane/continuation-barrier rejects unowned/missing thread ID with 403');
+
+      // P1-03: Cross-mission childAttemptId rejected with 403
+      const resBarrierForeignAttempt = await fetch(`${cpOrigin}/internal/control-plane/continuation-barrier`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${issued.token}` },
+        body: JSON.stringify({
+          coordinatorThreadId: parentAgentId,
+          childAttemptIds: ['att-other-mission'],
+        }),
+      });
+      assert(resBarrierForeignAttempt.status === 403, 'POST /internal/control-plane/continuation-barrier rejects cross-mission childAttemptId with 403');
+
+      // P1-03: Sibling-thread (same mission, different parentThreadId) childAttemptId rejected with 403
+      const resBarrierSiblingAttempt = await fetch(`${cpOrigin}/internal/control-plane/continuation-barrier`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${issued.token}` },
+        body: JSON.stringify({
+          coordinatorThreadId: parentAgentId,
+          childAttemptIds: ['att-sibling-thread'],
+        }),
+      });
+      assert(resBarrierSiblingAttempt.status === 403, 'POST /internal/control-plane/continuation-barrier rejects foreign-thread childAttemptId with 403');
+
+      // P1-03: Unknown childAttemptId rejected with 400
+      const resBarrierMissingAttempt = await fetch(`${cpOrigin}/internal/control-plane/continuation-barrier`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${issued.token}` },
+        body: JSON.stringify({
+          coordinatorThreadId: parentAgentId,
+          childAttemptIds: ['att-does-not-exist'],
+        }),
+      });
+      assert(resBarrierMissingAttempt.status === 400, 'POST /internal/control-plane/continuation-barrier rejects unknown childAttemptId with 400');
+
+      // End-to-end via control-plane-bridge.mjs MCP client
+      const currentDir = path.dirname(fileURLToPath(import.meta.url));
+      const bridgeScript = path.resolve(currentDir, '../../coordination-mcp/src/control-plane-bridge.mjs');
+      const transport = new StdioClientTransport({
+        command: process.execPath,
+        args: [bridgeScript],
+        env: {
+          ...(process.env as Record<string, string>),
+          ATRIS_CONTROL_PLANE_URL: cpOrigin,
+          ATRIS_CONTROL_PLANE_TOKEN: issued.token,
+          ATRIS_MANUAL_COORDINATION: '0',
+          ATRIS_RUNTIME_TOKEN: '',
+        },
+      });
+      await mcpClient.connect(transport);
+      const mcpTools = (await mcpClient.listTools()).tools.map((t) => t.name);
+      assert(
+        mcpTools.includes('register_continuation_barrier') && mcpTools.includes('plan_board_update'),
+        'control-plane-bridge.mjs exposes register_continuation_barrier and plan_board_update',
+      );
+
+      const barrierCall = await mcpClient.callTool({
+        name: 'register_continuation_barrier',
+        arguments: {
+          coordinatorThreadId: parentAgentId,
+          childAttemptIds: ['att-mcp-1', 'att-mcp-2'],
+          condition: 'all-terminal',
+        },
+      });
+      assert(barrierCall.isError !== true, 'MCP register_continuation_barrier succeeds for orchestrator-owned thread');
+      const barrierResult = JSON.parse((barrierCall.content as any)[0].text);
+      assert(
+        barrierResult?.barrier?.coordinatorThreadId === parentAgentId
+          && barrierResult?.barrier?.status === 'waiting'
+          && barrierResult?.dependencies?.length === 2,
+        'register_continuation_barrier persists waiting barrier and dependencies in ExecutionStore',
+      );
+
+      const boardCall = await mcpClient.callTool({
+        name: 'plan_board_update',
+        arguments: {
+          items: [
+            {
+              id: 'item-1',
+              title: 'Inspect Bearer leaked-item-token-abc123',
+              status: 'in_progress',
+              summary: 'Use sk-secret-item-999999999999',
+            },
+          ],
+          summary: 'Summary with Authorization: Bearer leaked-summary-token-xyz789',
+        },
+      });
+      assert(boardCall.isError !== true, 'MCP plan_board_update succeeds for orchestrator');
+      const boardText = (boardCall.content as any)[0].text as string;
+      assert(
+        !boardText.includes('leaked-item-token-abc123')
+          && !boardText.includes('sk-secret-item-999999999999')
+          && !boardText.includes('leaked-summary-token-xyz789'),
+        'plan_board_update redacts secrets in returned result',
+      );
+      assert(boardUpdates.length === 1, 'plan_board_update invokes persistence callback');
+      const persistedBoardJson = JSON.stringify(boardUpdates[0]);
+      assert(
+        !persistedBoardJson.includes('leaked-item-token-abc123')
+          && !persistedBoardJson.includes('sk-secret-item-999999999999')
+          && !persistedBoardJson.includes('leaked-summary-token-xyz789'),
+        'plan_board_update redacts item text and summary before persisting',
+      );
+      const emittedBoardJson = JSON.stringify(emittedBoardEvents);
+      assert(
+        emittedBoardEvents.length >= 1
+          && !emittedBoardJson.includes('leaked-item-token-abc123')
+          && !emittedBoardJson.includes('leaked-summary-token-xyz789'),
+        'plan_board_update redacts item text and summary before emitting on eventBus',
+      );
+      assert(
+        barrierCallbackResults.length === 1
+          && barrierCallbackResults[0]?.barrier?.coordinatorThreadId === parentAgentId,
+        'P1-03: /internal/control-plane/continuation-barrier invokes onContinuationBarrierRegistered',
+      );
+
+      // P1-08: Redact BEFORE truncating across 4,000-char summary and item title/detail/owner boundaries
+      const boundaryPadding = 'X'.repeat(3_980);
+      const boundarySecretSummary = `${boundaryPadding}-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAsecretkeymaterial\n-----END RSA PRIVATE KEY-----`;
+      const boundaryBoardRes = await fetch(`${cpOrigin}/internal/control-plane/plan-board`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${issued.token}` },
+        body: JSON.stringify({
+          items: [
+            {
+              id: 'item-boundary',
+              title: `${'T'.repeat(228)}sk-proj-titleboundarysecret12345`,
+              detail: `${'D'.repeat(990)}Authorization: Bearer detailboundarysecret999`,
+              owner: `${'O'.repeat(118)}ghp_ownerboundarysecret123456`,
+            },
+          ],
+          summary: boundarySecretSummary,
+        }),
+      });
+      assert(boundaryBoardRes.status === 200, 'P1-08: /internal/control-plane/plan-board accepts oversized input with boundary secrets');
+      const boundaryBoardJson = await boundaryBoardRes.json() as any;
+      const boundarySummary = String(boundaryBoardJson?.result?.summary || '');
+      const boundaryItem = boundaryBoardJson?.result?.items?.[0] || {};
+      assert(
+        !boundarySummary.includes('BEGIN RSA PRIVATE KEY')
+          && !boundarySummary.includes('secretkeymaterial')
+          && boundarySummary.includes('[REDACTED_SECRET]')
+          && boundarySummary.length <= 4_000,
+        'P1-08: plan-board summary redacts PEM key spanning 4000-char boundary BEFORE truncating',
+      );
+      assert(
+        !String(boundaryItem.title || '').includes('titleboundarysecret12345')
+          && !String(boundaryItem.detail || '').includes('detailboundarysecret999')
+          && !String(boundaryItem.owner || '').includes('ownerboundarysecret123456'),
+        'P1-08: plan-board item title, detail, and owner redact secrets BEFORE truncating',
+      );
+    } finally {
+      unsubBoard();
+      await mcpClient.close().catch(() => undefined);
+      await new Promise<void>((resolve) => cpServer.close(() => resolve()));
+      execSqlite.close();
+    }
+  }
 
   grants.revokeAgent(parentAgentId);
   assert(grants.authorize(`Bearer ${issued.token}`) === null, 'Agent grant is revoked when its runtime session ends');

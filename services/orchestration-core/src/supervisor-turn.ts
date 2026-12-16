@@ -329,22 +329,23 @@ export function normalizeSupervisorDecision(
   context: SupervisorTurnContext,
   options?: { reusePriorResearch?: boolean },
 ): OrchestratorDecision {
+  const { skipAutoQualityGates: _ignoredModelSkipGates, ...sanitizedDecision } = decision;
   const mode = effectiveWorkMode(context.workMode, context.userMessage, context.explicitCommand);
-  if (mode === 'research' && decision.action !== 'respond' && decision.action !== 'clarify') {
-    const researchers = (decision.delegations || []).filter((item) => item.role === 'researcher');
+  if (mode === 'research' && sanitizedDecision.action !== 'respond' && sanitizedDecision.action !== 'clarify') {
+    const researchers = (sanitizedDecision.delegations || []).filter((item) => item.role === 'researcher');
     const ids = new Set(researchers.map((item) => item.id));
-    return { ...decision, action: 'delegate', delegations: researchers.length ? researchers.map((item) => ({ ...item,
+    return { ...sanitizedDecision, action: 'delegate', delegations: researchers.length ? researchers.map((item) => ({ ...item,
       requiredCapabilities: ['read_file', 'grep_search', 'view_file'],
       dependsOnDelegationIds: (item.dependsOnDelegationIds || []).filter((id) => ids.has(id)),
     })) : [{ id: 'research-1', role: 'researcher', objective: context.userMessage, requiredCapabilities: ['read_file', 'grep_search', 'view_file'] }] };
   }
-  if (mode === 'plan' && decision.action !== 'clarify') {
-    return { ...decision, action: 'plan_only', delegations: decision.delegations?.length ? decision.delegations
+  if (mode === 'plan' && sanitizedDecision.action !== 'clarify') {
+    return { ...sanitizedDecision, action: 'plan_only', delegations: sanitizedDecision.delegations?.length ? sanitizedDecision.delegations
       : [{ id: 'plan-1', role: 'researcher', objective: context.userMessage, requiredCapabilities: ['research'] }] };
   }
-  const normalized = decision.action === 'delegate' && (mode === 'execute' || hasExplicitImplementationIntent(context))
-    ? { ...decision, action: 'execute' as const }
-    : decision;
+  const normalized = sanitizedDecision.action === 'delegate' && (mode === 'execute' || hasExplicitImplementationIntent(context))
+    ? { ...sanitizedDecision, action: 'execute' as const }
+    : sanitizedDecision;
   let delegations = [...(normalized.delegations || [])];
 
   if (normalized.action === 'delegate' && delegations.length === 0) {
@@ -539,7 +540,6 @@ export function parseSupervisorDecision(
     delegations: normalizeDelegations(parsed.delegations, action, resources),
     workerRoutes: normalizeWorkerRoutes(parsed.workerRoutes, resources),
     needsUserApproval: Boolean(parsed.needsUserApproval),
-    ...(parsed.skipAutoQualityGates === true ? { skipAutoQualityGates: true } : {}),
   };
 }
 
@@ -613,7 +613,6 @@ export function buildSupervisorDecisionPrompt(context: SupervisorTurnContext): s
     ...(context.orchestrationMode === 'prompt_driven'
       ? [
           '- PROMPT-DRIVEN ORCHESTRATION MODE IS ACTIVE: Follow the user prompt directly for which workers/subagents, roles, CLIs, and models to create. You may assign workers across ANY connected CLI/model in the live catalog below (Codex, Claude Code, Antigravity, OpenCode, Local/API).',
-          '- In prompt-driven mode, if the user asked for specific worker(s)/subagent(s) without requesting separate Reviewer or QA agents, you may set "skipAutoQualityGates": true so only the requested worker(s) execute without extra auto-generated Reviewer/QA tasks.',
         ]
       : []),
     '',
@@ -623,7 +622,6 @@ export function buildSupervisorDecisionPrompt(context: SupervisorTurnContext): s
     '  "response": "user-facing response when action is respond/clarify, otherwise a short intent summary",',
     '  "clarifyingQuestions": ["..."],',
     '  "needsUserApproval": false,',
-    ...(context.orchestrationMode === 'prompt_driven' ? ['  "skipAutoQualityGates": false,'] : []),
     '  "workerRoutes": { "researcher": { "modelCatalogId": "catalog-id", "reasoningLevel": "high", "fallbackCatalogIds": [], "reason": "..." } },',
     '  "delegations": [',
     '    {',
@@ -656,15 +654,17 @@ export function buildSupervisorDecisionPrompt(context: SupervisorTurnContext): s
     '',
     'Effective role-default specialists used when a task does not name one (or an explicit user profile selection):',
     JSON.stringify(defaultSpecialists),
-    ...(context.orchestrationMode !== 'prompt_driven' && context.routingDefaults && (context.routingDefaults.worker || context.routingDefaults.review)
+    ...(context.routingDefaults && (context.routingDefaults.worker || context.routingDefaults.review)
       ? [
           '',
-          'Tier routing defaults (user-configured subagent model preferences; explicit user selections take precedence over LLM route guesses):',
+          context.orchestrationMode === 'prompt_driven'
+            ? 'Tier routing defaults (user-configured subagent default preferences; use these as the default for worker/review roles unless the prompt explicitly requests a different model/CLI):'
+            : 'Tier routing defaults (user-configured subagent model preferences; explicit user selections take precedence over LLM route guesses):',
           ...(context.routingDefaults.worker?.modelCatalogId?.trim()
-            ? [`- Worker tier (researcher/builder subagents): the user explicitly selected "${context.routingDefaults.worker.modelCatalogId.trim()}"${context.routingDefaults.worker.reasoningLevel ? ` (reasoning: ${context.routingDefaults.worker.reasoningLevel})` : ''}. Plan the appropriate researcher/builder subagent tasks/roles to leverage this model and do NOT override it with unrelated models via routePreference or workerRoutes unless specifically requested.`]
+            ? [`- Worker tier (researcher/builder subagents): the user explicitly selected "${context.routingDefaults.worker.modelCatalogId.trim()}"${context.routingDefaults.worker.reasoningLevel ? ` (reasoning: ${context.routingDefaults.worker.reasoningLevel})` : ''}. ${context.orchestrationMode === 'prompt_driven' ? 'Use this default for researcher/builder tasks unless the prompt explicitly specifies another model or CLI.' : 'Plan the appropriate researcher/builder subagent tasks/roles to leverage this model and do NOT override it with unrelated models via routePreference or workerRoutes unless specifically requested.'}`]
             : []),
           ...(context.routingDefaults.review?.modelCatalogId?.trim()
-            ? [`- Review tier (reviewer/qa subagents): the user explicitly selected "${context.routingDefaults.review.modelCatalogId.trim()}"${context.routingDefaults.review.reasoningLevel ? ` (reasoning: ${context.routingDefaults.review.reasoningLevel})` : ''}. Plan the appropriate reviewer/qa subagent tasks/roles to leverage this model and do NOT override it with unrelated models via routePreference or workerRoutes unless specifically requested.`]
+            ? [`- Review tier (reviewer/qa subagents): the user explicitly selected "${context.routingDefaults.review.modelCatalogId.trim()}"${context.routingDefaults.review.reasoningLevel ? ` (reasoning: ${context.routingDefaults.review.reasoningLevel})` : ''}. ${context.orchestrationMode === 'prompt_driven' ? 'Use this default for reviewer/qa tasks unless the prompt explicitly specifies another model or CLI.' : 'Plan the appropriate reviewer/qa subagent tasks/roles to leverage this model and do NOT override it with unrelated models via routePreference or workerRoutes unless specifically requested.'}`]
             : []),
           JSON.stringify(context.routingDefaults),
         ]
@@ -797,6 +797,8 @@ export interface DecisionToTaskPlanOptions {
   routingDefaults?: OrchestratorRoutingDefaults;
   planningResources?: SupervisorPlanningResources;
   orchestrationMode?: OrchestrationMode;
+  /** Explicit server-side policy override only; model-parsed JSON cannot skip reviewer/QA gates. */
+  skipAutoQualityGates?: boolean;
 }
 
 function resolveTierRouteDefault(
@@ -880,11 +882,10 @@ function toStructuredTaskPlan(
     const effectiveSandboxTier = item.sandboxTier || roleToSandboxTier(item.role);
     const effectiveAccessMode: 'read-only' | 'workspace-write' = item.accessMode
       ?? (item.role === 'builder' ? 'workspace-write' : 'read-only');
+    const tierDefault = resolveTierRouteDefault(item.role, effectiveSandboxTier, options?.routingDefaults, options?.planningResources);
     const resolvedRoutePreference = options?.orchestrationMode === 'prompt_driven'
-      ? (item.routePreference || workerRoutes?.[item.role])
-      : (resolveTierRouteDefault(item.role, effectiveSandboxTier, options?.routingDefaults, options?.planningResources)
-        || item.routePreference
-        || workerRoutes?.[item.role]);
+      ? (item.routePreference || workerRoutes?.[item.role] || tierDefault)
+      : (tierDefault || item.routePreference || workerRoutes?.[item.role]);
     const structuredBrief: TaskBrief | undefined = hasStructuredBriefFields(item)
       ? {
           ...(item.taskBrief || {}),
@@ -1007,7 +1008,7 @@ export function decisionToTaskPlan(
       dependsOnDelegationIds: (item.dependsOnDelegationIds || []).filter((depId) => retainedIds.has(depId)),
     }));
 
-    if (!(options?.orchestrationMode === 'prompt_driven' && decision.skipAutoQualityGates === true)) {
+    if (options?.skipAutoQualityGates !== true) {
       for (const builder of builders) {
         let reviewerIdsForQa = explicitReviewerIdsByBuilder.get(builder.id) || [];
         if (!coveredByReviewer.has(builder.id)) {
@@ -1019,7 +1020,7 @@ export function decisionToTaskPlan(
             requiredCapabilities: ['code-review', 'security-review', 'architecture-review'],
             dependsOnDelegationIds: [builder.id],
             routePreference: options?.orchestrationMode === 'prompt_driven'
-              ? decision.workerRoutes?.reviewer
+              ? (decision.workerRoutes?.reviewer || resolveTierRouteDefault('reviewer', 'verify', options?.routingDefaults, options?.planningResources))
               : (resolveTierRouteDefault('reviewer', 'verify', options?.routingDefaults, options?.planningResources)
                 || decision.workerRoutes?.reviewer),
           });
@@ -1034,7 +1035,7 @@ export function decisionToTaskPlan(
             requiredCapabilities: ['testing', 'build', 'lint', 'validation'],
             dependsOnDelegationIds: reviewerIdsForQa.length ? reviewerIdsForQa : [builder.id],
             routePreference: options?.orchestrationMode === 'prompt_driven'
-              ? decision.workerRoutes?.qa
+              ? (decision.workerRoutes?.qa || resolveTierRouteDefault('qa', 'verify', options?.routingDefaults, options?.planningResources))
               : (resolveTierRouteDefault('qa', 'verify', options?.routingDefaults, options?.planningResources)
                 || decision.workerRoutes?.qa),
           });

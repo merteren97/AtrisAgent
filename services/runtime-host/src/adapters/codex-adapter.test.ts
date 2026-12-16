@@ -42,16 +42,33 @@ assertEqual(
   'Researcher Codex args explicitly preserve read-only, noninteractive approval, model, and reasoning configuration',
 );
 
-for (const role of ['orchestrator', 'researcher', 'reviewer', 'qa', 'builder', undefined]) {
-  const sandbox = role && role !== 'builder' ? 'read-only' : 'workspace-write';
+for (const role of ['orchestrator', 'researcher', 'reviewer', 'qa', 'builder', 'unknown-role', undefined]) {
+  const sandbox = role === 'builder' ? 'workspace-write' : 'read-only';
   const expected = ['exec', '--json', '--sandbox', sandbox, '-c', 'approval_policy="never"', '--skip-git-repo-check', 'Task'];
-  assertEqual(buildCodexExecArgs({ role }, 'Task'), expected, `${role || 'Default'} role retains existing root permission policy`);
-  assertEqual(buildCodexExecArgs({ role, planningControls: {} }, 'Task'), expected, `${role || 'Default'} role with empty planning controls retains existing policy`);
+  assertEqual(buildCodexExecArgs({ role }, 'Task'), expected, `${role || 'Default'} role enforces positive-grant permission policy`);
+  assertEqual(buildCodexExecArgs({ role, planningControls: {} }, 'Task'), expected, `${role || 'Default'} role with empty planning controls enforces positive-grant policy`);
+}
+for (const role of ['orchestrator', 'researcher', 'reviewer', 'qa', 'unknown-role', undefined]) {
+  assertEqual(
+    buildCodexExecArgs({ role, accessMode: 'workspace-write' }, 'Task')[3],
+    'read-only',
+    `${String(role)} cannot escalate via accessMode: 'workspace-write' without explicit server grant`,
+  );
 }
 assertEqual(
-  buildCodexExecArgs({ role: 'orchestrator', accessMode: 'workspace-write' }, 'Task')[3],
+  buildCodexExecArgs({ role: 'builder', accessMode: 'read-only' }, 'Task')[3],
+  'read-only',
+  'Builder may narrow accessMode to read-only',
+);
+assertEqual(
+  buildCodexExecArgs({ role: 'researcher', accessMode: 'workspace-write', planningScope: { workspaceId: 'w', planId: 'p', mode: 'planning_only' } }, 'Task')[3],
   'workspace-write',
-  'Existing explicit accessMode still overrides root role defaults',
+  'planning_only explicit server grant preserves workspace-write for planning chat',
+);
+assertEqual(
+  buildCodexExecArgs({ role: 'orchestrator', accessMode: 'workspace-write', explicitWriteGrant: true }, 'Task')[3],
+  'workspace-write',
+  'Explicit server write grant overrides default read-only ceiling when authorized',
 );
 
 const modes: Array<[CodexPermissionMode, string, string, string]> = [
@@ -61,14 +78,70 @@ const modes: Array<[CodexPermissionMode, string, string, string]> = [
   ['full-access', 'danger-full-access', 'never', 'user'],
 ];
 for (const [mode, sandbox, policy, reviewer] of modes) {
-  for (const role of ['researcher', 'orchestrator', 'builder']) {
-    const prompt = 'Research only; do not modify content';
+  const prompt = 'Implement and verify plan';
+  const fullAccessExtras: Partial<SpawnAgentOptions> = mode === 'full-access'
+    ? {
+      sessionId: 's-codex-mode',
+      policyRevision: 1,
+      expectedFullAccessScope: {
+        userId: 'u-1',
+        workspaceId: 'w',
+        sessionId: 's-codex-mode',
+        runtimeType: 'codex',
+        policyRevision: 1,
+        scope: 'planning',
+      },
+      fullAccessConfirmation: {
+        confirmed: true,
+        userId: 'u-1',
+        workspaceId: 'w',
+        sessionId: 's-codex-mode',
+        runtimeType: 'codex',
+        policyRevision: 1,
+        scope: 'planning',
+        confirmedAt: '2026-12-16T00:00:00.000Z',
+      },
+    }
+    : {};
+  assertEqual(
+    buildCodexExecArgs(
+      { role: 'builder', accessMode: 'workspace-write', planningControls: { codexPermissionMode: mode }, model: 'chosen-model', reasoningLevel: 'high', ...fullAccessExtras },
+      prompt,
+      ['-c', 'mcp_servers.atris.enabled=true'],
+    ),
+    ['exec', '--json', '--sandbox', sandbox, '-c', `approval_policy="${policy}"`, '-c', `approvals_reviewer="${reviewer}"`, '--skip-git-repo-check', '-c', 'mcp_servers.atris.enabled=true', '--model', 'chosen-model', '-c', 'model_reasoning_effort="high"', prompt],
+    `${mode} applies to writable builder with exact exec-supported arguments and preserves prompt/config`,
+  );
+  assertEqual(
+    buildCodexExecArgs(
+      { role: 'researcher', accessMode: 'workspace-write', planningScope: { workspaceId: 'w', planId: 'p', mode: 'planning_only' }, planningControls: { codexPermissionMode: mode }, model: 'chosen-model', reasoningLevel: 'high', ...fullAccessExtras },
+      prompt,
+      ['-c', 'mcp_servers.atris.enabled=true'],
+    ),
+    ['exec', '--json', '--sandbox', sandbox, '-c', `approval_policy="${policy}"`, '-c', `approvals_reviewer="${reviewer}"`, '--skip-git-repo-check', '-c', 'mcp_servers.atris.enabled=true', '--model', 'chosen-model', '-c', 'model_reasoning_effort="high"', prompt],
+    `${mode} applies to planning_only explicit write grant`,
+  );
+}
+
+for (const mode of ['ask-for-approval', 'approve-for-me', 'full-access'] as const) {
+  for (const role of ['researcher', 'orchestrator', 'reviewer', 'qa']) {
     assertEqual(
-      buildCodexExecArgs({ role, accessMode: 'read-only', planningControls: { codexPermissionMode: mode }, model: 'chosen-model', reasoningLevel: 'high' }, prompt, ['-c', 'mcp_servers.atris.enabled=true']),
-      ['exec', '--json', '--sandbox', sandbox, '-c', `approval_policy="${policy}"`, '-c', `approvals_reviewer="${reviewer}"`, '--skip-git-repo-check', '-c', 'mcp_servers.atris.enabled=true', '--model', 'chosen-model', '-c', 'model_reasoning_effort="high"', prompt],
-      `${mode} explicitly overrides ${role} sandbox defaults with exact exec-supported arguments and preserves prompt/config`,
+      buildCodexExecArgs({ role, planningControls: { codexPermissionMode: mode } }, 'Inspect')[3],
+      'read-only',
+      `Read-only role '${role}' stays read-only even when planningControls.codexPermissionMode is '${mode}'`,
+    );
+    assertEqual(
+      buildCodexAppServerArgs({ role, planningControls: { codexPermissionMode: mode } }, 'D:\\repo')
+        .find((arg) => arg.startsWith('sandbox_mode=')),
+      'sandbox_mode="read-only"',
+      `App-server read-only role '${role}' stays read-only even with '${mode}'`,
     );
   }
+  assertEqual(
+    buildCodexExecArgs({ role: 'builder', accessMode: 'read-only', planningControls: { codexPermissionMode: mode } }, 'Inspect')[3],
+    'read-only',
+    `Explicit accessMode: 'read-only' on builder stays read-only even when planningControls.codexPermissionMode is '${mode}'`,
+  );
 }
 
 for (const value of ['', 'never', 'danger-full-access', 'FULL-ACCESS', 'full-access" --dangerously-bypass-approvals-and-sandbox', null, 1, {}, ['full-access']]) {
@@ -233,4 +306,118 @@ child.emit('close', 0, null);
   });
   assert.equal(written.find((m) => m.id === 'unknown-1')?.error?.code, -32601);
   console.log('[PASS] Codex app-server readableRoots trust, trustProfile mapping, MCP approval classification, and server RPC handling');
+}
+
+// Phase P1B: Unified permissionMode mapping, auto_safe -> auto_review, read-only ceiling, and full_access confirmation clamping
+{
+  const autoSafeExec = buildCodexExecArgs(
+    { role: 'builder', accessMode: 'workspace-write', permissionMode: 'auto_safe' },
+    'Implement safely',
+  );
+  assert.ok(autoSafeExec.includes('workspace-write'));
+  assert.ok(autoSafeExec.includes('approval_policy="on-request"'));
+  assert.ok(autoSafeExec.includes('approvals_reviewer="auto_review"'), 'Codex auto_safe emits approvals_reviewer="auto_review"');
+
+  const autoSafeApp = buildCodexAppServerArgs(
+    { role: 'builder', accessMode: 'workspace-write', permissionMode: 'auto_safe' },
+    'D:\\repo',
+  );
+  assert.ok(autoSafeApp.includes('approvals_reviewer="auto_review"'), 'Codex app-server auto_safe emits approvals_reviewer="auto_review"');
+
+  const unconfirmedFullExec = buildCodexExecArgs(
+    { role: 'builder', accessMode: 'workspace-write', permissionMode: 'full_access' },
+    'Unconfirmed full access',
+  );
+  assert.ok(!unconfirmedFullExec.includes('danger-full-access'), 'unconfirmed full_access never emits danger-full-access');
+  assert.ok(unconfirmedFullExec.includes('workspace-write') && unconfirmedFullExec.includes('approval_policy="on-request"'));
+
+  const clampedReviewer = buildCodexAppServerArgs(
+    {
+      role: 'reviewer',
+      accessMode: 'workspace-write',
+      permissionMode: 'full_access',
+      sessionId: 's-codex-1',
+      policyRevision: 1,
+      fullAccessConfirmation: {
+        confirmed: true,
+        userId: 'u1',
+        workspaceId: 'w1',
+        sessionId: 's-codex-1',
+        runtimeType: 'codex',
+        policyRevision: 1,
+        scope: 'manual',
+        confirmedAt: '2026-12-16T00:00:00Z',
+      },
+    },
+    'D:\\repo',
+  );
+  assert.ok(clampedReviewer.includes('sandbox_mode="read-only"'), 'read-only role stays clamped to read-only even with full_access');
+
+  // P1-01: Legacy planningControls.codexPermissionMode='full-access' and missing/mismatched expectedFullAccessScope clamp to workspace-write + on-request
+  const legacyFullExec = buildCodexExecArgs(
+    { role: 'builder', accessMode: 'workspace-write', planningControls: { codexPermissionMode: 'full-access' } },
+    'Legacy unconfirmed full-access',
+  );
+  assert.ok(!legacyFullExec.includes('danger-full-access'), 'legacy planningControls full-access without confirmation clamps away from danger-full-access');
+  assert.ok(legacyFullExec.includes('workspace-write') && legacyFullExec.includes('approval_policy="on-request"'));
+
+  const legacyFullApp = buildCodexAppServerArgs(
+    { role: 'builder', accessMode: 'workspace-write', planningControls: { codexPermissionMode: 'full-access' } },
+    'D:\\repo',
+  );
+  assert.ok(legacyFullApp.includes('sandbox_mode="workspace-write"'), 'app-server legacy full-access without confirmation clamps to workspace-write');
+  assert.ok(legacyFullApp.includes('approval_policy="on-request"'));
+
+  const missingExpectedUserExec = buildCodexExecArgs(
+    {
+      role: 'builder',
+      accessMode: 'workspace-write',
+      permissionMode: 'full_access',
+      sessionId: 's-codex-neg',
+      policyRevision: 1,
+      expectedFullAccessScope: { workspaceId: 'w1', sessionId: 's-codex-neg', policyRevision: 1, scope: 'manual' },
+      fullAccessConfirmation: {
+        confirmed: true, userId: 'u1', workspaceId: 'w1', sessionId: 's-codex-neg',
+        runtimeType: 'codex', policyRevision: 1, scope: 'manual', confirmedAt: '2026-12-16T00:00:00Z',
+      },
+    },
+    'Missing expected userId',
+  );
+  assert.ok(!missingExpectedUserExec.includes('danger-full-access'), 'missing expected userId cannot self-validate from fullAccessConfirmation');
+  assert.ok(missingExpectedUserExec.includes('workspace-write') && missingExpectedUserExec.includes('approval_policy="on-request"'));
+
+  const mismatchedExpectedExec = buildCodexExecArgs(
+    {
+      role: 'builder',
+      accessMode: 'workspace-write',
+      permissionMode: 'full_access',
+      sessionId: 's-codex-neg-2',
+      policyRevision: 1,
+      expectedFullAccessScope: { userId: 'u-server', workspaceId: 'w1', sessionId: 's-codex-neg-2', policyRevision: 1, scope: 'manual' },
+      fullAccessConfirmation: {
+        confirmed: true, userId: 'u-other', workspaceId: 'w1', sessionId: 's-codex-neg-2',
+        runtimeType: 'codex', policyRevision: 1, scope: 'manual', confirmedAt: '2026-12-16T00:00:00Z',
+      },
+    },
+    'Mismatched userId',
+  );
+  assert.ok(!mismatchedExpectedExec.includes('danger-full-access'), 'mismatched expectedFullAccessScope clamps to workspace-write');
+
+  const validFullExec = buildCodexExecArgs(
+    {
+      role: 'builder',
+      accessMode: 'workspace-write',
+      permissionMode: 'full_access',
+      sessionId: 's-codex-pos',
+      policyRevision: 2,
+      expectedFullAccessScope: { userId: 'u1', workspaceId: 'w1', sessionId: 's-codex-pos', runtimeType: 'codex', policyRevision: 2, scope: 'manual' },
+      fullAccessConfirmation: {
+        confirmed: true, userId: 'u1', workspaceId: 'w1', sessionId: 's-codex-pos',
+        runtimeType: 'codex', policyRevision: 2, scope: 'manual', confirmedAt: '2026-12-16T00:00:00Z',
+      },
+    },
+    'Valid full access',
+  );
+  assert.ok(validFullExec.includes('danger-full-access') && validFullExec.includes('approval_policy="never"'));
+  console.log('[PASS] Codex Phase P1B unified permission translation and full_access clamping');
 }

@@ -1,12 +1,18 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
-import { Columns2, LayoutGrid, Loader2, MessageSquare, ShieldAlert, Users } from 'lucide-react';
-import { Badge } from '@/components/ui/badge';
+import { Columns2, Loader2 } from 'lucide-react';
+import { trustProfileToUnifiedPermissionMode } from '@atris-agent-code/domain';
 import { Button } from '@/components/ui/button';
+import { UnifiedWorkspaceBar, formatCoordinatorSummary, requestExecutionHandoff } from '@/components/shared/UnifiedWorkspaceBar';
+import { TierRoutingPopover } from './tier-routing-popover';
 import { ScopedChatInspector, type ScopedInspectorSubTab } from './scoped-chat-inspector';
-import { useOrchestrationGraphStore, type OrchestratorLayoutPreset } from '@/stores/orchestration-graph-store';
+import { useOrchestrationGraphStore } from '@/stores/orchestration-graph-store';
 import { useMissionStore } from '@/stores/mission-store';
 import { useAgentStore } from '@/stores/agent-store';
 import { useSettingsStore } from '@/stores/settings-store';
+import { useWorkspaceStore } from '@/stores/workspace-store';
+import { useAccountStore } from '@/stores/account-store';
+import { useOrchestratorPreferences } from '@/stores/orchestrator-preferences-store';
+import { useManualStore } from '@/stores/manual-store';
 import { cn } from '@/lib/utils';
 import { useI18n } from '@/stores/language-store';
 
@@ -38,10 +44,36 @@ export function OrchestratorWorkspace() {
 
   const [splitPercent, setSplitPercent] = useState(DEFAULT_SPLIT_RATIO);
   const [subTab, setSubTab] = useState<ScopedInspectorSubTab>('chat');
+  const [handingOff, setHandingOff] = useState(false);
+  const [handoffError, setHandoffError] = useState<string | null>(null);
+  const [handoffUncertain, setHandoffUncertain] = useState(false);
+  const [scopedFullAccessByIdentity, setScopedFullAccessByIdentity] = useState<Record<string, boolean>>({});
+  const handoffIdempotencyRef = useRef<{ sourceKey: string; key: string } | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const draggingRef = useRef(false);
 
+  const workspaceId = useWorkspaceStore((state) => state.activeWorkspaceId);
+  const { preferences, updatePreferences } = useOrchestratorPreferences();
+  const discoveredModels = useAccountStore((state) => state.discoveredModels);
+  const selectedCoordinatorModel = discoveredModels.find((m) => m.catalogId === preferences.selectedModel);
+  const coordinatorLabel = formatCoordinatorSummary({
+    runtimeType: selectedCoordinatorModel?.runtimeType,
+    model: selectedCoordinatorModel?.name,
+    reasoning: preferences.reasoningLevel,
+    t,
+  });
+
   const mission = missions.find((m) => m.id === activeMissionId);
+  const isV4Thread = Boolean(
+    (mission as { engine?: string } | undefined)?.engine === 'v4_thread'
+    || (snapshot?.mission as { engine?: string } | undefined)?.engine === 'v4_thread'
+    || (snapshot as { engine?: string } | undefined)?.engine === 'v4_thread',
+  );
+  const isIsolated = Boolean(
+    snapshot?.tasks.some((task) => Boolean(task.worktreeId))
+    || snapshot?.agents.some((agent) => Boolean(agent.worktreeId) || agent.workspaceMode === 'worktree' || agent.workspaceMode === 'isolated'),
+  );
+  const isReadOnlyWorkMode = preferences.workMode === 'research' || preferences.workMode === 'plan';
   const runningWorkers = activeMissionId
     ? (snapshot?.agents.filter((a) => a.status === 'running').length
       ?? agents.filter((a) => a.missionId === activeMissionId && a.status === 'running').length)
@@ -126,71 +158,170 @@ export function OrchestratorWorkspace() {
     }
   };
 
+  const handleSwitchToDirect = useCallback(() => {
+    setHandoffError(null);
+    setHandoffUncertain(false);
+    // Switch mode without disposing any parked ManualTerminal xterm instances.
+    useManualStore.getState().setMode('manual');
+  }, []);
+
+  const handleHandoffToDirect = useCallback(async () => {
+    if (!activeMissionId || handingOff) return;
+    const sourceKey = `${workspaceId || ''}:${activeMissionId}`;
+    const idempotencyKey = handoffIdempotencyRef.current?.sourceKey === sourceKey
+      ? handoffIdempotencyRef.current.key
+      : crypto.randomUUID();
+    handoffIdempotencyRef.current = { sourceKey, key: idempotencyKey };
+    setHandingOff(true);
+    setHandoffError(null);
+    setHandoffUncertain(false);
+    try {
+      const result = await requestExecutionHandoff({
+        fromMode: 'orchestrator',
+        toMode: 'direct',
+        workspaceId,
+        missionId: activeMissionId,
+        sourceId: activeMissionId,
+        idempotencyKey,
+        runtimeType: selectedCoordinatorModel?.runtimeType,
+        catalogId: selectedCoordinatorModel?.catalogId,
+      });
+      if (!result.ok) {
+        if (!result.uncertain) {
+          handoffIdempotencyRef.current = null;
+        }
+        setHandoffUncertain(Boolean(result.uncertain));
+        setHandoffError(result.error || t('Could not hand off to Direct mode.'));
+        return;
+      }
+      handoffIdempotencyRef.current = null;
+      const manualStore = useManualStore.getState();
+      if (result.conversation) {
+        manualStore.select(result.conversation);
+        manualStore.setMode('manual');
+        if (result.agentId) {
+          manualStore.selectAgent(result.conversation.id, result.agentId);
+        }
+      } else if (result.conversationId && workspaceId) {
+        await manualStore.refresh(workspaceId);
+        const match = (useManualStore.getState().conversations[workspaceId] || []).find(
+          (item) => item.id === result.conversationId,
+        );
+        if (match) {
+          manualStore.select(match);
+          manualStore.setMode('manual');
+          if (result.agentId) {
+            manualStore.selectAgent(match.id, result.agentId);
+          }
+        } else {
+          useManualStore.setState((state) => ({
+            mode: 'manual',
+            activeByWorkspace: {
+              ...state.activeByWorkspace,
+              [workspaceId]: result.conversationId!,
+            },
+            ...(result.agentId
+              ? {
+                  agentByConversation: {
+                    ...state.agentByConversation,
+                    [result.conversationId!]: result.agentId,
+                  },
+                }
+              : {}),
+          }));
+        }
+      } else {
+        manualStore.setMode('manual');
+      }
+    } finally {
+      setHandingOff(false);
+    }
+  }, [activeMissionId, handingOff, selectedCoordinatorModel?.catalogId, selectedCoordinatorModel?.runtimeType, t, workspaceId]);
+
+  const permissionScopeKey = activeMissionId
+    ? `mission:${activeMissionId}`
+    : `workspace:${workspaceId || 'default'}`;
+  const hasScopedFullAccess = !isV4Thread && Boolean(scopedFullAccessByIdentity[permissionScopeKey]);
+
   const showCanvas = Boolean(activeMissionId && (layoutPreset === 'split' || layoutPreset === 'canvas'));
   const showChat = !activeMissionId || layoutPreset === 'split' || layoutPreset === 'chat';
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      {/* Compact top workspace bar */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card/40 px-3 py-1.5">
-        <div className="flex items-center gap-1 rounded-lg border border-border/70 bg-muted/30 p-0.5" role="group" aria-label={t('Workspace layout')}>
-          {([
-            { id: 'chat', label: 'Chat', icon: MessageSquare },
-            { id: 'split', label: 'Split', icon: Columns2 },
-            { id: 'canvas', label: 'Canvas', icon: LayoutGrid },
-          ] as Array<{ id: OrchestratorLayoutPreset; label: string; icon: typeof MessageSquare }>).map((preset) => (
-            <button
-              key={preset.id}
-              type="button"
-              aria-pressed={layoutPreset === preset.id}
-              disabled={!activeMissionId && preset.id !== 'chat'}
-              onClick={() => setLayoutPreset(preset.id, { missionId: activeMissionId ?? undefined, manual: true })}
-              className={cn(
-                'flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-45',
-                layoutPreset === preset.id
-                  ? 'bg-background text-foreground shadow-xs'
-                  : 'text-muted-foreground hover:text-foreground',
-              )}
-            >
-              <preset.icon className="h-3.5 w-3.5" />
-              <span>{t(preset.label)}</span>
-            </button>
-          ))}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {pendingApprovals.length > 0 && (
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={handleJumpToApproval}
-              className="h-7 gap-1.5 border-amber-500/40 bg-amber-500/10 px-2.5 text-xs text-amber-700 hover:bg-amber-500/20 hover:text-amber-800 dark:text-amber-300 dark:hover:text-amber-200"
-            >
-              <ShieldAlert className="h-3.5 w-3.5" />
-              <span>
-                {pendingApprovals.length === 1
-                  ? t('{count} Pending Approval', { count: pendingApprovals.length })
-                  : t('{count} Pending Approvals', { count: pendingApprovals.length })}
-              </span>
-            </Button>
-          )}
-
-          {activeMissionId && (
-            <div className="flex items-center gap-2 text-xs text-muted-foreground">
-              <span className="inline-flex items-center gap-1">
-                <Users className="h-3.5 w-3.5" />
-                <span>{t('{count} active', { count: runningWorkers })}</span>
-              </span>
-              {mission?.status && (
-                <Badge variant="outline" className="h-5 px-2 text-[10px] capitalize">
-                  {t(mission.status.replace(/_/g, ' '))}
-                </Badge>
-              )}
-            </div>
-          )}
-        </div>
-      </div>
+      <UnifiedWorkspaceBar
+        mode="orchestrator"
+        onModeChange={(nextMode) => {
+          if (nextMode === 'direct') handleSwitchToDirect();
+        }}
+        canHandoff={Boolean(activeMissionId)}
+        handingOff={handingOff}
+        onHandoff={() => void handleHandoffToDirect()}
+        handoffError={handoffError}
+        handoffUncertain={handoffUncertain}
+        coordinatorLabel={coordinatorLabel}
+        teamDefaultsSlot={<TierRoutingPopover />}
+        isV4Thread={isV4Thread}
+        layoutPreset={layoutPreset}
+        onLayoutPresetChange={(preset) => setLayoutPreset(preset, { missionId: activeMissionId ?? undefined, manual: true })}
+        layoutMissionActive={Boolean(activeMissionId)}
+        isolated={isIsolated}
+        activeWorkersCount={activeMissionId ? runningWorkers : undefined}
+        missionStatus={activeMissionId ? mission?.status : undefined}
+        pendingApprovalsCount={pendingApprovals.length}
+        onJumpToApproval={handleJumpToApproval}
+        permissionProps={{
+          scopeKey: permissionScopeKey,
+          scopeType: activeMissionId ? 'mission' : 'workspace',
+          runtimeType: selectedCoordinatorModel?.runtimeType || 'codex',
+          role: isV4Thread ? 'orchestrator' : (isReadOnlyWorkMode ? 'researcher' : 'builder'),
+          scope: 'orchestrator',
+          workspaceId,
+          sessionId: activeMissionId ?? undefined,
+          isolated: isIsolated,
+          initialMode: isV4Thread
+            ? 'read_only'
+            : hasScopedFullAccess
+              ? 'full_access'
+              : isReadOnlyWorkMode
+                ? 'read_only'
+                : trustProfileToUnifiedPermissionMode(
+                    preferences.trustMode === 'Autonomous' ? 'auto' : 'ask',
+                  ),
+          onApplyMode: (nextMode, context) => {
+            if (nextMode === 'full_access') {
+              // Keep full_access scoped strictly to this execution identity; never mutate global Autonomous.
+              if (context.fullAccessConfirmed && !isV4Thread) {
+                setScopedFullAccessByIdentity((prev) => ({
+                  ...prev,
+                  [permissionScopeKey]: true,
+                }));
+              }
+              return;
+            }
+            setScopedFullAccessByIdentity((prev) => {
+              if (!prev[permissionScopeKey]) return prev;
+              const { [permissionScopeKey]: _removed, ...rest } = prev;
+              return rest;
+            });
+            if (isV4Thread) {
+              return;
+            }
+            if (nextMode === 'read_only') {
+              updatePreferences({ workMode: 'plan' });
+              return;
+            }
+            const nextTrustMode = nextMode === 'auto_safe'
+              ? 'Autonomous'
+              : preferences.trustMode === 'Autonomous'
+                ? 'Balanced'
+                : preferences.trustMode;
+            updatePreferences({
+              trustMode: nextTrustMode,
+              ...(isReadOnlyWorkMode ? { workMode: 'auto' } : {}),
+            });
+          },
+        }}
+      />
 
       {/* 2-pane split / single-pane content */}
       <div ref={containerRef} className="relative flex min-h-0 min-w-0 flex-1 flex-col gap-2 p-2 sm:p-2.5 lg:flex-row lg:gap-0">

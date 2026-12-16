@@ -31,7 +31,7 @@ const SAFE_METADATA_KEYS = new Set([
   'schemaVersion',
 ]);
 
-const SECRET_MARKER_HINT = /-----BEGIN |[:=]|eyJ|AKIA|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)/;
+const SECRET_MARKER_HINT = /-----BEGIN |[:=]|eyJ|AKIA|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)|\bBearer\s+/i;
 
 const PEM_BEGIN_PREFIX = '-----BEGIN ';
 const PEM_FOOTER_PREFIX = '-----END ';
@@ -107,11 +107,12 @@ function redactPemPrivateKeyBlocks(value: string): string {
 }
 
 export function redactSensitiveString(value: string): string {
-  if (value.length < 12 || !SECRET_MARKER_HINT.test(value)) return value;
+  if (value.length < 8 || !SECRET_MARKER_HINT.test(value)) return value;
   let result = value.includes(PEM_BEGIN_PREFIX) ? redactPemPrivateKeyBlocks(value) : value;
   if (result.includes(':')) {
     result = result.replace(/Authorization:\s*(?:Bearer|Basic)\s+[^\s"'\r\n]+/gi, 'Authorization: [REDACTED]');
   }
+  result = result.replace(/\b(Bearer\s+)[^\s"'`\r\n]+/gi, `$1${REDACTED}`);
   result = result.replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{12,}|AKIA[0-9A-Z]{16})\b/g, REDACTED);
   if (result.includes('eyJ')) {
     result = result.replace(/\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b/g, REDACTED);
@@ -133,15 +134,18 @@ export function redactSensitiveValue(value: unknown, seen = new WeakSet<object>(
   if (seen.has(value)) return '[REDACTED_CIRCULAR]';
   seen.add(value);
 
-  const output: Record<string, unknown> = {};
+  const output = new Map<string, unknown>();
   for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      continue;
+    }
     if (SAFE_METADATA_KEYS.has(key) && (typeof item !== 'object' || item === null)) {
-      output[key] = item;
+      output.set(key, item);
     } else {
-      output[key] = isSensitiveEventKey(key) ? REDACTED : redactSensitiveValue(item, seen);
+      output.set(key, isSensitiveEventKey(key) ? REDACTED : redactSensitiveValue(item, seen));
     }
   }
-  return output;
+  return Object.fromEntries(output);
 }
 
 export { REDACTED as REDACTED_SECRET_VALUE };

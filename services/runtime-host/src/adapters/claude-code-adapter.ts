@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { ChildProcess } from 'child_process';
 import { StringDecoder } from 'node:string_decoder';
 import type { LocalEventBus } from '@atris-agent-code/event-bus';
@@ -23,11 +26,11 @@ import type {
 import {
   appendStagedAttachmentsToPrompt,
   BaseRuntimeAdapter,
-  isReadOnlyAgentRole,
   stageWorkspaceAttachments,
   type SessionContinuityCapabilities,
   type SpawnAgentOptions,
 } from './base-adapter';
+import { translatePermissionForRuntime } from '../permission-translator';
 import {
   appendControlPlaneInstructions,
   claudeAllowedMcpTools,
@@ -49,15 +52,107 @@ interface PendingAuth {
   error?: string;
 }
 
+export type ClaudeSpawnOptions = SpawnAgentOptions & {
+  requireVerifiedResume?: boolean;
+};
+
+export function isValidClaudeProviderSessionId(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0) return false;
+  if (value.startsWith('-')) return false;
+  if (/[\s\x00-\x1f\x7f]/.test(value)) return false;
+  return true;
+}
+
+export function canonicalizeClaudeCwd(cwd: string): string {
+  const resolved = path.resolve(cwd);
+  try {
+    return fs.realpathSync.native(resolved);
+  } catch {
+    let current = resolved;
+    const tail: string[] = [];
+    while (true) {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        try {
+          return fs.realpathSync(resolved);
+        } catch {
+          return resolved;
+        }
+      }
+      tail.unshift(path.basename(current));
+      current = parent;
+      try {
+        return path.join(fs.realpathSync.native(current), ...tail);
+      } catch {
+        // Walk up until an existing ancestor can be canonicalized.
+      }
+    }
+  }
+}
+
+function buildClaudeControlPlaneKey(
+  options: Pick<SpawnAgentOptions, 'missionId' | 'taskId' | 'role' | 'enableCoordinationMcp' | 'planningScope'>,
+  controlPlane: PreparedControlPlaneSession | undefined,
+  agentInstanceId: string,
+): string {
+  if (!controlPlane) {
+    if (!options.planningScope && options.enableCoordinationMcp === false) {
+      return 'none';
+    }
+    const digest = createHash('sha256')
+      .update(JSON.stringify({
+        missionId: options.missionId,
+        taskId: options.taskId,
+        agentInstanceId,
+        role: String(options.role || 'builder'),
+        planningScope: options.planningScope ?? null,
+      }))
+      .digest('hex')
+      .slice(0, 24);
+    return options.planningScope ? `plan:${digest}` : `unconfigured:${digest}`;
+  }
+  const digest = createHash('sha256')
+    .update(JSON.stringify({
+      missionId: options.missionId,
+      taskId: options.taskId,
+      agentInstanceId,
+      role: String(options.role || 'builder'),
+      endpoint: controlPlane.endpoint,
+      serverName: controlPlane.serverName,
+      planningScope: controlPlane.planningScope ?? null,
+      token: controlPlane.token,
+      runtimeToken: controlPlane.runtimeToken ?? null,
+    }))
+    .digest('hex')
+    .slice(0, 24);
+  return `grant:${digest}`;
+}
+
 export class ClaudeCodeAdapter extends BaseRuntimeAdapter {
   readonly id = 'claude_code';
   readonly name = 'Claude Code';
   readonly runtimeType: RuntimeType = 'claude_code';
 
   private authFlows = new Map<string, PendingAuth>();
-  private sessionContext = new Map<string, { missionId: string; taskId: string }>();
+  private sessionContext = new Map<string, {
+    missionId: string;
+    taskId: string;
+    profileId: string;
+    canonicalCwd: string;
+    role: string;
+    policyFingerprint: string;
+    controlPlaneKey: string;
+  }>();
+  private ownedProviderSessions = new Map<string, {
+    profileId: string;
+    canonicalCwd: string;
+    role: string;
+    policyFingerprint: string;
+    controlPlaneKey: string;
+  }>();
   private toolNamesBySession = new Map<string, Map<string, string>>();
   private terminalSessions = new Set<string>();
+  private supportsAutoModeByProfile = new Map<string, boolean>();
 
   constructor(
     eventBus?: LocalEventBus,
@@ -102,14 +197,98 @@ export class ClaudeCodeAdapter extends BaseRuntimeAdapter {
     };
   }
 
-  override async probeProviderSession(providerSessionId: string): Promise<boolean> {
-    return Boolean(providerSessionId && typeof providerSessionId === 'string' && providerSessionId.trim());
+  getSessionTransport(sessionId: string): 'resumable-process' | undefined {
+    if (this.activeSessions.has(sessionId) || this.activeProcesses.has(sessionId)) {
+      return 'resumable-process';
+    }
+    return undefined;
+  }
+
+  override async probeProviderSession(
+    providerSessionId: string,
+    context?: {
+      profileId?: string;
+      accountProfileId?: string;
+      cwd?: string;
+      policyFingerprint?: string;
+      role?: string;
+      controlPlaneKey?: string;
+      controlPlaneEnabled?: boolean;
+    },
+  ): Promise<boolean> {
+    if (!isValidClaudeProviderSessionId(providerSessionId)) {
+      return false;
+    }
+    const owned = this.ownedProviderSessions.get(providerSessionId);
+    if (!owned) {
+      return false;
+    }
+    if (context) {
+      const hasProfile = typeof context.profileId === 'string';
+      const hasAccount = typeof context.accountProfileId === 'string';
+      const profileFromOption = hasProfile ? context.profileId!.trim() : '';
+      const accountFromOption = hasAccount ? context.accountProfileId!.trim() : '';
+      if ((hasProfile && !profileFromOption) || (hasAccount && !accountFromOption)) {
+        return false;
+      }
+      if (profileFromOption && accountFromOption && profileFromOption !== accountFromOption) {
+        return false;
+      }
+      if (typeof context.cwd === 'string' && !context.cwd.trim()) {
+        return false;
+      }
+      if (typeof context.policyFingerprint === 'string' && !context.policyFingerprint.trim()) {
+        return false;
+      }
+      if (typeof context.role === 'string' && !context.role.trim()) {
+        return false;
+      }
+      if (typeof context.controlPlaneKey === 'string' && !context.controlPlaneKey.trim()) {
+        return false;
+      }
+      const expectedProfile = accountFromOption || profileFromOption;
+      if (expectedProfile && owned.profileId !== expectedProfile) {
+        return false;
+      }
+      if (typeof context.cwd === 'string' && owned.canonicalCwd !== canonicalizeClaudeCwd(context.cwd)) {
+        return false;
+      }
+      if (typeof context.policyFingerprint === 'string' && owned.policyFingerprint !== context.policyFingerprint) {
+        return false;
+      }
+      if (typeof context.role === 'string' && owned.role !== context.role.trim()) {
+        return false;
+      }
+      const rawControlPlaneKey = typeof context.controlPlaneKey === 'string' ? context.controlPlaneKey.trim() : '';
+      if (rawControlPlaneKey) {
+        if (context.controlPlaneEnabled === false && rawControlPlaneKey !== 'none') {
+          return false;
+        }
+        if (context.controlPlaneEnabled === true && rawControlPlaneKey === 'none') {
+          return false;
+        }
+        if (owned.controlPlaneKey !== rawControlPlaneKey) {
+          return false;
+        }
+      } else if (context.controlPlaneEnabled === false) {
+        if (owned.controlPlaneKey !== 'none') {
+          return false;
+        }
+      } else if (context.controlPlaneEnabled === true) {
+        return false;
+      }
+    }
+    return true;
   }
 
   async probeCapabilities(profileId?: string): Promise<CapabilitySnapshot> {
     const install = await this.discoverInstallation();
     if (!install.installed) return this.emptyCapabilities();
     const help = (await getHelpText('claude', this.env(profileId))).toLowerCase();
+    this.supportsAutoModeByProfile.set(
+      profileId || 'default',
+      /(?:--permission-mode[^\r\n]*\bauto\b|choices:[^\r\n]*\bauto\b|\bdontask\b[^\r\n]*\bauto\b|\bacceptedits\b[^\r\n]*\bauto\b)/i.test(help),
+    );
     return {
       structuredEventStreaming: /stream-json/.test(help),
       sessionResume: /--resume/.test(help) || /--continue/.test(help),
@@ -320,7 +499,10 @@ export class ClaudeCodeAdapter extends BaseRuntimeAdapter {
     throw new Error('Interactive Claude approval callbacks require a configured permission-prompt tool and are not enabled in this CLI adapter yet.');
   }
 
-  async spawnAgent(options: SpawnAgentOptions): Promise<AgentSession> {
+  async spawnAgent(options: ClaudeSpawnOptions): Promise<AgentSession> {
+    if (options.providerSessionId !== undefined && options.providerSessionId !== '' && !isValidClaudeProviderSessionId(options.providerSessionId)) {
+      throw new Error('Invalid Claude Code providerSessionId.');
+    }
     const capabilities = await this.probeCapabilities(options.profileId);
     if (!capabilities.structuredEventStreaming) {
       throw new Error('Installed Claude Code does not support `--output-format stream-json`. Update Claude Code before using background agents.');
@@ -329,7 +511,66 @@ export class ClaudeCodeAdapter extends BaseRuntimeAdapter {
     const cwd = options.worktreePath || options.cwd || process.cwd();
     const controlPlane = prepareControlPlaneSession(options, sessionId);
     const mcpConfig = createClaudeMcpConfig(controlPlane);
-    const readOnly = isReadOnlyAgentRole(options.role) && options.accessMode !== 'workspace-write';
+    const supportsClaudeAutoMode = this.supportsAutoModeByProfile.get(options.profileId || 'default') ?? false;
+    const translated = translatePermissionForRuntime({
+      runtimeType: 'claude_code',
+      transport: 'resumable-process',
+      role: options.role,
+      permissionMode: options.permissionMode,
+      accessMode: options.accessMode,
+      explicitWriteGrant: Boolean(
+        options.explicitWriteGrant
+        || options.planningScope?.mode === 'planning_only'
+        || controlPlane?.planningScope?.mode === 'planning_only',
+      ),
+      planningScope: options.planningScope,
+      planningControls: options.planningControls,
+      trustProfile: options.trustProfile,
+      fullAccessConfirmation: options.fullAccessConfirmation,
+      expectedFullAccessScope: options.expectedFullAccessScope,
+      sessionId,
+      policyRevision: options.policyRevision,
+      isolated: options.isolated,
+      worktreePath: options.worktreePath,
+      cwd,
+      capabilities: {
+        reasoningControl: capabilities.reasoningControl,
+        supportsClaudeAutoMode,
+        nativeSubAgent: capabilities.nativeSubAgent,
+      },
+      profileCapabilities: options.profileCapabilities,
+      enableCoordinationMcp: options.enableCoordinationMcp,
+    });
+    const readOnly = translated.effectivePolicy.effectiveMode === 'read_only';
+    const profileId = options.profileId || 'default';
+    const canonicalCwd = canonicalizeClaudeCwd(cwd);
+    const role = String(options.role || 'builder');
+    const policyFingerprint = translated.policyFingerprint;
+    const controlPlaneKey = buildClaudeControlPlaneKey(options, controlPlane, sessionId);
+    let effectiveProviderSessionId = options.providerSessionId;
+    if (effectiveProviderSessionId) {
+      const owned = this.ownedProviderSessions.get(effectiveProviderSessionId);
+      const matchesOwned = Boolean(
+        owned
+        && owned.profileId === profileId
+        && owned.canonicalCwd === canonicalCwd
+        && owned.role === role
+        && owned.policyFingerprint === policyFingerprint
+        && owned.controlPlaneKey === controlPlaneKey,
+      );
+      if (!owned || !matchesOwned) {
+        if (options.requireVerifiedResume) {
+          mcpConfig.cleanup();
+          revokeControlPlaneAgent(sessionId);
+          throw new Error(
+            owned
+              ? 'Claude Code providerSessionId ownership mismatch; refusing cross-context resume.'
+              : 'Claude Code providerSessionId ownership could not be verified; refusing unverified resume.',
+          );
+        }
+        effectiveProviderSessionId = undefined;
+      }
+    }
     const stagedAttachments = stageWorkspaceAttachments(cwd, options.attachments, {
       readOnly,
       sessionId,
@@ -339,10 +580,17 @@ export class ClaudeCodeAdapter extends BaseRuntimeAdapter {
       stagedAttachments.staged,
     );
     const extraReadableRoots = readOnly && stagedAttachments.stageDir ? [stagedAttachments.stageDir] : [];
-    const args = buildClaudeSpawnArgs(options, prompt, capabilities, mcpConfig.path, controlPlane, extraReadableRoots);
+    const args = buildClaudeSpawnArgs(
+      { ...options, providerSessionId: effectiveProviderSessionId, sessionId, cwd },
+      prompt,
+      { ...capabilities, supportsClaudeAutoMode },
+      mcpConfig.path,
+      controlPlane,
+      extraReadableRoots,
+    );
 
     const session: AgentSession = {
-      id: sessionId, agentInstanceId: sessionId, runtimeSessionId: options.providerSessionId || '',
+      id: sessionId, agentInstanceId: sessionId, runtimeSessionId: effectiveProviderSessionId || '',
       startedAt: new Date().toISOString(), endedAt: null,
     };
 
@@ -367,7 +615,15 @@ export class ClaudeCodeAdapter extends BaseRuntimeAdapter {
     }
 
     this.activeSessions.set(sessionId, session);
-    this.sessionContext.set(sessionId, { missionId: options.missionId, taskId: options.taskId });
+    this.sessionContext.set(sessionId, {
+      missionId: options.missionId,
+      taskId: options.taskId,
+      profileId,
+      canonicalCwd,
+      role,
+      policyFingerprint,
+      controlPlaneKey,
+    });
     this.toolNamesBySession.set(sessionId, new Map());
     this.terminalSessions.delete(sessionId);
     this.registerProcess(sessionId, child);
@@ -441,9 +697,16 @@ export class ClaudeCodeAdapter extends BaseRuntimeAdapter {
     let message: any;
     try { message = JSON.parse(line); } catch { return; }
     const timestamp = new Date().toISOString();
-    if (message.session_id) {
+    if (typeof message.session_id === 'string' && isValidClaudeProviderSessionId(message.session_id)) {
       const session = this.activeSessions.get(sessionId);
       if (session) session.runtimeSessionId = message.session_id;
+      this.ownedProviderSessions.set(message.session_id, {
+        profileId: context.profileId,
+        canonicalCwd: context.canonicalCwd,
+        role: context.role,
+        policyFingerprint: context.policyFingerprint,
+        controlPlaneKey: context.controlPlaneKey,
+      });
     }
     if (message.type === 'assistant') {
       const blocks = message.message?.content || message.content || [];
@@ -538,54 +801,61 @@ function correlationFields(message: Record<string, any>): { runId?: string; atte
   };
 }
 
-const CLAUDE_BUILDER_SAFE_TOOLS = ['Bash', 'Read', 'Edit', 'Write', 'MultiEdit', 'Glob', 'Grep'] as const;
-const CLAUDE_READ_ONLY_TOOLS = ['Read', 'Glob', 'Grep'] as const;
-const CLAUDE_READ_ONLY_GIT_TOOLS = [
-  'Bash(git status:*)',
-  'Bash(git diff:*)',
-  'Bash(git log:*)',
-  'Bash(git show:*)',
-] as const;
-const SHELL_CAPABILITY_HINTS = new Set(['run_command', 'testing', 'build', 'lint']);
-
 export function buildClaudeSpawnArgs(
-  options: Pick<SpawnAgentOptions, 'model' | 'reasoningLevel' | 'role' | 'accessMode' | 'providerSessionId' | 'profileCapabilities' | 'readableRoots'>,
+  options: Pick<SpawnAgentOptions, 'model' | 'reasoningLevel' | 'role' | 'accessMode' | 'planningScope' | 'explicitWriteGrant' | 'providerSessionId' | 'profileCapabilities' | 'readableRoots' | 'permissionMode' | 'fullAccessConfirmation' | 'expectedFullAccessScope' | 'policyRevision' | 'isolated' | 'worktreePath' | 'cwd' | 'trustProfile' | 'sessionId' | 'enableCoordinationMcp' | 'planningControls'>,
   prompt: string,
-  capabilities: Pick<CapabilitySnapshot, 'reasoningControl'>,
+  capabilities: Pick<CapabilitySnapshot, 'reasoningControl'> & { supportsClaudeAutoMode?: boolean },
   mcpConfigPath?: string,
   controlPlane?: Pick<PreparedControlPlaneSession, 'serverName' | 'planningScope'>,
   extraReadableRoots: string[] = [],
 ): string[] {
   const args = ['-p', prompt, '--output-format', 'stream-json', '--verbose'];
-  if (options.providerSessionId && options.providerSessionId.trim()) {
-    args.push('--resume', options.providerSessionId.trim());
+  if (options.providerSessionId !== undefined && options.providerSessionId !== '') {
+    if (!isValidClaudeProviderSessionId(options.providerSessionId)) {
+      throw new Error('Invalid Claude Code providerSessionId.');
+    }
+    args.push('--resume', options.providerSessionId);
   }
   if (options.model) args.push('--model', options.model);
   if (options.reasoningLevel && capabilities.reasoningControl) args.push('--effort', options.reasoningLevel);
 
-  const roleLower = String(options.role || '').toLowerCase();
-  const readOnly = isReadOnlyAgentRole(options.role) && options.accessMode !== 'workspace-write';
-  args.push('--permission-mode', readOnly ? 'plan' : 'acceptEdits');
+  const explicitWriteGrant = Boolean(
+    options.explicitWriteGrant
+    || options.planningScope?.mode === 'planning_only'
+    || controlPlane?.planningScope?.mode === 'planning_only',
+  );
+  const translated = translatePermissionForRuntime({
+    runtimeType: 'claude_code',
+    transport: 'resumable-process',
+    role: options.role,
+    permissionMode: options.permissionMode,
+    accessMode: options.accessMode,
+    explicitWriteGrant,
+    planningScope: options.planningScope || (controlPlane?.planningScope as SpawnAgentOptions['planningScope']),
+    planningControls: options.planningControls,
+    trustProfile: options.trustProfile,
+    fullAccessConfirmation: options.fullAccessConfirmation,
+    expectedFullAccessScope: options.expectedFullAccessScope,
+    sessionId: options.sessionId,
+    policyRevision: options.policyRevision,
+    isolated: options.isolated,
+    worktreePath: options.worktreePath,
+    cwd: options.cwd,
+    capabilities: {
+      reasoningControl: capabilities.reasoningControl,
+      supportsClaudeAutoMode: capabilities.supportsClaudeAutoMode,
+    },
+    profileCapabilities: options.profileCapabilities,
+    enableCoordinationMcp: options.enableCoordinationMcp,
+  });
+  args.push('--permission-mode', translated.claudeCode!.permissionMode);
 
   const addDirs = [...new Set([...(options.readableRoots || []), ...extraReadableRoots].filter(Boolean))];
   for (const dir of addDirs) {
     args.push('--add-dir', dir);
   }
 
-  const needsShellForQa = roleLower === 'qa' && (
-    !options.profileCapabilities?.length
-    || options.profileCapabilities.some((cap) => SHELL_CAPABILITY_HINTS.has(String(cap).toLowerCase()))
-  );
-  const allowedTools: string[] = [];
-  if (!readOnly && (roleLower === 'builder' || roleLower === 'qa' || options.accessMode === 'workspace-write')) {
-    allowedTools.push(...CLAUDE_BUILDER_SAFE_TOOLS);
-  } else if (needsShellForQa) {
-    allowedTools.push('Bash', ...CLAUDE_READ_ONLY_TOOLS);
-  } else if (roleLower === 'reviewer' || roleLower === 'researcher') {
-    allowedTools.push(...CLAUDE_READ_ONLY_TOOLS, ...CLAUDE_READ_ONLY_GIT_TOOLS);
-  } else if (mcpConfigPath) {
-    allowedTools.push(...CLAUDE_READ_ONLY_TOOLS);
-  }
+  const allowedTools = [...translated.claudeCode!.allowedTools];
 
   if (mcpConfigPath) {
     args.push('--mcp-config', mcpConfigPath);

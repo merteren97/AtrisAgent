@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
-import { Brain, FileText, ImagePlus, Loader2, Send, Shield, ShieldCheck, X } from 'lucide-react';
+import { ArrowRightLeft, Brain, FileText, ImagePlus, Loader2, Send, Shield, ShieldCheck, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { ChatSessionControls, type ChatControlAgent } from './chat-session-controls';
 import type { DiscoveredModel } from '@/stores/account-store';
@@ -46,13 +46,13 @@ function FilePreview({ file, onOpen, onRemove }: { file: File; onOpen: () => voi
   </div>;
 }
 
-export function ManualComposer({ agent, agents, live, native, pending, draft, files, autoApprove, routeStatus, permissionControl, setupPending, onOpenCode, onAutoApprove, onDraft, onAddFiles, onRemoveFile, onSend, onMemory, onApply, surface = 'manual', sendDisabled = false, statusText }: {
+export function ManualComposer({ agent, agents, live, native, pending, draft, files, autoApprove, routeStatus, permissionControl, setupPending, onOpenCode, onAutoApprove, onDraft, onAddFiles, onRemoveFile, onSend, onMemory, onHandOffToOrchestrator, handoffPending = false, onApply, surface = 'manual', sendDisabled = false, statusText }: {
   agent: ChatControlAgent & { name: string }; agents: readonly unknown[]; live: boolean; native: boolean; pending: boolean;
   autoApprove?: OpenCodeAutoApprove; onAutoApprove?: (enabled: boolean) => Promise<void>;
   routeStatus?: {pending: boolean; error?: string};
   permissionControl?: ReactNode; setupPending?: boolean; onOpenCode?: () => void;
   draft: string; files: File[]; onDraft: (value: string) => void; onAddFiles: (files: File[]) => void; onRemoveFile: (file: File) => void;
-  onSend: () => void; onMemory?: () => void; onApply: (model: DiscoveredModel, independent: boolean, reasoning?: string) => Promise<boolean>;
+  onSend: () => void; onMemory?: () => void; onHandOffToOrchestrator?: () => void; handoffPending?: boolean; onApply: (model: DiscoveredModel, independent: boolean, reasoning?: string) => Promise<boolean>;
   surface?: 'manual' | 'planning'; sendDisabled?: boolean; statusText?: string;
 }) {
   const { t } = useI18n();
@@ -96,9 +96,22 @@ export function ManualComposer({ agent, agents, live, native, pending, draft, fi
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2"><ChatSessionControls key={agent.id} agent={agent} agents={agents} pending={pending || !native} onApply={onApply}/><div className="ml-auto flex items-center gap-1">
         <input ref={input} type="file" multiple className="sr-only" aria-label={t('Choose files to attach')} onChange={(event: ChangeEvent<HTMLInputElement>) => { onAddFiles(Array.from(event.target.files || [])); event.target.value = ''; }} />
         <Button type="button" variant="ghost" size="icon" aria-label={t('Attach files or images')} title={t('Attach files or images')} onClick={() => input.current?.click()}><ImagePlus className="h-4 w-4" /></Button>
-        {agent.runtimeType === 'opencode' && <Button type="button" variant={autoApprove?.enabled ? 'secondary' : 'ghost'} size="icon" aria-label={autoApprove?.enabled ? t('Disable OpenCode auto-approve') : t('Enable OpenCode auto-approve')} aria-pressed={Boolean(autoApprove?.enabled)} title={autoApprove?.enabled ? t('Auto-approve on · click to turn off') : t('Auto-approve future permissions · explicit deny rules still apply')} disabled={!native || !live || pending || !autoApprove?.available || requestedMode !== null} onClick={toggleAutoApprove}>{requestedMode !== null ? <Loader2 className="h-4 w-4 animate-spin" /> : autoApprove?.enabled ? <ShieldCheck className="h-4 w-4 text-primary" /> : <Shield className="h-4 w-4" />}</Button>}
+        {agent.runtimeType === 'opencode' && !permissionControl && <Button type="button" variant={autoApprove?.enabled ? 'secondary' : 'ghost'} size="icon" aria-label={autoApprove?.enabled ? t('Disable OpenCode auto-approve') : t('Enable OpenCode auto-approve')} aria-pressed={Boolean(autoApprove?.enabled)} title={autoApprove?.enabled ? t('Auto-approve on · click to turn off') : t('Auto-approve future permissions · explicit deny rules still apply')} disabled={!native || !live || pending || !autoApprove?.available || requestedMode !== null} onClick={toggleAutoApprove}>{requestedMode !== null ? <Loader2 className="h-4 w-4 animate-spin" /> : autoApprove?.enabled ? <ShieldCheck className="h-4 w-4 text-primary" /> : <Shield className="h-4 w-4" />}</Button>}
         {permissionControl}
-         {onMemory && <Button type="button" variant="ghost" size="icon" aria-label={t('Open memory and references')} onClick={onMemory}><Brain className="h-4 w-4" /></Button>}
+         {onMemory && <Button type="button" variant="ghost" size="icon" aria-label={t('Open memory and references')} title={t('Open memory and references')} onClick={onMemory}><Brain className="h-4 w-4" /></Button>}
+         {onHandOffToOrchestrator && (
+           <Button
+             type="button"
+             variant="ghost"
+             size="icon"
+             aria-label={t('Hand off to Orchestrator')}
+             title={t('Hand off to Orchestrator')}
+             disabled={pending || handoffPending}
+             onClick={onHandOffToOrchestrator}
+           >
+             {handoffPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowRightLeft className="h-4 w-4" />}
+           </Button>
+         )}
          <Button type="submit" size="sm" disabled={!canSend} title={t('Send')}>{pending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}<span className="ml-2">{t('Send')}</span></Button>
       </div></div>
     </div>

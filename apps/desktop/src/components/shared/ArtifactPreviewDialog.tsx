@@ -1,4 +1,11 @@
 import { useState } from 'react';
+import type {
+  ActivityToolKind,
+  RuntimeType,
+  WorkerAuthority,
+  WorkerModelSource,
+  WorkerOrigin,
+} from '@atris-agent-code/domain';
 import { FileText } from 'lucide-react';
 import { MarkdownContent, normalizeFileUri } from '@/components/chat/markdown-content';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -18,12 +25,22 @@ export interface SharedToolItem {
   detail?: string;
   output?: string;
   status: 'running' | 'completed' | 'failed';
+  toolKind?: ActivityToolKind;
+  labelKey?: string;
+  labelParams?: Record<string, string | number>;
+  target?: string;
   artifact?: SharedToolArtifact;
   subagent?: {
     conversationId?: string;
     role?: string;
     typeName?: string;
     model?: string;
+    runtimeType?: RuntimeType;
+    modelId?: string;
+    modelDisplayName?: string;
+    origin?: WorkerOrigin;
+    authority?: WorkerAuthority;
+    modelSource?: WorkerModelSource;
   };
 }
 

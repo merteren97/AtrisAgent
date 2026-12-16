@@ -28,5 +28,28 @@ try {
   coordination.revoke('a');
   assert.throws(() => call(a.token, 'workspace_get_state'), /Invalid or expired/);
   assert.equal((call(b.token, 'workspace_get_state') as {claims:unknown[]}).claims.length, 0);
+
+  // Verify subagentParent carries authoritative workspaceId & policyRevision without silent path/rev-1 fallbacks
+  const unannotatedParent = coordination.subagentParent(`Bearer ${b.token}`);
+  assert.equal(unannotatedParent.workspaceId, undefined);
+  assert.equal(unannotatedParent.policyRevision, undefined);
+
+  const scoped = coordination.issue({
+    id: 'c',
+    cwd: root,
+    name: 'C',
+    runtimeType: 'codex',
+    workspaceId: 'ws-real-1',
+    policyRevision: 4,
+  });
+  const scopedParent = coordination.subagentParent(`Bearer ${scoped.token}`);
+  assert.equal(scopedParent.workspaceId, 'ws-real-1');
+  assert.equal(scopedParent.policyRevision, 4);
+  coordination.updateAgentPolicyContext('c', { policyRevision: 5, maxAccessMode: 'read-only' });
+  const updatedParent = coordination.subagentParent(`Bearer ${scoped.token}`);
+  assert.equal(updatedParent.policyRevision, 5);
+  assert.equal(updatedParent.maxAccessMode, 'read-only');
+  coordination.revoke('c');
+
   console.log('Manual coordination authorization passed');
 } finally { fs.rmSync(root,{recursive:true,force:true}); }

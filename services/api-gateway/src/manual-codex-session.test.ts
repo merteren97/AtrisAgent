@@ -62,13 +62,33 @@ try {
   const initial=a.session.status();
   assert.equal(a.session.activity().state,'ready','Startup is not a completed task notification');
   const large=await a.rpc('fixture/large');assert.equal(large.payload.length,9*1024*1024,'A fragmented UTF-8 response larger than 16 MiB retains its full frame');
-  await assert.rejects(a.session.apply({...initial,mode:'full-access'}), /Confirm Full Access/);
+  await assert.rejects(a.session.apply({...initial,mode:'full-access'}), /Scoped full_access confirmation/);
+  await assert.rejects(a.session.apply({...initial,mode:'full-access',fullAccessConfirmed:true}), /Scoped full_access confirmation/);
   for (const mode of ['full-access','read-only','approve-for-me','ask-for-approval'] as const) {
     const before=a.session.status();
-    const result=await a.session.apply({...before,mode,fullAccessConfirmed:true});
+    const fullAccessArgs = mode === 'full-access'
+      ? {
+          userId: 'user-a',
+          workspaceId: 'ws-a',
+          sessionId: 'sess-a',
+          policyRevision: 1,
+          scope: 'manual' as const,
+          fullAccessConfirmation: {
+            confirmed: true as const,
+            userId: 'user-a',
+            workspaceId: 'ws-a',
+            sessionId: 'sess-a',
+            runtimeType: 'codex' as const,
+            policyRevision: 1,
+            scope: 'manual' as const,
+            confirmedAt: new Date().toISOString(),
+          },
+        }
+      : {};
+    const result=await a.session.apply({...before,mode,...fullAccessArgs});
     assert.equal(result.mode,mode); assert.equal(result.applying,false); assert.equal(result.threadId,initial.threadId);
     assert.equal(b.session.status().mode,'ask-for-approval','Other agents retain their own policies');
-    await assert.rejects(a.session.apply({...before,mode,fullAccessConfirmed:true}), /changed/);
+    await assert.rejects(a.session.apply({...before,mode,...fullAccessArgs}), /changed/);
   }
   await assert.rejects(a.session.apply({...a.session.status(),runtimeId:b.endpoint.runtimeId,mode:'read-only'}), /changed/);
   await a.rpc('fixture/event',{event:{method:'turn/started',params:{threadId:'root',turn:{id:'turn'}}}});
@@ -91,7 +111,25 @@ try {
   const c=await open('c');
   await c.rpc('fixture/fault',{value:'timeout'});
   const updating=c.session.apply({...c.session.status(),mode:'read-only'});
-  await assert.rejects(c.session.apply({...c.session.status(),mode:'full-access',fullAccessConfirmed:true}), /already in progress/);
+  await assert.rejects(c.session.apply({
+    ...c.session.status(),
+    mode: 'full-access',
+    userId: 'user-c',
+    workspaceId: 'ws-c',
+    sessionId: 'sess-c',
+    policyRevision: 1,
+    scope: 'manual',
+    fullAccessConfirmation: {
+      confirmed: true,
+      userId: 'user-c',
+      workspaceId: 'ws-c',
+      sessionId: 'sess-c',
+      runtimeType: 'codex',
+      policyRevision: 1,
+      scope: 'manual',
+      confirmedAt: new Date().toISOString(),
+    },
+  }), /already in progress/);
   await assert.rejects(c.rpc('thread/settings/update',{threadId:'root',permissions:':danger-full-access'}),/being updated/);
   await assert.rejects(c.rpc('turn/start',{threadId:'root',input:[]}),/being updated/);
   await assert.rejects(updating,/confirm/);

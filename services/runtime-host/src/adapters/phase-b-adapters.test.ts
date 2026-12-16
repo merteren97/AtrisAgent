@@ -11,6 +11,7 @@ import type { ProviderAttachment } from '@atris-agent-code/domain';
 import { configureRuntimeControlPlaneBridge } from '../control-plane';
 import { CodexAdapter, buildCodexExecArgs, buildCodexTurnInput } from './codex-adapter';
 import { ClaudeCodeAdapter, buildClaudeSpawnArgs } from './claude-code-adapter';
+import { translatePermissionForRuntime } from '../permission-translator';
 import { AntigravityAdapter } from './antigravity-adapter';
 import { OpenCodeAdapter } from './opencode-adapter';
 import { stageWorkspaceAttachments } from './base-adapter';
@@ -278,12 +279,14 @@ try {
     const claudeWorkspace = path.join(tempRoot, 'claude-ws');
     fs.mkdirSync(claudeWorkspace, { recursive: true });
     const spawned: Array<{ args: string[]; child: MockChildProcess }> = [];
+    let nextClaudeSid = 'claude-prev-1';
     const adapter = new ClaudeCodeAdapter(new LocalEventBus(), ((_cmd: string, args: string[]) => {
       const child = new MockChildProcess();
       spawned.push({ args, child });
+      const sid = nextClaudeSid;
       queueMicrotask(() => {
-        child.sendJson({ type: 'system', session_id: 'claude-sess-99' });
-        child.sendJson({ type: 'result', session_id: 'claude-sess-99', result: 'done' });
+        child.sendJson({ type: 'system', session_id: sid });
+        child.sendJson({ type: 'result', session_id: sid, result: 'done' });
         child.emit('close', 0, null);
       });
       return child as unknown as ChildProcess;
@@ -307,12 +310,29 @@ try {
       resumeAfterRestart: true,
     });
 
+    const seedSession = await adapter.spawnAgent({
+      sessionId: 'claude-0',
+      missionId: 'm-3',
+      taskId: 't-2',
+      prompt: 'Initial seed session',
+      role: 'builder',
+      isolated: true,
+      worktreePath: claudeWorkspace,
+      cwd: claudeWorkspace,
+      enableCoordinationMcp: false,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(seedSession.runtimeSessionId, 'claude-prev-1');
+
+    nextClaudeSid = 'claude-sess-99';
     const session = await adapter.spawnAgent({
       sessionId: 'claude-1',
       missionId: 'm-3',
       taskId: 't-3',
       prompt: 'Build and test',
       role: 'builder',
+      isolated: true,
+      worktreePath: claudeWorkspace,
       cwd: claudeWorkspace,
       providerSessionId: 'claude-prev-1',
       attachments,
@@ -320,7 +340,7 @@ try {
     });
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(session.runtimeSessionId, 'claude-sess-99');
-    const args = spawned[0].args;
+    const args = spawned[1].args;
     const resumeIdx = args.indexOf('--resume');
     assert.ok(resumeIdx >= 0 && args[resumeIdx + 1] === 'claude-prev-1', '--resume passes providerSessionId');
     assert.ok(args.includes('--permission-mode') && args[args.indexOf('--permission-mode') + 1] === 'acceptEdits');
@@ -359,7 +379,402 @@ try {
       { reasoningControl: true },
     );
     assert.ok(!reviewerArgs.includes('Bash') && reviewerArgs.includes('Bash(git diff:*)'), 'Reviewer gets scoped read-only git Bash tools without unrestricted Bash');
+
+    // SEC-01: Read-only & unknown roles cannot escalate via accessMode: 'workspace-write'
+    for (const roRole of ['reviewer', 'researcher', 'qa', 'orchestrator', 'unknown-role', undefined]) {
+      const clampedArgs = buildClaudeSpawnArgs(
+        { role: roRole, accessMode: 'workspace-write' },
+        'Inspect',
+        { reasoningControl: true },
+      );
+      assert.equal(
+        clampedArgs[clampedArgs.indexOf('--permission-mode') + 1],
+        'plan',
+        `ClaudeCodeAdapter clamps ${String(roRole)} with accessMode=workspace-write to plan mode`,
+      );
+      assert.ok(!clampedArgs.includes('Edit') && !clampedArgs.includes('Write'), `${String(roRole)} never gets Edit/Write tools`);
+    }
+    const planningClaudeArgs = buildClaudeSpawnArgs(
+      { role: 'researcher', accessMode: 'workspace-write', planningScope: { workspaceId: 'w', planId: 'p', mode: 'planning_only' } },
+      'Plan',
+      { reasoningControl: true },
+    );
+    assert.equal(planningClaudeArgs[planningClaudeArgs.indexOf('--permission-mode') + 1], 'dontAsk', 'non-isolated supervised planning_only fails closed with dontAsk');
+    const isolatedPlanningClaudeArgs = buildClaudeSpawnArgs(
+      { role: 'researcher', accessMode: 'workspace-write', isolated: true, planningScope: { workspaceId: 'w', planId: 'p', mode: 'planning_only' } },
+      'Plan',
+      { reasoningControl: true },
+    );
+    assert.equal(isolatedPlanningClaudeArgs[isolatedPlanningClaudeArgs.indexOf('--permission-mode') + 1], 'acceptEdits', 'isolated planning_only explicit grant preserves acceptEdits');
+
+    // Phase P1B: Claude never emits --permission-mode default, clamps unconfirmed full_access, and supports confirmed bypassPermissions
+    const claudeAutoArgs = buildClaudeSpawnArgs(
+      { role: 'builder', permissionMode: 'auto_safe' },
+      'Build',
+      { reasoningControl: true },
+    );
+    assert.equal(claudeAutoArgs[claudeAutoArgs.indexOf('--permission-mode') + 1], 'acceptEdits');
+    const claudeUnconfirmedFull = buildClaudeSpawnArgs(
+      { role: 'builder', permissionMode: 'full_access' },
+      'Build',
+      { reasoningControl: true },
+    );
+    assert.equal(claudeUnconfirmedFull[claudeUnconfirmedFull.indexOf('--permission-mode') + 1], 'dontAsk', 'unconfirmed full_access clamps to dontAsk');
+    assert.ok(!claudeUnconfirmedFull.includes('default'), 'Claude never emits --permission-mode default');
+    const claudeConfirmedFull = buildClaudeSpawnArgs(
+      {
+        role: 'builder',
+        permissionMode: 'full_access',
+        sessionId: 'claude-full-1',
+        policyRevision: 1,
+        fullAccessConfirmation: {
+          confirmed: true,
+          userId: 'u-1',
+          workspaceId: '',
+          sessionId: 'claude-full-1',
+          runtimeType: 'claude_code',
+          policyRevision: 1,
+          scope: 'manual',
+          confirmedAt: '2026-12-16T00:00:00Z',
+        },
+      },
+      'Build',
+      { reasoningControl: true },
+    );
+    assert.equal(claudeConfirmedFull[claudeConfirmedFull.indexOf('--permission-mode') + 1], 'dontAsk', 'empty workspaceId confirmation cannot authorize bypassPermissions');
+    const claudeSelfValidatedAttempt = buildClaudeSpawnArgs(
+      {
+        role: 'builder',
+        permissionMode: 'full_access',
+        sessionId: 'claude-full-self',
+        policyRevision: 2,
+        fullAccessConfirmation: {
+          confirmed: true,
+          userId: 'u-1',
+          workspaceId: 'ws-claude',
+          sessionId: 'claude-full-self',
+          runtimeType: 'claude_code',
+          policyRevision: 2,
+          scope: 'manual',
+          confirmedAt: '2026-12-16T00:00:00Z',
+        },
+      },
+      'Build',
+      { reasoningControl: true },
+    );
+    assert.equal(claudeSelfValidatedAttempt[claudeSelfValidatedAttempt.indexOf('--permission-mode') + 1], 'dontAsk', 'missing expectedFullAccessScope cannot self-validate bypassPermissions');
+
+    const claudeMissingUserAttempt = buildClaudeSpawnArgs(
+      {
+        role: 'builder',
+        permissionMode: 'full_access',
+        sessionId: 'claude-full-missing-user',
+        policyRevision: 2,
+        expectedFullAccessScope: {
+          workspaceId: 'ws-claude',
+          sessionId: 'claude-full-missing-user',
+          runtimeType: 'claude_code',
+          policyRevision: 2,
+          scope: 'manual',
+        },
+        fullAccessConfirmation: {
+          confirmed: true,
+          userId: 'u-1',
+          workspaceId: 'ws-claude',
+          sessionId: 'claude-full-missing-user',
+          runtimeType: 'claude_code',
+          policyRevision: 2,
+          scope: 'manual',
+          confirmedAt: '2026-12-16T00:00:00Z',
+        },
+      },
+      'Build',
+      { reasoningControl: true },
+    );
+    assert.equal(claudeMissingUserAttempt[claudeMissingUserAttempt.indexOf('--permission-mode') + 1], 'dontAsk', 'missing expected userId cannot authorize bypassPermissions');
+
+    const claudeValidFull = buildClaudeSpawnArgs(
+      {
+        role: 'builder',
+        permissionMode: 'full_access',
+        sessionId: 'claude-full-2',
+        policyRevision: 2,
+        expectedFullAccessScope: {
+          userId: 'u-1',
+          workspaceId: 'ws-claude',
+          sessionId: 'claude-full-2',
+          runtimeType: 'claude_code',
+          policyRevision: 2,
+          scope: 'manual',
+        },
+        fullAccessConfirmation: {
+          confirmed: true,
+          userId: 'u-1',
+          workspaceId: 'ws-claude',
+          sessionId: 'claude-full-2',
+          runtimeType: 'claude_code',
+          policyRevision: 2,
+          scope: 'manual',
+          confirmedAt: '2026-12-16T00:00:00Z',
+        },
+      },
+      'Build',
+      { reasoningControl: true },
+    );
+    assert.equal(claudeValidFull[claudeValidFull.indexOf('--permission-mode') + 1], 'bypassPermissions', 'valid scoped confirmation enables bypassPermissions for builder');
     console.log('[PASS] ClaudeCodeAdapter --resume, builder/QA/reviewer tool policy, readableRoots, and staged attachments');
+  }
+
+  // 3b. Phase P6 Gate B: Claude Code explicit -p --resume ownership verification & getSessionTransport
+  {
+    const ws1 = path.join(tempRoot, 'claude-gateb-ws1');
+    const ws2 = path.join(tempRoot, 'claude-gateb-ws2');
+    fs.mkdirSync(ws1, { recursive: true });
+    fs.mkdirSync(ws2, { recursive: true });
+
+    const spawnedGateB: Array<{ args: string[]; child: MockChildProcess }> = [];
+    let emitCounter = 0;
+    const gateBAdapter = new ClaudeCodeAdapter(new LocalEventBus(), ((_cmd: string, args: string[]) => {
+      emitCounter += 1;
+      const child = new MockChildProcess();
+      spawnedGateB.push({ args: [...args], child });
+      const sid = `claude-owned-${emitCounter}`;
+      setTimeout(() => {
+        child.sendJson({ type: 'system', session_id: sid });
+        child.sendJson({ type: 'result', session_id: sid, result: 'ok' });
+        child.emit('close', 0, null);
+      }, 15);
+      return child as unknown as ChildProcess;
+    }) as any);
+    gateBAdapter.probeCapabilities = async () => ({
+      structuredEventStreaming: true, sessionResume: true, modelSelection: true,
+      reasoningControl: true, toolCallEvents: true, interactiveApproval: false,
+      usageInfo: true, cancellation: true, worktreeAwareness: true,
+      headlessAuth: true, nativeSubAgent: true,
+    });
+
+    const initialSession = await gateBAdapter.spawnAgent({
+      sessionId: 'claude-gb-1',
+      missionId: 'm-gb',
+      taskId: 't-gb-1',
+      prompt: 'Initial task',
+      role: 'builder',
+      profileId: 'prof-claude-a',
+      permissionMode: 'auto_safe',
+      cwd: ws1,
+      enableCoordinationMcp: false,
+    });
+    assert.equal(gateBAdapter.getSessionTransport(initialSession.id), 'resumable-process');
+    assert.equal(gateBAdapter.getSessionTransport('nonexistent-claude'), undefined);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(gateBAdapter.getSessionTransport(initialSession.id), undefined);
+    assert.equal(initialSession.runtimeSessionId, 'claude-owned-1');
+    assert.equal(spawnedGateB[0].args.includes('--continue'), false, 'never uses --continue');
+
+    const expectedFp = translatePermissionForRuntime({
+      runtimeType: 'claude_code',
+      transport: 'resumable-process',
+      role: 'builder',
+      profileId: 'prof-claude-a',
+      permissionMode: 'auto_safe',
+      cwd: ws1,
+      capabilities: { reasoningControl: true, supportsClaudeAutoMode: false, nativeSubAgent: true },
+      enableCoordinationMcp: false,
+    } as any).policyFingerprint;
+
+    // probeProviderSession validates ownership context and rejects malformed IDs
+    assert.equal(await gateBAdapter.probeProviderSession('claude-owned-1', { profileId: 'prof-claude-a', cwd: ws1, policyFingerprint: expectedFp }), true);
+    assert.equal(await gateBAdapter.probeProviderSession('claude-owned-1', { profileId: 'prof-claude-b', cwd: ws1, policyFingerprint: expectedFp }), false);
+    assert.equal(await gateBAdapter.probeProviderSession('claude-owned-1', { profileId: 'prof-claude-a', cwd: ws2, policyFingerprint: expectedFp }), false);
+    assert.equal(await gateBAdapter.probeProviderSession('claude-owned-1', { profileId: 'prof-claude-a', cwd: ws1, policyFingerprint: 'mismatch-fp' }), false);
+    for (const badId of ['--continue', '-p', 'bad id', 'bad\nid', '   ', 'bad\x00id']) {
+      assert.equal(await gateBAdapter.probeProviderSession(badId), false, `probeProviderSession rejects malformed id: ${JSON.stringify(badId)}`);
+      assert.throws(() => buildClaudeSpawnArgs({ role: 'builder', providerSessionId: badId }, 'x', { reasoningControl: true }), /Invalid Claude/);
+      await assert.rejects(
+        gateBAdapter.spawnAgent({
+          missionId: 'm-gb', taskId: 't-bad', prompt: 'Bad id', role: 'builder', cwd: ws1, providerSessionId: badId, enableCoordinationMcp: false,
+        }),
+        /Invalid Claude Code providerSessionId/,
+      );
+    }
+
+    // Matching context resumes explicitly with -p ... --resume <id> (never --continue)
+    await gateBAdapter.spawnAgent({
+      sessionId: 'claude-gb-2',
+      missionId: 'm-gb',
+      taskId: 't-gb-2',
+      prompt: 'Resume matching',
+      role: 'builder',
+      profileId: 'prof-claude-a',
+      permissionMode: 'auto_safe',
+      cwd: path.join(ws2, '..', 'claude-gateb-ws1'),
+      providerSessionId: 'claude-owned-1',
+      enableCoordinationMcp: false,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    const resumeArgs = spawnedGateB[1].args;
+    assert.equal(resumeArgs[0], '-p');
+    assert.equal(resumeArgs.includes('--continue'), false);
+    assert.equal(resumeArgs[resumeArgs.indexOf('--resume') + 1], 'claude-owned-1');
+
+    // Cross-workspace mismatch without requireVerifiedResume fails closed by dropping --resume (fresh session)
+    await gateBAdapter.spawnAgent({
+      sessionId: 'claude-gb-3',
+      missionId: 'm-gb',
+      taskId: 't-gb-3',
+      prompt: 'Cross workspace',
+      role: 'builder',
+      profileId: 'prof-claude-a',
+      permissionMode: 'auto_safe',
+      cwd: ws2,
+      providerSessionId: 'claude-owned-1',
+      enableCoordinationMcp: false,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(spawnedGateB[2].args.includes('--resume'), false, 'cross-workspace mismatch refuses --resume');
+    assert.equal(spawnedGateB[2].args.includes('--continue'), false, 'cross-workspace mismatch never emits --continue');
+
+    // Cross-policy mismatch with requireVerifiedResume: true rejects before spawning
+    const countBeforeReject = spawnedGateB.length;
+    await assert.rejects(
+      gateBAdapter.spawnAgent({
+        sessionId: 'claude-gb-4',
+        missionId: 'm-gb',
+        taskId: 't-gb-4',
+        prompt: 'Cross policy strict',
+        role: 'builder',
+        profileId: 'prof-claude-a',
+        permissionMode: 'supervised',
+        cwd: ws1,
+        providerSessionId: 'claude-owned-1',
+        requireVerifiedResume: true,
+        enableCoordinationMcp: false,
+      }),
+      /ownership mismatch/,
+    );
+    assert.equal(spawnedGateB.length, countBeforeReject, 'requireVerifiedResume rejects before spawning on mismatch');
+
+    // P1-05: Unknown session ID fails probeProviderSession, fails requireVerifiedResume: true, and drops --resume when unverified
+    assert.equal(
+      await gateBAdapter.probeProviderSession('claude-unknown-1', { profileId: 'prof-claude-a', cwd: ws1, policyFingerprint: expectedFp, role: 'builder', controlPlaneEnabled: false }),
+      false,
+      'P1-05: probeProviderSession returns false for unknown providerSessionId',
+    );
+    const countBeforeUnknownStrict = spawnedGateB.length;
+    await assert.rejects(
+      gateBAdapter.spawnAgent({
+        sessionId: 'claude-gb-unknown-strict',
+        missionId: 'm-gb',
+        taskId: 't-gb-unknown-strict',
+        prompt: 'Unknown strict',
+        role: 'builder',
+        profileId: 'prof-claude-a',
+        permissionMode: 'auto_safe',
+        cwd: ws1,
+        providerSessionId: 'claude-unknown-1',
+        requireVerifiedResume: true,
+        enableCoordinationMcp: false,
+      }),
+      /ownership could not be verified/,
+    );
+    assert.equal(spawnedGateB.length, countBeforeUnknownStrict, 'P1-05: requireVerifiedResume: true rejects unknown providerSessionId before spawning');
+
+    await gateBAdapter.spawnAgent({
+      sessionId: 'claude-gb-unknown-soft',
+      missionId: 'm-gb',
+      taskId: 't-gb-unknown-soft',
+      prompt: 'Unknown soft',
+      role: 'builder',
+      profileId: 'prof-claude-a',
+      permissionMode: 'auto_safe',
+      cwd: ws1,
+      providerSessionId: 'claude-unknown-1',
+      enableCoordinationMcp: false,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(spawnedGateB.at(-1)!.args.includes('--resume'), false, 'P1-05: unknown providerSessionId drops --resume even when requireVerifiedResume is falsy');
+
+    // P1-05: Role mismatch fails probeProviderSession, fails requireVerifiedResume: true, and drops --resume
+    assert.equal(
+      await gateBAdapter.probeProviderSession('claude-owned-1', { profileId: 'prof-claude-a', cwd: ws1, policyFingerprint: expectedFp, role: 'reviewer', controlPlaneEnabled: false }),
+      false,
+      'P1-05: probeProviderSession rejects mismatched role',
+    );
+    const countBeforeRoleStrict = spawnedGateB.length;
+    await assert.rejects(
+      gateBAdapter.spawnAgent({
+        sessionId: 'claude-gb-role-strict',
+        missionId: 'm-gb',
+        taskId: 't-gb-role-strict',
+        prompt: 'Role mismatch strict',
+        role: 'reviewer',
+        profileId: 'prof-claude-a',
+        permissionMode: 'auto_safe',
+        cwd: ws1,
+        providerSessionId: 'claude-owned-1',
+        requireVerifiedResume: true,
+        enableCoordinationMcp: false,
+      }),
+      /ownership mismatch/,
+    );
+    assert.equal(spawnedGateB.length, countBeforeRoleStrict);
+    await gateBAdapter.spawnAgent({
+      sessionId: 'claude-gb-role-soft',
+      missionId: 'm-gb',
+      taskId: 't-gb-role-soft',
+      prompt: 'Role mismatch soft',
+      role: 'reviewer',
+      profileId: 'prof-claude-a',
+      permissionMode: 'auto_safe',
+      cwd: ws1,
+      providerSessionId: 'claude-owned-1',
+      enableCoordinationMcp: false,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(spawnedGateB.at(-1)!.args.includes('--resume'), false, 'P1-05: role mismatch drops --resume');
+
+    // P1-05: controlPlaneKey mismatch fails probeProviderSession and verified resume
+    assert.equal(
+      await gateBAdapter.probeProviderSession('claude-owned-1', { profileId: 'prof-claude-a', cwd: ws1, policyFingerprint: expectedFp, role: 'builder', controlPlaneKey: 'grant:other' }),
+      false,
+      'P1-05: probeProviderSession rejects mismatched controlPlaneKey',
+    );
+    assert.equal(
+      await gateBAdapter.probeProviderSession('claude-owned-1', { profileId: 'prof-claude-a', cwd: ws1, policyFingerprint: expectedFp, role: 'builder', controlPlaneEnabled: false }),
+      true,
+      'P1-05: probeProviderSession succeeds when role and controlPlaneKey match',
+    );
+    configureRuntimeControlPlaneBridge({
+      endpoint: 'http://127.0.0.1:0/mcp',
+      bridgeScriptPath: path.join(tempRoot, 'bridge-claude.js'),
+      issueGrant: () => ({ token: 'claude-cp-tok-1', expiresAt: new Date(Date.now() + 60_000).toISOString() }),
+      revokeAgent: () => undefined,
+    });
+    try {
+      const countBeforeCpStrict = spawnedGateB.length;
+      await assert.rejects(
+        gateBAdapter.spawnAgent({
+          sessionId: 'claude-gb-cp-strict',
+          missionId: 'm-gb',
+          taskId: 't-gb-cp-strict',
+          prompt: 'ControlPlane mismatch strict',
+          role: 'builder',
+          profileId: 'prof-claude-a',
+          permissionMode: 'auto_safe',
+          cwd: ws1,
+          providerSessionId: 'claude-owned-1',
+          requireVerifiedResume: true,
+          enableCoordinationMcp: true,
+        }),
+        /ownership mismatch/,
+      );
+      assert.equal(spawnedGateB.length, countBeforeCpStrict, 'P1-05: controlPlaneKey mismatch rejects before spawning');
+    } finally {
+      configureRuntimeControlPlaneBridge(undefined);
+    }
+
+    await gateBAdapter.shutdown();
+    console.log('[PASS] ClaudeCodeAdapter Gate B explicit -p --resume ownership verification & getSessionTransport');
   }
 
   // 4. Antigravity & OpenCode attachments + RuntimeHost / RuntimeHostV2 forwarding
@@ -458,6 +873,7 @@ try {
         prompt: 'Check attachment',
         role: 'researcher',
         accessMode: 'workspace-write',
+        planningScope: { workspaceId: 'w', planId: 'p', mode: 'planning_only' },
         cwd: tempRoot,
         attachments,
         preserveProviderSession: true,
@@ -465,7 +881,7 @@ try {
       });
       await new Promise((r) => setTimeout(r, 30));
       assert.equal(opencodeBodies.length, 1);
-      assert.equal(opencodeBodies[0].agent, 'build', 'OpenCode mapAgentMode respects workspace-write accessMode');
+      assert.equal(opencodeBodies[0].agent, 'build', 'OpenCode mapAgentMode respects workspace-write under explicit planning_only grant');
       assert.equal(opencodeBodies[0].parts.length, 3);
       assert.equal(opencodeBodies[0].parts[1].type, 'file');
       assert.equal(opencodeBodies[0].parts[1].url, pathToFileURL(imagePath).href);
@@ -473,6 +889,25 @@ try {
       assert.equal(completed?.result, 'Hello world!', 'OpenCode session.idle emits accumulated assistant text instead of hardcoded fallback');
       assert.equal(dedicatedKilled, false, 'OpenCode does not kill dedicated server on session.idle when preserveProviderSession is true');
       assert.equal((oc as any).servers.has('k-dedicated'), true, 'OpenCode keeps preserved dedicated server registered');
+
+      // SEC-01: OpenCode clamps read-only and unknown roles to 'plan' even when accessMode: 'workspace-write' is passed without explicit grant
+      for (const roRole of ['researcher', 'reviewer', 'qa', 'orchestrator', 'unknown-role', undefined]) {
+        const beforeLen: number = opencodeBodies.length;
+        await oc.spawnAgent({
+          sessionId: `oc-ro-${String(roRole)}`,
+          missionId: 'm-sec',
+          taskId: 't-sec',
+          prompt: 'Inspect only',
+          role: roRole,
+          accessMode: 'workspace-write',
+          cwd: tempRoot,
+          preserveProviderSession: true,
+          enableCoordinationMcp: false,
+        });
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(opencodeBodies.length, beforeLen + 1);
+        assert.equal(opencodeBodies.at(-1).agent, 'plan', `OpenCode clamps ${String(roRole)} to plan mode`);
+      }
     } finally {
       globalThis.fetch = origFetch;
     }

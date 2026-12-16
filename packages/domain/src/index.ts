@@ -25,3 +25,6 @@ export * from './orchestrator-request';
 export * from './manual-permissions';
 export * from './model-route-resolver';
 export * from './task-brief';
+export * from './execution-authority';
+export * from './thread-activity';
+export * from './permission-policy';

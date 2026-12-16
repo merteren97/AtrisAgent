@@ -56,7 +56,11 @@ export function ChatComposer() {
   const mission = missions.find(item => item.id === missionId);
   const busy = Boolean(mission && !TERMINAL.has(mission.status));
   const locked = sending || attachmentState.uploading || loading || Boolean(pendingMissionStart) || !workspaceId;
-  const directive = useMemo(() => parseAgentDirective(message, discoveredModels, 'Orchestrator'), [message, discoveredModels]);
+  const preferredCoordinatorModel = discoveredModels.find(model => model.catalogId === preferences.selectedModel);
+  const directive = useMemo(
+    () => parseAgentDirective(message, discoveredModels, 'Orchestrator', { preferredRuntimeType: preferredCoordinatorModel?.runtimeType }),
+    [message, discoveredModels, preferredCoordinatorModel?.runtimeType],
+  );
   const route = useMemo(() => resolveOrchestratorRoute(directive, preferences, discoveredModels), [directive, preferences, discoveredModels]);
   const hasModel = discoveredModels.some(model => model.available && (!model.suitableRoles.length || model.suitableRoles.some(role => role.toLowerCase() === 'orchestrator')));
   const selectedSpecialists = Object.values(preferences.agentProfileIds).filter(Boolean).length;
@@ -88,7 +92,12 @@ export function ChatComposer() {
     try {
       const uploaded = await attachmentState.upload();
       const liveModels = useAccountStore.getState().discoveredModels;
-      const liveRoute = resolveOrchestratorRoute(parseAgentDirective(submittedMessage, liveModels, 'Orchestrator'), submittedPreferences, liveModels);
+      const liveCoordinator = liveModels.find(model => model.catalogId === submittedPreferences.selectedModel);
+      const liveRoute = resolveOrchestratorRoute(
+        parseAgentDirective(submittedMessage, liveModels, 'Orchestrator', { preferredRuntimeType: liveCoordinator?.runtimeType }),
+        submittedPreferences,
+        liveModels,
+      );
       if (liveRoute.error) throw new Error(liveRoute.error);
       const options: StartMissionOptions = {
         teamTemplate: submittedPreferences.teamTemplate, agentProfileIds: submittedPreferences.agentProfileIds,

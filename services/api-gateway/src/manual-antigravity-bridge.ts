@@ -3,7 +3,20 @@ import path from 'node:path';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { unwrapAntigravityArg, unwrapAntigravityArgsRecord } from '@atris-agent-code/runtime-host';
+import {
+  extractReasoningFromModelSlug,
+  formatCleanModelDisplayName,
+  stripCliPrefixFromModelLabel,
+  type ActivityToolKind,
+  type RuntimeType,
+  type WorkerAuthority,
+  type WorkerModelSource,
+  type WorkerOrigin,
+  type WorkerOutcome,
+  type WorkerTermination,
+} from '@atris-agent-code/domain';
 import { readTail } from './manual-provider-bridge';
+import { normalizeManualTool, sanitizePublicText } from './manual-tool-normalizer';
 import type { ManualAgent, ManualMessage, ManualQuestion } from './manual-conversations';
 
 export interface ManualToolSubagent {
@@ -11,6 +24,14 @@ export interface ManualToolSubagent {
   role?: string;
   typeName?: string;
   model?: string;
+  runtimeType?: RuntimeType | string;
+  modelId?: string;
+  modelDisplayName?: string;
+  reasoningLevel?: string;
+  modelSource?: WorkerModelSource;
+  origin?: WorkerOrigin;
+  authority?: WorkerAuthority;
+  outcome?: WorkerOutcome;
 }
 
 export interface ManualToolArtifact {
@@ -36,6 +57,15 @@ export interface ManualSwarmMember {
   accessMode?: 'read-only' | 'workspace-write';
   task?: string;
   threadTitle?: string;
+  modelId?: string;
+  modelDisplayName?: string;
+  reasoningLevel?: string;
+  modelSource?: WorkerModelSource;
+  origin?: WorkerOrigin;
+  authority?: WorkerAuthority;
+  outcome?: WorkerOutcome;
+  cleanedUp?: boolean;
+  termination?: WorkerTermination;
 }
 
 export interface ManualSwarmSubagent {
@@ -44,6 +74,14 @@ export interface ManualSwarmSubagent {
   typeName?: string;
   model?: string;
   state: 'alive' | 'stopped' | 'unknown';
+  runtimeType?: RuntimeType | string;
+  modelId?: string;
+  modelDisplayName?: string;
+  reasoningLevel?: string;
+  modelSource?: WorkerModelSource;
+  origin?: WorkerOrigin;
+  authority?: WorkerAuthority;
+  outcome?: WorkerOutcome;
 }
 
 export interface ManualSwarmThread {
@@ -95,6 +133,10 @@ export interface ManualToolItem {
   mcpServer?: string;
   mcpTool?: string;
   toolCategory?: ManualToolCategory;
+  toolKind?: ActivityToolKind;
+  labelKey?: string;
+  labelParams?: Record<string, string | number>;
+  target?: string;
 }
 
 const UUID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
@@ -140,6 +182,189 @@ const TRANSCRIPT_CACHE_LIMIT = 32;
 interface CachedFileValue { mtimeMs: number; size: number; value: unknown }
 const SWARM_FILE_CACHE = new Map<string, CachedFileValue>();
 const SWARM_FILE_CACHE_LIMIT = 64;
+const CHILD_HEAD_MODEL_CACHE = new Map<string, { mtimeMs: number; size: number; model?: string }>();
+const CHILD_STATUS_CACHE = new Map<string, { mtimeMs: number; size: number; cleanCompleted: boolean; hasError: boolean }>();
+const CHILD_CACHE_LIMIT = 128;
+
+function setBoundedCache<K, V>(cache: Map<K, V>, key: K, value: V, limit: number): void {
+  cache.delete(key);
+  cache.set(key, value);
+  if (cache.size > limit) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+}
+
+function readChildTranscriptHeadModel(filename: string): string | undefined {
+  let fd: number;
+  try {
+    fd = fs.openSync(filename, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  } catch {
+    return undefined;
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) return undefined;
+    const canonical = fs.realpathSync(filename);
+    const cached = CHILD_HEAD_MODEL_CACHE.get(canonical);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      CHILD_HEAD_MODEL_CACHE.delete(canonical);
+      CHILD_HEAD_MODEL_CACHE.set(canonical, cached);
+      return cached.model;
+    }
+    const maxBytes = Math.min(stat.size, 64 * 1024);
+    let model: string | undefined;
+    if (maxBytes > 0) {
+      const buf = Buffer.allocUnsafe(maxBytes);
+      const read = fs.readSync(fd, buf, 0, maxBytes, 0);
+      const text = buf.subarray(0, read).toString('utf8');
+      for (const line of text.split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        let item: any;
+        try { item = JSON.parse(line); } catch { continue; }
+        if (
+          item
+          && typeof item === 'object'
+          && item.type === 'PLANNER_RESPONSE'
+          && (!item.source || item.source === 'MODEL')
+          && typeof item.model === 'string'
+          && item.model.trim()
+        ) {
+          model = item.model.trim();
+          break;
+        }
+      }
+    }
+    setBoundedCache(CHILD_HEAD_MODEL_CACHE, canonical, { mtimeMs: stat.mtimeMs, size: stat.size, model }, CHILD_CACHE_LIMIT);
+    return model;
+  } catch {
+    return undefined;
+  } finally {
+    try { fs.closeSync(fd); } catch {}
+  }
+}
+
+function readChildTranscriptCompletion(filename: string): { cleanCompleted: boolean; hasError: boolean } {
+  let fd: number;
+  try {
+    fd = fs.openSync(filename, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  } catch {
+    return { cleanCompleted: false, hasError: false };
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) return { cleanCompleted: false, hasError: false };
+    const canonical = fs.realpathSync(filename);
+    const cached = CHILD_STATUS_CACHE.get(canonical);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      CHILD_STATUS_CACHE.delete(canonical);
+      CHILD_STATUS_CACHE.set(canonical, cached);
+      return { cleanCompleted: cached.cleanCompleted, hasError: cached.hasError };
+    }
+    const maxBytes = Math.min(stat.size, 256 * 1024);
+    let cleanCompleted = false;
+    let hasError = false;
+    if (maxBytes > 0) {
+      const offset = stat.size - maxBytes;
+      const buf = Buffer.allocUnsafe(maxBytes);
+      const read = fs.readSync(fd, buf, 0, maxBytes, offset);
+      const raw = buf.subarray(0, read).toString('utf8');
+      const lines = raw.split(/\r?\n/);
+      if (offset > 0 && lines.length > 0) lines.shift();
+      const steps = new Map<number, any>();
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        let item: any;
+        try { item = JSON.parse(line); } catch { continue; }
+        if (item && typeof item === 'object' && Number.isInteger(item.step_index) && item.step_index >= 0) {
+          steps.set(item.step_index, item);
+        }
+      }
+      const sorted = [...steps.entries()].sort(([a], [b]) => a - b);
+      if (sorted.length > 0) {
+        const [latestIdx, latestStep] = sorted[sorted.length - 1];
+        const latestStatus = String(latestStep?.status || '').toUpperCase();
+        if (latestStatus === 'ERROR' || latestStatus === 'CANCELLED' || latestStatus === 'CANCELED') {
+          hasError = true;
+        } else {
+          const lastPlanner = [...sorted].reverse().find(([, step]) => step?.type === 'PLANNER_RESPONSE' && step?.source === 'MODEL');
+          if (lastPlanner) {
+            const [plannerIdx, plannerStep] = lastPlanner;
+            const plannerStatus = String(plannerStep?.status || '').toUpperCase();
+            if (plannerStatus === 'ERROR' || plannerStatus === 'CANCELLED' || plannerStatus === 'CANCELED') {
+              hasError = true;
+            } else if (plannerStatus === 'DONE') {
+              const calls = Array.isArray(plannerStep.tool_calls) ? plannerStep.tool_calls : [];
+              const afterPlanner = sorted.filter(([idx]) => idx > plannerIdx);
+              const anyErrorAfter = afterPlanner.some(([, s]) => {
+                const st = String(s?.status || '').toUpperCase();
+                return st === 'ERROR' || st === 'CANCELLED' || st === 'CANCELED';
+              });
+              const anyUserAfter = afterPlanner.some(([, s]) => s?.type === 'USER_INPUT' && s?.source === 'USER_EXPLICIT');
+              const anyRunningAfter = afterPlanner.some(([, s]) => {
+                const st = String(s?.status || '').toUpperCase();
+                return (st === 'RUNNING' || st === 'PENDING' || st === 'WAITING') && !extractBackgroundTaskId(s);
+              });
+              if (anyErrorAfter) {
+                hasError = true;
+              } else if (!anyUserAfter && !anyRunningAfter) {
+                if (calls.length === 0 && plannerIdx === latestIdx) {
+                  cleanCompleted = true;
+                } else if (
+                  calls.length > 0
+                  && afterPlanner.length > 0
+                  && calls.every((c: any) => c?.name === 'swarm_wait' || c?.name === 'post_message')
+                  && calls.every((_: unknown, callIdx: number) => {
+                    const resultStep = steps.get(plannerIdx + 1 + callIdx);
+                    return resultStep?.type === 'GENERIC' && String(resultStep?.status || '').toUpperCase() === 'DONE';
+                  })
+                  && afterPlanner.every(([, s]) => s?.type !== 'GENERIC' || String(s?.status || '').toUpperCase() === 'DONE')
+                ) {
+                  cleanCompleted = true;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    setBoundedCache(CHILD_STATUS_CACHE, canonical, { mtimeMs: stat.mtimeMs, size: stat.size, cleanCompleted, hasError }, CHILD_CACHE_LIMIT);
+    return { cleanCompleted, hasError };
+  } catch {
+    return { cleanCompleted: false, hasError: false };
+  } finally {
+    try { fs.closeSync(fd); } catch {}
+  }
+}
+
+function stripQuotedAndCodeSegments(text: string): string {
+  return text
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`]*`/g, ' ')
+    .replace(/^\s*>.*$/gm, ' ')
+    .replace(/"[^"]*"/g, ' ')
+    .replace(/'[^']*'/g, ' ');
+}
+
+function hasUnquotedDoneSignal(text: string): boolean {
+  return /\[done\]/i.test(stripQuotedAndCodeSegments(text));
+}
+
+function hasUnquotedFailureSignal(text: string): boolean {
+  return /\[(?:failed|error)\]/i.test(stripQuotedAndCodeSegments(text));
+}
+
+function inferRuntimeTypeFromHint(raw?: string): RuntimeType | undefined {
+  if (!raw) return undefined;
+  const lower = raw.trim().toLowerCase();
+  if (!lower) return undefined;
+  if (lower.includes('antigravity') || lower === 'agy') return 'antigravity';
+  if (lower.includes('codex')) return 'codex';
+  if (lower.includes('claude')) return 'claude_code';
+  if (lower.includes('opencode')) return 'opencode';
+  if (lower.includes('openai')) return 'openai_compatible';
+  return undefined;
+}
 
 function readCachedSwarmFile<T>(filename: string, parse: (raw: string) => T): T | undefined {
   let fd: number;
@@ -388,32 +613,43 @@ export function buildAntigravityToolItem(
     ? args.Path
     : typeof args.path === 'string'
       ? args.path
-      : '';
-  let summary = typeof args.toolSummary === 'string' && args.toolSummary.trim()
-    ? args.toolSummary.trim().slice(0, 160)
-    : toolName;
+      : typeof args.TargetFile === 'string'
+        ? args.TargetFile
+        : '';
+  let customSummary: string | undefined;
   let detail: string | undefined;
   let subagent: ManualToolSubagent | undefined;
   let artifact: ManualToolArtifact | undefined;
   let mcpServer: string | undefined;
   let mcpTool: string | undefined;
   let toolCategory: ManualToolCategory = 'standard';
+  let forceArtifactKind = false;
   const resultJson = options.output ? parseGenericResultJson(options.output) : undefined;
+  const subagentOutcome: WorkerOutcome = options.status === 'running'
+    ? 'running'
+    : options.status === 'failed'
+      ? 'failed'
+      : 'completed';
 
   if (toolName === 'invoke_subagent') {
     toolCategory = 'subagent';
     const rawModel = typeof args.Model === 'string' && args.Model.trim()
-      ? args.Model.trim()
+      ? sanitizePublicText(args.Model.trim(), 80)
       : typeof args.model === 'string' && args.model.trim()
-        ? args.model.trim()
+        ? sanitizePublicText(args.model.trim(), 80)
         : undefined;
     const friendlyModel = rawModel || 'inherit';
-    const role = typeof args.Role === 'string' && args.Role.trim()
+    const modelDisplayName = formatCleanModelDisplayName(friendlyModel);
+    const reasoningLevel = extractReasoningFromModelSlug(friendlyModel);
+    const rawRole = typeof args.Role === 'string' && args.Role.trim()
       ? args.Role.trim()
       : typeof args.TypeName === 'string' && args.TypeName.trim()
         ? args.TypeName.trim()
         : 'Subagent';
-    const typeName = typeof args.TypeName === 'string' && args.TypeName.trim() ? args.TypeName.trim() : undefined;
+    const role = sanitizePublicText(rawRole, 80) || 'Subagent';
+    const typeName = typeof args.TypeName === 'string' && args.TypeName.trim()
+      ? sanitizePublicText(args.TypeName.trim(), 80)
+      : undefined;
     const jsonConvId = typeof resultJson?.conversationId === 'string'
       ? resultJson.conversationId
       : typeof resultJson?.conversation_id === 'string'
@@ -424,25 +660,27 @@ export function buildAntigravityToolItem(
     const conversationId = options.subagentId
       || jsonConvId
       || (typeof args.conversationId === 'string' && args.conversationId.trim() ? args.conversationId.trim() : undefined);
-    summary = `${role} (${friendlyModel})`;
-    detail = typeof args.Prompt === 'string' && args.Prompt.trim() ? args.Prompt.trim().slice(0, 240) : undefined;
+    customSummary = `${role} (${friendlyModel})`;
+    detail = typeof args.Prompt === 'string' && args.Prompt.trim() ? args.Prompt.trim() : undefined;
     subagent = {
       ...(conversationId ? { conversationId } : {}),
       role,
       ...(typeName ? { typeName } : {}),
       model: friendlyModel,
+      runtimeType: 'antigravity',
+      ...(rawModel && rawModel.toLowerCase() !== 'inherit' ? { modelId: rawModel } : {}),
+      ...(modelDisplayName ? { modelDisplayName } : {}),
+      ...(reasoningLevel ? { reasoningLevel } : {}),
+      modelSource: 'requested',
+      origin: 'native',
+      authority: 'observed',
+      outcome: subagentOutcome,
     };
   } else if (toolName === 'run_command') {
-    summary = String(args.toolSummary || args.CommandLine || 'Run command').slice(0, 160);
-    detail = typeof args.CommandLine === 'string' ? args.CommandLine.slice(0, 240) : undefined;
-  } else if (toolName === 'read_file') {
-    summary = filePath ? `Read ${basenameAny(filePath)}` : 'Read file';
+    // Never echo raw CommandLine flags/arguments into public tool detail.
+  } else if (toolName === 'read_file' || toolName === 'view_file' || toolName === 'edit_file' || toolName === 'replace_file_content' || toolName === 'multi_replace_file_content') {
     detail = filePath || undefined;
-  } else if (toolName === 'edit_file') {
-    summary = filePath ? `Edit ${basenameAny(filePath)}` : 'Edit file';
-    detail = filePath || undefined;
-  } else if (toolName === 'write_file') {
-    summary = filePath ? `Write ${basenameAny(filePath)}` : 'Write file';
+  } else if (toolName === 'write_file' || toolName === 'write_to_file') {
     detail = filePath || undefined;
     const artifactMeta = args.ArtifactMetadata && typeof args.ArtifactMetadata === 'object' && !Array.isArray(args.ArtifactMetadata)
       ? args.ArtifactMetadata as Record<string, any>
@@ -450,24 +688,31 @@ export function buildAntigravityToolItem(
     const isArtifact = Boolean(artifactMeta) || (filePath.toLowerCase().endsWith('.md') && /(?:^|[\\/])brain[\\/]/i.test(filePath));
     if (isArtifact) {
       toolCategory = 'artifact';
+      forceArtifactKind = true;
+      const safeTitle = sanitizePublicText(basenameAny(filePath || 'artifact.md'), 160) || 'artifact.md';
+      const safeArtifactSummary = typeof artifactMeta?.Summary === 'string'
+        ? sanitizePublicText(artifactMeta.Summary, 400)
+        : undefined;
+      const safeArtifactContent = typeof args.Content === 'string'
+        ? (sanitizePublicText(args.Content, args.Content.length + 64) ?? '')
+        : undefined;
       artifact = {
-        path: filePath,
-        title: basenameAny(filePath || 'artifact.md'),
-        ...(typeof artifactMeta?.Summary === 'string' ? { summary: artifactMeta.Summary } : {}),
-        ...(typeof args.Content === 'string' ? { content: args.Content } : {}),
+        path: sanitizePublicText(filePath, 500) || filePath,
+        title: safeTitle,
+        ...(safeArtifactSummary ? { summary: safeArtifactSummary } : {}),
+        ...(safeArtifactContent !== undefined ? { content: safeArtifactContent } : {}),
         requestFeedback: Boolean(artifactMeta?.RequestFeedback),
       };
     }
   } else if (toolName === 'ask_question') {
-    summary = options.question
+    customSummary = options.question
       ? `Asked ${options.question.questions.length} question${options.question.questions.length === 1 ? '' : 's'}`
       : 'Asked question';
   } else if (toolName === 'send_message') {
     toolCategory = 'subagent';
-    summary = args.Recipient ? `Message ${String(args.Recipient).slice(0, 36)}` : 'Send message';
-    detail = typeof args.Message === 'string' && args.Message.trim() ? args.Message.trim().slice(0, 240) : undefined;
-  } else if (toolName === 'search_web') {
-    summary = args.query ? `Search "${String(args.query).slice(0, 120)}"` : 'Search web';
+    const safeRecipient = args.Recipient ? sanitizePublicText(String(args.Recipient), 36) : undefined;
+    customSummary = safeRecipient ? `Message ${safeRecipient}` : 'Send message';
+    detail = typeof args.Message === 'string' && args.Message.trim() ? args.Message.trim() : undefined;
   } else if (toolName === 'swarm') {
     const action = typeof args.action === 'string' ? args.action.trim().toLowerCase() : '';
     toolCategory = action === 'add' ? 'subagent' : 'coordination';
@@ -478,48 +723,63 @@ export function buildAntigravityToolItem(
         : typeof args.n === 'number' && args.n > 1
           ? args.n
           : undefined;
-      const role = count ? `${baseName} (×${count})` : baseName;
-      const modelDisplay = String(
-        resultJson?.model_display_name || resultJson?.model || args.model || 'inherit',
+      const role = sanitizePublicText(count ? `${baseName} (×${count})` : baseName, 80) || 'Swarm worker';
+      const rawModel = (typeof resultJson?.model === 'string' && resultJson.model.trim())
+        || (typeof args.model === 'string' && args.model.trim())
+        || undefined;
+      const safeRawModel = rawModel ? sanitizePublicText(rawModel, 80) : undefined;
+      const rawDisplay = String(
+        resultJson?.model_display_name || safeRawModel || 'inherit',
       ).trim();
+      const modelDisplay = sanitizePublicText(formatCleanModelDisplayName(rawDisplay) || rawDisplay, 80) || 'inherit';
+      const reasoningLevel = extractReasoningFromModelSlug(safeRawModel || rawDisplay);
       const workspace = typeof args.workspace === 'string' && args.workspace.trim() && args.workspace.trim() !== 'inherit'
-        ? args.workspace.trim()
+        ? sanitizePublicText(args.workspace.trim(), 40)
         : undefined;
       const typeName = workspace ? `swarm · ${workspace}` : 'swarm';
       const conversationId = options.subagentId
         || (typeof resultJson?.conversation_id === 'string' ? resultJson.conversation_id : undefined)
         || (typeof resultJson?.conversationId === 'string' ? resultJson.conversationId : undefined)
         || (typeof args.conversationId === 'string' && args.conversationId.trim() ? args.conversationId.trim() : undefined);
-      summary = `${role} (${modelDisplay})`;
-      detail = typeof args.brief === 'string' && args.brief.trim() ? args.brief.trim().slice(0, 240) : undefined;
+      customSummary = `${role} (${modelDisplay})`;
+      detail = typeof args.brief === 'string' && args.brief.trim() ? args.brief.trim() : undefined;
       subagent = {
         ...(conversationId ? { conversationId } : {}),
         role,
         typeName,
         model: modelDisplay,
+        runtimeType: 'antigravity',
+        ...(safeRawModel && safeRawModel.toLowerCase() !== 'inherit' ? { modelId: safeRawModel } : {}),
+        ...(modelDisplay ? { modelDisplayName: modelDisplay } : {}),
+        ...(reasoningLevel ? { reasoningLevel } : {}),
+        modelSource: resultJson?.model ? 'reported' : 'requested',
+        origin: 'native',
+        authority: 'observed',
+        outcome: subagentOutcome,
       };
     } else if (action === 'title') {
-      summary = args.title ? `Swarm title: ${String(args.title).slice(0, 120)}` : 'Swarm title';
+      const safeTitle = args.title ? sanitizePublicText(String(args.title), 120) : undefined;
+      customSummary = safeTitle ? `Swarm title: ${safeTitle}` : 'Swarm title';
     } else if (action === 'status') {
       const memberCount = Array.isArray(resultJson?.members) ? resultJson.members.length : undefined;
-      summary = memberCount !== undefined ? `Swarm status (${memberCount} members)` : 'Swarm status';
+      customSummary = memberCount !== undefined ? `Swarm status (${memberCount} members)` : 'Swarm status';
     } else if (action === 'kill') {
-      summary = args.name ? `Swarm kill: ${String(args.name)}` : 'Swarm kill';
+      customSummary = args.name ? `Swarm kill: ${String(args.name)}` : 'Swarm kill';
     } else if (action === 'model') {
       const target = resultJson?.name || args.name;
       const nextModel = resultJson?.model_display_name || resultJson?.model || args.model;
-      summary = `Swarm model${target ? `: ${String(target)}` : ''}${nextModel ? ` -> ${String(nextModel)}` : ''}`;
+      customSummary = `Swarm model${target ? `: ${String(target)}` : ''}${nextModel ? ` -> ${String(nextModel)}` : ''}`;
     } else if (action === 'models') {
-      summary = `List swarm models${args.all ? ' (all)' : ''}`;
+      customSummary = `List swarm models${args.all ? ' (all)' : ''}`;
     } else {
-      summary = action ? `Swarm ${action}${args.name ? ` (${String(args.name)})` : ''}` : 'Swarm';
+      customSummary = action ? `Swarm ${action}${args.name ? ` (${String(args.name)})` : ''}` : 'Swarm';
     }
   } else if (toolName === 'call_mcp_tool') {
     const server = String(args.ServerName ?? args.serverName ?? args.server_name ?? '').trim();
     const tool = String(args.ToolName ?? args.toolName ?? args.tool_name ?? '').trim();
     if (server) mcpServer = server;
     if (tool) mcpTool = tool;
-    summary = server && tool
+    customSummary = server && tool
       ? `${server}: ${tool}`
       : tool
         ? `MCP: ${tool}`
@@ -548,88 +808,113 @@ export function buildAntigravityToolItem(
       if (tool === 'workspace_send_message' && mcpArgs) {
         const preview = mcpArgs.body;
         if (typeof preview === 'string' && preview.trim()) {
-          detail = preview.trim().slice(0, 240);
+          detail = preview.trim();
         }
       } else if (tool === 'agent_spawn') {
         const parsedResult = parseMcpToolResultJson(resultJson, options.output);
-        const workerName = String(
+        const workerName = sanitizePublicText(String(
           parsedResult?.name || mcpArgs?.displayName || mcpArgs?.name || mcpArgs?.role || 'Subagent',
-        ).trim();
-        const cliLabel = String(
+        ).trim(), 80) || 'Subagent';
+        const cliLabel = sanitizePublicText(String(
           parsedResult?.cliLabel || parsedResult?.runtimeType || mcpArgs?.cli || mcpArgs?.runtimeType || '',
+        ).trim(), 80) || '';
+        const rawModelIdRaw = (typeof parsedResult?.runtimeModelId === 'string' && parsedResult.runtimeModelId.trim())
+          || (typeof mcpArgs?.model === 'string' && mcpArgs.model.trim())
+          || (typeof mcpArgs?.modelCatalogId === 'string' && mcpArgs.modelCatalogId.trim())
+          || undefined;
+        const rawModelId = rawModelIdRaw ? sanitizePublicText(rawModelIdRaw, 80) : undefined;
+        const rawModelDisplay = String(
+          parsedResult?.modelDisplayName || parsedResult?.model || mcpArgs?.model || mcpArgs?.modelCatalogId || 'default',
         ).trim();
-        const modelDisplay = String(
-          parsedResult?.model || parsedResult?.modelDisplayName || mcpArgs?.model || mcpArgs?.modelCatalogId || 'default',
-        ).trim();
+        const modelDisplay = sanitizePublicText(
+          formatCleanModelDisplayName(rawModelDisplay)
+            || stripCliPrefixFromModelLabel(rawModelDisplay)
+            || rawModelDisplay,
+          80,
+        ) || 'default';
+        const reasoningLevel = (typeof parsedResult?.reasoningLevel === 'string' && parsedResult.reasoningLevel.trim())
+          || extractReasoningFromModelSlug(rawModelDisplay)
+          || extractReasoningFromModelSlug(rawModelId);
+        const inferredRuntime = inferRuntimeTypeFromHint(
+          String(parsedResult?.runtimeType || mcpArgs?.runtimeType || mcpArgs?.cli || cliLabel || ''),
+        );
         const conversationId = options.subagentId
           || extractMcpSubagentConversationId(parsedResult, options.output);
-        summary = `${workerName} (${modelDisplay})`;
+        customSummary = `${workerName} (${modelDisplay})`;
         const instruction = mcpArgs?.instruction ?? mcpArgs?.prompt ?? mcpArgs?.task;
         if (typeof instruction === 'string' && instruction.trim()) {
-          detail = instruction.trim().slice(0, 240);
+          detail = instruction.trim();
         }
         subagent = {
           ...(conversationId ? { conversationId } : {}),
           role: workerName,
           typeName: cliLabel || 'subagent',
           model: modelDisplay,
+          ...(inferredRuntime ? { runtimeType: inferredRuntime } : {}),
+          ...(rawModelId ? { modelId: rawModelId } : {}),
+          ...(modelDisplay ? { modelDisplayName: modelDisplay } : {}),
+          ...(reasoningLevel ? { reasoningLevel } : {}),
+          modelSource: 'requested',
+          origin: 'managed',
+          authority: 'controlled',
+          outcome: subagentOutcome,
         };
       } else if (tool === 'agent_send_message' && mcpArgs) {
         const target = String(mcpArgs.toAgentId || mcpArgs.agentId || mcpArgs.name || '').trim();
-        summary = target ? `Message @${target}` : 'Message subagent';
+        customSummary = target ? `Message @${target}` : 'Message subagent';
         const preview = mcpArgs.content ?? mcpArgs.message ?? mcpArgs.body;
         if (typeof preview === 'string' && preview.trim()) {
-          detail = preview.trim().slice(0, 240);
+          detail = preview.trim();
         }
       } else if (tool === 'agent_await') {
         const ids = Array.isArray(mcpArgs?.agentIds)
           ? mcpArgs.agentIds.map(String)
           : mcpArgs?.agentId ? [String(mcpArgs.agentId)] : [];
-        summary = ids.length ? `Await ${ids.join(', ')}` : 'Await subagents';
+        customSummary = ids.length ? `Await ${ids.join(', ')}` : 'Await subagents';
       } else if (tool === 'agent_read_messages') {
-        summary = 'Read subagent messages';
+        customSummary = 'Read subagent messages';
       } else if (tool === 'agent_list') {
-        summary = 'List subagents';
+        customSummary = 'List subagents';
       } else if (tool === 'agent_list_models') {
-        summary = mcpArgs?.cli ? `List models (${String(mcpArgs.cli)})` : 'List available models';
+        customSummary = mcpArgs?.cli ? `List models (${String(mcpArgs.cli)})` : 'List available models';
       } else if (tool === 'agent_stop') {
-        summary = mcpArgs?.agentId ? `Stop ${String(mcpArgs.agentId)}` : 'Stop subagents';
+        customSummary = mcpArgs?.agentId ? `Stop ${String(mcpArgs.agentId)}` : 'Stop subagents';
       }
     }
   } else if (toolName === 'read_board') {
     toolCategory = 'coordination';
     if (args.status) {
-      summary = 'Read swarm status';
+      customSummary = 'Read swarm status';
     } else if (Array.isArray(args.seqs) && args.seqs.length > 0) {
-      summary = `Read board (${args.seqs.map((s: unknown) => `#${String(s)}`).join(', ')})`;
+      customSummary = `Read board (${args.seqs.map((s: unknown) => `#${String(s)}`).join(', ')})`;
     } else if (args.since !== undefined) {
-      summary = `Read board (since #${String(args.since)})`;
+      customSummary = `Read board (since #${String(args.since)})`;
     } else {
-      summary = 'Read swarm board';
+      customSummary = 'Read swarm board';
     }
   } else if (toolName === 'post_message') {
     toolCategory = 'coordination';
     const text = typeof args.text === 'string' ? args.text.trim() : '';
     const mention = /^(@[a-z0-9_-]+)/i.exec(text)?.[1];
-    summary = mention ? `Post to ${mention}` : 'Post to swarm board';
-    detail = text ? text.slice(0, 240) : undefined;
+    customSummary = mention ? `Post to ${mention}` : 'Post to swarm board';
+    detail = text || undefined;
   } else if (toolName === 'swarm_wait') {
     toolCategory = 'coordination';
-    summary = `Wait for board${args.since !== undefined ? ` (after #${String(args.since)})` : ''}`;
+    customSummary = `Wait for board${args.since !== undefined ? ` (after #${String(args.since)})` : ''}`;
     detail = args.mentions_only === false ? 'All board messages' : 'Waiting for @mention or @all';
   } else if (toolName === 'run_workflow') {
-    summary = typeof args.Description === 'string' && args.Description.trim()
-      ? args.Description.trim().slice(0, 120)
-      : typeof args.ScriptPath === 'string' && args.ScriptPath.trim()
+    const safeDesc = typeof args.Description === 'string' ? sanitizePublicText(args.Description, 120) : undefined;
+    customSummary = safeDesc
+      || (typeof args.ScriptPath === 'string' && args.ScriptPath.trim()
         ? `Run workflow ${basenameAny(args.ScriptPath.trim())}`
-        : 'Run workflow';
+        : 'Run workflow');
     detail = (typeof args.ScriptPath === 'string' && args.ScriptPath.trim())
       || (typeof args.Cwd === 'string' && args.Cwd.trim())
       || undefined;
   } else if (toolName === 'list_resources') {
-    summary = args.ServerName ? `List resources (${String(args.ServerName)})` : 'List MCP resources';
+    customSummary = args.ServerName ? `List resources (${String(args.ServerName)})` : 'List MCP resources';
   } else if (toolName === 'read_resource') {
-    summary = args.Uri
+    customSummary = args.Uri
       ? `Read resource ${basenameAny(String(args.Uri))}`
       : args.ServerName
         ? `Read resource (${String(args.ServerName)})`
@@ -637,32 +922,42 @@ export function buildAntigravityToolItem(
     detail = typeof args.Uri === 'string' && args.Uri.trim() ? args.Uri.trim() : undefined;
   } else if (toolName === 'manage_subagents') {
     toolCategory = 'subagent';
-    summary = args.Action ? `Subagents: ${String(args.Action)}` : 'Manage subagents';
+    customSummary = args.Action ? `Subagents: ${String(args.Action)}` : 'Manage subagents';
   } else if (toolName === 'manage_task') {
-    summary = args.Action ? `Task: ${String(args.Action)}` : 'Manage task';
+    customSummary = args.Action ? `Task: ${String(args.Action)}` : 'Manage task';
   } else if (toolName === 'define_subagent') {
     toolCategory = 'subagent';
-    summary = args.Name ? `Define subagent ${String(args.Name)}` : 'Define subagent';
+    customSummary = args.Name ? `Define subagent ${String(args.Name)}` : 'Define subagent';
   } else if (toolName === 'schedule') {
-    summary = args.CronExpression
+    customSummary = args.CronExpression
       ? `Schedule ${String(args.CronExpression)}`
       : args.DurationSeconds
         ? `Timer ${String(args.DurationSeconds)}s`
         : 'Schedule';
   }
 
+  const normalized = normalizeManualTool(toolName, args, customSummary);
+  const toolKind: ActivityToolKind = forceArtifactKind ? 'artifact' : normalized.toolKind;
+  const labelKey = forceArtifactKind ? 'tool.artifact' : normalized.labelKey;
+  const safeDetail = toolKind === 'command' ? undefined : sanitizePublicText(detail, 240);
+  const safeOutput = sanitizePublicText(options.output, 4000);
+
   return {
     id: options.id,
     name: toolName,
-    summary,
-    ...(detail ? { detail } : {}),
-    ...(options.output ? { output: options.output } : {}),
+    summary: normalized.summary,
+    ...(safeDetail ? { detail: safeDetail } : {}),
+    ...(safeOutput ? { output: safeOutput } : {}),
     status: options.status,
     ...(subagent ? { subagent } : {}),
     ...(artifact ? { artifact } : {}),
     ...(mcpServer ? { mcpServer } : {}),
     ...(mcpTool ? { mcpTool } : {}),
     toolCategory,
+    toolKind,
+    labelKey,
+    ...(normalized.labelParams && !forceArtifactKind ? { labelParams: normalized.labelParams } : {}),
+    ...(normalized.target ? { target: normalized.target } : {}),
   };
 }
 
@@ -852,8 +1147,8 @@ function parseTranscriptInternal(source: string, sessionId: string): ParsedTrans
           }
         }
 
-        const output = resultStep && (resultStep.status === 'DONE' || resultStep.status === 'ERROR') && cleanedResultContent
-          ? cleanedResultContent.slice(0, 4000)
+        const safeOutput = resultStep && (resultStep.status === 'DONE' || resultStep.status === 'ERROR') && cleanedResultContent
+          ? sanitizePublicText(cleanedResultContent, 4000)
           : undefined;
         const toolId = typeof call?.id === 'string' && call.id.trim()
           ? call.id.trim()
@@ -862,7 +1157,7 @@ function parseTranscriptInternal(source: string, sessionId: string): ParsedTrans
         const toolItem = buildAntigravityToolItem(toolName, rawArgs, {
           id: toolId,
           status,
-          output,
+          output: safeOutput,
           subagentId: subagentIdMatch,
           question,
         });
@@ -873,6 +1168,8 @@ function parseTranscriptInternal(source: string, sessionId: string): ParsedTrans
           role: 'tool',
           text: toolItem.summary,
           toolName,
+          toolUseId: toolId,
+          // Request-only record: leave failed undefined so running tools stay running until a result arrives.
           ...(question ? { question } : {}),
         });
 
@@ -880,9 +1177,10 @@ function parseTranscriptInternal(source: string, sessionId: string): ParsedTrans
           stepToolMessages.push({
             id: `${sessionId}:${resultStep.step_index}`,
             role: 'tool',
-            text: output || (resultStep.status === 'ERROR' ? 'Tool failed.' : 'Tool completed.'),
+            text: safeOutput || (resultStep.status === 'ERROR' ? 'Tool failed.' : 'Tool completed.'),
             toolName,
-            failed: resultStep.status === 'ERROR',
+            toolUseId: toolId,
+            ...(status === 'running' ? {} : { failed: status === 'failed' || resultStep.status === 'ERROR' }),
           });
           if (toolName === 'ask_question' && resultStep.status === 'DONE' && cleanedResultContent) {
             const parsedAnswers: Array<{ index: string; value: string }> = [];
@@ -1093,13 +1391,75 @@ export class ManualAntigravityBridge {
     this.writeBinding(agent,{launchId,sessionId});
     return ['--log-file',logFile,...(sessionId ? ['--conversation',sessionId] : [])];
   }
+  private resolveChildTranscriptModel(conversationId: string): string | undefined {
+    const normalized = conversationId.toLowerCase();
+    if (!UUID.test(normalized)) return undefined;
+    const filename = this.resolveTranscriptFile(normalized);
+    if (!filename) return undefined;
+    return readChildTranscriptHeadModel(filename);
+  }
+
+  private enrichSubagentIdentity(sub: ManualToolSubagent): ManualToolSubagent {
+    if (!sub.conversationId || sub.origin === 'managed') return sub;
+    const reported = this.resolveChildTranscriptModel(sub.conversationId);
+    if (!reported) return sub;
+    const modelDisplayName = formatCleanModelDisplayName(reported) || reported;
+    const reasoningLevel = extractReasoningFromModelSlug(reported);
+    return {
+      ...sub,
+      runtimeType: 'antigravity',
+      origin: 'native',
+      authority: 'observed',
+      modelId: reported,
+      modelDisplayName,
+      model: modelDisplayName,
+      ...(reasoningLevel ? { reasoningLevel } : {}),
+      modelSource: 'reported',
+    };
+  }
+
+  private enrichSwarmSubagent(sub: ManualSwarmSubagent): ManualSwarmSubagent {
+    const reported = sub.origin !== 'managed' ? this.resolveChildTranscriptModel(sub.conversationId) : undefined;
+    const rawModel = reported || (sub.model && sub.model !== 'inherit' ? sub.model : undefined);
+    const modelDisplayName = formatCleanModelDisplayName(rawModel || sub.model);
+    const reasoningLevel = extractReasoningFromModelSlug(rawModel || sub.model);
+    const modelSource: WorkerModelSource = reported
+      ? 'reported'
+      : sub.modelSource || (sub.model ? 'requested' : 'unknown');
+    const outcome: WorkerOutcome = sub.outcome
+      || (sub.state === 'alive' ? 'running' : sub.state === 'stopped' ? 'stopped' : 'unknown');
+    return {
+      ...sub,
+      runtimeType: sub.runtimeType || 'antigravity',
+      origin: sub.origin || 'native',
+      authority: sub.authority || 'observed',
+      ...(rawModel ? { modelId: rawModel } : {}),
+      ...(modelDisplayName ? { modelDisplayName, model: modelDisplayName } : {}),
+      ...(reasoningLevel ? { reasoningLevel } : {}),
+      modelSource,
+      outcome,
+    };
+  }
+
   read(agent: ManualAgent): { messages: ManualMessage[]; questions: ManualQuestion[]; truncated: boolean; bound: boolean } {
     const empty = {messages:[] as ManualMessage[], questions:[] as ManualQuestion[], truncated:false, bound:false};
     const sessionId = this.session(agent); if (!sessionId) return empty;
     const filename = this.resolveTranscriptFile(sessionId);
     if (!filename) return empty;
     const { parsed, truncated } = readParsedTranscript(filename, sessionId);
-    return {messages:parsed.messages, questions:parsed.questions, truncated, bound:true};
+    const messages = parsed.messages.map((msg) => {
+      if (!msg.tools?.length) return msg;
+      let changed = false;
+      const nextTools = msg.tools.map((tool) => {
+        if (!tool.subagent?.conversationId || tool.subagent.origin === 'managed') return tool;
+        const enriched = this.enrichSubagentIdentity(tool.subagent);
+        if (enriched === tool.subagent) return tool;
+        changed = true;
+        return { ...tool, subagent: enriched };
+      });
+      return changed ? { ...msg, tools: nextTools } : msg;
+    });
+    return {messages, questions:parsed.questions, truncated, bound:true};
   }
   usageSummary(agent: ManualAgent): {
     inputTokens: number;
@@ -1447,13 +1807,26 @@ export class ManualAntigravityBridge {
       const role = typeof desc.role === 'string' && desc.role.trim() ? desc.role.trim() : 'Subagent';
       const typeName = typeof desc.typeName === 'string' && desc.typeName.trim() ? desc.typeName.trim() : undefined;
       const model = typeof desc.model === 'string' && desc.model.trim() ? desc.model.trim() : undefined;
-      result.push({
+      const rawRecordState = typeof record.state === 'string' ? record.state.trim() : '';
+      const rawRecordOutcome = typeof record.outcome === 'string' ? record.outcome.trim().toLowerCase() : '';
+      const explicitOutcome: WorkerOutcome | undefined =
+        rawRecordOutcome === 'failed' || rawRecordOutcome === 'completed' || rawRecordOutcome === 'stopped' || rawRecordOutcome === 'killed' || rawRecordOutcome === 'ended' || rawRecordOutcome === 'running'
+          ? (rawRecordOutcome as WorkerOutcome)
+          : record.error || /fail|error/i.test(rawRecordState)
+            ? 'failed'
+            : /kill/i.test(rawRecordState)
+              ? 'killed'
+              : /done|complet|finish/i.test(rawRecordState)
+                ? 'completed'
+                : undefined;
+      result.push(this.enrichSwarmSubagent({
         conversationId,
         role,
         ...(typeName ? { typeName } : {}),
         ...(model ? { model } : {}),
         state: normalizeSubagentState(record.state),
-      });
+        ...(explicitOutcome ? { outcome: explicitOutcome } : {}),
+      }));
     }
     return result;
   }
@@ -1467,13 +1840,28 @@ export class ManualAntigravityBridge {
       for (const tool of message.tools || []) {
         const convId = tool.subagent?.conversationId?.toLowerCase();
         if (!convId || !UUID.test(convId)) continue;
-        result.push({
+        const explicitOutcome: WorkerOutcome = tool.status === 'failed'
+          ? 'failed'
+          : tool.status === 'completed'
+            ? 'completed'
+            : tool.status === 'running'
+              ? 'running'
+              : (tool.subagent?.outcome || 'unknown');
+        result.push(this.enrichSwarmSubagent({
           conversationId: convId,
           role: tool.subagent?.role || 'Subagent',
           ...(tool.subagent?.typeName ? { typeName: tool.subagent.typeName } : {}),
           ...(tool.subagent?.model ? { model: tool.subagent.model } : {}),
+          ...(tool.subagent?.runtimeType ? { runtimeType: tool.subagent.runtimeType } : {}),
+          ...(tool.subagent?.modelId ? { modelId: tool.subagent.modelId } : {}),
+          ...(tool.subagent?.modelDisplayName ? { modelDisplayName: tool.subagent.modelDisplayName } : {}),
+          ...(tool.subagent?.reasoningLevel ? { reasoningLevel: tool.subagent.reasoningLevel } : {}),
+          ...(tool.subagent?.modelSource ? { modelSource: tool.subagent.modelSource } : {}),
+          ...(tool.subagent?.origin ? { origin: tool.subagent.origin } : {}),
+          ...(tool.subagent?.authority ? { authority: tool.subagent.authority } : {}),
           state: tool.status === 'running' ? 'alive' : tool.status === 'completed' || tool.status === 'failed' ? 'stopped' : 'unknown',
-        });
+          outcome: explicitOutcome,
+        }));
       }
     }
     return result;
@@ -1499,11 +1887,18 @@ export class ManualAntigravityBridge {
       : undefined;
     const boardMessages = this.readSwarmBoardAll(sessionId);
 
-    const latestTextByAgent = new Map<string, string>();
+    const boardCompletedAgents = new Set<string>();
+    const boardFailedAgents = new Set<string>();
     let latestBoardSeq = 0;
     for (const msg of boardMessages) {
       if (msg.seq > latestBoardSeq) latestBoardSeq = msg.seq;
-      latestTextByAgent.set(msg.agent, msg.text);
+      const lowerKind = typeof msg.kind === 'string' ? msg.kind.trim().toLowerCase() : '';
+      if (lowerKind === 'done' || lowerKind === 'completed' || hasUnquotedDoneSignal(msg.text)) {
+        boardCompletedAgents.add(msg.agent);
+      }
+      if (lowerKind === 'error' || lowerKind === 'failed' || hasUnquotedFailureSignal(msg.text)) {
+        boardFailedAgents.add(msg.agent);
+      }
     }
 
     const tasksMap = planRecord?.tasks && typeof planRecord.tasks === 'object' && !Array.isArray(planRecord.tasks)
@@ -1538,34 +1933,115 @@ export class ManualAntigravityBridge {
       if (!raw || typeof raw !== 'object') continue;
       const conversationId = typeof raw.conversation_id === 'string' ? raw.conversation_id.toLowerCase() : '';
       const role: ManualSwarmMember['role'] = raw.role === 'coordinator' ? 'coordinator' : 'worker';
-      const model = (typeof raw.applied_model === 'string' && raw.applied_model)
-        || (typeof raw.model === 'string' && raw.model)
-        || (typeof raw.desired_model === 'string' && raw.desired_model)
-        || undefined;
+      const appliedModel = typeof raw.applied_model === 'string' && raw.applied_model.trim() ? raw.applied_model.trim() : undefined;
+      const requestedModel = (typeof raw.model === 'string' && raw.model.trim() ? raw.model.trim() : undefined)
+        || (typeof raw.desired_model === 'string' && raw.desired_model.trim() ? raw.desired_model.trim() : undefined);
+      const transcriptModel = (!appliedModel && !requestedModel && UUID.test(conversationId))
+        ? this.resolveChildTranscriptModel(conversationId)
+        : undefined;
+      const rawModel = appliedModel || requestedModel || transcriptModel;
+      const modelSource: WorkerModelSource = (appliedModel || transcriptModel)
+        ? 'reported'
+        : requestedModel
+          ? 'requested'
+          : 'unknown';
+      const modelDisplayName = formatCleanModelDisplayName(rawModel);
+      const reasoningLevel = extractReasoningFromModelSlug(rawModel);
       const workspaceMode = raw.workspace_mode === 'share' || raw.workspace_mode === 'branch' || raw.workspace_mode === 'inherit'
         ? raw.workspace_mode
         : undefined;
-      const state: ManualSwarmMember['state'] = raw.killed
+      const isKilled = Boolean(raw.killed);
+      const state: ManualSwarmMember['state'] = isKilled
         ? 'killed'
         : raw.phase !== 'RUNNING'
           ? 'stopped'
           : raw.wake_mode === 'working'
             ? 'working'
             : 'waiting';
-      const latestText = latestTextByAgent.get(name);
-      const completedSignaled = state === 'waiting' && typeof latestText === 'string' && latestText.includes('[done]')
-        ? true
-        : undefined;
+
+      const boardDone = boardCompletedAgents.has(name);
+      const boardFailed = boardFailedAgents.has(name);
+      const childFile = UUID.test(conversationId) ? this.resolveTranscriptFile(conversationId) : undefined;
+      const childCompletion = childFile && state !== 'working'
+        ? readChildTranscriptCompletion(childFile)
+        : { cleanCompleted: false, hasError: false };
+      const hasExplicitFailure = Boolean(raw.failed || raw.error || boardFailed || childCompletion.hasError);
+      const hasCompletionEvidence = Boolean(boardDone || childCompletion.cleanCompleted);
+
+      let completedSignaled: boolean | undefined;
+      let failed: boolean | undefined;
+      let outcome: WorkerOutcome;
+      let cleanedUp: boolean;
+      let termination: WorkerTermination;
+
+      if (state === 'working') {
+        outcome = 'running';
+        cleanedUp = false;
+        termination = 'none';
+      } else if (isKilled) {
+        cleanedUp = true;
+        if (hasExplicitFailure) {
+          outcome = 'killed';
+          failed = true;
+          termination = 'aborted';
+        } else if (hasCompletionEvidence) {
+          completedSignaled = true;
+          outcome = 'completed';
+          termination = 'coordinator-cleanup';
+        } else {
+          outcome = 'ended';
+          termination = 'coordinator-cleanup';
+        }
+      } else if (state === 'stopped') {
+        cleanedUp = false;
+        if (hasExplicitFailure) {
+          outcome = 'failed';
+          failed = true;
+          termination = 'aborted';
+        } else if (hasCompletionEvidence) {
+          completedSignaled = true;
+          outcome = 'completed';
+          termination = 'none';
+        } else {
+          outcome = 'stopped';
+          termination = 'none';
+        }
+      } else {
+        cleanedUp = false;
+        termination = 'none';
+        if (hasExplicitFailure) {
+          outcome = 'failed';
+          failed = true;
+        } else if (hasCompletionEvidence) {
+          completedSignaled = true;
+          outcome = 'completed';
+        } else {
+          outcome = 'waiting';
+        }
+      }
+
       const task = typeof tasksMap[name] === 'string' ? tasksMap[name] as string : undefined;
       const threadTitle = threadByMember.get(name);
+      const safeError = typeof raw.error === 'string' ? sanitizePublicText(raw.error, 400) : undefined;
       members.push({
         name,
         conversationId,
         role,
-        ...(model ? { model } : {}),
+        runtimeType: 'antigravity',
+        origin: 'native',
+        authority: 'observed',
+        ...(rawModel ? { model: rawModel, modelId: rawModel } : {}),
+        ...(modelDisplayName ? { modelDisplayName } : {}),
+        ...(reasoningLevel ? { reasoningLevel } : {}),
+        modelSource,
         ...(workspaceMode ? { workspaceMode } : {}),
         state,
+        outcome,
+        cleanedUp,
+        termination,
         ...(completedSignaled ? { completedSignaled } : {}),
+        ...(failed ? { failed } : {}),
+        ...(safeError ? { error: safeError } : {}),
         ...(task ? { task } : {}),
         ...(threadTitle ? { threadTitle } : {}),
       });
@@ -1577,7 +2053,31 @@ export class ManualAntigravityBridge {
     }
     for (const item of this.readSubagentRecords(sessionId)) {
       const existing = subagentMap.get(item.conversationId);
-      subagentMap.set(item.conversationId, existing ? { ...existing, ...item } : item);
+      if (existing) {
+        const mergedOutcome: WorkerOutcome | undefined =
+          item.state === 'alive'
+            ? 'running'
+            : (item.outcome && item.outcome !== 'stopped' && item.outcome !== 'unknown')
+              ? item.outcome
+              : (existing.outcome || item.outcome);
+        const merged = {
+          ...existing,
+          ...item,
+          ...(mergedOutcome ? { outcome: mergedOutcome } : {}),
+          ...(existing.modelSource === 'reported' && item.modelSource !== 'reported'
+            ? {
+                model: existing.model,
+                modelId: existing.modelId,
+                modelDisplayName: existing.modelDisplayName,
+                reasoningLevel: existing.reasoningLevel,
+                modelSource: existing.modelSource,
+              }
+            : {}),
+        };
+        subagentMap.set(item.conversationId, this.enrichSwarmSubagent(merged));
+      } else {
+        subagentMap.set(item.conversationId, this.enrichSwarmSubagent(item));
+      }
     }
     const subagents = [...subagentMap.values()];
 
