@@ -241,18 +241,31 @@ function computeDirectoryDigestForMerge(dirPath: string): string {
       if (entry.name === '.git' || entry.name === 'node_modules') continue;
       const fullPath = path.join(currentDir, entry.name);
       const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
-      const stat = fs.lstatSync(fullPath);
-      if (stat.isDirectory()) {
+      if (entry.isDirectory()) {
+        const stat = fs.lstatSync(fullPath);
         hash.update(`dir:${relPath}:${stat.mode}\n`);
         walk(fullPath, relPath);
-      } else if (stat.isSymbolicLink()) {
+      } else if (entry.isSymbolicLink()) {
+        const stat = fs.lstatSync(fullPath);
         hash.update(`link:${relPath}:${stat.mode}->${fs.readlinkSync(fullPath)}\n`);
-      } else if (stat.isFile()) {
-        const data = fs.readFileSync(fullPath);
-        hash.update(`file:${relPath}:${stat.mode}:${data.length}\n`);
-        hash.update(data);
-        hash.update('\n');
+      } else if (entry.isFile()) {
+        const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+        const fd = fs.openSync(fullPath, openFlags);
+        try {
+          const stat = fs.fstatSync(fd);
+          if (!stat.isFile()) {
+            hash.update(`other:${relPath}:${stat.mode}\n`);
+          } else {
+            const data = fs.readFileSync(fd);
+            hash.update(`file:${relPath}:${stat.mode}:${data.length}\n`);
+            hash.update(data);
+            hash.update('\n');
+          }
+        } finally {
+          fs.closeSync(fd);
+        }
       } else {
+        const stat = fs.lstatSync(fullPath);
         hash.update(`other:${relPath}:${stat.mode}\n`);
       }
     }

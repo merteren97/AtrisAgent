@@ -67,10 +67,15 @@ export class ControlPlaneGrantRegistry {
   }
 
   authorize(authorizationHeader?: string): ControlPlaneGrant | null {
-    const match = authorizationHeader?.match(/^Bearer\s+(.+)$/i);
-    if (!match?.[1]) return null;
+    if (typeof authorizationHeader !== 'string') return null;
+    const trimmed = authorizationHeader.trim();
+    if (trimmed.length <= 7 || trimmed.slice(0, 6).toLowerCase() !== 'bearer' || !/\s/.test(trimmed[6])) {
+      return null;
+    }
+    const rawToken = trimmed.slice(7).trim();
+    if (!rawToken) return null;
 
-    const key = digest(match[1].trim());
+    const key = digest(rawToken);
     const grant = this.grants.get(key);
     if (!grant) return null;
 

@@ -134,15 +134,18 @@ export function redactSensitiveValue(value: unknown, seen = new WeakSet<object>(
   if (seen.has(value)) return '[REDACTED_CIRCULAR]';
   seen.add(value);
 
-  const output: Record<string, unknown> = {};
+  const output = new Map<string, unknown>();
   for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      continue;
+    }
     if (SAFE_METADATA_KEYS.has(key) && (typeof item !== 'object' || item === null)) {
-      output[key] = item;
+      output.set(key, item);
     } else {
-      output[key] = isSensitiveEventKey(key) ? REDACTED : redactSensitiveValue(item, seen);
+      output.set(key, isSensitiveEventKey(key) ? REDACTED : redactSensitiveValue(item, seen));
     }
   }
-  return output;
+  return Object.fromEntries(output);
 }
 
 export { REDACTED as REDACTED_SECRET_VALUE };

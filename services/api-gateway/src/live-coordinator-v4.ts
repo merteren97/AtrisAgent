@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'child_process';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import type Database from 'better-sqlite3';

@@ -127,7 +127,11 @@ export function formatCleanModelDisplayName(raw?: string, reasoningHint?: string
 
   // Already a human-readable display name (contains space and uppercase letter, e.g. "Gemini 4 Hydrogen (Medium)")
   if (/\s/.test(cleaned) && /[A-Z]/.test(cleaned)) {
-    if (reasoningHint && !/\([^)]+\)\s*$/.test(cleaned)) {
+    const trimmedEnd = cleaned.trimEnd();
+    const lastOpenParen = trimmedEnd.lastIndexOf('(');
+    const hasTrailingEffortParen =
+      trimmedEnd.endsWith(')') && lastOpenParen >= 0 && lastOpenParen < trimmedEnd.length - 2;
+    if (reasoningHint && !hasTrailingEffortParen) {
       const effort = EFFORT_LABELS[reasoningHint.toLowerCase()] || reasoningHint;
       return `${cleaned} (${effort})`;
     }

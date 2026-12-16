@@ -1,4 +1,5 @@
 import type { Express, Request, Response } from 'express';
+import rateLimit from 'express-rate-limit';
 import { and, desc, eq, inArray } from 'drizzle-orm';
 import {
   formatRuntimeCliLabel,
@@ -161,18 +162,31 @@ function computeDirectoryContentDigest(dirPath: string): string {
       if (entry.name === '.git' || entry.name === 'node_modules') continue;
       const fullPath = path.join(currentDir, entry.name);
       const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
-      const stat = fs.lstatSync(fullPath);
-      if (stat.isDirectory()) {
+      if (entry.isDirectory()) {
+        const stat = fs.lstatSync(fullPath);
         hash.update(`dir:${relPath}:${stat.mode}\n`);
         walk(fullPath, relPath);
-      } else if (stat.isSymbolicLink()) {
+      } else if (entry.isSymbolicLink()) {
+        const stat = fs.lstatSync(fullPath);
         hash.update(`link:${relPath}:${stat.mode}->${fs.readlinkSync(fullPath)}\n`);
-      } else if (stat.isFile()) {
-        const data = fs.readFileSync(fullPath);
-        hash.update(`file:${relPath}:${stat.mode}:${data.length}\n`);
-        hash.update(data);
-        hash.update('\n');
+      } else if (entry.isFile()) {
+        const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+        const fd = fs.openSync(fullPath, openFlags);
+        try {
+          const stat = fs.fstatSync(fd);
+          if (!stat.isFile()) {
+            hash.update(`other:${relPath}:${stat.mode}\n`);
+          } else {
+            const data = fs.readFileSync(fd);
+            hash.update(`file:${relPath}:${stat.mode}:${data.length}\n`);
+            hash.update(data);
+            hash.update('\n');
+          }
+        } finally {
+          fs.closeSync(fd);
+        }
       } else {
+        const stat = fs.lstatSync(fullPath);
         hash.update(`other:${relPath}:${stat.mode}\n`);
       }
     }
@@ -2198,14 +2212,21 @@ async function authorizeGrantRoute(
 }
 
 export function installControlPlaneRoutes(app: Express, services: ControlPlaneServices): void {
-  app.post('/internal/control-plane/continuation-barrier', async (req: Request, res: Response) => {
+  const controlPlaneRateLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: 600,
+    standardHeaders: false,
+    legacyHeaders: false,
+  });
+
+  app.post('/internal/control-plane/continuation-barrier', controlPlaneRateLimiter, async (req: Request, res: Response) => {
     await authorizeGrantRoute(services, req, res, (grant) => {
       const args = req.body && typeof req.body === 'object' ? req.body : {};
       return handleRegisterContinuationBarrier(services, grant, args);
     });
   });
 
-  app.post('/internal/control-plane/plan-board', async (req: Request, res: Response) => {
+  app.post('/internal/control-plane/plan-board', controlPlaneRateLimiter, async (req: Request, res: Response) => {
     await authorizeGrantRoute(services, req, res, (grant) => {
       const args = req.body && typeof req.body === 'object' ? req.body : {};
       return handlePlanBoardUpdate(services, grant, args);
