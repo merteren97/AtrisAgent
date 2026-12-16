@@ -694,3 +694,37 @@ test('executePermissionModeTransition runs runtime transition before persistence
   assert.equal(liveMode, 'auto_safe', 'save-only must not mutate liveMode');
   assert.equal(savedMode, 'read_only');
 });
+
+test('Codex full access passes the scoped confirmation to the live adapter and preference store', async () => {
+  const policy = computeLocalEffectivePolicy({
+    runtimeType: 'codex', role: 'builder', requestedMode: 'full_access', fullAccessConfirmed: true,
+  });
+  let applied = false;
+  await executePermissionModeTransition({
+    draftMode: 'full_access', applyLive: true, fullAccessConfirmed: true,
+    supportedLiveModes: ['full_access'], localEffective: policy,
+    workspaceId: 'ws', sessionId: 'agent', scopeKey: 'manual:agent', scopeType: 'manual_agent',
+    runtimeType: 'codex', role: 'builder', scope: 'manual', isolated: false, revision: 3,
+    t: key => key, resolveUserId: async () => 'user',
+    onApplyMode: (_, ctx) => {
+      const c = ctx.fullAccessConfirmation;
+      assert.ok(c?.confirmed);
+      assert.equal(c.userId, 'user');
+      assert.equal(c.workspaceId, 'ws');
+      assert.equal(c.sessionId, 'agent');
+      assert.equal(c.policyRevision, 4);
+      applied = true;
+    },
+    persistPreference: async payload => {
+      assert.ok(applied);
+      assert.ok(payload.fullAccessConfirmation);
+      return {
+        preference: { scopeKey: 'manual:agent', scopeType: 'manual_agent', workspaceId: 'ws',
+          sessionId: 'agent', runtimeType: 'codex', requestedMode: 'full_access',
+          fullAccessConfirmation: null, revision: 4, updatedAt: new Date().toISOString() },
+        effectivePolicy: policy,
+      };
+    },
+  });
+  assert.ok(applied);
+});

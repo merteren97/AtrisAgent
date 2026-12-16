@@ -1561,7 +1561,7 @@ try {
       });
       assert.equal(booleanOnlyPatch.status, 400, 'Boolean-only fullAccessConfirmed must reject on PATCH /permissions');
 
-      // P1-02: Scoped confirmation validation on PATCH /permissions, POST /permissions/live, and downgrade on unconfirmed launch
+      // P1-02: Scoped confirmation validation on PATCH /permissions, POST /permissions/live, and scoped launch authorization
       const badPatch = await fetch(`${prodBase}/agents/${parentId}/permissions`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
@@ -1603,25 +1603,16 @@ try {
       assert.equal(goodPatch.status, 200);
       assert.equal((await goodPatch.json()).codexPermissionMode, 'full-access');
 
-      // Launch without fresh scoped confirmation downgrades persisted full-access to ask-for-approval!
-      const seenLaunchModes: Array<{ mode: string; workspaceId?: string; sessionId?: string; userId?: string; scope?: string }> = [];
-      const origProdCreate = prodStore.codexSessions.create.bind(prodStore.codexSessions);
-      prodStore.codexSessions.create = (async (_id: string, opts: any) => {
-        seenLaunchModes.push({
-          mode: opts.mode,
-          workspaceId: opts.workspaceId,
-          sessionId: opts.sessionId,
-          userId: opts.userId,
-          scope: opts.scope,
-        });
-        throw Object.assign(new Error('Stop after capture'), { status: 409 });
-      }) as typeof prodStore.codexSessions.create;
-      // Stub compatibility check via fake native binary check? Instead check verifyManualCodexCompatibility behavior:
-      // On non-codex binary, verifyManualCodexCompatibility fails with 400 BEFORE codexSessions.create unless AT-mode binary;
-      // so test direct downgrade helper + live permissions apply context!
-      prodStore.codexSessions.create = origProdCreate;
-
-      const downgradedAgent = prodStore.downgradePersistedCodexFullAccess(parentId);
+      const savedAgent = prodStore.agent(parentId);
+      assert.equal(prodStore.codexDefault('hub-user-prod'), 'full-access');
+      assert.equal(prodStore.codexDefault('another-user'), undefined);
+      assert.equal(prodStore.codexLaunchMode(savedAgent, 'hub-user-prod'), 'full-access');
+      assert.equal(prodStore.codexLaunchMode(savedAgent, 'another-user'), 'ask-for-approval');
+      assert.equal(prodStore.codexLaunchMode({ ...savedAgent, policyRevision: 3 }, 'hub-user-prod'), 'ask-for-approval');
+      assert.equal(prodStore.codexLaunchMode({ ...savedAgent, id: 'other-agent' }, 'hub-user-prod'), 'ask-for-approval');
+      assert.equal(prodStore.agent(parentId).codexPermissionMode, 'full-access');
+      const downgradedAgent = prodStore.updateCodexPermissions(parentId, 'ask-for-approval', 'full-access', false, {userId: 'hub-user-prod'});
+      assert.equal(prodStore.codexDefault('hub-user-prod'), 'ask-for-approval');
       assert.equal(downgradedAgent.codexPermissionMode, 'ask-for-approval');
       assert.equal(prodStore.agent(parentId).codexPermissionMode, 'ask-for-approval');
 
@@ -1699,7 +1690,7 @@ try {
       assert.equal(capturedApplyInput.policyRevision, 3);
       assert.equal(capturedApplyInput.scope, 'manual');
       prodStore.codexSessions.get = origProdGet;
-      void seenLaunchModes;
+
     } finally {
       await prodStore.subagents.closeAll();
       await new Promise<void>((resolve, reject) => prodServer.close((err) => (err ? reject(err) : resolve())));

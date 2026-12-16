@@ -5,6 +5,7 @@ import type { TerminalLayout } from '@/components/manual/terminal-layout';
 import type {
   ActivityToolKind,
   CodexPermissionMode,
+  FullAccessConfirmationScope,
   RuntimeType,
   WorkerAuthority,
   WorkerModelSource,
@@ -17,6 +18,7 @@ export interface ManualAgent {
   id: string; conversationId: string; name: string; catalogId: string; runtimeType: RuntimeType;
   reasoning?: string; model: string; accountProfileId: string; providerSessionId: string; cwd: string; createdAt: string;
   codexPermissionMode?: CodexPermissionMode;
+  policyRevision?: number;
   autoName?: boolean;
 }
 export interface ManualConversation { id: string; workspaceId: string; title: string; createdAt: string; agents: ManualAgent[]; mcpMode?: 'local' | 'remote' }
@@ -232,7 +234,7 @@ interface ManualState {
   remove: (conversation: ManualConversation) => Promise<void>;
   removeAgent: (agent: ManualAgent) => Promise<void>;
   updateModel: (agent: ManualAgent, catalogId: string, reasoning?: string, live?: boolean) => Promise<ManualAgent>;
-  updateCodexPermissions: (agent: ManualAgent, mode: CodexPermissionMode, fullAccessConfirmed: boolean) => Promise<ManualAgent>;
+  updateCodexPermissions: (agent: ManualAgent, mode: CodexPermissionMode, fullAccessConfirmed: boolean, confirmation?: FullAccessConfirmationScope) => Promise<ManualAgent>;
   addAgents: (conversationId: string, agents: Array<{id: string; name?: string; catalogId: string; reasoning?: string}>) => Promise<ManualAgent[]>;
 }
 const fetchVersions = new Map<string, number>();
@@ -384,8 +386,11 @@ export const useManualStore = create<ManualState>()(persist((set, get) => ({
     }
     return updated;
   },
-  updateCodexPermissions: async (agent, mode, fullAccessConfirmed) => {
-    const updated = await apiRequest<ManualAgent>(`/manual/agents/${agent.id}/permissions`, { method:'PATCH', body:JSON.stringify({mode, expectedMode:agent.codexPermissionMode || null, fullAccessConfirmed}) });
+  updateCodexPermissions: async (agent, mode, fullAccessConfirmed, confirmation) => {
+    const updated = await apiRequest<ManualAgent>(`/manual/agents/${agent.id}/permissions`, { method:'PATCH', body:JSON.stringify({
+      mode, expectedMode: agent.codexPermissionMode || null, fullAccessConfirmed,
+      fullAccessConfirmation: confirmation && { ...confirmation, policyRevision: (agent.policyRevision ?? 1) + 1 },
+    }) });
     const workspaceId = Object.keys(get().conversations).find(key => get().conversations[key].some(c => c.id === agent.conversationId));
     if (workspaceId) {
       fetchVersions.set(workspaceId, (fetchVersions.get(workspaceId) || 0) + 1);
