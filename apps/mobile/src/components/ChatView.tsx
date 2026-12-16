@@ -16,7 +16,6 @@ import {
 import type {
   MobileChatSnapshot,
   MobileInboxItem,
-  MobileMessage,
   RemoteMessageDelivery,
 } from '@atris-agent-code/remote';
 import { api, type Agent, type AgentControls, type Question } from '../api';
@@ -25,10 +24,13 @@ import { useI18n } from '../i18n';
 import logo from '../../../desktop/public/logo.svg';
 import { ChangesSheet } from './ChangesSheet';
 import { ConnectionBanner } from './ConnectionBanner';
-import { MessageBubble, type RichMessage } from './MessageBubble';
+import type { RichMessage } from './MessageBubble';
+import { ManualTimeline } from './ManualTimeline';
 import { SwarmSheet } from './SwarmSheet';
 
 export interface ChatViewProps {
+  unconfirmedPrompt?: string;
+  onPromptHandled?: (agentId: string) => void;
   workspaceId: string;
   agent: Agent;
   capabilities: string[];
@@ -242,6 +244,8 @@ function InboxQueueBar({
 }
 
 export function ChatView({
+  unconfirmedPrompt,
+  onPromptHandled,
   workspaceId,
   agent,
   capabilities,
@@ -280,7 +284,7 @@ export function ChatView({
   activeAgentRef.current = agent.id;
 
   const isConnected = connectionState === 'connected';
-  const draft = drafts[agent.id] ?? '';
+  const draft = drafts[agent.id] ?? unconfirmedPrompt ?? '';
 
   const supportsSnapshot = capabilities.includes('chatSnapshot');
   const [snapshotUnsupported, setSnapshotUnsupported] = useState(false);
@@ -425,8 +429,9 @@ export function ChatView({
         return;
       }
       accepted = true;
+      if (unconfirmedPrompt) onPromptHandled?.(targetId);
       setDrafts((current) =>
-        current[targetId] === submitted ? { ...current, [targetId]: '' } : current,
+        (current[targetId] ?? unconfirmedPrompt) === submitted ? { ...current, [targetId]: '' } : current,
       );
       followRef.current = true;
       await loadConversation();
@@ -575,17 +580,15 @@ export function ChatView({
           <p>The conversation runs on your desktop.</p>
         </div>
 
-        {messages.map((message: RichMessage | MobileMessage) => (
-          <MessageBubble
-            key={message.id}
-            message={message}
-            agentName={agent.name}
-            onInspectSubagent={(subagentId) => {
-              setSwarmWorkerId(subagentId);
-              setSwarmOpen(true);
-            }}
-          />
-        ))}
+        <ManualTimeline
+          messages={messages}
+          agentName={agent.name}
+          working={isBusy}
+          onInspectSubagent={id => {
+            setSwarmWorkerId(id);
+            setSwarmOpen(true);
+          }}
+        />
         <div ref={endRef} />
       </section>
 
@@ -607,6 +610,12 @@ export function ChatView({
       )}
 
       <div className="composer-wrap">
+        {unconfirmedPrompt && !deliveryWarning && (
+          <p role="alert" className="inline-error">
+            <AlertTriangle size={15} aria-hidden="true" />
+            <span>{t('manual.firstUnconfirmed')}</span>
+          </p>
+        )}
         {deliveryWarning && (
           <p
             role="alert"
@@ -629,9 +638,11 @@ export function ChatView({
             maxLength={32000}
             style={{ fontSize: 16 }}
             placeholder="Send a message…"
-            onChange={(event) =>
-              setDrafts((current) => ({ ...current, [agent.id]: event.target.value }))
-            }
+            onChange={(event) => {
+              const value = event.target.value;
+              setDrafts(current => ({ ...current, [agent.id]: value }));
+              if (unconfirmedPrompt) onPromptHandled?.(agent.id);
+            }}
           />
           <div className="composer-actions">
             <button

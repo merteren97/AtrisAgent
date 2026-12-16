@@ -496,6 +496,59 @@ async function testManualTrustAndChanges(page, url) {
       await page.evaluate(() => window.disposeTerminalTest());
       console.log('PASS: captured Windows ConPTY TUI bytes; former text-only replay fails, geometry-aware replay matches live');
     }
+    // Exercise the mobile host without rendering ManualWorkspace or selecting a desktop chat.
+    await page.goto(url + '/');
+    const mobile = await page.evaluate(async origin => {
+      const { configureApiRuntime } = await import('/src/lib/api-client.ts');
+      configureApiRuntime({ origin });
+      const { handleMobileRequest } = await import('/src/lib/mobile-host.ts');
+      const { disposeManualTerminal } = await import('/src/components/manual/manual-terminal.tsx');
+      const nativeFetch = window.fetch;
+      const workspaceId = 'mobile-project';
+      const conversationId = crypto.randomUUID(), agentId = crypto.randomUUID();
+      const agent = { id:agentId, conversationId, runtimeType:'codex', model:'test', catalogId:'model' };
+      const writes = [];
+      let ready = false, started = false;
+      window.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
+        if (command === 'manual_terminal_start') { started = true; return; }
+        if (command === 'manual_terminal_snapshot') return {
+          status:started ? 'open' : 'closed', inputReady:ready, sequence:1,
+          output:args.statusOnly || args.after ? '' : '\x1b[3;1H\x1b[6n', reset:false,
+          columns:120, rows:30,
+        };
+        if (command === 'manual_terminal_write') {
+          if (args.id !== agentId) throw Error('Wrong terminal');
+          if (!args.paste && /\x1b\[3;\d+R/.test(args.data)) ready = true;
+          if (args.paste) writes.push(args.data);
+        }
+      }};
+      window.fetch = async (input, init) => {
+        const path = new URL(input).pathname;
+        if (!path.startsWith('/api/')) return nativeFetch(input, init);
+        if (path === '/api/workspaces') return Response.json([{id:workspaceId}]);
+        if (path === '/api/models') return Response.json([{catalogId:'model',availability:'available'}]);
+        if (path.endsWith('/conversations')) return Response.json(init?.method === 'POST'
+          ? {id:conversationId} : [{id:conversationId,workspaceId,agents:[agent]}]);
+        if (path.endsWith('/agents')) return Response.json(agent);
+        if (path.endsWith('/launch')) return Response.json({ id:agentId });
+        if (path.endsWith('/activity')) return Response.json({state:'ready'});
+        throw Error('Unexpected path '+path);
+      };
+      try {
+        const created = await handleMobileRequest('createManual', {
+          workspaceId, conversationId, agentId, catalogId:'model', initialPrompt:'First',
+        });
+        const follow = await handleMobileRequest('send', {
+          id:crypto.randomUUID(), workspaceId, conversationId, agentId, text:'Second',
+        });
+        return {ready, initial:created.initialPromptSent, follow:follow.status, writes};
+      } finally {
+        disposeManualTerminal(agentId);
+        window.fetch = nativeFetch;
+      }
+    }, url);
+    assert.deepEqual(mobile,{ready:true,initial:true,follow:'delivered',writes:['First','Second']});
+    console.log('PASS: mobile launch answers cursor queries and sends twice without a desktop selection');
     await testProjectAdd(page, url);
     await testManualTrustAndChanges(page, url);
     assert.deepEqual(errors, []);

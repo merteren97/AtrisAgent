@@ -18,9 +18,9 @@ export interface CreateRpcDeps {
   apiRequest: <T>(path: string, init?: RequestInit) => Promise<T>;
   required: (value: unknown) => string;
   /** Starts the native terminal for a launch request (Tauri `manual_terminal_start`). */
-  startTerminal: (request: unknown) => Promise<unknown>;
+  startTerminal: (request: unknown, agentId: string) => Promise<unknown>;
   /** Optional best-effort sender for the first manual prompt. */
-  sendManualPrompt?: (input: { id: string; workspaceId: string; conversationId: string; agentId: string; text: string }) => Promise<unknown>;
+  sendManualPrompt?: (input: { id: string; workspaceId: string; conversationId: string; agentId: string; text: string }) => Promise<{ status: 'delivered' | 'rejected' | 'unknown' }>;
   randomUUID?: () => string;
 }
 
@@ -190,7 +190,7 @@ async function createManual(params: Record<string, unknown>, deps: CreateRpcDeps
   const launched = await deps.apiRequest<{ codexRuntimeId?: string; openCodeRuntimeId?: string }>(
     `/manual/agents/${encodeURIComponent(agent.id)}/launch`, { method: 'POST' },
   ).catch(async cause => { await discard(); throw cause; });
-  try { await deps.startTerminal(launched); }
+  try { await deps.startTerminal(launched, agent.id); }
   catch (cause) {
     if (launched?.codexRuntimeId) await deps.apiRequest(`/manual/agents/${encodeURIComponent(agent.id)}/codex-runtime`, { method: 'DELETE', body: JSON.stringify({ runtimeId: launched.codexRuntimeId }) }).catch(() => {});
     if (launched?.openCodeRuntimeId) await deps.apiRequest(`/manual/agents/${encodeURIComponent(agent.id)}/opencode-runtime`, { method: 'DELETE', body: JSON.stringify({ runtimeId: launched.openCodeRuntimeId }) }).catch(() => {});
@@ -200,10 +200,10 @@ async function createManual(params: Record<string, unknown>, deps: CreateRpcDeps
   }
 
   let initialPromptSent: boolean | undefined;
-  if (initialPrompt && deps.sendManualPrompt) {
-    initialPromptSent = await deps.sendManualPrompt({
+  if (initialPrompt) {
+    initialPromptSent = await deps.sendManualPrompt?.({
       id: (deps.randomUUID ?? (() => crypto.randomUUID()))(), workspaceId, conversationId, agentId: agent.id, text: initialPrompt,
-    }).then(() => true, () => false);
+    }).then(result => result.status === 'delivered', () => false) ?? false;
   }
 
   return {

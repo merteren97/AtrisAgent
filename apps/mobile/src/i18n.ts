@@ -23,6 +23,14 @@ const EN = {
   'connection.pendingApprovalDetail': 'Approve this phone in AtrisAgent desktop settings.',
 
   // Manual mode
+  'manual.steps': 'Steps',
+  'manual.working': 'Working',
+  'manual.failed': 'Failed',
+  'manual.completed': 'Completed',
+  'manual.pending': 'Pending',
+  'manual.inspect': 'Inspect subagent',
+  'manual.activity': 'Activity',
+  'manual.firstUnconfirmed': 'First message delivery was not confirmed. Check the conversation before sending again.',
   'manual.thinking': 'Thinking',
   'manual.toolCalls': 'Tool calls',
   'manual.queue': 'Queue',
@@ -194,6 +202,14 @@ const TR: Record<TranslationKey, string> = {
   'connection.pendingApprovalDetail': 'Masaüstü AtrisAgent ayarlarından bu telefonu onaylayın.',
 
   // Manual mode
+  'manual.steps': 'Adımlar',
+  'manual.working': 'Çalışıyor',
+  'manual.failed': 'Başarısız',
+  'manual.completed': 'Tamamlandı',
+  'manual.pending': 'Bekliyor',
+  'manual.inspect': 'Alt ajanı incele',
+  'manual.activity': 'İşlem',
+  'manual.firstUnconfirmed': 'İlk mesajın teslimi doğrulanamadı. Tekrar göndermeden önce sohbeti kontrol edin.',
   'manual.thinking': 'Düşünüyor',
   'manual.toolCalls': 'Araç çağrıları',
   'manual.queue': 'Kuyruk',

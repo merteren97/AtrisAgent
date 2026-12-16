@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   AlertCircle,
+  Bot,
   Brain,
   CheckCircle2,
   ChevronDown,
@@ -20,11 +21,24 @@ import {
 import { useI18n } from '../i18n';
 import { MarkdownView } from './MarkdownView';
 
+export interface RichToolSubagent {
+  conversationId?: string;
+  role?: string;
+  typeName?: string;
+  model?: string;
+  runtimeType?: string;
+  modelId?: string;
+  modelDisplayName?: string;
+  origin?: string;
+  authority?: string;
+  modelSource?: string;
+}
+
 export type RichToolItem = MobileToolItem & {
   title?: string;
   detail?: string;
   output?: string;
-  subagent?: string;
+  subagent?: string | RichToolSubagent;
 };
 
 export type RichMessage = Omit<MobileMessage, 'tools'> & {
@@ -33,6 +47,8 @@ export type RichMessage = Omit<MobileMessage, 'tools'> & {
   model?: string;
   thinking?: string;
   thinkingTokens?: number;
+  toolName?: string;
+  failed?: boolean;
   tools?: RichToolItem[];
 };
 
@@ -42,7 +58,23 @@ export interface MessageBubbleProps {
   onInspectSubagent?: (subagentId: string) => void;
 }
 
-function formatTime(raw?: string): string | null {
+export function getSubagentId(subagent?: string | RichToolSubagent): string | undefined {
+  if (!subagent) return undefined;
+  if (typeof subagent === 'string') {
+    const trimmed = subagent.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+  const id = subagent.conversationId?.trim();
+  return id && id.length > 0 ? id : undefined;
+}
+
+export function getSubagentLabel(subagent?: string | RichToolSubagent): string | undefined {
+  if (!subagent || typeof subagent === 'string') return undefined;
+  const label = subagent.role?.trim() || subagent.typeName?.trim() || subagent.modelDisplayName?.trim();
+  return label && label.length > 0 ? label : undefined;
+}
+
+export function formatTime(raw?: string): string | null {
   if (!raw) return null;
   const parsed = Date.parse(raw);
   if (Number.isNaN(parsed)) return raw;
@@ -56,7 +88,17 @@ function formatTime(raw?: string): string | null {
   }
 }
 
-function ToolStatusBadge({ status }: { status: MobileToolItem['status'] }) {
+export function ToolStatusBadge({ status }: { status: MobileToolItem['status'] }) {
+  const { t: mt } = useI18n();
+  const label =
+    status === 'running'
+      ? mt('manual.working')
+      : status === 'completed'
+        ? mt('manual.completed')
+        : status === 'error'
+          ? mt('manual.failed')
+          : mt('manual.pending');
+
   const icon =
     status === 'running' ? (
       <Loader2 size={12} className="spin" aria-hidden="true" />
@@ -69,38 +111,49 @@ function ToolStatusBadge({ status }: { status: MobileToolItem['status'] }) {
     );
 
   return (
-    <span className={`tool-card-status tool-card-status--${status}`}>
+    <span className={`tool-card-status tool-card-status--${status}`} data-status={status}>
       {icon}
-      <span>{status}</span>
+      <span>{label}</span>
     </span>
   );
 }
 
-function ToolCallRow({
+export function ToolCallRow({
   tool,
   onInspectSubagent,
 }: {
   tool: RichToolItem;
   onInspectSubagent?: (subagentId: string) => void;
 }) {
+  const { t: mt } = useI18n();
   const [expanded, setExpanded] = useState(false);
-  const rawDetail = tool.detail ?? tool.output ?? tool.summary ?? '';
-  const cleanDetail = rawDetail ? stripAnsi(rawDetail).trim() : '';
-  const hasExpandable = Boolean(cleanDetail || tool.subagent);
+  const cleanDetail = tool.detail ? stripAnsi(tool.detail).trim() : '';
+  const cleanOutput = tool.output ? stripAnsi(tool.output).trim() : '';
+  const cleanSummary = tool.summary ? stripAnsi(tool.summary).trim() : '';
+  const primaryBody = cleanDetail || cleanOutput || cleanSummary;
+  const secondaryOutput = cleanDetail && cleanOutput && cleanOutput !== cleanDetail ? cleanOutput : '';
+  const subagentId = getSubagentId(tool.subagent);
+  const subagentLabel = getSubagentLabel(tool.subagent);
+  const hasExpandable = Boolean(primaryBody || secondaryOutput || subagentId);
 
   return (
-    <div className="tool-card">
+    <div className="tool-card" data-testid="tool-card" data-tool-status={tool.status}>
       <button
         type="button"
         className="tool-card-header"
-        aria-expanded={expanded}
+        data-testid="tool-card-toggle"
+        disabled={!hasExpandable}
+        aria-expanded={hasExpandable ? expanded : undefined}
         onClick={() => hasExpandable && setExpanded((prev) => !prev)}
       >
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-          <Wrench size={13} aria-hidden="true" />
+          {subagentId ? <Bot size={13} aria-hidden="true" /> : <Wrench size={13} aria-hidden="true" />}
           <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-            {tool.title || tool.name}
+            {tool.title || cleanSummary || tool.name}
           </span>
+          {subagentLabel && (
+            <span className="tool-subagent-chip">{subagentLabel}</span>
+          )}
         </span>
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
           <ToolStatusBadge status={tool.status} />
@@ -113,8 +166,8 @@ function ToolCallRow({
         </span>
       </button>
       {expanded && hasExpandable && (
-        <div className="tool-card-body">
-          {cleanDetail && (
+        <div className="tool-card-body" data-testid="tool-card-body">
+          {primaryBody && (
             <pre
               style={{
                 margin: 0,
@@ -125,25 +178,40 @@ function ToolCallRow({
                 overflowWrap: 'anywhere',
               }}
             >
-              {cleanDetail}
+              {primaryBody}
             </pre>
           )}
-          {tool.subagent && onInspectSubagent && (
+          {secondaryOutput && (
+            <pre
+              className="tool-card-detail-split"
+              style={{
+                fontFamily: 'var(--font-mono)',
+                fontSize: 11,
+                lineHeight: 1.45,
+                whiteSpace: 'pre-wrap',
+                overflowWrap: 'anywhere',
+              }}
+            >
+              {secondaryOutput}
+            </pre>
+          )}
+          {subagentId && onInspectSubagent && (
             <button
               type="button"
               className="account-secondary"
+              data-testid="tool-inspect-subagent"
               style={{
-                marginTop: cleanDetail ? 10 : 0,
+                marginTop: primaryBody || secondaryOutput ? 10 : 0,
                 display: 'inline-flex',
                 alignItems: 'center',
                 justifyContent: 'center',
                 gap: 6,
                 minHeight: 44,
               }}
-              onClick={() => onInspectSubagent(tool.subagent!)}
+              onClick={() => onInspectSubagent(subagentId)}
             >
               <Eye size={14} aria-hidden="true" />
-              <span>Inspect subagent</span>
+              <span>{mt('manual.inspect')}</span>
             </button>
           )}
         </div>
@@ -152,7 +220,7 @@ function ToolCallRow({
   );
 }
 
-function ThinkingStrip({
+export function ThinkingStrip({
   thinking,
   thinkingTokens,
 }: {
@@ -209,7 +277,7 @@ export function MessageBubble({
 
   if (message.role === 'system') {
     return (
-      <div className="timeline-label" role="note">
+      <div className="timeline-label" role="note" data-testid="message-system">
         <span />
         <small>{stripAnsi(message.text)}</small>
         <span />
@@ -219,15 +287,16 @@ export function MessageBubble({
 
   if (message.role === 'tool') {
     const cleanText = stripAnsi(message.text).trim();
-    const firstLine = cleanText.split('\n')[0] || 'Activity';
+    const activityLabel = t('manual.activity');
+    const firstLine = message.toolName || cleanText.split('\n')[0] || activityLabel;
     return (
-      <article className="message message-tool">
+      <article className="message message-tool" data-testid="message-tool">
         <span className="avatar" aria-hidden="true">
           <Wrench size={15} />
         </span>
         <div className="message-content" style={{ flex: 1 }}>
           <div className="message-meta">
-            <strong>Activity</strong>
+            <strong>{activityLabel}</strong>
             {formattedTime && <time>{formattedTime}</time>}
           </div>
           <div className="tool-card" style={{ marginTop: 0 }}>
@@ -275,7 +344,7 @@ export function MessageBubble({
         : parsePromptAttachments(message.text);
 
     return (
-      <article className="message message-user">
+      <article className="message message-user" data-testid="message-user">
         <div className="message-content">
           <div className="message-meta">
             {formattedTime && <time>{formattedTime}</time>}
@@ -299,7 +368,7 @@ export function MessageBubble({
 
   // Assistant role
   return (
-    <article className="message message-assistant">
+    <article className="message message-assistant" data-testid="message-assistant">
       <span className="avatar" aria-hidden="true">
         {agentName.slice(0, 1).toUpperCase()}
       </span>
@@ -311,13 +380,22 @@ export function MessageBubble({
               {message.model}
             </span>
           )}
+          {message.failed && (
+            <span className="tool-card-status tool-card-status--error">
+              <AlertCircle size={12} aria-hidden="true" />
+              <span>{t('manual.failed')}</span>
+            </span>
+          )}
           {formattedTime && <time>{formattedTime}</time>}
         </div>
         {(message.thinking || typeof message.thinkingTokens === 'number') && (
           <ThinkingStrip thinking={message.thinking} thinkingTokens={message.thinkingTokens} />
         )}
         {message.text.trim() && (
-          <div className="message-text" style={{ whiteSpace: 'normal' }}>
+          <div
+            className={message.failed ? 'message-text message-text--error' : 'message-text'}
+            style={{ whiteSpace: 'normal' }}
+          >
             <MarkdownView content={message.text} />
           </div>
         )}

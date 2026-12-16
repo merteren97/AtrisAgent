@@ -80,6 +80,11 @@ test('manual mode rich parsing, inline question, inbox steer, swarm sheet, and c
   await expect(attachmentStrip).toContainText('api.ts');
   await expect(page.getByText(/Attached files \(2\):/)).toHaveCount(0);
 
+  await expect(page.getByTestId('manual-assistant-turn')).toHaveCount(1);
+  await expect(page.getByTestId('process-rail')).toHaveAttribute('data-state', 'closed');
+  await page.getByTestId('process-rail-toggle').click();
+  await expect(page.getByTestId('process-step-interim')).toContainText('Checking the mobile layout.');
+  await expect(page.getByTestId('tool-card')).toHaveCount(2);
   // Collapsible Thinking strip
   const thinkingBtn = page.getByRole('button', { name: /Thinking/ });
   await expect(thinkingBtn).toContainText('342 tokens');
@@ -375,6 +380,34 @@ test('workspaces respect desktop pinned ordering, show active agent badges, and 
   await expect(page.locator('.workspace-card').first()).toContainText('2 çalışıyor');
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
   await page.screenshot({ path: testInfo.outputPath('workspaces-light-tr.png'), fullPage: true });
+});
+
+test('unconfirmed first message stays in the new conversation for manual retry', async ({page, request}) => {
+  await loginAndPairFull(page, request);
+  await page.getByRole('button', {name:'New conversation'}).click();
+  await page.getByRole('button', {name:'Options'}).click();
+  await page.getByLabel('Session title').fill('Pending delivery');
+  await page.getByLabel('First message').fill('uncertain');
+  await page.getByRole('button', {name:'Start Manual Session'}).click();
+  const draft = page.getByRole('textbox', {name:'Message Pending delivery'});
+  await expect(draft).toHaveValue('uncertain');
+  await expect(page.getByRole('alert')).toContainText('First message delivery');
+  await draft.fill('Retry after checking');
+  await page.locator('.send-button').click();
+  await expect(draft).toHaveValue('');
+});
+
+test('running manual turn shows one live summary and expands in chronological order', async ({page, request}, testInfo) => {
+  await loginAndPairFull(page, request);
+  await page.getByRole('button', {name:/AtrisAgent.*agents/}).click();
+  await page.getByRole('button', {name:/Reviewer/}).click();
+  await expect(page.getByTestId('process-rail')).toHaveAttribute('data-status','working');
+  await expect(page.getByTestId('process-rail-preview')).toBeVisible();
+  await page.getByTestId('process-rail-toggle').click();
+  await expect(page.getByTestId('process-step-interim')).toContainText('Checking the mobile layout.');
+  await expect(page.getByTestId('tool-card')).toHaveAttribute('data-tool-status','running');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
+  await page.screenshot({path:'../../../artifacts/mobile-manual-'+testInfo.project.name+'.png'});
 });
 
 test('new conversation flow creates Manual, Orchestrator, and Planning sessions and enforces >= 16px inputs', async ({
