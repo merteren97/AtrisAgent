@@ -152,11 +152,36 @@ function clearPersistedHost(): void {
   }
 }
 
+async function startMobileTerminal(request: unknown, agentId: string) {
+  // Even an unselected terminal must answer the CLI's cursor and device queries.
+  const { ensureManualTerminal } = await import('@/components/manual/manual-terminal');
+  await invoke('manual_terminal_start', { request });
+  try {
+    ensureManualTerminal(agentId, true);
+  } catch (error) {
+    await invoke('manual_terminal_close', { id: agentId }).catch(() => {});
+    throw error;
+  }
+}
+
+async function waitForTerminalInput(id: string) {
+  // Only poll readiness. A paste with a lost acknowledgement must never be repeated.
+  const deadline = Date.now() + 8000;
+  for (;;) {
+    const snapshot = await invoke<{status: string; inputReady?: boolean | null}>(
+      'manual_terminal_snapshot', { id, after: 0, statusOnly: true },
+    );
+    if (snapshot.status !== 'open' || snapshot.inputReady !== false || Date.now() >= deadline) return snapshot;
+    await new Promise(resolve => setTimeout(resolve, 150));
+  }
+}
+
 const commands = new RemoteAgentCommands(createRemoteAgentHost({
   conversations: workspaceId => apiRequest<ManualConversation[]>(`/manual/conversations?workspaceId=${encodeURIComponent(workspaceId)}`),
-  terminalStatus: id => invoke('manual_terminal_snapshot', { id, after: 0, statusOnly: true }),
+  terminalStatus: waitForTerminalInput,
+  codexActivity: id => apiRequest(`/manual/agents/${encodeURIComponent(id)}/activity`),
   writeMessage: (id, text) => invoke('manual_terminal_write', { id, data: text, paste: true }),
-  sendPrompt: (id, text, delivery) => apiRequest(`/manual/agents/${encodeURIComponent(id)}/prompt`, { method: 'POST', body: JSON.stringify({ text, delivery }) }),
+  sendPrompt: (id, text, delivery, expectedTurnId) => apiRequest(`/manual/agents/${encodeURIComponent(id)}/prompt`, { method: 'POST', body: JSON.stringify({ text, delivery, expectedTurnId }) }),
 }));
 function required(value: unknown): string { if (typeof value !== 'string' || !value || value.length > 200) throw new Error('Invalid identifier'); return value; }
 async function findAgent(id: string): Promise<{ agent: ManualAgent; workspaceId: string }> {
@@ -245,11 +270,8 @@ async function executeMobileRequest(method: string, params: Record<string, unkno
   const createResult = await handleCreateMobileRpc(method, params, {
     apiRequest,
     required,
-    startTerminal: request => invoke('manual_terminal_start', { request }),
-    sendManualPrompt: async ({ id, workspaceId, conversationId, agentId, text }) => {
-      await commands.send({ id, workspaceId, conversationId, agentId, text });
-      await useManualStore.getState().refresh(workspaceId);
-    },
+    startTerminal: startMobileTerminal,
+    sendManualPrompt: command => commands.send(command),
   });
   if (createResult.handled) {
     if (method === 'createManual') {
@@ -320,7 +342,7 @@ async function executeMobileRequest(method: string, params: Record<string, unkno
     const updated = await apiRequest<ManualAgent>(`/manual/agents/${agent.id}/model`, { method: 'PATCH', body: JSON.stringify({ catalogId: required(params.modelId), expectedCatalogId: required(params.expectedModelId), reasoning: params.reasoning, live: true }) });
     if (agent.runtimeType !== 'opencode') {
       const request = await apiRequest<{ codexRuntimeId?: string }>(`/manual/agents/${agent.id}/launch`, { method: 'POST' });
-      try { await invoke('manual_terminal_start', { request }); }
+      try { await startMobileTerminal(request, agent.id); }
       catch (cause) {
         if (request.codexRuntimeId) await apiRequest(`/manual/agents/${agent.id}/codex-runtime`, { method: 'DELETE', body: JSON.stringify({ runtimeId: request.codexRuntimeId }) }).catch(() => {});
         await apiRequest(`/manual/agents/${agent.id}/coordination`, { method: 'DELETE' }).catch(() => {});

@@ -26,7 +26,7 @@ const sampleAgent: ManualAgent = {
 };
 
 async function testManualRpc() {
-  assert.deepEqual([...MANUAL_MUTATING_METHODS], ['steerInbox', 'cancelInbox', 'resolveChange']);
+  assert.deepEqual([...MANUAL_MUTATING_METHODS], ['steerInbox', 'cancelInbox', 'resolveChange', 'decideWorkerApprovalV1']);
 
   const calls: Array<{ path: string; init?: RequestInit }> = [];
   const deps: ManualRpcDeps = {
@@ -366,8 +366,8 @@ async function testCreateRpc() {
   const deps: CreateRpcDeps = {
     required,
     randomUUID: () => '33333333-3333-4333-8333-333333333333',
-    startTerminal: async () => { if (launchFails) throw new Error('spawn failed'); terminals++; },
-    sendManualPrompt: async ({ text }) => { prompts.push(text); },
+    startTerminal: async (_, agentId) => { assert.equal(agentId, U2); if (launchFails) throw new Error('spawn failed'); terminals++; },
+    sendManualPrompt: async ({ text }) => { prompts.push(text); return {status: 'delivered'}; },
     apiRequest: async <T>(path: string, init?: RequestInit): Promise<T> => {
       calls.push({ path, method: init?.method || 'GET', body: init?.body ? JSON.parse(String(init.body)) : undefined, headers: init?.headers });
       if (path === '/workspaces') return [{ id: 'ws-1', path: 'C:/secret/path' }] as T;
@@ -413,6 +413,13 @@ async function testCreateRpc() {
   assert.equal(manual.initialPromptSent, true);
   assert.equal(terminals, 1);
   assert.deepEqual(prompts, ['go']);
+  for (const status of ['rejected', 'unknown'] as const) {
+    const attempt = await handleCreateMobileRpc('createManual', {
+      workspaceId: 'ws-1', catalogId: 'm-1', conversationId: U1, agentId: U2, initialPrompt: 'keep me',
+    }, { ...deps, sendManualPrompt: async () => ({status}) });
+    assert.equal(attempt.handled, true);
+    assert.equal((attempt.result as { initialPromptSent: boolean }).initialPromptSent, false);
+  }
   assert.equal(calls.find(c => c.path === '/manual/conversations')?.body.title, 'Hi');
   await assert.rejects(() => call('createManual', { workspaceId: 'nope', catalogId: 'm-1' }), /Workspace/);
   await assert.rejects(() => call('createManual', { workspaceId: 'ws-1', catalogId: 'm-2' }), /unavailable/);

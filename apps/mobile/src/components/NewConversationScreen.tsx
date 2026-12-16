@@ -30,7 +30,7 @@ export interface NewConversationScreenProps {
   initialMode?: NewConversationMode;
   canCreate: boolean;
   onBack: () => void;
-  onCreatedManual: (res: MobileCreateManualResult) => void;
+  onCreatedManual: (res: MobileCreateManualResult, unsentPrompt?: string) => void;
   onCreatedMission: (res: MobileStartMissionResult) => void;
   onCreatedPlan: (res: MobileCreatePlanResult) => void;
 }
@@ -165,7 +165,7 @@ export function NewConversationScreen({
           ...(sessionTitle.trim() ? { title: sessionTitle.trim() } : {}),
           ...(firstPrompt.trim() ? { initialPrompt: firstPrompt.trim() } : {}),
         });
-        onCreatedManual(res);
+        onCreatedManual(res, res.initialPromptSent === true ? undefined : firstPrompt.trim() || undefined);
       } else if (mode === 'orchestrator') {
         const res = await api.startMission({
           workspaceId,

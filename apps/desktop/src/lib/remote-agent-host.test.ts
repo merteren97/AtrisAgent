@@ -22,6 +22,20 @@ async function main() {
   assert.equal(await host.deliver(command), 'delivered');
   assert.equal(writes, 1);
 
+  const turns: string[] = [];
+  let activeTurn: string | undefined = 'turn-1';
+  const codex = createRemoteAgentHost({
+    conversations: async () => [{ id: 'chat', workspaceId: 'project', agents: [{ id: 'agent', conversationId: 'chat', runtimeType: 'codex' }] }],
+    terminalStatus: async () => ({status:'open', inputReady:true}),
+    codexActivity: async () => ({state:'working', steerTurnId:activeTurn}),
+    writeMessage: async () => { throw new Error('Do not paste into an active turn'); },
+    sendPrompt: async (_, text, delivery, turn) => { turns.push([text, delivery, turn].join('/')); },
+  });
+  assert.equal(await codex.deliver(command), 'delivered');
+  activeTurn = undefined;
+  assert.equal(await codex.deliver(command), 'unavailable');
+  assert.deepEqual(turns, ['Hello/steer/turn-1']);
+
   // Non-auto delivery without sendPrompt is unavailable
   assert.equal(await host.deliver({ ...command, delivery: 'steer' }), 'unavailable');
 

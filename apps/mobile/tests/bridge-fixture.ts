@@ -194,6 +194,12 @@ function createFullCapabilityData() {
       createdAt: '2026-12-01T15:00:00Z',
     },
     {
+      id: 'm-progress', role: 'assistant', text: 'Checking the mobile layout.',
+    },
+    {
+      id: 'm-action', role: 'tool', toolName: 'read_file', text: 'Read ChatView.tsx',
+    },
+    {
       id: 'm-assistant-1',
       role: 'assistant',
       model: 'GPT Terra',
@@ -596,7 +602,7 @@ function createFullCapabilityData() {
         });
         createdChatMessages.set(
           agentId,
-          initialPrompt
+          initialPrompt && initialPrompt !== 'uncertain'
             ? [{ id: `m-init-${createCounter}`, role: 'user', text: initialPrompt, createdAt: new Date().toISOString() }]
             : [],
         );
@@ -607,7 +613,7 @@ function createFullCapabilityData() {
           title,
           model: model.name,
           runtime: model.runtime,
-          ...(initialPrompt ? { initialPromptSent: true } : {}),
+          ...(initialPrompt ? { initialPromptSent: initialPrompt !== 'uncertain' } : {}),
         };
       }
       if (method === 'startMission') {
@@ -629,6 +635,16 @@ function createFullCapabilityData() {
       }
       if (method === 'chatSnapshot') {
         const reqAgentId = String(params.agentId || 'a1');
+        if (reqAgentId === 'a2') return {
+          conversationId:'c2', workspaceId:'w1', agentId:'a2', status:'running',
+          messages:[
+            {id:'start', role:'user', text:'Review the layout'},
+            {id:'interim', role:'assistant', text:'Checking the mobile layout.'},
+            {id:'tools', role:'assistant', text:'', tools:[
+              {id:'read', name:'read_file', summary:'ChatView.tsx', status:'running'},
+            ]},
+          ],
+        };
         const createdMsgs = createdChatMessages.get(reqAgentId);
         if (createdMsgs) {
           const createdAgent = agents.find((a) => a.id === reqAgentId);
@@ -916,7 +932,7 @@ function createFullCapabilityData() {
           memory: {
             nodes: [{ id: 'note', title: 'Project decision', summary: 'Keep changes scoped to the workspace.' }],
           },
-          questions: questionPending
+          questions: questionPending && params.agentId === 'a1'
             ? [
                 {
                   id: 'question-1',

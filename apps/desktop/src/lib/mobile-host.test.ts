@@ -3,13 +3,14 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 
 async function main() {
+  let startupPolls = 0;
   let writes = 0; let closed = 0; let terminal = 'open'; let activity = 'ready';
   const stored = new Map<string, string>();
   const secureSecrets = new Map<string, string>();
   const storage = { getItem: (key: string) => stored.get(key) || null, setItem: (key: string, value: string) => { stored.set(key, value); }, removeItem: (key: string) => { stored.delete(key); } };
   (globalThis as any).localStorage = storage;
   (globalThis as any).window = { __TAURI_INTERNALS__: { invoke: async (command: string, args: any) => {
-    if (command === 'manual_terminal_snapshot') return { status: terminal, inputReady: true };
+    if (command === 'manual_terminal_snapshot') return { status: terminal, inputReady: startupPolls-- <= 0 };
     if (command === 'manual_terminal_write') { assert.equal(args.id, 'agent'); assert.equal(args.paste, true); writes++; return; }
     if (command === 'manual_terminal_close') { closed++; return; }
     if (command === 'read_local_secret') return secureSecrets.get(args.secretRef) ?? null;
@@ -59,8 +60,13 @@ async function main() {
     const command = { agentId: 'agent', workspaceId: 'workspace', conversationId: 'conversation', id: 'request-1', text: 'Continue' };
     await assert.rejects(handleMobileRequest('send', { ...command, workspaceId: 'wrong' }), /context changed/);
     assert.equal(writes, 0);
+    startupPolls = 2;
     assert.deepEqual(await handleMobileRequest('send', command), { status: 'delivered' });
     assert.deepEqual(await handleMobileRequest('send', command), { status: 'delivered' });
+    assert.equal(writes, 1);
+    assert.equal(startupPolls, -1, 'wait for terminal readiness before the first write');
+    activity = 'attention';
+    assert.deepEqual(await handleMobileRequest('send', { ...command, id: 'waiting' }), { status: 'rejected', reason: 'unavailable' });
     assert.equal(writes, 1);
     terminal = 'closed';
     assert.deepEqual(await handleMobileRequest('send', { ...command, id: 'request-2' }), { status: 'rejected', reason: 'unavailable' });

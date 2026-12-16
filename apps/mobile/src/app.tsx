@@ -125,6 +125,7 @@ export function App() {
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [workspaceId, setWorkspaceId] = useState('');
   const [agentId, setAgentId] = useState('');
+  const [unconfirmed, setUnconfirmed] = useState<Record<string, string>>({});
   const [selectedPlan, setSelectedPlan] = useState<WorkspaceItem | null>(null);
   const [selectedMission, setSelectedMission] = useState<WorkspaceItem | null>(null);
   const [screen, setScreen] = useState<AppScreen>('home');
@@ -354,6 +355,7 @@ export function App() {
     setSession({ connected: false });
     setCapabilities([]);
     setWorkspaces([]);
+    setUnconfirmed({});
     setScreen('home');
   };
 
@@ -686,6 +688,11 @@ export function App() {
     <main className={`app-shell ${isStandaloneScreen ? 'chat-shell' : ''}`}>
       {screen === 'chat' && agent && workspace ? (
         <ChatView
+          unconfirmedPrompt={unconfirmed[agent.id]}
+          onPromptHandled={(id) => setUnconfirmed(current => {
+            const { [id]: _handled, ...rest } = current;
+            return rest;
+          })}
           workspaceId={workspace.id}
           agent={agent}
           capabilities={capabilities}
@@ -723,7 +730,7 @@ export function App() {
           initialMode={newChatMode}
           canCreate={capabilities.includes('createConversation')}
           onBack={() => setScreen(newChatReturnScreen)}
-          onCreatedManual={(res) => {
+          onCreatedManual={(res, unsentPrompt) => {
             void (async () => {
               let nextWorkspaces = workspaces;
               try {
@@ -752,7 +759,9 @@ export function App() {
                 );
               }
               setWorkspaceId(res.workspaceId);
-              setAgentId(matched?.id ?? res.agentId);
+              const targetId = matched?.id ?? res.agentId;
+              if (unsentPrompt) setUnconfirmed(current => ({ ...current, [targetId]: unsentPrompt }));
+              setAgentId(targetId);
               setScreen('chat');
             })();
           }}

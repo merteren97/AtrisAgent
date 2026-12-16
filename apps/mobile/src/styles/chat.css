@@ -210,6 +210,170 @@
   overflow-wrap: anywhere;
 }
 
+.tool-card-detail-split {
+  margin: 8px 0 0;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-hairline);
+}
+
+.tool-subagent-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-hairline);
+  background: var(--muted-bg);
+  color: var(--muted-fg);
+  font-size: 10px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+/* --- Compact Process Rail --- */
+.manual-timeline {
+  display: block;
+}
+
+.process-rail {
+  margin: 4px 0 10px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 12px;
+  background: var(--card-bg);
+  overflow: hidden;
+}
+
+.process-rail[data-status="working"] {
+  border-color: color-mix(in srgb, hsl(var(--warning)) 40%, var(--border-color));
+}
+
+.process-rail[data-status="failed"] {
+  border-color: color-mix(in srgb, hsl(var(--destructive)) 40%, var(--border-color));
+}
+
+.process-rail-toggle {
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 0;
+  background: color-mix(in srgb, hsl(var(--muted)) 55%, var(--card-bg));
+  color: var(--fg);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.process-rail-main {
+  min-width: 0;
+  flex: 1;
+  display: grid;
+  gap: 3px;
+}
+
+.process-rail-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.process-rail-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.process-rail-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted-fg);
+  flex-shrink: 0;
+}
+
+.process-rail-status--working { color: hsl(var(--warning)); }
+.process-rail-status--completed { color: hsl(var(--success)); }
+.process-rail-status--failed { color: hsl(var(--destructive)); }
+.process-rail-status--pending { color: var(--muted-fg); }
+
+.process-rail-preview {
+  display: block;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--muted-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.process-rail-chevron {
+  color: var(--muted-fg);
+  flex-shrink: 0;
+}
+
+.process-rail-body {
+  padding: 10px 10px 12px;
+  border-top: 1px solid var(--border-hairline);
+  display: grid;
+  gap: 10px;
+}
+
+.process-step {
+  display: grid;
+  gap: 6px;
+}
+
+.process-step .thinking-strip {
+  margin-bottom: 0;
+}
+
+.process-step-tools {
+  display: grid;
+  gap: 6px;
+}
+
+.process-step-tools .tool-card {
+  margin-top: 0;
+}
+
+.process-step-interim {
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-hairline);
+  background: var(--muted-bg);
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--fg);
+}
+
+.message-text--error {
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, hsl(var(--destructive)) 45%, var(--border-color));
+  background: color-mix(in srgb, hsl(var(--destructive)) 10%, var(--card-bg));
+  color: var(--fg);
+}
+
+.manual-working-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-hairline);
+  background: var(--card-bg);
+  color: var(--muted-fg);
+  font-size: 12px;
+  font-weight: 600;
+}
+
 /* --- Inline Question & Inbox Queue Bars --- */
 .inline-question-bar,
 .inbox-queue-bar {
