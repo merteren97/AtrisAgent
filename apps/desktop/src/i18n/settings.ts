@@ -1,6 +1,17 @@
 import type { TranslationDictionary } from './types';
 
 export const settingsTr: TranslationDictionary = {
+  'Install the CLI to connect your account.': 'Hesabını bağlamak için CLI’ı yükle.',
+  'Install {name}': '{name} yükle',
+  'Could not check the installer.': 'Kurulum aracı kontrol edilemedi.',
+  'Restart AtrisAgent and scan runtimes again.': 'AtrisAgent’ı yeniden başlatıp çalışma ortamlarını tekrar tara.',
+  '{name} is ready. You can connect your account.': '{name} hazır. Hesabını bağlayabilirsin.',
+  'After installation, AtrisAgent will scan for the CLI. Sign in separately.': 'AtrisAgent kurulumdan sonra CLI’ı otomatik olarak tarar. Ardından hesabını bağlayabilirsin.',
+  'Confirm to accept the package and source agreements. Windows may request permission.': 'Kurulumu başlattığında paket ve kaynak sözleşmelerini kabul edersin. Windows izin isteyebilir.',
+  'Install or update App Installer to use WinGet.': 'WinGet için Uygulama Yükleyicisi’ni yükle veya güncelle.',
+  'Automatic installation is available on Windows. Install the CLI and scan again.': 'Otomatik kurulum Windows’ta kullanılabilir. CLI’ı yükleyip yeniden tara.',
+  'Installing and checking the CLI…': 'CLI yükleniyor ve doğrulanıyor…',
+  'On Windows, setup installs missing Node.js LTS and npm through WinGet. Windows may request permission.': 'Windows’ta Node.js LTS veya npm eksikse kurulum bunları WinGet ile yükler. Windows izin isteyebilir.',
   // Existing core settings keys
   'Account Profiles': 'Hesap Profilleri',
   'Language': 'Dil',

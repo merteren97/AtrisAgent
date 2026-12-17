@@ -9,11 +9,11 @@ export function geminiRoots(links: McpLink[], workspace?: string | null) {
     && item.status === 'ready' && !!item.pairingKey);
 }
 
-export function geminiRequest(workspaceId: string, kind: 'manual' | 'orchestrator' | 'worker', access: string, root?: McpLink) {
+export function geminiRequest(workspaceId: string, kind: McpLink['kind'], access: string, root?: McpLink) {
   if (root && !geminiRoots([root], workspaceId).length) return;
   return {workspaceId, kind, access, mode: 'remote' as const, webProvider: 'gemini' as const,
     temporary: false, rootId: root?.id, pairingKey: root?.pairingKey,
-    title: 'Gemini Web' + (kind === 'manual' ? '' : kind === 'worker' ? ' · Worker' : ' · Orchestrator')};
+    title: 'Gemini Web' + (kind === 'manual' ? '' : kind === 'planning' ? ' · Planning' : kind === 'worker' ? ' · Worker' : ' · Orchestrator')};
 }
 
 export async function openGemini(setup: boolean) {
@@ -51,4 +51,29 @@ export function webRequest(workspaceId: string, kind: 'manual' | 'orchestrator' 
   const title = kind === 'manual' ? 'Web MCP' : kind === 'worker' ? 'Web MCP · Worker' : 'Web MCP · Orchestrator';
   return { workspaceId, kind, access, mode: 'remote' as const, title,
     temporary: mode === 'temporary', rootId: mode === 'reuse' ? root?.id : undefined };
+}
+
+export function sharedChats(links: McpLink[], workspace: string, planId?: string) {
+  return links.filter(link => link.workspaceId === workspace && link.kind !== 'worker'
+    && (link.kind !== 'planning' || !planId || link.planId === planId));
+}
+
+export const connectors = {
+  gemini: 'https://gemini.google.com/app',
+  chatgpt: 'https://chatgpt.com/',
+  claude: 'https://claude.ai/new',
+} as const;
+export type Connector = keyof typeof connectors;
+
+export function connectorUrl(provider: Connector, id: string, worker: boolean) {
+  if (!Object.prototype.hasOwnProperty.call(connectors, provider) || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)) {
+    throw Error('Invalid MCP chat');
+  }
+  return connectors[provider] + '#atris-mcp=' + id + (worker ? '.worker' : '.chat');
+}
+
+export async function openConnector(provider: Connector, id: string, worker: boolean) {
+  const url = connectorUrl(provider, id, worker);
+  if (isTauriRuntime()) return invoke<void>('open_mcp_connector', { provider, id, worker });
+  window.open(url, '_blank', 'noopener,noreferrer');
 }

@@ -17,7 +17,18 @@ function isNodeExchange(pair: [unknown, unknown]): pair is [TransportArgs[0], Tr
   return pair[0] instanceof IncomingMessage && pair[1] instanceof ServerResponse;
 }
 
+export interface GrantStore {
+  load(): SavedGrant | undefined;
+  save(value: SavedGrant): void;
+}
+
+interface SavedGrant {
+  id:string; client:string; clientId:string; access:string; refresh:string;
+  expires:number; renewUntil:number; redirect:string;
+}
+
 interface ExternalOptions {
+  stable?: { origin:string; port:number; grants?:GrantStore };
   remote: boolean;
   tools: () => ReadonlyArray<{ name: string; inputSchema: object }>;
   call: (name: string, args: Record<string, unknown>) => Promise<unknown>;
@@ -39,18 +50,32 @@ interface Pairing {
 }
 
 // A replacement hostname gets a new issuer, consent and tokens.
-function createIssuer(origin: string) {
+function createIssuer(origin: string, store?: GrantStore) {
   const resource = origin + '/mcp';
   const clients = new Map<string, OAuthClientInformationFull>();
   let pending: Pairing | undefined;
   let exchange: {request: Pairing; hash: Buffer; expires: number} | undefined;
-  let grant: {id:string; client: string; clientId: string; access: Buffer; refresh: Buffer; expires: number} | undefined;
+  let grant: {id:string; client: string; clientId: string; access: Buffer; refresh: Buffer; expires: number; renewUntil:number} | undefined;
+  const saved = store?.load();
+  if (saved && saved.renewUntil > Date.now() && /^[0-9a-f]{64}$/.test(saved.access)
+      && /^[0-9a-f]{64}$/.test(saved.refresh) && saved.redirect.startsWith('https://')) {
+    const {access,refresh,...rest} = saved;
+    grant = {...rest,access:Buffer.from(access,'hex'),refresh:Buffer.from(refresh,'hex')};
+    clients.set(saved.clientId,{client_id:saved.clientId,redirect_uris:[saved.redirect],token_endpoint_auth_method:'none'});
+  }
   const current = () => pending && pending.expires > Date.now() ? pending : undefined;
   const issue = (request: {id:string; client: string; clientId: string}) => {
     const access = secret();
     const refresh = secret();
-    grant = { id:request.id, client: request.client, clientId: request.clientId, access: digest(access), refresh: digest(refresh),
-      expires: Date.now() + 3600000 };
+    const nextGrant = { id:request.id, client: request.client, clientId: request.clientId, access: digest(access), refresh: digest(refresh),
+      expires: Date.now() + 3600000, renewUntil: Date.now() + 30 * 86400000 };
+    const client = clients.get(request.clientId);
+    if (store && client) {
+      // Persist only public client metadata and token digests. Never write a client secret.
+      store.save({...nextGrant,redirect:client.redirect_uris[0],
+        access:nextGrant.access.toString('hex'),refresh:nextGrant.refresh.toString('hex')});
+    }
+    grant = nextGrant;
     return {access_token: access, refresh_token: refresh, token_type: 'Bearer', expires_in: 3600, scope};
   };
   const authorization = (clientId: string, code: string) => {
@@ -63,7 +88,7 @@ function createIssuer(origin: string) {
     clientsStore: {
       getClient: id => clients.get(id),
       registerClient(info) {
-        if (!info.redirect_uris.length || info.redirect_uris.length > 8 || clients.size >= 64 ||
+        if ((store && info.token_endpoint_auth_method !== 'none') || !info.redirect_uris.length || info.redirect_uris.length > 8 || clients.size >= 64 ||
           !info.redirect_uris.every(value => {
             if (!URL.canParse(value) || value.length > 2048) return false;
             const target = new URL(value);
@@ -97,7 +122,7 @@ function createIssuer(origin: string) {
       return issue(request);
     },
     async exchangeRefreshToken(client, token, scopes, target) {
-      if (!grant || grant.clientId !== client.client_id || !valid(token, grant.refresh) ||
+      if (!grant || grant.renewUntil <= Date.now() || grant.clientId !== client.client_id || !valid(token, grant.refresh) ||
         scopes?.some(s => s !== scope) || (target && target.href !== resource)) throw new InvalidGrantError('Invalid refresh grant');
       return issue(grant);
     },
@@ -174,6 +199,8 @@ export async function openExternalMcp(options: ExternalOptions) {
   let issuer: ReturnType<typeof createIssuer> | undefined;
   let lastSeen: number | undefined;
   const limitRequests = rateLimit({
+    // Each invocation creates an independent HTTP server with its own limiter.
+    validate: { creationStack: false },
     windowMs: 60_000, limit: 300, keyGenerator: () => 'session',
     standardHeaders: 'draft-7', legacyHeaders: false,
   });
@@ -238,7 +265,7 @@ export async function openExternalMcp(options: ExternalOptions) {
   listener.maxConnections = 48;
   await new Promise<void>((resolve,reject) => {
     listener.once('error', reject);
-    listener.listen(0,'127.0.0.1',resolve);
+    listener.listen(options.stable?.port ?? 0,'127.0.0.1',resolve);
   });
   const address = listener.address();
   if (!address || typeof address === 'string') throw new Error('MCP listener unavailable');
@@ -248,8 +275,8 @@ export async function openExternalMcp(options: ExternalOptions) {
     authorizationId: () => options.remote ? issuer?.authorizationId() : localSession,
     setPublicOrigin(url:string) {
       if (!options.remote || closed || url === publicOrigin) return;
-      if (url && !/^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/.test(url)) throw new Error('Unexpected tunnel URL');
-      issuer = url ? createIssuer(url) : undefined;
+      if (url && (options.stable ? url !== options.stable.origin : !/^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/.test(url))) throw new Error('Unexpected tunnel URL');
+      issuer = url ? createIssuer(url,options.stable?.grants) : undefined;
       publicOrigin = url;
       lastSeen = undefined;
     },

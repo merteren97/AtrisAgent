@@ -21,7 +21,14 @@ const ASSETS: Record<string, [string, string]> = {
   'linux-arm64': ['cloudflared-linux-arm64', '113022beb797eb4bb1fa4a32f451aac7ea013dbfad1a55ee22b59c424bf2d373'],
 };
 const MAX_BYTES = 100 * 1024 * 1024;
-const BACKOFF = [2_000, 5_000, 10_000, 20_000, 30_000];
+const RESTART_BACKOFF = [1_000, 2_000, 5_000, 10_000, 20_000];
+const PROBE_BACKOFF = [500, 1_000, 2_000, 5_000, 10_000];
+const PROVISION_RETRIES = 2;
+const OFFLINE_RETRY_MS = 3_000;
+const HEALTH_POLL_MS = 20_000;
+const URL_TIMEOUT_MS = 45_000;
+
+class NonRetryableProvisionError extends Error {}
 
 async function verified(file: string, expected: string): Promise<boolean> {
   const info = await lstat(file).catch(() => undefined);
@@ -31,11 +38,7 @@ async function verified(file: string, expected: string): Promise<boolean> {
   return hash.digest('hex') === expected;
 }
 
-async function provision(asset: string, hash: string, signal: AbortSignal) {
-  const dir = join(homedir(), '.atrisagent', 'tools', 'cloudflared', VERSION);
-  const binary = join(dir, asset);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  if (await verified(binary, hash)) return binary;
+async function provisionOnce(asset: string, hash: string, binary: string, signal: AbortSignal): Promise<string> {
   const partial = binary + '.' + randomUUID() + '.part';
   try {
     const res = await fetch('https://github.com/cloudflare/cloudflared/releases/download/' + VERSION + '/' + asset, {
@@ -43,6 +46,8 @@ async function provision(asset: string, hash: string, signal: AbortSignal) {
     });
     if (!res.ok || !res.body || Number(res.headers.get('content-length')) > MAX_BYTES) {
       await res.body?.cancel();
+      const transient = res.status >= 500 || res.status === 429 || res.status === 408;
+      if (res.ok || !transient) throw new NonRetryableProvisionError('Download unavailable');
       throw new Error('Download unavailable');
     }
     const reader = res.body.getReader();
@@ -53,12 +58,12 @@ async function provision(asset: string, hash: string, signal: AbortSignal) {
           const chunk = await reader.read();
           if (chunk.done) break;
           bytes += chunk.value.byteLength;
-          if (bytes > MAX_BYTES) throw new Error('Cloudflared download too large');
+          if (bytes > MAX_BYTES) throw new NonRetryableProvisionError('Cloudflared download too large');
           yield chunk.value;
         }
       } finally { await reader.cancel().catch(() => {}); }
     }, createWriteStream(partial, { flags: 'wx', mode: 0o700 }), { signal });
-    if (!await verified(partial, hash)) throw new Error('Invalid Cloudflared checksum');
+    if (!await verified(partial, hash)) throw new NonRetryableProvisionError('Invalid Cloudflared checksum');
     // Another session may have finished and started the same binary on Windows.
     await rename(partial, binary).catch(async error => {
       if (!await verified(binary, hash)) throw error;
@@ -67,6 +72,15 @@ async function provision(asset: string, hash: string, signal: AbortSignal) {
   } finally {
     await unlink(partial).catch(() => {});
   }
+}
+
+async function provision(asset: string, hash: string, signal: AbortSignal) {
+  const dir = join(homedir(), '.atrisagent', 'tools', 'cloudflared', VERSION);
+  const binary = join(dir, asset);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  signal.throwIfAborted();
+  if (await verified(binary, hash)) return binary;
+  return provisionOnce(asset, hash, binary, signal);
 }
 
 async function launch(origin: string, signal: AbortSignal): Promise<ChildProcess> {
@@ -169,10 +183,12 @@ export class QuickTunnel {
     this.onState({ status: 'error', error });
   }
 
-  private restart() {
+  private restart(cause: string) {
     this.closeChild();
-    const delay = BACKOFF[this.retries++];
-    if (!delay) return this.fail('Quick Tunnel could not reconnect. Check the network and restart the tunnel.');
+    const delay = RESTART_BACKOFF[this.retries++];
+    if (!delay) {
+      return this.fail(`Quick Tunnel could not reconnect (${cause}). Check the network and restart the tunnel.`);
+    }
     this.timer = setTimeout(() => void this.open(), delay);
     this.onState({ status: 'reconnecting' });
   }
@@ -180,7 +196,7 @@ export class QuickTunnel {
   private async open() {
     if (!this.active) return;
     if ((this.deps.offline ?? offline)()) {
-      this.timer = setTimeout(() => void this.open(), 15_000);
+      this.timer = setTimeout(() => void this.open(), OFFLINE_RETRY_MS);
       this.onState({ status: 'reconnecting' });
       return;
     }
@@ -190,8 +206,15 @@ export class QuickTunnel {
     try {
       child = await this.deps.launch(this.origin, signal);
     } catch (error) {
-      if (!signal.aborted) this.fail(error instanceof Error && error.message.startsWith('Quick Tunnel requires')
-        ? error.message : 'Could not prepare cloudflared. Check GitHub access and the local tool cache.');
+      if (signal.aborted) return;
+      if (error instanceof Error && error.message.startsWith('Quick Tunnel requires')) {
+        this.fail(error.message);
+        return;
+      }
+      if (error instanceof NonRetryableProvisionError || this.retries >= PROVISION_RETRIES) {
+        return this.fail('Could not prepare cloudflared. Check GitHub access and the local tool cache.');
+      }
+      this.restart('cloudflared provisioning failed');
       return;
     }
     child.once('error', () => {
@@ -199,8 +222,16 @@ export class QuickTunnel {
     });
     if (signal.aborted) { child.kill('SIGKILL'); return; }
     this.child = child;
-    child.once('exit', () => { if (!signal.aborted) this.restart(); });
-    this.timer = setTimeout(() => this.restart(), 45_000);
+    child.once('exit', (code, sig) => {
+      if (signal.aborted) return;
+      const cause = code !== null
+        ? `cloudflared exited with code ${code}`
+        : sig
+          ? `cloudflared exited with signal ${String(sig).replace(/[^A-Za-z0-9_-]/g, '')}`
+          : 'cloudflared exited unexpectedly';
+      this.restart(cause);
+    });
+    this.timer = setTimeout(() => this.restart('tunnel URL timeout'), URL_TIMEOUT_MS);
     let found = false;
     for (const stream of [child.stdout, child.stderr]) {
       let tail = '';
@@ -223,29 +254,49 @@ export class QuickTunnel {
   private async monitor(url: string, signal: AbortSignal) {
     let failures = 0;
     let consecutiveSuccesses = 0;
+    let hadReady = false;
+    let reportedReconnecting = false;
     while (!signal.aborted) {
       const local = await this.deps.health(this.origin, signal).catch(() => '');
       const remote = local && await this.deps.health(url, signal).catch(() => '');
       if (signal.aborted) return;
+      let delay: number;
       if (local && remote === local) {
         // Do not keep generating new URLs if a child repeatedly dies after one check.
         if (++consecutiveSuccesses >= 3) this.retries = 0;
         failures = 0;
-        if (consecutiveSuccesses === 1) this.onState({ status: 'ready', url });
+        if (!hadReady || reportedReconnecting) {
+          hadReady = true;
+          reportedReconnecting = false;
+          this.onState({ status: 'ready', url });
+        }
+        delay = HEALTH_POLL_MS;
       } else {
-        if (consecutiveSuccesses) this.onState({ status: 'reconnecting', url });
         consecutiveSuccesses = 0;
-        // Keep the child alive through adapter changes so cloudflared can recover its URL.
-        if (local && (this.deps.offline ?? offline)()) failures = BACKOFF.length - 1;
-        if (++failures > BACKOFF.length) {
-          if (!local) return this.fail('The local MCP service is unavailable. Restart the session.');
-          return this.restart();
+        const isOffline = Boolean(local && (this.deps.offline ?? offline)());
+        if (isOffline) {
+          // Keep the child alive through adapter changes so cloudflared can recover its URL.
+          if (hadReady && !reportedReconnecting) {
+            reportedReconnecting = true;
+            this.onState({ status: 'reconnecting', url });
+          }
+          delay = OFFLINE_RETRY_MS;
+        } else {
+          if (++failures > PROBE_BACKOFF.length) {
+            if (!local) return this.fail('The local MCP service is unavailable. Restart the session.');
+            return this.restart(remote ? 'remote health mismatch' : 'remote health check failed');
+          }
+          if (hadReady && failures >= 2 && !reportedReconnecting) {
+            reportedReconnecting = true;
+            this.onState({ status: 'reconnecting', url });
+          }
+          delay = (hadReady && failures > 2 ? RESTART_BACKOFF : PROBE_BACKOFF)[failures - 1];
         }
       }
       if (signal.aborted) return;
       await new Promise<void>(resolve => {
         const done = () => { signal.removeEventListener('abort', done); resolve(); };
-        this.timer = setTimeout(done, consecutiveSuccesses ? 20_000 : BACKOFF[failures - 1]);
+        this.timer = setTimeout(done, delay);
         signal.addEventListener('abort', done, { once: true });
       });
     }

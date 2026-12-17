@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const fs = require('node:fs');
 const root = path.resolve(__dirname, '../../..');
-const output = path.resolve(__dirname, '../../../../../../artifacts/mcp');
+const output = path.resolve(__dirname, '../../../../../../artifacts/mcp-shared-check');
 async function run() {
   fs.mkdirSync(output,{recursive:true});
   const { createServer } = await import('vite');
@@ -14,7 +14,7 @@ async function run() {
   const browser = await chromium.launch().catch(async error=>{await vite.close();throw error;});
   try {
     const page = await browser.newPage({viewport:{width:1440,height:900},permissions:['clipboard-read','clipboard-write','local-network-access']});
-    page.setDefaultTimeout(60000);
+    page.setDefaultTimeout(15000);
     const errors = [];
     page.on('pageerror', e=>{console.error(e);errors.push(e.message)});
     page.on('console',msg=>{if(msg.type()==='error'){console.error(msg.text());errors.push(msg.text())}});
@@ -72,7 +72,7 @@ async function run() {
     for(const width of [1440,1024,720]) for(const lang of ['en','tr']) for(const dark of [true,false]) {
       await page.setViewportSize({width,height:width===720?600:900});
       await page.evaluate(([lang,dark])=>{window.language(lang);document.documentElement.classList.toggle('dark',dark)},[lang,dark]);
-      const buttons=page.getByRole('button',{name:lang==='en'?'Web agent':'Web ajanı',exact:true});
+      const buttons=page.getByRole('button',{name:lang==='en'?'External MCP':'Harici MCP',exact:true});
       await buttons.nth(1).waitFor();
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
       await page.waitForTimeout(250);
@@ -83,13 +83,13 @@ async function run() {
       await page.getByRole('dialog').waitFor({state:'hidden'});
     }
     await page.evaluate(()=>window.language('en'));
-    await page.getByRole('button',{name:'Web agent',exact:true}).nth(1).click();
+    await page.getByRole('button',{name:'External MCP',exact:true}).nth(1).click();
     await page.getByRole('button',{name:'Create & connect'}).click();
     await page.getByRole('dialog').waitFor({state:'hidden'});
     assert.equal(requests.length,1);
-    assert.equal(requests[0].temporary,true);
+    assert.equal(requests[0].mode,'local');
     assert.equal(requests[0].kind,'orchestrator');
-    const web=page.getByRole('button',{name:'Web agent',exact:true});
+    const web=page.getByRole('button',{name:'External MCP',exact:true});
     await web.nth(1).click();
     await page.getByRole('combobox',{name:'Worker role'}).selectOption('reviewer');
     await page.getByRole('button',{name:'Create & connect'}).click();
@@ -97,14 +97,14 @@ async function run() {
     assert.equal(requests[1].kind,'worker');
     assert.equal(requests[1].access,'read');
     await web.first().click();
-    await page.getByRole('checkbox',{name:/Open ChatGPT/}).check();
+    await page.getByRole('radio',{name:/Quick Tunnel/}).click();
     await page.getByRole('checkbox',{name:/Queue my current draft/}).check();
     await page.getByRole('button',{name:'Create & connect'}).click();
     await page.getByRole('dialog').waitFor({state:'hidden'});
     assert.equal(requests[2].kind,'manual');
     assert.equal(requests[2].initialMessage,'Check this draft');
     assert.equal(requests[0].initialMessage,undefined);
-    assert.deepEqual(await page.evaluate(()=>window.checkManual()),['manual','https://chatgpt.com/?temporary-chat=true']);
+    assert.equal((await page.evaluate(()=>window.checkManual()))[0],'manual');
     await web.first().click();
     await page.getByRole('button',{name:'Gemini Web',exact:true}).click();
     assert.equal(await page.getByText('Temporary tunnel',{exact:true}).count(),0);
@@ -118,15 +118,16 @@ async function run() {
     await web.nth(1).click();
     await page.getByRole('button',{name:'Gemini Web',exact:true}).click();
     await page.getByRole('combobox',{name:'Worker role'}).selectOption('');
-    await page.getByRole('button',{name:'Open Gemini Web'}).click();
+    await page.getByRole('button',{name:'Use connection'}).click();
     await page.getByRole('dialog').waitFor({state:'hidden'});
     assert.equal(requests[4].rootId,'gemini');
     assert.equal(requests[4].kind,'orchestrator');
     assert.equal(requests[4].pairingKey,'pair-1');
     await web.nth(1).click();
     await page.getByRole('combobox',{name:'Worker role'}).selectOption('reviewer');
+    await page.getByRole('button',{name:'Gemini Web',exact:true}).click();
     await page.screenshot({path:path.join(output,'gemini-worker.png')});
-    await page.getByRole('button',{name:'Open Gemini Web'}).click();
+    await page.getByRole('button',{name:'Use connection'}).click();
     await page.getByRole('button',{name:'Remove worker from this turn'}).click();
     assert.equal(requests[5].kind,'worker');
     assert.equal(requests[5].access,'read');
@@ -144,7 +145,7 @@ async function run() {
     await page.waitForFunction(()=>window.opened.length===4);
     assert.equal(await page.evaluate(()=>window.opened[3]),'https://gemini.google.com/app');
 
-    // Setup section: 4 providers on top, Local/API + Web agent + External MCP below, shared Web agent dialog, and preserved External MCP.
+    // Manual setup exposes one MCP entry point.
     await page.evaluate(async () => {
       const {default:R}=await import('/node_modules/.vite/deps/react.js');
       const client=await import('/node_modules/.vite/deps/react-dom_client.js');
@@ -169,15 +170,18 @@ async function run() {
         if(!rows || rows.length!==2) return null;
         const measure=(row)=>Array.from(row.children).filter(node=>!node.classList.contains('hidden')).map(node=>{
           const r=node.getBoundingClientRect();
-          return {top:Math.round(r.top),width:Math.round(r.width),height:Math.round(r.height)};
+          const svg=node.querySelector('svg');
+          return {top:Math.round(r.top),width:Math.round(r.width),height:Math.round(r.height),iconColor:svg?getComputedStyle(svg).color:null};
         });
         return {top:measure(rows[0]),bottom:measure(rows[1]),overflow:document.documentElement.scrollWidth>innerWidth};
       });
       assert.ok(layout);
       assert.equal(layout.overflow,false);
       assert.equal(layout.top.length,4);
-      assert.equal(layout.bottom.length,3);
+      assert.equal(layout.bottom.length,2);
       assert.equal(layout.top[0].height,layout.bottom[0].height);
+      assert.ok(layout.bottom[0].iconColor);
+      assert.equal(layout.bottom[1].iconColor,layout.bottom[0].iconColor);
       if(width===720 && dark===(lang==='tr')) await page.waitForTimeout(250);
       if(width===720 && dark===(lang==='tr')) await page.screenshot({path:path.join(output,'setup-'+lang+'.png')});
       for(const row of [layout.top,layout.bottom]) {
@@ -188,14 +192,10 @@ async function run() {
     }
     await setup.getByRole('radio',{name:/External MCP/}).click();
     await setup.getByRole('button',{name:'Create & connect'}).waitFor();
-    await setup.getByRole('button',{name:/Web agent/}).click();
-    const setupDialog=page.getByRole('dialog');
-    await setupDialog.waitFor();
-    await setupDialog.getByRole('button',{name:'MCP / ChatGPT',exact:true}).waitFor();
-    await setupDialog.getByRole('button',{name:'Gemini Web',exact:true}).click();
-    await setupDialog.getByRole('button',{name:'MCP / ChatGPT',exact:true}).click();
-    await setupDialog.getByRole('button',{name:'Create & connect'}).click();
-    await setupDialog.waitFor({state:'hidden'});
+    await setup.getByRole('button',{name:'Gemini Web',exact:true}).click();
+    await setup.getByRole('button',{name:'Use connection'}).waitFor();
+    await setup.getByRole('button',{name:'MCP',exact:true}).click();
+    await setup.getByRole('button',{name:'Create & connect'}).click();
     await setup.waitFor({state:'hidden'});
     await page.getByRole('region',{name:'External MCP chat'}).waitFor();
     assert.deepEqual(errors,[]);

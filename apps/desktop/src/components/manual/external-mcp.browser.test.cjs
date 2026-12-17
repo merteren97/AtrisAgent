@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const fs = require('node:fs');
 const root = path.resolve(__dirname, '../../..');
-const output = path.resolve(__dirname, '../../../../../../artifacts/mcp');
+const output = path.resolve(__dirname, '../../../../../../artifacts/mcp-shared-check');
 async function run() {
   fs.mkdirSync(output,{recursive:true});
   const { createServer } = await import('vite');
@@ -14,7 +14,7 @@ async function run() {
   const browser = await chromium.launch().catch(async error=>{await vite.close();throw error;});
   try {
     const page = await browser.newPage({viewport:{width:1440,height:900},permissions:['clipboard-read','clipboard-write','local-network-access']});
-    page.setDefaultTimeout(60000);
+    page.setDefaultTimeout(15000);
     const errors = [];
     page.on('pageerror', e=>{console.error(e);errors.push(e.message)});
     page.on('console',msg=>{if(msg.type()==='error'){console.error(msg.text());errors.push(msg.text())}});
@@ -28,9 +28,14 @@ async function run() {
       const req=r.request(), body=req.postDataJSON()||{};
       if(req.url().includes('/api/mcp/connections')) {
         if(req.method()==='GET') return r.fulfill({json:connections});
-        const linked={...root,...body,id:'linked'};
+        const linked={...body,id:body.rootId?'linked':'new-root',rootId:body.rootId||'new-root'};
+        if (!body.rootId) {
+          data.status='ready';
+          data.access=body.access;
+          data.url='https://demo-river.trycloudflare.com/mcp';
+        }
         connections.push(linked);
-        chat={...linked,mcpMode:linked.mode,createdAt:new Date().toISOString(),agents:[]};
+        chat={...linked,mcpMode:linked.mode,mcpAccess:linked.access,createdAt:new Date().toISOString(),agents:[]};
         return r.fulfill({json:linked,status:201});
       }
       if(req.url().includes('/manual/conversations?')) return r.fulfill({json:[chat]});
@@ -136,7 +141,7 @@ async function run() {
       return el.contains(document.elementFromPoint(rect.left+8,rect.bottom-2));
     }));
     await button('Allow 4 reads').click();
-    await page.getByText('4 actions',{exact:true}).waitFor();
+    await page.locator('details[data-mcp-activity] > summary').getByText('4 actions',{exact:true}).waitFor();
     await button('Details').click();
     await button('Allow reads for session').click();
     await button('Revoke reads').click();
@@ -147,13 +152,16 @@ async function run() {
     await button('Allow once').waitFor();
     await shot('active');
     await button('Deny').click();
-    await page.getByText(/workspace_run_command · denied/).waitFor();
+    await button('Deny').waitFor({state:'hidden'});
+    assert.equal(data.jobs[0].name,'workspace_run_command');
+    assert.equal(data.jobs[0].state,'denied');
+    await page.getByText('denied',{exact:true}).first().waitFor({state:'attached'});
     await button('Stop').click();
     await button('Start').waitFor();
     await page.setViewportSize({width:1120,height:900});
     await page.evaluate(()=>window.reopenSetup());
     await page.getByRole('radio',{name:'External MCP',exact:true}).check();
-    await page.locator('select').filter({has:page.locator('option[value="source"]')}).selectOption('source');
+    await page.getByRole('combobox',{name:/^Connection/}).selectOption('source');
     await button('Use connection').waitFor();
     await shot('manual');
     await button('Use connection').click();

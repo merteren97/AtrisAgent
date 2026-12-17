@@ -206,6 +206,8 @@ export function IntegrationsView() {
           <DialogContent>
             <DialogHeader><DialogTitle>{t('Set up {name}', { name: INTEGRATIONS.find(item => item.id === setupId)?.name || '' })}</DialogTitle><DialogDescription>{t('AtrisAgent will find the required tools and install the integration components when needed.')}</DialogDescription></DialogHeader>
             {!guidance && setupId && <p className="text-sm leading-6 text-muted-foreground">{t(SETUP_DETAILS[setupId])}</p>}
+            {!guidance && (setupId==='playwright' || setupId==='godot') &&
+              <p className="text-sm leading-6 text-muted-foreground">{t('On Windows, setup installs missing Node.js LTS and npm through WinGet. Windows may request permission.')}</p>}
             {setupBusy && <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" />{t('Preparing and verifying the integration…')}</p>}
             {guidance && <p role="status" className="rounded-lg border border-border bg-muted/30 px-3 py-3 text-sm leading-6">{guidance}</p>}
             {guidance && setupId === 'unity-mcp' && <Button variant="outline" size="sm" onClick={() => { void navigator.clipboard.writeText(UNITY_PACKAGE_URL).then(() => setCopied(true)).catch(() => setSetupError(t('Could not copy the package URL. Select it from the instructions above.'))); }}>{copied ? t('Copied') : t('Copy Unity package URL')}</Button>}

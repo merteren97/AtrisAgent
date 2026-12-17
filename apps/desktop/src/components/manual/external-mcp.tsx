@@ -1,4 +1,4 @@
-import { openGemini, takeGeminiLaunch } from './web-agent';
+import { openConnector, openGemini, takeGeminiLaunch, type Connector } from './web-agent';
 import { groupActivity, McpActivity, McpReview, type McpJob } from './mcp-activity';
 import { Fragment, useEffect, useRef, useState } from 'react';
 import {
@@ -30,6 +30,7 @@ type Mode = 'local' | 'remote';
 interface Snapshot {
   webProvider?: 'gemini';
   temporary?: boolean;
+  stable?: boolean;
   kind?: string;
   rootId?: string;
   assignment?: { assignmentId: string; role: string; title: string; prompt: string; queued: number };
@@ -249,6 +250,7 @@ export function ExternalMcpChat({
       setConfirm(false);
       if (action === 'allowReads' || action === 'stop') setExpanded(false);
       if (action === 'send') {
+        if (wake && connected && remote) launchConnector();
         setDraft('');
         draftId.current = crypto.randomUUID();
       }
@@ -270,7 +272,13 @@ export function ExternalMcpChat({
   }
 
   const remote = mode === 'remote';
-  const connected = data?.connected && data.status === 'ready';
+  const connected = (data?.connected || !!data?.client) && data?.status === 'ready';
+  const [provider,setProvider] = useState<Connector>('chatgpt');
+  const [wake,setWake] = useState(false);
+  function launchConnector() {
+    void openConnector(data?.webProvider ?? provider,id,data?.kind==='worker')
+      .catch(()=>setError(t('Could not open the browser connector.')));
+  }
   const isGemini = data?.webProvider === 'gemini';
   function launchGemini(setup: boolean) {
     void openGemini(setup).catch(() => setError(t('Could not open Gemini. Open gemini.google.com in your browser.')));
@@ -354,6 +362,24 @@ export function ExternalMcpChat({
             : <span className={`size-2 rounded-full ${connected ? 'bg-emerald-500' : stopped ? 'bg-muted-foreground' : 'bg-amber-500'}`} />}
           {status}
         </span>
+        {remote && data?.rootId===id && <Button variant="ghost" size="sm" onClick={()=>void copy('root',id)}>
+          {copied==='root'?t('Copied'):t('Copy connection ID')}
+        </Button>}
+        {remote && connected && <>
+          {!isGemini && <select aria-label={t('Browser connector')} value={provider}
+            className="h-8 rounded-md border border-input bg-background px-2 text-xs"
+            onChange={e=>{setProvider(e.target.value as Connector);setWake(false);}}>
+            <option value="chatgpt">ChatGPT</option><option value="claude">Claude</option>
+            <option value="gemini">Gemini</option>
+          </select>}
+          <Button type="button" variant="outline" size="sm" onClick={launchConnector}>
+            <PlugZap className="size-3.5"/>{t('Open with extension')}
+          </Button>
+          <label className="flex items-center gap-1.5 text-xs">
+            <input type="checkbox" checked={wake} onChange={e=>setWake(e.target.checked)}/>
+            {t('Open on send')}
+          </label>
+        </>}
         {isGemini && <Button type="button" variant="outline" size="sm" onClick={()=>launchGemini(!data.client)}>
           <Globe2 className="size-3.5" />{data.client ? t('Open Gemini Web') : t('Set up Gemini')}
         </Button>}
@@ -437,9 +463,9 @@ export function ExternalMcpChat({
               <div className="flex flex-wrap items-center gap-3">
                 {remote ? <Globe2 className="size-5 text-primary" /> : <Laptop className="size-5 text-primary" />}
                 <div className="min-w-0 flex-1">
-                  <h2 className="truncate text-sm font-semibold">{remote ? t('Quick Tunnel') : t('Local MCP')}</h2>
+                  <h2 className="truncate text-sm font-semibold">{data?.stable ? t('Stable tunnel') : remote ? t('Quick Tunnel') : t('Local MCP')}</h2>
                   <p className="mt-1 break-words text-xs text-muted-foreground">
-                    {connected ? data?.client || t('Authorized client') : remote ? t('Cloudflare · Experimental') : t('This computer only')}
+                    {connected ? data?.client || t('Authorized client') : data?.stable ? t('Externally managed') : remote ? t('Cloudflare · Experimental') : t('This computer only')}
                     {data?.access && accessLabels[data.access] && ' \u00b7 ' + t(accessLabels[data.access])}
                   </p>
                 </div>
@@ -503,6 +529,9 @@ export function ExternalMcpChat({
                         {copied === 'token' ? t('Copied') : t('Copy token')}
                       </Button>
                     )}
+                    {data.status==='error' && <Button size="sm" disabled={busy} onClick={()=>void act('start')}>
+                      {t('Retry connection')}
+                    </Button>}
                     {!waiting && !linked && (
                       <Button
                         variant="ghost"
@@ -511,7 +540,7 @@ export function ExternalMcpChat({
                         onClick={() => (confirm ? void act('regenerate') : setConfirm(true))}
                       >
                         <RefreshCw className="size-3.5" />
-                        {confirm ? t('Disconnect & replace') : t('Regenerate URL')}
+                        {confirm ? t('Disconnect & replace') : data.stable ? t('Reset pairing') : t('Regenerate URL')}
                       </Button>
                     )}
                     {confirm && (
