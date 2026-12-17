@@ -80,6 +80,9 @@ function workspacePackageFiles(repoRoot, rootPackage) {
     for (const directory of candidates) {
       const manifest = path.join(directory, "package.json");
       if (!fs.existsSync(manifest)) {
+        // The unpacked connector has its own version and is not an npm workspace.
+        if (segments.includes("*") && directory === path.join(repoRoot, "apps/browser-extension")
+            && fs.existsSync(path.join(directory, "manifest.json"))) continue;
         throw new Error(`Workspace package manifest is missing: ${manifest}`);
       }
       directories.add(directory);

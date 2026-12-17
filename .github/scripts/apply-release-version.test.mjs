@@ -74,6 +74,20 @@ test("updates all current release version surfaces", () => {
   }
 });
 
+test("keeps the standalone browser extension independent and rejects missing workspace manifests", () => {
+  const root = createFixture();
+  try {
+    const extension = path.join(root, "apps/browser-extension/manifest.json");
+    writeJson(extension, { manifest_version: 3, version: "0.1.0" });
+    applyReleaseVersion(root, "v0.8.24");
+    assert.equal(JSON.parse(fs.readFileSync(extension, "utf8")).version, "0.1.0");
+    fs.mkdirSync(path.join(root, "apps/broken"));
+    assert.throws(() => applyReleaseVersion(root, "v0.8.24"), /Workspace package manifest is missing/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("dry-run leaves the fixture unchanged", () => {
   const root = createFixture();
   try {
