@@ -4,7 +4,8 @@ import { createHash, randomBytes } from 'node:crypto';
 import { request } from 'node:http';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { openExternalMcp } from './external-mcp-transport';
+import { stableEndpoint } from './stable-mcp';
+import { openExternalMcp, type GrantStore } from './external-mcp-transport';
 
 const tools = () => [{name:'echo', inputSchema:{type:'object' as const}}];
 const call = async (_name:string, args:Record<string,unknown>) => args;
@@ -99,4 +100,43 @@ test('remote issuer checks desktop pairing, PKCE, rotation and hostname changes'
   assert.equal(mcp.snapshot().connected,false);
   host = 'other.trycloudflare.com';
   assert.equal((await get(renewed)).status,401);
+});
+
+test('stable root requires a dedicated HTTPS hostname and loopback port', () => {
+  const env={ATRIS_MCP_ROOT:'one',ATRIS_MCP_ORIGIN:'https://mcp.example.org',ATRIS_MCP_PORT:'18001'};
+  assert.equal(stableEndpoint('two',env),undefined);
+  assert.deepEqual(stableEndpoint('one',env),{origin:env.ATRIS_MCP_ORIGIN,port:18001});
+  for(const origin of ['http://mcp.example.org','https://x.trycloudflare.com','https://localhost','https://user@example.org','https://example.org/path']) {
+    assert.throws(()=>stableEndpoint('one',{...env,ATRIS_MCP_ORIGIN:origin}));
+  }
+  assert.throws(()=>stableEndpoint('one',{...env,ATRIS_MCP_PORT:'0'}));
+});
+
+test('stable origin restores only its public client and hashed grant',async t=>{
+  const origin='https://mcp.example.org';
+  const hash=(s:string)=>createHash('sha256').update(s).digest('hex');
+  let saved={id:'pair',client:'agent.example',clientId:'registered',redirect:'https://agent.example/callback',
+    access:hash('access'),refresh:hash('refresh'),expires:Date.now()+60000,renewUntil:Date.now()+120000};
+  const grants:GrantStore={load:()=>saved,save:value=>{saved=value;}};
+  const open=()=>openExternalMcp({remote:true,tools,call,stable:{origin,port:0,grants}});
+  const first=await open();
+  t.after(()=>first.close());
+  assert.throws(()=>first.setPublicOrigin('https://other.trycloudflare.com'));
+  first.setPublicOrigin(origin);
+  assert.equal(first.authorizationId(),'pair');
+  const response=await new Promise<string>((resolve,reject)=>{
+    const req=request(first.origin+'/token',{method:'POST',headers:{
+      host:'mcp.example.org','x-forwarded-proto':'https','content-type':'application/x-www-form-urlencoded',
+    }},res=>{let body='';res.on('data',chunk=>body+=chunk);res.on('end',()=>resolve(body));});
+    req.on('error',reject);
+    req.end('grant_type=refresh_token&client_id=registered&refresh_token=refresh');
+  });
+  const result=JSON.parse(response);
+  assert.equal(saved.refresh,hash(result.refresh_token));
+  assert.equal(saved.access,hash(result.access_token));
+  assert.ok(!JSON.stringify(saved).includes(result.access_token));
+  const second=await open();
+  t.after(()=>second.close());
+  second.setPublicOrigin(origin);
+  assert.equal(second.authorizationId(),'pair');
 });

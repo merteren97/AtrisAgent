@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const fs = require('node:fs');
 const root = path.resolve(__dirname, '../../..');
-const output = path.resolve(__dirname, '../../../../../../artifacts/mcp');
+const output = path.resolve(__dirname, '../../../../../../artifacts/mcp-shared-check');
 
 async function run() {
   fs.mkdirSync(output, { recursive: true });
@@ -101,11 +101,17 @@ async function run() {
     await dialog.getByRole('radio', { name: 'External MCP', checked: true }).waitFor();
     assert.equal(await dialog.getByText('Open Accounts').count(), 0);
     await dialog.getByLabel('Session name').fill('Release planning');
-    await dialog.getByRole('combobox').first().selectOption('root');
+    const existing = dialog.getByLabel('Open existing chat');
+    assert.equal(await existing.locator('option[value="next"]').count(),0);
+    await existing.selectOption('root');
+    await page.getByText('Original permissions apply.',{exact:false}).waitFor();
+    await page.keyboard.press('Escape');
+    await dialog.getByRole('combobox',{name:/^Connection/}).selectOption('root');
     await dialog.getByRole('button', { name: 'Use connection' }).waitFor();
     await dialog.getByRole('heading', { name: 'New planning chat' }).click();
     await page.evaluate(() => document.fonts.ready);
     await fits();
+    await dialog.getByRole('button', { name: 'Use connection' }).scrollIntoViewIfNeeded();
     assert(await dialog.getByRole('button', { name: 'Use connection' }).evaluate(node => node.getBoundingClientRect().bottom <= node.closest('[role=dialog]').getBoundingClientRect().bottom));
     await page.screenshot({ path: path.join(output, 'planning.png'), animations: 'disabled' });
     await dialog.getByRole('button', { name: 'Use connection' }).click();

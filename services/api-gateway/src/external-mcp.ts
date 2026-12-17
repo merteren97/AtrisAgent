@@ -5,7 +5,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { redactSensitiveString, redactSensitiveValue } from '@atris-agent-code/event-bus';
 import type { PlanningStore } from './planning-store';
 import { PLANNING_MCP_TOOLS, executePlanningMcpTool } from './planning-mcp-tools';
-import { openExternalMcp } from './external-mcp-transport';
+import { stableEndpoint } from './stable-mcp';
+import { openExternalMcp, type GrantStore } from './external-mcp-transport';
 import { QuickTunnel, type TunnelState } from './quick-tunnel';
 import { actionTools, executeAction, validateAction } from './external-mcp-actions';
 
@@ -88,6 +89,9 @@ function safe(value:unknown) {
 
 export function installExternalMcp(app:Application, db:Database.Database, deps:Dependencies) {
   db.exec(`
+    CREATE TABLE IF NOT EXISTS external_stable_grants (
+      chat TEXT PRIMARY KEY REFERENCES manual_mcp(conversation_id) ON DELETE CASCADE,
+      origin TEXT NOT NULL, saved TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS external_gemini_roots (
       chat TEXT PRIMARY KEY REFERENCES manual_mcp(conversation_id) ON DELETE CASCADE);
     CREATE TABLE IF NOT EXISTS external_temporary_roots (
@@ -184,6 +188,9 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
     }
     return call(chat,name,input);
   }
+  function forget(chat:string) {
+    db.prepare('DELETE FROM external_stable_grants WHERE chat=?').run(chat);
+  }
   function stop(chat:string) {
     clearGrace(chat);
     const current = live.get(chat);
@@ -261,15 +268,30 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
     }
     return {operationId:id,state:'pending'};
   }
-  async function start(chat:string,regenerate:boolean) {
+  async function start(chat:string,regenerate:boolean,recover=false) {
     const root=session(chat);
     const {mode}=root;
-    if(live.has(chat)&&!regenerate) return;
+    const current=live.get(chat);
+    if(current && !regenerate && !(recover && current.status==='error')) return;
     stop(chat);
+    if (regenerate) forget(chat);
     const state:Live={readGrants:new Map(),status:'starting',changed:regenerate,lastActivityAt:now()};
     live.set(chat,state);
     try {
-      const transport=await openExternalMcp({remote:mode==='remote',tools:()=>[...sharedTools,...available(root)],call:async(name,args)=>{
+      const endpoint=mode==='remote' && !temporaryRoots.has(chat) ? stableEndpoint(chat) : undefined;
+      const grants:GrantStore={
+        load() {
+          const saved=db.prepare('SELECT saved FROM external_stable_grants WHERE chat=? AND origin=?')
+            .pluck().get(chat,endpoint!.origin);
+          return typeof saved==='string' ? JSON.parse(saved) : undefined;
+        },
+        save(value) {
+          if(live.get(chat)!==state) throw Error('Session closed.');
+          db.prepare('INSERT OR REPLACE INTO external_stable_grants(chat,origin,saved) VALUES (?,?,?)')
+            .run(chat,endpoint!.origin,JSON.stringify(value));
+        },
+      };
+      const transport=await openExternalMcp({stable:endpoint ? {...endpoint,grants} : undefined,remote:mode==='remote',tools:()=>[...sharedTools,...available(root)],call:async(name,args)=>{
         if(live.get(chat)!==state) throw Error('Session closed.');
         return shared(chat,name,args);
       }});
@@ -277,6 +299,10 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
       state.transport=transport;
       if(mode==='local') {
         state.url=transport.origin;
+        state.status='ready';
+      } else if(endpoint) {
+        transport.setPublicOrigin(endpoint.origin);
+        state.url=endpoint.origin;
         state.status='ready';
       } else {
         state.tunnel=createTunnel(transport.origin,update=>{
@@ -413,6 +439,7 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
       readSession:!!context && state?.readGrants.get(chat)===context,
       kind:link.kind,rootId:link.rootId,webProvider:geminiRoots.has(link.rootId)?'gemini':undefined,temporary:temporaryRoots.has(link.rootId),assignment:assignments.info(chat),
       access:session(chat).access, status:state?.status??'stopped', error:state?.error, changed:state?.changed,
+      stable:link.rootId===process.env.ATRIS_MCP_ROOT && link.mode==='remote' && !temporaryRoots.has(link.rootId),
       url:state?.url ? state.url+'/mcp':undefined, ...state?.transport?.snapshot(),
       messages:db.prepare('SELECT * FROM (SELECT seq,author,body,sent,delivered FROM external_messages WHERE chat=? ORDER BY seq DESC LIMIT 100) ORDER BY seq').all(chat),
       jobs:db.prepare(`SELECT j.id,name,state,json_extract(args,'$.path') path,a.after_seq afterSeq,
@@ -430,14 +457,21 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
     const state=live.get(link.rootId);
     const auth=state?.transport?.snapshot();
     const {cwd,...safeLink}=link;
-    return {...safeLink,webProvider:geminiRoots.has(link.rootId)?'gemini':undefined,
+    return {...safeLink,stable:link.rootId===process.env.ATRIS_MCP_ROOT && link.mode==='remote' && !temporaryRoots.has(link.rootId),webProvider:geminiRoots.has(link.rootId)?'gemini':undefined,
       pairingKey:link.rootId===link.id ? geminiPairing(link.rootId) : undefined,temporary:temporaryRoots.has(link.rootId),client:auth?.client,lastSeen:auth?.lastSeen,status:state?.status??'stopped',
       connected:state?.status==='ready' && !!auth?.connected,assigned:!!assignments.info(link.id),
       pending:!!auth?.pending||!!db.prepare("SELECT 1 FROM external_jobs WHERE chat=? AND state='pending'").get(link.id)};
   }
   app.get('/api/mcp/connections',(req,res)=>{
     res.setHeader('Cache-Control','no-store');
-    res.json(registry.links(String(req.query.workspaceId||'')).map(summary));
+    const links=registry.links(String(req.query.workspaceId||''));
+    // Restore only after the authenticated desktop opens this workspace.
+    const root=links.find(l=>l.id===process.env.ATRIS_MCP_ROOT && l.id===l.rootId && l.mode==='remote');
+    if(root && !live.has(root.id) && !temporaryRoots.has(root.id) &&
+        db.prepare('SELECT 1 FROM external_stable_grants WHERE chat=? AND origin=?').get(root.id,process.env.ATRIS_MCP_ORIGIN??'')) {
+      void start(root.id,false).catch(()=>{});
+    }
+    res.json(links.map(summary));
   });
   app.post('/api/mcp/connections',async(req,res)=>{
     try {
@@ -446,17 +480,17 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
       const temporary=body.temporary;
       const gemini = body.webProvider === 'gemini';
       if (body.webProvider !== undefined && !gemini) throw Error('Invalid web provider.');
-      if (gemini) {
-        if (temporary || body.mode !== 'remote' || body.kind === 'planning') throw Error('Gemini requires a regular remote connection.');
-        if (body.rootId !== undefined && (typeof body.rootId !== 'string' || !body.pairingKey ||
-            geminiPairing(body.rootId) !== body.pairingKey)) {
-          return void res.status(409).json({error:'Gemini pairing changed. Select the connection again.'});
-        }
-      }
       if(temporary!==undefined && typeof temporary!=='boolean') throw Error('Invalid temporary flag.');
       if(temporary===true) {
         if(body.rootId!==undefined) throw Error('Temporary connections must be dedicated roots.');
         if(body.mode!=='remote') throw Error('Temporary connections must be remote.');
+      }
+      if (gemini && (temporary || body.mode !== 'remote')) throw Error('Gemini requires a regular remote connection.');
+      if (body.rootId !== undefined && (gemini || (typeof body.rootId === 'string' && geminiRoots.has(body.rootId)))) {
+        if (typeof body.rootId !== 'string' || typeof body.pairingKey !== 'string' || !body.pairingKey ||
+            geminiPairing(body.rootId) !== body.pairingKey) {
+          return void res.status(409).json({error:'Gemini pairing changed. Select the connection again.'});
+        }
       }
       if(typeof body.rootId==='string' && temporaryRoots.has(body.rootId)) {
         throw Error('Cannot attach to a temporary connection.');
@@ -465,7 +499,7 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
       const link=db.transaction(() => {
         const created=registry.create(body);
         if (body.initialMessage !== undefined) {
-          if (created.kind !== 'manual' && created.kind !== 'orchestrator') throw Error('Chat session required.');
+          if (created.kind !== 'manual' && created.kind !== 'orchestrator' && created.kind !== 'planning') throw Error('Chat session required.');
           message(created.id, 'user', body.initialMessage, 'initial-' + created.id);
         }
         if (gemini && !body.rootId) db.prepare('INSERT INTO external_gemini_roots(chat) VALUES (?)').run(created.id);
@@ -489,8 +523,8 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
       if(req.method==='POST') {
         const {action,id,allow,text}=req.body;
         switch(action) {
-          case 'start': case 'regenerate': await start(rootId,action==='regenerate'); break;
-          case 'stop': stop(rootId); break;
+          case 'start': case 'regenerate': await start(rootId,action==='regenerate',true); break;
+          case 'stop': stop(rootId); forget(rootId); break;
           case 'allowReads': touch(rootId); await allowReads(chat,req.body); break;
           case 'revokeReads':
             live.get(rootId)?.readGrants.delete(chat);
@@ -544,6 +578,7 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
     },
     validateRoles:registry.validateRoles,
     disconnectAll(){
+      db.prepare('DELETE FROM external_stable_grants').run();
       for(const chat of live.keys()) stop(chat);
       for(const chat of assignments.ids()) assignments.abort(chat);
     }, close(){

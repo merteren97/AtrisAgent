@@ -3,7 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import type Database from 'better-sqlite3';
 import type { Application } from 'express';
-import { findExecutable, runCommand } from '@atris-agent-code/runtime-host';
+import { ensureInstalled } from './runtime-installer';
+import { runCommand } from '@atris-agent-code/runtime-host';
 import { verifyEditorServer } from './editor-mcp-connections';
 import { verifyPlaywrightPackage } from './integration-connections';
 
@@ -50,29 +51,6 @@ export function hasExistingBlenderAddon(platform = process.platform, env = proce
   return false;
 }
 
-async function locate(name:'gh'|'uvx'|'npm'):Promise<string | undefined> {
-  const found = await findExecutable(name);
-  if (found) return found;
-  const candidates = name === 'uvx' ? [path.join(os.homedir(),'.local','bin',process.platform === 'win32' ? 'uvx.exe' : 'uvx')] : name === 'gh' && process.platform === 'win32' ? [path.join(process.env.ProgramFiles || 'C:\\Program Files','GitHub CLI','gh.exe')] : [];
-  return candidates.find(candidate => { try { return fs.statSync(candidate).isFile(); } catch { return false; } });
-}
-
-async function ensureTool(name:'gh'|'uvx'|'npm'):Promise<string> {
-  let executable = await locate(name);
-  if (executable) return executable;
-  if (name !== 'npm' && process.platform === 'win32') {
-    const winget = await findExecutable('winget');
-    if (winget) {
-      try {
-        await runCommand(winget,['install','--id',name === 'gh' ? 'GitHub.cli' : 'astral-sh.uv','--exact','--silent','--accept-package-agreements','--accept-source-agreements'],{timeoutMs:180_000,maxOutputBytes:256 * 1024});
-      } catch { /* Re-probe: another installer may have completed concurrently. */ }
-      executable = await locate(name);
-    }
-  }
-  if (!executable) throw new Error(name === 'npm' ? 'Node.js and npm are required. Install Node.js 22 and retry.' : name === 'uvx' ? 'The uv package manager could not be found. Install uv and retry.' : 'GitHub CLI could not be found. Install it and retry.');
-  return executable;
-}
-
 function managedDirectory(dataDir:string):string {
   const parent = fs.realpathSync(dataDir);
   const root = path.join(parent,'integration-packages');
@@ -103,17 +81,21 @@ export function reusableNodeInstallation(dataDir:string, id:'playwright'|'godot'
 async function installNodePackage(dataDir:string, id:'playwright'|'godot', previous?:unknown):Promise<{directory:string;owned:boolean}> {
   const existing = reusableNodeInstallation(dataDir,id,previous);
   if (existing) return {directory:existing,owned:false};
-  const npm = await ensureTool('npm');
+  const npm = await ensureInstalled('node');
   const directory = managedDirectory(dataDir);
   try {
-    const result = await runCommand(npm,['install','--prefix',directory,'--no-save','--no-package-lock','--ignore-scripts','--no-audit','--no-fund',PACKAGES[id]],{timeoutMs:180_000,maxOutputBytes:512 * 1024});
+    // Resolve the same node.exe that successfully ran npm-cli.js during discovery.
+    const windows = process.platform === 'win32';
+    const command = windows ? path.resolve(path.dirname(npm),'../../../node.exe') : npm;
+    const result = await runCommand(command,
+      [...(windows ? [npm] : []),'install','--prefix',directory,'--no-save','--no-package-lock','--ignore-scripts','--no-audit','--no-fund',PACKAGES[id]],{cwd:directory,timeoutMs:180_000,maxOutputBytes:512 * 1024});
     if (result.exitCode !== 0) throw new Error('Package installation failed.');
     return {directory,owned:true};
   } catch { fs.rmSync(directory,{recursive:true,force:true}); throw new Error('Could not install the integration package. Check your network and retry.'); }
 }
 
 export async function setupIntegration(id:SetupId, dataDir:string, previous?:unknown):Promise<{config?:unknown; guidance:string}> {
-  if (id === 'github') { await ensureTool('gh'); return {guidance:'GitHub CLI is ready. Continue with GitHub sign-in.'}; }
+  if (id === 'github') { await ensureInstalled('github'); return {guidance:'GitHub CLI is ready. Continue with GitHub sign-in.'}; }
   if (id === 'unity-cli') {
     for (const executable of discoverUnityEditors().slice(0,8)) {
       try {
@@ -138,7 +120,7 @@ export async function setupIntegration(id:SetupId, dataDir:string, previous?:unk
     command = process.execPath; args = [path.join(directory,'node_modules','@coding-solo','godot-mcp','build','index.js')];
     guidance = 'Install Godot if needed, then open your project in Godot.';
   } else {
-    command = await ensureTool('uvx');
+    command = await ensureInstalled('uv');
     args = id === 'unity-mcp' ? ['--from','mcpforunityserver==10.3.0','mcp-for-unity','--transport','stdio'] : ['mcp-for-blender@2.1.7'];
     guidance = id === 'unity-mcp' ? 'In Unity, open Package Manager → Add package from git URL, then add https://github.com/CoplayDev/unity-mcp.git?path=/MCPForUnity#v10.3.0.' : 'Open Blender → Preferences → Add-ons and enable MCP for Blender; then start its server from the 3D View sidebar.';
   }

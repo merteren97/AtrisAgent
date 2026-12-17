@@ -1,6 +1,17 @@
 import type { TranslationDictionary } from './types';
 
 export const manualTr: TranslationDictionary = {
+  'Stable tunnel': 'Sabit tünel',
+  'Externally managed': 'Harici olarak yönetiliyor',
+  'Copy connection ID': 'Bağlantı kimliğini kopyala',
+  'Reset pairing': 'Eşleştirmeyi sıfırla',
+  'Open existing chat': 'Mevcut sohbeti aç',
+  'Original permissions apply.': 'Sohbetin mevcut izinleri geçerlidir.',
+  'Browser connector': 'Tarayıcı bağlayıcısı',
+  'Open with extension': 'Eklentiyle aç',
+  'Open on send': 'Gönderince aç',
+  'Could not open the browser connector.': 'Tarayıcı bağlayıcısı açılamadı.',
+  'Retry connection': 'Yeniden bağlan',
   'Web agent': 'Web ajanı',
   'Temporary tunnel': 'Geçici tünel',
   'Open the new MCP chat from the sidebar.': 'Yeni MCP sohbetini kenar çubuğundan açın.',

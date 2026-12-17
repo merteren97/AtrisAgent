@@ -1,0 +1,31 @@
+{
+  "manifest_version": 3,
+  "name": "AtrisAgent MCP Connector",
+  "version": "0.1.0",
+  "description": "User-confirmed MCP session launcher and bound-chat connector for Gemini, ChatGPT, and Claude.",
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "https://gemini.google.com/*",
+    "https://chatgpt.com/*",
+    "https://claude.ai/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://gemini.google.com/*",
+        "https://chatgpt.com/*",
+        "https://claude.ai/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_start",
+      "world": "ISOLATED"
+    }
+  ]
+}

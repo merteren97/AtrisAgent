@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type CSSProperties } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { ExistingConnection, createLink, useMcpLinks } from './mcp-connections';
-import { ExternalMcpChat, ConnectionChoice, startMcp } from './external-mcp';
+import { McpSetup } from './mcp-connections';
+import { ExternalMcpChat } from './external-mcp';
 import { Unplug, Bot, Code2, MessageSquare, Plus, Square, X, Loader2, RotateCcw, ImagePlus } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { RuntimeBrandIcon, RUNTIME_BRANDS } from '@/components/runtime/runtime-brand-icon';
@@ -61,17 +61,11 @@ function ManualAgentSetup({ conversationId, onClose, onCreated }: { conversation
   const { t } = useI18n();
   const models = useAccountStore(s => s.discoveredModels);
   const workspaceId = useWorkspaceStore(s => s.activeWorkspaceId);
-  const [access, setAccess] = useState('read');
-  const [temporary, setTemporary] = useState(false);
-  const [connection, setConnection] = useState<'local'|'remote'>('local');
   const [runtime, setRuntime] = useState('claude_code'); const [catalogId, setCatalogId] = useState('');
   const [reasoning, setReasoning] = useState<string | undefined>(undefined);
   const [count, setCount] = useState(1);
   const [isolated, setIsolated] = useState(false);
   const external = !conversationId && runtime === 'external_mcp';
-  const links=useMcpLinks(external ? workspaceId??undefined : undefined);
-  const [rootId,setRootId]=useState('');
-  const reuse=links.find(l=>l.id===rootId);
   const existingCount = useManualStore(s => Object.values(s.conversations).flat().find(c => c.id === conversationId)?.agents.length || 0);
   const remaining = 30 - existingCount;
   const [pending, setPending] = useState(false); const [error, setError] = useState<string | null>(null);
@@ -88,22 +82,7 @@ function ManualAgentSetup({ conversationId, onClose, onCreated }: { conversation
     if (!workspaceId || (!selected && !external) || pending) return;
     setPending(true); setError(null);
     try {
-      if (external) {
-        if(rootId || (temporary && connection === 'remote')) {
-          if(rootId && !reuse) throw Error(t('Choose an available connection.'));
-          const link=await createLink({workspaceId,rootId:rootId || undefined,mode:reuse?.mode ?? 'remote',access,
-            temporary:!rootId,title:reuse ? reuse.title+' chat' : 'Web MCP',kind:'manual'});
-          const store=useManualStore.getState();
-          const conversation=store.conversations[workspaceId]?.find(c=>c.id===link.id);
-          if(conversation) store.select(conversation);
-          await onCreated([]);
-          return;
-        }
-        const chat = await useManualStore.getState().create(workspaceId, 'External MCP', conversationKey.current, false, connection, access);
-        try { await startMcp(chat.id); } finally { await onCreated([]); }
-        return;
-      }
-      if (!selected) return;
+      if (external || !selected) return;
       if (!createdConversation.current) {
         const conversation = await useManualStore.getState().create(workspaceId, undefined, conversationKey.current, isolated);
         createdConversation.current = conversation.id;
@@ -136,26 +115,25 @@ function ManualAgentSetup({ conversationId, onClose, onCreated }: { conversation
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
               {RUNTIME_BRANDS.filter(provider => provider.id !== 'openai_compatible').map(renderProviderCard)}
             </div>
-            <div className={!conversationId ? 'grid grid-cols-2 gap-3 sm:grid-cols-3' : 'grid grid-cols-2 gap-3 sm:grid-cols-4'}>
+            <div className={!conversationId ? 'grid grid-cols-2 gap-3' : 'grid grid-cols-2 gap-3 sm:grid-cols-4'}>
               {RUNTIME_BRANDS.filter(provider => provider.id === 'openai_compatible').map(renderProviderCard)}
-              {!conversationId && workspaceId && <WebAgentButton manualWorkspace={workspaceId} disabled={pending}
-                onManualCreated={() => void onCreated([])} />}
+
               {!conversationId && <label className={`relative flex h-full min-w-0 cursor-pointer flex-col rounded-2xl border p-4 transition-colors focus-within:ring-2 focus-within:ring-ring ${external ? 'border-primary bg-primary/5 shadow-sm' : 'border-border bg-card hover:border-primary/40 hover:bg-accent/30'}`}>
                 <input type="radio" aria-label={t('External MCP')} name="provider" checked={external} onChange={() => setRuntime('external_mcp')} className="absolute right-4 top-4 h-4 w-4 accent-primary" />
-                <Unplug className="mb-5 h-8 w-8 text-primary" />
+                <Unplug className="mb-5 h-8 w-8 text-foreground" />
                 <span className="text-sm font-semibold">{t('External MCP')}</span>
                 <span className="mt-1 text-xs leading-5 text-muted-foreground">{t('Local or web')}</span>
               </label>}
             </div>
           </div>
         </fieldset>
-        {external ? <>
-          <ExistingConnection links={links} rootId={rootId} select={setRootId} />
-          {!rootId && connection === 'remote' && <label className="flex items-center gap-2 text-xs">
-            <input type="checkbox" checked={temporary} onChange={e=>setTemporary(e.target.checked)} />{t('Temporary tunnel · Closes after 30 minutes of inactivity. Local chat history is kept.')}
-          </label>}
-          <ConnectionChoice numbered reuse={!!rootId} mode={connection} change={setConnection} access={access} setAccess={setAccess} />
-        </> : <>
+        {external ? workspaceId && <McpSetup key={workspaceId} workspaceId={workspaceId} kind="manual" onCancel={onClose}
+          onCreated={link=>{
+            const store=useManualStore.getState();
+            const chat=store.conversations[workspaceId]?.find(c=>c.id===link.id);
+            if(chat) store.select(chat);
+            void onCreated([]);
+          }}/> : <>
         <div className="rounded-2xl border border-border bg-card p-5 sm:p-6">
           <h2 className="text-sm font-medium">{t('2. Choose a model')}</h2>
           <div className="mt-4 grid gap-4 sm:grid-cols-2">
@@ -189,7 +167,7 @@ function ManualAgentSetup({ conversationId, onClose, onCreated }: { conversation
         {!isTauriRuntime() && <p className="text-xs text-muted-foreground">{t('Use the desktop app to launch interactive terminals.')}</p>}
         </>}
         {error && <p role="alert" className="break-words text-sm text-destructive">{error}</p>}
-        <div className="sticky bottom-0 z-10 flex items-center justify-end gap-3 border-t border-border bg-background/95 py-4 backdrop-blur-sm"><Button type="button" variant="ghost" onClick={onClose} disabled={pending}>{t('Cancel')}</Button><Button type="submit" className="rounded-xl px-6" disabled={pending || (!external && (!selected || count > remaining))}>{pending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}{external ? rootId ? t('Use connection') : t('Create & connect') : conversationId ? t('Add agent') : t('Create conversation')}</Button></div>
+        {!external && <div className="sticky bottom-0 z-10 flex items-center justify-end gap-3 border-t border-border bg-background/95 py-4 backdrop-blur-sm"><Button type="button" variant="ghost" onClick={onClose} disabled={pending}>{t('Cancel')}</Button><Button type="submit" className="rounded-xl px-6" disabled={pending || (!external && (!selected || count > remaining))}>{pending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}{conversationId ? t('Add agent') : t('Create conversation')}</Button></div>}
       </form>
     </div>
   </section>;

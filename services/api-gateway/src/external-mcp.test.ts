@@ -488,3 +488,240 @@ test('temporary remote MCP roots: validation, idle timeout, polling, pending wor
   await pairClient(rootId,tunnel);
   assert.equal((await postJson(connectionsUrl,{...attach,pairingKey:paired.pairingKey})).status,409);
 });
+
+test('Gemini planning, generic attachment pairing guard, errored root recovery, and duplicate start prevention', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'atris-mcp-gemini-'));
+  const db = new Database(':memory:');
+  db.exec('CREATE TABLE workspaces(id TEXT PRIMARY KEY, path TEXT NOT NULL)');
+  db.prepare('INSERT INTO workspaces VALUES(?,?)').run('project', dir);
+  const app = express();
+  app.use(express.json());
+  installManualConversations(app, db, {} as never, dir);
+
+  const store = new PlanningStore(() => ({ id: 'project', path: dir }));
+  const { id: planId } = store.create('project', { id: 'plan-1', title: 'Gemini Plan', content: '# Gemini Plan' });
+
+  let tunnelSeq = 0;
+  const tunnels: Array<{
+    origin: string;
+    host: string;
+    started: number;
+    stopped: number;
+    publish: (status?: 'ready' | 'error') => void;
+  }> = [];
+
+  const external = installExternalMcp(app, db, {
+    store,
+    fenced: () => false,
+    async handoff() { return {}; },
+    async startOrchestrator() { return { missionId: 'm' }; },
+    createTunnel(origin, onState) {
+      const idx = ++tunnelSeq;
+      const host = `gem-${idx}.trycloudflare.com`;
+      const entry = {
+        origin,
+        host,
+        started: 0,
+        stopped: 0,
+        publish(status: 'ready' | 'error' = 'ready') {
+          onState(status === 'ready' ? { status: 'ready', url: `https://${host}` } : { status: 'error', error: 'tunnel down' });
+        },
+      };
+      tunnels.push(entry);
+      return {
+        start() {
+          entry.started++;
+          onState({ status: 'starting' });
+          entry.publish('ready');
+        },
+        stop() {
+          entry.stopped++;
+        },
+      };
+    },
+  });
+
+  const server = app.listen(0, '127.0.0.1');
+  t.after(() => { external.close(); server.close(); db.close(); rmSync(dir, { recursive: true, force: true }); });
+  await once(server, 'listening');
+  const addr = server.address();
+  assert(addr && typeof addr === 'object');
+  const rootUrl = `http://127.0.0.1:${addr.port}`;
+  const connectionsUrl = `${rootUrl}/api/mcp/connections`;
+
+  const postJson = async (url: string, body: unknown) => {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, json: await res.json() as Record<string, any> };
+  };
+  const getJson = async (url: string) => {
+    const res = await fetch(url);
+    return { status: res.status, json: await res.json() as any };
+  };
+
+  const pairClient = async (convId: string, tunnel: typeof tunnels[number]) => {
+    const http = (path: string, body?: string, headers: Record<string, string> = {}) => new Promise<{
+      status?: number; text: string; cookie?: string; location?: string;
+    }>((resolve, reject) => {
+      const req = request(tunnel.origin + path, {
+        method: body ? 'POST' : 'GET',
+        headers: { host: tunnel.host, 'x-forwarded-proto': 'https', 'content-type': 'application/x-www-form-urlencoded', ...headers },
+      }, res => {
+        let text = '';
+        res.setEncoding('utf8');
+        res.on('data', chunk => { text += chunk; });
+        res.on('end', () => resolve({
+          status: res.statusCode,
+          text,
+          location: res.headers.location,
+          cookie: res.headers['set-cookie']?.[0]?.split(';')[0],
+        }));
+      });
+      req.on('error', reject);
+      req.end(body);
+    });
+    const base = `https://${tunnel.host}`;
+    const redirectUri = 'https://agent.example/callback';
+    const reg = await http('/register', JSON.stringify({ redirect_uris: [redirectUri], token_endpoint_auth_method: 'none' }), { 'content-type': 'application/json' });
+    assert.equal(reg.status, 201, reg.text);
+    const { client_id } = JSON.parse(reg.text);
+    const verifier = randomBytes(32).toString('base64url');
+    const params = new URLSearchParams({
+      response_type: 'code', client_id, redirect_uri: redirectUri, state: 'ok',
+      code_challenge: createHash('sha256').update(verifier).digest('base64url'),
+      code_challenge_method: 'S256', resource: `${base}/mcp`,
+    });
+    const auth = await http(`/authorize?${params}`);
+    assert.equal(auth.status, 303, auth.text);
+    const snap = await getJson(`${rootUrl}/api/manual/conversations/${convId}/mcp`);
+    assert(snap.json.pending?.id);
+    const pairRes = await postJson(`${rootUrl}/api/manual/conversations/${convId}/mcp`, { action: 'pair', id: snap.json.pending.id, allow: true });
+    assert.equal(pairRes.status, 200);
+    const redirect = new URL((await http('/pair', undefined, { cookie: auth.cookie! })).location!);
+    const issued = await http('/token', new URLSearchParams({
+      grant_type: 'authorization_code', client_id, redirect_uri: redirectUri,
+      code_verifier: verifier, code: redirect.searchParams.get('code')!,
+    }).toString());
+    assert.equal(issued.status, 200, issued.text);
+    const { access_token } = JSON.parse(issued.text);
+    const callTool = async (name: string, args: Record<string, unknown> = {}) => {
+      const res = await http('/mcp', JSON.stringify({
+        jsonrpc: '2.0', id: randomUUID(), method: 'tools/call', params: { name, arguments: args },
+      }), {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        authorization: `Bearer ${access_token}`,
+      });
+      return { status: res.status, body: res.text ? JSON.parse(res.text) : undefined };
+    };
+    return { callTool, access_token };
+  };
+
+  // 1. Gemini planning validation: invalid planId or non-read/edit access rejected; valid read/edit + initialMessage allowed.
+  assert.equal((await postJson(connectionsUrl, {
+    workspaceId: 'project', mode: 'remote', webProvider: 'gemini', kind: 'planning', access: 'read', planId: 'missing-plan',
+  })).status, 400);
+  assert.equal((await postJson(connectionsUrl, {
+    workspaceId: 'project', mode: 'remote', webProvider: 'gemini', kind: 'planning', access: 'delegate', planId,
+  })).status, 400);
+
+  const gemPlanRoot = await postJson(connectionsUrl, {
+    workspaceId: 'project', mode: 'remote', webProvider: 'gemini', kind: 'planning', access: 'read', planId,
+    initialMessage: 'Inspect this plan',
+  });
+  assert.equal(gemPlanRoot.status, 201);
+  assert.equal(gemPlanRoot.json.webProvider, 'gemini');
+  assert.equal(gemPlanRoot.json.kind, 'planning');
+  assert.equal(gemPlanRoot.json.planId, planId);
+  const planRootId = gemPlanRoot.json.id as string;
+  const planSnap = await getJson(`${rootUrl}/api/manual/conversations/${planRootId}/mcp`);
+  assert.equal(planSnap.json.messages.length, 1);
+  assert.equal(planSnap.json.messages[0].body, 'Inspect this plan');
+
+  // Verify scope isolation and approval flow on Gemini planning root.
+  const planTunnel = tunnels[0];
+  const planClient = await pairClient(planRootId, planTunnel);
+  const wrongPlan = await planClient.callTool('plan_read', { operationId: 'wp1', planId: 'other-plan', path: 'plan.md' });
+  assert.equal(wrongPlan.body.result?.isError, true);
+  const outsideScope = await planClient.callTool('workspace_read_file', { operationId: 'ws1', path: 'file.txt' });
+  assert.equal(outsideScope.body.result?.isError, true);
+  const readPlan = await planClient.callTool('plan_read', { operationId: 'rp1', planId, path: 'plan.md' });
+  assert.equal(JSON.parse(readPlan.body.result.content[0].text).state, 'pending');
+  await postJson(`${rootUrl}/api/manual/conversations/${planRootId}/mcp`, { action: 'decide', id: 'rp1', allow: true });
+  const readResult = await planClient.callTool('task_status', { operationId: 'rp1' });
+  assert.match(JSON.parse(readResult.body.result.content[0].text).result, /# Gemini Plan/);
+
+  // 2. Generic attachment flow to a Gemini root must still enforce pairingKey (409 on missing or stale).
+  const gemRootRes = await postJson(connectionsUrl, {
+    workspaceId: 'project', mode: 'remote', webProvider: 'gemini', kind: 'manual', access: 'read',
+  });
+  assert.equal(gemRootRes.status, 201);
+  const gemRootId = gemRootRes.json.id as string;
+  const gemTunnel = tunnels[1];
+
+  // Before pairing: generic attach without webProvider or pairingKey -> 409.
+  assert.equal((await postJson(connectionsUrl, {
+    workspaceId: 'project', mode: 'remote', kind: 'orchestrator', access: 'delegate', rootId: gemRootId,
+  })).status, 409);
+
+  // Pair the Gemini root, then verify stale pairingKey is rejected and valid pairingKey succeeds via generic flow.
+  await pairClient(gemRootId, gemTunnel);
+  const gemListed = (await getJson(`${connectionsUrl}?workspaceId=project`)).json.find((item: { id: string }) => item.id === gemRootId);
+  assert.ok(gemListed?.pairingKey);
+
+  assert.equal((await postJson(connectionsUrl, {
+    workspaceId: 'project', mode: 'remote', kind: 'orchestrator', access: 'delegate', rootId: gemRootId, pairingKey: 'stale-key',
+  })).status, 409);
+
+  const genericOrch = await postJson(connectionsUrl, {
+    workspaceId: 'project', mode: 'remote', kind: 'orchestrator', access: 'delegate', rootId: gemRootId, pairingKey: gemListed.pairingKey,
+  });
+  assert.equal(genericOrch.status, 201);
+  assert.equal(genericOrch.json.rootId, gemRootId);
+
+  // Generic planning attachment with edit access and initialMessage.
+  const genericPlan = await postJson(connectionsUrl, {
+    workspaceId: 'project', mode: 'remote', kind: 'planning', access: 'edit', planId,
+    rootId: gemRootId, pairingKey: gemListed.pairingKey, initialMessage: 'Update plan',
+  });
+  assert.equal(genericPlan.status, 201);
+  assert.equal(genericPlan.json.kind, 'planning');
+  assert.equal(genericPlan.json.planId, planId);
+  const genericPlanSnap = await getJson(`${rootUrl}/api/manual/conversations/${genericPlan.json.id}/mcp`);
+  assert.equal(genericPlanSnap.json.messages[0].body, 'Update plan');
+
+  // Re-pair invalidates old pairingKey on generic flow too.
+  await pairClient(gemRootId, gemTunnel);
+  assert.equal((await postJson(connectionsUrl, {
+    workspaceId: 'project', mode: 'remote', kind: 'worker', access: 'read', rootId: gemRootId, pairingKey: gemListed.pairingKey,
+  })).status, 409);
+
+  // 3. Duplicate start prevention on ready root & explicit start recovery on errored root.
+  const readyBefore = { started: gemTunnel.started, stopped: gemTunnel.stopped };
+  const dupStart = await postJson(`${rootUrl}/api/manual/conversations/${gemRootId}/mcp`, { action: 'start' });
+  assert.equal(dupStart.status, 200);
+  assert.equal(dupStart.json.status, 'ready');
+  assert.equal(gemTunnel.started, readyBefore.started);
+  assert.equal(gemTunnel.stopped, readyBefore.stopped);
+
+  // Simulate tunnel error, then recover via explicit action: 'start' (and concurrent duplicate start does not double-start).
+  gemTunnel.publish('error');
+  const erroredSnap = await getJson(`${rootUrl}/api/manual/conversations/${gemRootId}/mcp`);
+  assert.equal(erroredSnap.json.status, 'error');
+  assert.equal(erroredSnap.json.error, 'tunnel down');
+
+  const [recoverA, recoverB] = await Promise.all([
+    postJson(`${rootUrl}/api/manual/conversations/${gemRootId}/mcp`, { action: 'start' }),
+    postJson(`${rootUrl}/api/manual/conversations/${gemRootId}/mcp`, { action: 'start' }),
+  ]);
+  assert.equal(recoverA.status, 200);
+  assert.equal(recoverB.status, 200);
+  assert.equal(recoverA.json.status, 'ready');
+  assert.equal(recoverA.json.error, undefined);
+  assert.equal(gemTunnel.stopped, readyBefore.stopped + 1);
+  assert.equal(tunnels.length, 3);
+  assert.equal(tunnels[2].started, 1);
+});

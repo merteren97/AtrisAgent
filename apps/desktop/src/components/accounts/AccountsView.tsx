@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Copy,
+  Download,
   ExternalLink,
   Eye,
   EyeOff,
@@ -21,6 +22,8 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import { apiRequest } from '@/lib/api-client';
+import { useBrowserStore } from '@/stores/browser-store';
 import { useAccountStore, type AuthFlowResult } from '@/stores/account-store';
 import { useI18n } from '@/stores/language-store';
 import { Badge } from '@/components/ui/badge';
@@ -32,6 +35,13 @@ import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
 import { RuntimeBrandIcon } from '@/components/runtime/runtime-brand-icon';
 import { cn } from '@/lib/utils';
+
+const installGuides:Partial<Record<RuntimeType,string>> = {
+  codex:'https://developers.openai.com/codex/cli/',
+  claude_code:'https://code.claude.com/docs/en/setup',
+  antigravity:'https://antigravity.google/docs/cli/getting-started',
+  opencode:'https://opencode.ai/docs/',
+};
 
 const ROLES = ['Orchestrator', 'Builder', 'Reviewer', 'Researcher', 'QA'];
 
@@ -236,6 +246,43 @@ export function AccountsView() {
   useEffect(() => {
     fetchAccounts();
   }, [fetchAccounts]);
+
+  const [installType, setInstallType] = useState<RuntimeType>();
+  const [installer, setInstaller] = useState<{available:boolean; windows:boolean; packages:Record<string,string>}>();
+  const [installError, setInstallError] = useState('');
+  const installing = busyAction === 'install';
+  const target = runtimes.find(item => item.runtimeType === installType);
+
+  useEffect(() => {
+    if (!installType) return;
+    let current = true;
+    apiRequest<NonNullable<typeof installer>>('/runtimes/installer')
+      .then(info => { if (current) setInstaller(info); })
+      .catch(() => { if (current) setInstallError(t('Could not check the installer.')); });
+    return () => { current = false; };
+  }, [installType, t]);
+
+  async function installCli() {
+    if (!installType || !installer?.available || !installer.packages[installType] || busyAction) return;
+    setBusyAction('install');
+    setInstallError('');
+    try {
+      await apiRequest('/runtimes/' + installType + '/install', { method: 'POST', timeoutMs: 215000 });
+      await discoverLocalClis();
+      if (!mountedRef.current) return;
+      const detected = useAccountStore.getState().runtimes.find(item=>item.runtimeType===installType);
+      if (!detected?.installation.installed) {
+        setInstallError(t('Restart AtrisAgent and scan runtimes again.'));
+        return;
+      }
+      setInstallType(undefined);
+      notify(t('{name} is ready. You can connect your account.', {name:detected.name}), 'success', 'toast');
+    } catch (cause) {
+      if (mountedRef.current) setInstallError(cause instanceof Error ? cause.message : t('Setup failed.'));
+    } finally {
+      if (mountedRef.current) setBusyAction(null);
+    }
+  }
 
   const cliRuntimes = useMemo(
     () => runtimes.filter((runtime) => runtime.runtimeType !== 'openai_compatible'),
@@ -778,16 +825,19 @@ export function AccountsView() {
                       </Badge>
                     </div>
                     <CardTitle className="pt-3 text-base font-semibold">{runtime.name}</CardTitle>
-                    <CardDescription
-                      className="min-w-0 truncate font-mono text-[11px] text-muted-foreground"
-                      title={binaryDisplay}
-                    >
-                      {binaryDisplay}
-                    </CardDescription>
+                    {runtime.installation.installed ? (
+                      <CardDescription className="min-w-0 truncate font-mono text-[11px] text-muted-foreground" title={binaryDisplay}>
+                        {binaryDisplay}
+                      </CardDescription>
+                    ) : (
+                      <CardDescription className="text-xs leading-5" title={binaryDisplay}>
+                        {t('Install the CLI to connect your account.')}
+                      </CardDescription>
+                    )}
                   </CardHeader>
 
                   <CardContent className="flex flex-1 flex-col justify-between gap-3 px-5 pb-0 pt-1">
-                    <div className="space-y-3">
+                    {runtime.installation.installed && <div className="space-y-3">
                       <Badge
                         variant="outline"
                         className={cn(
@@ -830,20 +880,25 @@ export function AccountsView() {
                           }
                         />
                       </div>
-                    </div>
+                    </div>}
 
-                    <div className="space-y-2.5 pt-1">
-                      <div className="flex items-center justify-between gap-2 text-xs tabular-nums text-muted-foreground">
+                    <div className="mt-auto space-y-2.5 pt-1">
+                      {runtime.installation.installed && <div className="flex items-center justify-between gap-2 text-xs tabular-nums text-muted-foreground">
                         <span className="min-w-0 truncate" title={runtime.installation.version || t('Version unavailable')}>
                           {runtime.installation.version || t('Version unavailable')}
                         </span>
                         <span className="shrink-0">{profileCount === 1 ? t('1 profile') : t('{count} profiles', { count: profileCount })}</span>
-                      </div>
+                      </div>}
 
-                      <Button
+                      {!runtime.installation.installed ? (
+                        <Button className="w-full" size="sm" disabled={!serviceOnline || !!busyAction || loading}
+                          onClick={()=>{ setInstaller(undefined); setInstallError(''); setInstallType(runtime.runtimeType); }}>
+                          <Download className="mr-2 size-4" />{t('Install CLI')}
+                        </Button>
+                      ) : <Button
                         className="w-full"
                         size="sm"
-                        disabled={!runtime.installation.installed || (runtime.runtimeType === 'antigravity' && profileCount > 0)}
+                        disabled={(runtime.runtimeType === 'antigravity' && profileCount > 0)}
                         onClick={() => openWizard(runtime.runtimeType)}
                       >
                         <Plus className="mr-2 h-4 w-4" />
@@ -852,9 +907,9 @@ export function AccountsView() {
                           : runtime.runtimeType === 'antigravity' && profileCount > 0
                             ? t('OS session attached')
                             : t('Add account')}
-                      </Button>
+                      </Button>}
 
-                      {runtime.runtimeType === 'antigravity' && (
+                      {runtime.installation.installed && runtime.runtimeType === 'antigravity' && (
                         <p className="text-[11px] leading-relaxed text-muted-foreground">
                           {t('Antigravity uses one Windows Credential Manager session per user. Use Switch account on the existing profile to change Google accounts.')}
                         </p>
@@ -1256,6 +1311,37 @@ export function AccountsView() {
           )}
         </div>
       )}
+
+      <Dialog open={!!installType} onOpenChange={open => { if (!open && !installing) setInstallType(undefined); }}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>{t('Install {name}', {name:target?.name || installType || ''})}</DialogTitle>
+            <DialogDescription>{t('After installation, AtrisAgent will scan for the CLI. Sign in separately.')}</DialogDescription>
+          </DialogHeader>
+          {installer?.available && installType && installer.packages[installType] ? <>
+            <div className="flex min-w-0 items-center gap-3 rounded-lg border border-border bg-muted/30 p-3">
+              <RuntimeBrandIcon runtimeId={installType} className="size-6 shrink-0 text-foreground" />
+              <div className="min-w-0"><div className="text-xs text-muted-foreground">Microsoft WinGet</div>
+                <code className="break-all text-sm">{installer.packages[installType]}</code></div>
+            </div>
+            <p className="text-sm text-muted-foreground">{t('Confirm to accept the package and source agreements. Windows may request permission.')}</p>
+          </> : installer ? <p className="text-sm">{installer.windows
+            ? t('Install or update App Installer to use WinGet.')
+            : t('Automatic installation is available on Windows. Install the CLI and scan again.')}</p> : null}
+          {(!installer && !installError || installing) && <p role="status" className="flex items-center gap-2 text-sm">
+            <Loader2 className="size-4 animate-spin" />{installing ? t('Installing and checking the CLI…') : t('Checking')}</p>}
+          {installError && <p role="alert" className="break-words text-sm text-destructive">{installError}</p>}
+          <DialogFooter>
+            <Button variant="outline" disabled={installing} onClick={()=>setInstallType(undefined)}>{t('Cancel')}</Button>
+            {installType && (installError || installer && !installer.available) && <Button variant="ghost" disabled={installing}
+              onClick={()=>useBrowserStore.getState().open(installGuides[installType] || 'https://learn.microsoft.com/windows/package-manager/winget/')}>
+              {t('Open installation guide')}
+            </Button>}
+            {installType && installer?.available && installer.packages[installType] &&
+              <Button disabled={!!busyAction} onClick={()=>void installCli()}>{installError?t('Retry'):t('Start setup')}</Button>}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={dialogOpen} onOpenChange={handleDialogOpenChange}>
         <DialogContent className="max-h-[90vh] overflow-y-auto overflow-x-hidden sm:max-w-xl">
