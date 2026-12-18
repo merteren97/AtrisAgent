@@ -71,8 +71,8 @@
     const normalizedId = sessionId.toLowerCase();
     const tail =
       kind === 'worker'
-        ? 'Check worker_next for the assignment and submit the result via worker_complete.'
-        : 'Read chat_history for instructions and send updates and the final reply via chat_send.';
+        ? 'Check worker_next for the assignment. If blocked, discover agent_ask and agent_wait_answer. Submit the result via worker_complete.'
+        : 'Read chat_history for instructions and send updates and the final reply via chat_send. If delegation is requested, discover agent_list_models and agent_spawn. Check agent_await and agent_questions, resolve questions via agent_answer, use agent_escalate only if the user must decide, and check task_status for queued operations.';
     return (
       `Use the AtrisAgent MCP app. Call session_list and select only session ${normalizedId}. ` +
       `Use tools_search, tools_describe and session_call for this session. ${tail}`

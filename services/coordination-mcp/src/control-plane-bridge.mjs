@@ -5,7 +5,8 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprot
 const endpoint = process.env.ATRIS_CONTROL_PLANE_URL || '';
 const token = process.env.ATRIS_CONTROL_PLANE_TOKEN || '';
 const runtimeToken = process.env.ATRIS_RUNTIME_TOKEN || '';
-const manual = process.env.ATRIS_MANUAL_COORDINATION === '1';
+const workerOnly = token.startsWith('aw.');
+const manual = workerOnly || process.env.ATRIS_MANUAL_COORDINATION === '1';
 
 function assertLoopbackEndpoint(value) {
   const url = new URL(value);
@@ -25,7 +26,7 @@ const server = new Server(
   { name: 'atris-control-plane', version: '0.3.0' },
   {
     capabilities: { tools: {} },
-    ...(manual
+    ...(workerOnly ? {instructions:'Worker communication only. Ask the coordinator for clarification and wait for the matching answer.'} : manual
       ? {
           instructions: [
             'Coordinate with other agents in this workspace and follow capability-based hybrid delegation.',
@@ -47,6 +48,14 @@ const READ_ONLY_ANNOTATIONS = {
 };
 
 const tools = [
+  ...['agent_ask','agent_clarify','agent_report_blocker','agent_request_input'].map(name=>({
+    name,description:name==='agent_request_input'?'Request a decision from your coordinator.':'Send a question to the mission coordinator. Use agent_wait_answer before proceeding.',
+    inputSchema:{type:'object',properties:{question:{type:'string'},options:{type:'array',items:{type:'string'}},blocking:{type:'boolean'}},required:['question']},
+  })),
+  {name:'agent_wait_answer',description:'Wait up to 15 seconds for an answer.',inputSchema:{type:'object',properties:{questionId:{type:'string'},timeoutMs:{type:'integer',minimum:0,maximum:15000}},required:['questionId']}},
+  {name:'agent_escalate',description:'Coordinator only. Forward a pending worker question only when user input is necessary.',inputSchema:{type:'object',properties:{questionId:{type:'string'}},required:['questionId']}},
+  {name:'agent_questions',description:'Coordinator only. Check pending web worker questions for this mission.',inputSchema:{type:'object',properties:{}}},
+  {name:'agent_answer',description:'Coordinator only. Reply to a question with one array of answers per prompt.',inputSchema:{type:'object',properties:{questionId:{type:'string'},answers:{type:'array',items:{type:'array',items:{type:'string'}}}},required:['questionId','answers']}},
   {
     name: 'agent_get_context',
     description: 'Read your server-bound mission identity, current task, active team, activity state, and unread coordination count.',
@@ -442,6 +451,9 @@ const manualTools = [
       required: ['toAgentId', 'content'],
     },
   },
+  {name:'agent_escalate',description:'Only if you need a user decision, forward a pending worker question to the desktop.',inputSchema:{type:'object',properties:{questionId:{type:'string'}},required:['questionId']}},
+  {name:'agent_questions',description:'List pending questions from active workers.',inputSchema:{type:'object',properties:{}}},
+  {name:'agent_answer',description:'Answer one worker question. Provide one array of selected labels or free text per prompt.',inputSchema:{type:'object',properties:{questionId:{type:'string'},answers:{type:'array',items:{type:'array',items:{type:'string'}}}},required:['questionId','answers']}},
   {
     name: 'agent_read_messages',
     description: 'Read replies and status updates sent back from spawned subagents.',
@@ -487,8 +499,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
     if (response.ok && payload?.result && typeof payload.result === 'object' && !Array.isArray(payload.result) && payload.result.replaceBaseTools === true && Array.isArray(payload.result.tools)) {
       return { tools: payload.result.tools };
     }
-    return { tools: [...(manual ? manualTools : tools), ...(response.ok && Array.isArray(payload?.result) ? payload.result : [])] };
-  } catch { return { tools: manual ? manualTools : tools }; }
+    return { tools: workerOnly ? [] : [...(manual ? manualTools : tools), ...(response.ok && Array.isArray(payload?.result) ? payload.result : [])] };
+  } catch { return { tools: workerOnly ? [] : manual ? manualTools : tools }; }
 });
 
 async function manualHeartbeat() {
@@ -496,7 +508,7 @@ async function manualHeartbeat() {
     await fetch(`${origin}/api/internal/manual-coordination/call`, {method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json',...(runtimeToken ? {'X-Atris-Runtime-Token':runtimeToken} : {})},body:JSON.stringify({tool:'heartbeat'}),signal:AbortSignal.timeout(5000)});
   } catch { /* A later heartbeat can recover until the lease expires. */ }
 }
-if (manual) {
+if (manual && !workerOnly) {
   void manualHeartbeat();
   const heartbeat = setInterval(manualHeartbeat, 20_000);
   heartbeat.unref();

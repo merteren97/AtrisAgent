@@ -1,3 +1,4 @@
+import type { WorkerExchange } from './worker-exchange';
 import { createHash, randomBytes } from 'crypto';
 import type { AgentRole } from '@atris-agent-code/domain';
 
@@ -50,6 +51,30 @@ function digest(token: string): string {
 export class ControlPlaneGrantRegistry {
   private readonly grants = new Map<string, StoredGrant>();
 
+  private readonly authorized = new WeakMap<ControlPlaneGrant,string>();
+  private readonly channels = new Map<string,string>();
+  constructor(private readonly exchange?: WorkerExchange) {}
+
+  async ask(grant:ControlPlaneGrant,tool:string,args:Record<string,unknown>) {
+    const key=this.authorized.get(grant);
+    const stored=key && this.grants.get(key);
+    if(!key || !stored || stored.planningScope || !this.exchange || Date.parse(stored.expiresAt)<=Date.now())
+      throw Error('Worker session unavailable.');
+    let channel=this.channels.get(key);
+    if(!channel) {
+      channel=this.exchange.open(stored.missionId,stored.agentInstanceId,String(stored.role),()=>{},stored.taskId,Date.parse(stored.expiresAt));
+      this.channels.set(key,channel);
+    }
+    return this.exchange.call(channel,tool,args);
+  }
+
+  private discard(key:string) {
+    const channel=this.channels.get(key);
+    if(channel) this.exchange?.close(channel);
+    this.channels.delete(key);
+    this.grants.delete(key);
+  }
+
   issue(context: ControlPlaneGrantContext, ttlMs = DEFAULT_TTL_MS): IssuedControlPlaneGrant {
     this.pruneExpired();
     const token = randomBytes(32).toString('base64url');
@@ -81,7 +106,7 @@ export class ControlPlaneGrantRegistry {
 
     const now = Date.now();
     if (Date.parse(grant.expiresAt) <= now) {
-      this.grants.delete(key);
+      this.discard(key);
       return null;
     }
 
@@ -94,7 +119,7 @@ export class ControlPlaneGrantRegistry {
       throw new Error('Control-plane rate limit exceeded for this agent session.');
     }
 
-    return {
+    const identity:ControlPlaneGrant = {
       agentInstanceId: grant.agentInstanceId,
       missionId: grant.missionId,
       taskId: grant.taskId,
@@ -103,28 +128,30 @@ export class ControlPlaneGrantRegistry {
       issuedAt: grant.issuedAt,
       expiresAt: grant.expiresAt,
     };
+    this.authorized.set(identity,key);
+    return identity;
   }
 
   revokeAgent(agentInstanceId: string): void {
     for (const [key, grant] of this.grants.entries()) {
-      if (grant.agentInstanceId === agentInstanceId) this.grants.delete(key);
+      if (grant.agentInstanceId === agentInstanceId) this.discard(key);
     }
   }
 
   revokeMission(missionId: string): void {
     for (const [key, grant] of this.grants.entries()) {
-      if (grant.missionId === missionId) this.grants.delete(key);
+      if (grant.missionId === missionId) this.discard(key);
     }
   }
 
   clear(): void {
-    this.grants.clear();
+    for(const key of this.grants.keys()) this.discard(key);
   }
 
   private pruneExpired(): void {
     const now = Date.now();
     for (const [key, grant] of this.grants.entries()) {
-      if (Date.parse(grant.expiresAt) <= now) this.grants.delete(key);
+      if (Date.parse(grant.expiresAt) <= now) this.discard(key);
     }
   }
 }

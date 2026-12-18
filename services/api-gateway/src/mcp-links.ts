@@ -10,7 +10,7 @@ export interface Link {
   kind:'manual'|'planning'|'orchestrator'|'worker'; access:Access; planId?:string; cwd:string;
 }
 type Work = {
-  linkId:string; workspaceId:string; missionId:string; taskId:string; role:string;
+  linkId:string; workspaceId:string; agentInstanceId?:string; missionId:string; taskId:string; role:string;
   title:string; prompt:string; cwd:string; signal:AbortSignal;
 };
 const workers = new Set<Role>(['builder','researcher','reviewer','qa']);
@@ -20,6 +20,9 @@ const select = `SELECT c.id,c.title,c.workspace_id workspaceId,w.path cwd,m.acce
   JOIN workspaces w ON w.id=c.workspace_id LEFT JOIN external_scopes s ON s.chat=c.id`;
 
 export function linkAllows(link:Link, tool:string, args?:Record<string,unknown>) {
+  if (tool.startsWith('agent_')) return link.kind==='worker'
+    ? ['agent_ask','agent_clarify','agent_request_input','agent_report_blocker','agent_wait_answer' ].includes(tool)
+    : link.access==='delegate';
   if (tool.startsWith('chat_') || tool.startsWith('task_')) return true;
   if (tool.startsWith('asset_') || tool==='plan_validate') {
     return link.kind==='planning' && !!link.planId && (tool!=='asset_import' || link.access!=='read');
@@ -119,7 +122,7 @@ export function workerQueue(get:(id:string)=>Link, expired:(id:string,assignment
     const entry=current(id);
     if(!entry) return undefined;
     const {role,taskId,title,prompt,missionId}=entry.work;
-    return {assignmentId:entry.assignment,role,taskId,missionId,title:String(redactSensitiveValue(title)),
+    return {assignmentId:entry.assignment,agentInstanceId:entry.work.agentInstanceId,role,taskId,missionId,title:String(redactSensitiveValue(title)),
       prompt:String(redactSensitiveValue(prompt)).slice(0,64000),queued:(queues.get(id)?.length??1)-1};
   }
   function scope(link:Link,assignment:unknown,name:string,args?:Record<string,unknown>) {

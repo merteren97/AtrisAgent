@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { WorkerExchange } from './worker-exchange';
 import { mkdtempSync, existsSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -24,7 +25,8 @@ test('manual MCP: approval, exactly-once retries, scoped mission, rotation, dura
   app.use(express.json());
   const manual=installManualConversations(app,db,{} as never,dir);
   let launched=0;
-  const external=installExternalMcp(app,db,{
+  const missionQuestions=new WorkerExchange();
+  const external=installExternalMcp(app,db,{missionQuestions,
     store:new PlanningStore(()=>({id:'project',path:dir})),fenced:()=>false,
     async handoff(workspaceId,planId) {assert.equal(workspaceId,'project');return {planId,missionId:'handoff'};},
     async startOrchestrator(input) {assert.equal(input.workspaceId,'project'); launched++;return {missionId:'mission'};}
@@ -133,6 +135,8 @@ test('manual MCP: approval, exactly-once retries, scoped mission, rotation, dura
   const scoped=(sessionId:string,name:string,args:Record<string,unknown>={})=>call('session_call',{sessionId,name,arguments:args});
   const denied=async(sessionId:string,name:string,params:Record<string,unknown>)=>
     assert((await client.callTool({name:'session_call',arguments:{sessionId,name,arguments:params}})).isError);
+  assert.equal((await call('tools_describe',{sessionId:control.id,name:'agent_spawn'})).name,'agent_spawn');
+  assert.deepEqual(await call('tools_search',{sessionId:planning.id,query:'agent_spawn'}),[]);
   const planCatalog=await call('tools_search',{sessionId:planning.id,query:'asset'});
   assert(planCatalog.some((entry:{name:string})=>entry.name==='asset_import'));
   assert.deepEqual(await call('tools_search',{sessionId:planning.id,query:'workspace_run_command'}),[]);
@@ -207,6 +211,13 @@ test('manual MCP: approval, exactly-once retries, scoped mission, rotation, dura
   const second=external.dispatch({...work,role:'builder',taskId:'next'});
   const current=await scoped(worker.id,'worker_next');
   assert.equal(current.queued,1);
+  const webQ=await scoped(worker.id,'agent_ask',{assignmentId:current.assignmentId,question:'Review target?'});
+  await denied(worker.id,'agent_spawn',{instruction:'should not work'});
+  await denied(worker.id,'agent_ask',{assignmentId:'expired',question:'test'});
+  assert.equal(missionQuestions.questions('mission')[0].questionId,webQ.questionId);
+  await missionQuestions.answer('mission',webQ.questionId,[['frontend']]);
+  const webReply=await scoped(worker.id,'agent_wait_answer',{questionId:webQ.questionId,assignmentId:current.assignmentId});
+  assert.deepEqual(webReply.answers,[['frontend']]);
   await denied(worker.id,'workspace_write_file',{...args,path:'new.txt',assignmentId:current.assignmentId});
   await denied(worker.id,'workspace_git',{operationId:'wgitm',subcommand:'commit',args:['-m','no'],assignmentId:current.assignmentId});
   assert.equal((await scoped(worker.id,'workspace_git',{operationId:'wgitr',subcommand:'status',assignmentId:current.assignmentId})).state,'pending');

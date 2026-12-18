@@ -3,6 +3,7 @@ import Database from 'better-sqlite3';
 import express from 'express';
 import { LocalEventBus } from '@atris-agent-code/event-bus';
 import type { AgentEvent, QuestionAsked } from '@atris-agent-code/event-schema';
+import { WorkerExchange } from './worker-exchange';
 import { OrchestratorInteractions, OrchestratorQuestionStore, registerOrchestratorInteractions, validateQuestionAnswers } from './orchestrator-interactions';
 
 // Mission terminals belong to runs/turns, even when a stale event arrives later.
@@ -80,6 +81,7 @@ let confirm = false;
 let release: (() => void) | undefined;
 let pause = false;
 const runtimeHost = {
+  runtimeQuestionRole: (q:QuestionAsked) => q.requestId==='worker-native'?'builder':'orchestrator',
   isRuntimeQuestionActive: () => active,
   async respondToRuntimeQuestion(question: QuestionAsked, answers: string[][]) {
     calls++;
@@ -98,7 +100,34 @@ const ask = (id: string): QuestionAsked => ({
   questions: [{ header: 'Target', question: 'Which target?', options: [{ label: 'Web', description: 'Browser' }, { label: 'Desktop', description: 'Native' }], custom: true }],
   timestamp: new Date().toISOString(),
 });
-let interactions = new OrchestratorInteractions({ sqlite, eventBus, runtimeHost });
+const missionQuestions = new WorkerExchange();
+let interactions = new OrchestratorInteractions({ sqlite, eventBus, runtimeHost, missionQuestions });
+const worker = missionQuestions.open('mission','worker','Researcher',()=>{},'task');
+await missionQuestions.call(worker,'agent_request_input',{question:'Choose the target.'});
+assert.deepEqual(interactions.list('mission').questions,[]);
+const [incoming]=missionQuestions.questions('mission');
+await assert.rejects(interactions.respond('mission',incoming.questionId,{clientRequestId:'early',answers:[['desktop']]}),/not found/i);
+missionQuestions.escalate('mission',incoming.questionId);
+const [request]=interactions.list('mission').questions;
+assert.equal(request.taskId,'task');
+const responseBody={clientRequestId:'reply-1',answers:[['desktop']]};
+await assert.rejects(interactions.respond('other',request.questionId,responseBody),/not found/i);
+await interactions.respond('mission',request.questionId,responseBody);
+assert.deepEqual(await missionQuestions.call(worker,'agent_wait_answer',{questionId:request.questionId}),{status:'answered',answers:[['desktop']]});
+assert.equal(interactions.list('mission').questions.length,0);
+missionQuestions.close(worker);
+const native=ask('worker-native');
+eventBus.emit(native);
+assert.deepEqual(interactions.list('mission').questions,[]);
+await assert.rejects(interactions.respond('mission',native.questionId,responseBody),/not found/i);
+const [nativePrompt]=missionQuestions.questions('mission');
+assert.equal(nativePrompt.questions[0].question,'Which target?');
+confirm=true;
+await missionQuestions.answer('mission',nativePrompt.questionId,[['Web']]);
+assert.equal(calls,1);
+assert.deepEqual(interactions.list('mission').questions,[]);
+calls=0;
+confirm=false;
 eventBus.emit(ask('one'));
 assert.equal(interactions.list('mission').questions[0].status, 'pending');
 assert.throws(() => validateQuestionAnswers(ask('one'), [['Web', 'Desktop']]), /one answer/);

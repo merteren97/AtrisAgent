@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { WorkerExchange } from './worker-exchange';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -188,7 +189,7 @@ interface PendingApprovalEntry {
 export interface ManualSubagentAdapter extends Pick<
   BaseRuntimeAdapter,
   'configureProfile' | 'spawnAgent' | 'cancel' | 'shutdown'
->, Partial<Pick<BaseRuntimeAdapter, 'sendInput' | 'getAdapterCapabilities' | 'getSessionContinuityCapabilities' | 'respondToApproval' | 'rejectQuestion'>> {}
+>, Partial<Pick<BaseRuntimeAdapter, 'sendInput' | 'getAdapterCapabilities' | 'getSessionContinuityCapabilities' | 'respondToApproval' | 'rejectQuestion' | 'respondToQuestion'>> {}
 
 export interface ParentAuthoritativeContext {
   maxAccessMode?: EffectiveAccessMode;
@@ -570,6 +571,7 @@ export class ManualSubagentManager {
   private readonly enableApprovalQueue: boolean;
   private readonly parents = new Map<string, PersistedParentState>();
   private readonly activeRuns = new Map<string, ActiveSubagentRun>();
+  readonly exchange = new WorkerExchange();
   private readonly pendingFollowUps = new Map<string, Array<{ content: string; parent: ManualSubagentParent }>>();
   private readonly persistTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly waiters = new Map<string, Set<() => void>>();
@@ -1408,13 +1410,24 @@ export class ManualSubagentManager {
       assistantMessage.tools = toolMap.size ? [...toolMap.values()] : undefined;
     };
 
-      const finalize = (outcome: {
+    const communication = this.exchange.open(state.parentAgentId, sub.id, sub.name, body => {
+      const summary=sanitizePublicText(body,1000) || 'Worker update';
+      sub.statusMessage=summary.slice(0,160);
+      sub.updatedAt=new Date().toISOString();
+      this.appendBoard(state,{agent:sub.name,kind:'status',text:'@coordinator '+summary});
+      this.appendMailbox(state,sub,'status',summary);
+      this.schedulePersist(state.parentAgentId);
+      this.notifyWaiters(sub.id);
+    });
+    const nativeQuestions=new Map<string,string>();
+    const finalize = (outcome: {
       status: 'completed' | 'failed' | 'killed';
       resultText?: string;
       error?: string;
     }, options?: { skipShutdown?: boolean }) => {
       if (settled) return;
       settled = true;
+      this.exchange.close(communication);
       this.cancelPendingApprovalsForAttempt(sub.id, attemptId);
       const active = this.activeRuns.get(sub.id);
       if (active?.sessionId === sessionId) {
@@ -1690,22 +1703,26 @@ export class ManualSubagentManager {
           }
         }
       } else if (event.type === 'question_asked') {
-        const qText = sanitizePublicText(
-          (event.questions || []).map((q) => q.question).filter(Boolean).join(' | '),
-          1_000,
-        ) || 'Clarification requested';
-        sub.statusMessage = sanitizePublicText(`Question asked: ${qText}`, 160);
-        sub.updatedAt = new Date().toISOString();
-        this.appendBoard(state, {
-          agent: sub.name,
-          kind: 'status',
-          text: `@coordinator [question] ${qText}`,
-        });
-        this.appendMailbox(state, sub, 'status', `Subagent asked a question: ${qText}`);
-        this.schedulePersist(state.parentAgentId);
-        if (typeof adapter.rejectQuestion === 'function' && event.requestId) {
-          void adapter.rejectQuestion(sessionId, event.requestId).catch(() => undefined);
+        if (event.agentInstanceId !== sessionId || !event.requestId || nativeQuestions.has(event.requestId)) return;
+        if (!event.questions?.length || this.exchange.pendingFor(communication).length>=80) {
+          finalize({status:'failed',error:'Invalid provider prompt or too many unanswered questions.'});
+          return;
         }
+        const pending=this.exchange.ask(communication,event.questions,'question',true,async answers=>{
+          if(settled || this.activeRuns.get(sub.id)?.sessionId!==sessionId) throw Error('Question expired.');
+          if(answers===null && adapter.rejectQuestion) await adapter.rejectQuestion(sessionId,event.requestId);
+          else if(answers && adapter.respondToQuestion) await adapter.respondToQuestion(sessionId,event.requestId,answers);
+          else throw Error('Provider does not support this question action.');
+          if(!settled) {
+            sub.statusMessage=answers?'Question answered':'Question cancelled';
+            this.schedulePersist(state.parentAgentId);
+          }
+        });
+        nativeQuestions.set(event.requestId,pending.questionId);
+      } else if (event.type === 'question_replied' || event.type === 'question_rejected') {
+        if(event.agentInstanceId!==sessionId) return;
+        const id=nativeQuestions.get(event.requestId);
+        if(id) this.exchange.dismissNative(communication,id);
       } else if (event.type === 'task_completed') {
         finalize({ status: 'completed', resultText: event.result || streamedText });
       } else if (event.type === 'task_failed') {
@@ -1756,7 +1773,7 @@ export class ManualSubagentManager {
         finalize({ status: 'failed', error: effectiveAccess.reason });
         return;
       }
-      const spawnOptions: SpawnAgentOptions = {
+      const spawnOptions: SpawnAgentOptions & {workerChannel:()=>string} = {
         sessionId,
         missionId: syntheticMissionId,
         taskId: syntheticTaskId,
@@ -1769,6 +1786,7 @@ export class ManualSubagentManager {
         env: buildSanitizedSubagentEnv(),
         profileId: sub.accountProfileId,
         enableCoordinationMcp: false,
+        workerChannel: () => communication,
         ...(canResume ? { providerSessionId: sub.providerSessionId } : {}),
       };
       const session = await adapter.spawnAgent(spawnOptions);
@@ -2033,7 +2051,8 @@ export class ManualSubagentManager {
     const isDone = () => (waitFor === 'any' ? targets.some(isSettled) : targets.every(isSettled));
 
     const deadline = Date.now() + timeoutMs;
-    while (!isDone() && Date.now() < deadline) {
+    const pendingQuestions = () => this.exchange.questions(parentAgentId,false).filter(q=>targets.some(sub=>sub.id===q.agentId));
+    while (!isDone() && !pendingQuestions().length && Date.now() < deadline) {
       const remaining = Math.max(10, deadline - Date.now());
       await new Promise<void>((resolve) => {
         let finished = false;
@@ -2060,7 +2079,8 @@ export class ManualSubagentManager {
     const completed = isDone();
     return {
       completed,
-      timedOut: !completed,
+      timedOut: !completed && !pendingQuestions().length,
+      questions: pendingQuestions(),
       states: targets.map((sub) => {
         const cleanModel = formatCleanSubagentModel(sub);
         const isolation = sub.isolation ?? 'shared';
