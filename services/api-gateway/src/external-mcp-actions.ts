@@ -26,6 +26,8 @@ const file = { ...field(512), description: 'Workspace-relative path using forwar
 const directory = { ...file, description: 'Workspace-relative directory or "." for root.' };
 const expectedHash = { ...field(64), description: 'Current SHA-256 from workspace_read_file.' };
 const limit = 64 * 1024;
+const maxRangeSourceBytes = 4 * 1024 * 1024;
+const maxFileInfoBytes = 16 * 1024 * 1024;
 const policyEngine = new PolicyEngine('balanced');
 const broker = new ActionBroker(policyEngine);
 export const GIT_READ_SUBCOMMANDS = new Set(['status', 'log', 'branch', 'diff', 'show', 'rev-parse', 'remote', 'tag']);
@@ -139,6 +141,12 @@ export const actionTools = [
   tool('workspace_list_files', 'List up to 200 visible entries in one directory.', { path: directory }),
   tool('workspace_search', 'Find literal text in small UTF-8 files under a directory. Returns up to 40 hits.', { path: directory, query: field(256) }),
   tool('workspace_read_file', 'Read a UTF-8 file up to 64 KiB and its SHA-256.', { path: file }),
+  tool('workspace_read_range', 'Read a 1-based line range from a UTF-8 file up to 4 MiB, returning at most 64 KiB and its SHA-256.', {
+    path: file,
+    startLine: { type: 'integer', minimum: 1, maximum: 1_000_000 },
+    endLine: { type: 'integer', minimum: 1, maximum: 1_000_000 },
+  }),
+  tool('workspace_file_info', 'Get safe metadata (size, SHA-256, modified time, line count) for a workspace file.', { path: file }),
   tool('workspace_write_file', 'Create or replace a UTF-8 file in an existing directory. For creation pass expectedHash "new".', {
     path: file, expectedHash: { ...expectedHash, description: 'Current SHA-256 or "new" for exclusive creation.' }, content: field(limit, 0),
   }),
@@ -224,6 +232,9 @@ function resolveAction(cwd: string, name: string, args: Args) {
     if (!stat?.isDirectory()) throw new Error('Directory not found.');
     return { root, target: root };
   }
+  if (name === 'workspace_read_range' && Number(args.endLine) < Number(args.startLine)) {
+    throw new Error('Invalid argument: endLine must be >= startLine.');
+  }
   if (name === 'workspace_run_command') {
     tokenizeCommand(String(args.command));
   }
@@ -249,16 +260,70 @@ export function validateAction(cwd: string, name: string, args: Args): void {
 
 function sha256(text: string) { return createHash('sha256').update(text).digest('hex'); }
 
-function readText(target: string) {
+function readValidatedUtf8(target: string, maxBytes: number, sizeError: string) {
   const fd = fs.openSync(target, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
   try {
     const stat = fs.fstatSync(fd);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size > limit) throw new Error('Only single-link files up to 64 KiB are supported.');
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > maxBytes) throw new Error(sizeError);
     const data = Buffer.alloc(stat.size);
     if (fs.readSync(fd, data) !== data.length || data.includes(0)) throw new Error('Expected a UTF-8 text file.');
     const content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(data);
     if (redactSensitiveString(content) !== content) throw new Error('File contains potentially sensitive data.');
     return { content, hash: sha256(content), mode: stat.mode & 0o777 };
+  } finally { fs.closeSync(fd); }
+}
+
+function readText(target: string) {
+  return readValidatedUtf8(target, limit, 'Only single-link files up to 64 KiB are supported.');
+}
+
+function readRange(target: string, startLine: number, endLine: number) {
+  const { content, hash } = readValidatedUtf8(target, maxRangeSourceBytes, 'Only single-link files up to 4 MiB are supported.');
+  const lines = content.length === 0 ? [] : content.split(/\r?\n/);
+  const actualEnd = Math.min(endLine, lines.length);
+  const rangeContent = startLine <= lines.length ? lines.slice(startLine - 1, actualEnd).join('\n') : '';
+  if (Buffer.byteLength(rangeContent, 'utf8') > limit) throw new Error('Requested range exceeds 64 KiB.');
+  return { content: rangeContent, startLine, endLine: actualEnd, totalLines: lines.length, hash };
+}
+
+function readFileInfo(target: string) {
+  const fd = fs.openSync(target, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > maxFileInfoBytes) {
+      throw new Error('Only single-link files up to 16 MiB are supported.');
+    }
+    const hasher = createHash('sha256');
+    const chunk = Buffer.allocUnsafe(Math.min(limit, Math.max(1, stat.size)));
+    let offset = 0;
+    let binary = false;
+    let newlines = 0;
+    let lastByte = -1;
+    while (offset < stat.size) {
+      const bytesRead = fs.readSync(fd, chunk, 0, Math.min(chunk.length, stat.size - offset), offset);
+      if (bytesRead <= 0) break;
+      const slice = chunk.subarray(0, bytesRead);
+      hasher.update(slice);
+      if (!binary) {
+        if (slice.includes(0)) {
+          binary = true;
+        } else {
+          for (let i = 0; i < bytesRead; i++) {
+            if (slice[i] === 10) newlines++;
+          }
+          lastByte = slice[bytesRead - 1];
+        }
+      }
+      offset += bytesRead;
+    }
+    const lines = binary ? null : stat.size === 0 ? 0 : lastByte === 10 ? newlines : newlines + 1;
+    return {
+      size: stat.size,
+      hash: hasher.digest('hex'),
+      modifiedAt: stat.mtime.toISOString(),
+      binary,
+      lines,
+    };
   } finally { fs.closeSync(fd); }
 }
 
@@ -437,6 +502,14 @@ export async function executeAction(cwd: string, name: string, args: Args, signa
       case 'workspace_read_file': {
         const { content, hash } = readText(target);
         return { path: args.path, content, hash };
+      }
+      case 'workspace_read_range': {
+        const range = readRange(target, Number(args.startLine), Number(args.endLine));
+        return { path: args.path, ...range };
+      }
+      case 'workspace_file_info': {
+        const info = readFileInfo(target);
+        return { path: args.path, ...info };
       }
       case 'workspace_write_file':
       case 'workspace_apply_patch':

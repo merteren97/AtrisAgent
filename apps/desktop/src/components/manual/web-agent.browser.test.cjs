@@ -106,7 +106,7 @@ async function run() {
     assert.equal(requests[0].initialMessage,undefined);
     assert.equal((await page.evaluate(()=>window.checkManual()))[0],'manual');
     await web.first().click();
-    await page.getByRole('button',{name:'Gemini Web',exact:true}).click();
+    await page.getByRole('combobox',{name:'Browser connector'}).selectOption('gemini');
     assert.equal(await page.getByText('Temporary tunnel',{exact:true}).count(),0);
     await page.screenshot({path:path.join(output,'gemini-manual.png')});
     await page.getByRole('button',{name:'Set up Gemini'}).click();
@@ -116,7 +116,7 @@ async function run() {
     assert.equal(requests[3].temporary,false);
     assert.equal(requests[3].initialMessage,undefined);
     await web.nth(1).click();
-    await page.getByRole('button',{name:'Gemini Web',exact:true}).click();
+    await page.getByRole('combobox',{name:'Browser connector'}).selectOption('gemini');
     await page.getByRole('combobox',{name:'Worker role'}).selectOption('');
     await page.getByRole('button',{name:'Use connection'}).click();
     await page.getByRole('dialog').waitFor({state:'hidden'});
@@ -125,7 +125,7 @@ async function run() {
     assert.equal(requests[4].pairingKey,'pair-1');
     await web.nth(1).click();
     await page.getByRole('combobox',{name:'Worker role'}).selectOption('reviewer');
-    await page.getByRole('button',{name:'Gemini Web',exact:true}).click();
+    await page.getByRole('combobox',{name:'Browser connector'}).selectOption('gemini');
     await page.screenshot({path:path.join(output,'gemini-worker.png')});
     await page.getByRole('button',{name:'Use connection'}).click();
     await page.getByRole('button',{name:'Remove worker from this turn'}).click();
@@ -141,7 +141,11 @@ async function run() {
       document.body.appendChild(el);
       (client.default||client).createRoot(el).render(R.createElement(ExternalMcpChat,{id:'gemini',title:'Gemini Web',mode:'remote'}));
     });
-    await page.getByRole('button',{name:'Copy start prompt'}).waitFor();
+    const copyPrompt=page.getByRole('button',{name:'Copy start prompt'});
+    const details=page.getByRole('button',{name:'Details',exact:true});
+    await copyPrompt.or(details).waitFor();
+    if(await details.isVisible()) await details.click();
+    await copyPrompt.waitFor();
     await page.waitForFunction(()=>window.opened.length===4);
     assert.equal(await page.evaluate(()=>window.opened[3]),'https://gemini.google.com/app');
 
@@ -192,9 +196,11 @@ async function run() {
     }
     await setup.getByRole('radio',{name:/External MCP/}).click();
     await setup.getByRole('button',{name:'Create & connect'}).waitFor();
-    await setup.getByRole('button',{name:'Gemini Web',exact:true}).click();
+    await setup.getByRole('combobox',{name:'Browser connector'}).selectOption('gemini');
     await setup.getByRole('button',{name:'Use connection'}).waitFor();
-    await setup.getByRole('button',{name:'MCP',exact:true}).click();
+    await setup.getByRole('combobox',{name:'Browser connector'}).selectOption('chatgpt');
+    await setup.getByRole('radio',{name:/Quick Tunnel/,checked:true}).waitFor();
+    await setup.getByRole('combobox',{name:'Browser connector'}).selectOption('');
     await setup.getByRole('button',{name:'Create & connect'}).click();
     await setup.waitFor({state:'hidden'});
     await page.getByRole('region',{name:'External MCP chat'}).waitFor();

@@ -21,7 +21,14 @@ const select = `SELECT c.id,c.title,c.workspace_id workspaceId,w.path cwd,m.acce
 
 export function linkAllows(link:Link, tool:string, args?:Record<string,unknown>) {
   if (tool.startsWith('chat_') || tool.startsWith('task_')) return true;
-  if (link.kind==='planning' && !['plan_read','plan_patch','board_read','board_edit','plan_history_list','plan_repair'].includes(tool)) return false;
+  if (tool.startsWith('asset_') || tool==='plan_validate') {
+    return link.kind==='planning' && !!link.planId && (tool!=='asset_import' || link.access!=='read');
+  }
+  if (link.kind==='planning') {
+    const planTool=['plan_read','plan_patch','board_read','board_edit','plan_history_list','plan_repair'].includes(tool);
+    const expanded=link.access==='build' || link.access==='delegate';
+    if (!planTool && !(expanded && (tool.startsWith('workspace_') || ['mission_start','mission_status','planning_handoff'].includes(tool)))) return false;
+  }
   if (link.kind==='worker' && !tool.startsWith('workspace_')) return tool==='worker_next'||tool==='worker_complete';
   if (tool==='mission_start' || tool==='planning_handoff') return link.access==='delegate';
   if (tool==='workspace_run_command') return link.access==='build' || link.access==='delegate';
@@ -49,7 +56,7 @@ export function connectionRegistry(db:Database.Database, fenced:(id:string)=>boo
     if(!['worker','planning','orchestrator','manual'].some(k=>k===kind)
       || !['read','edit','build','delegate'].some(a=>a===access)
       || (mode!=='remote' && mode!=='local')) throw Error('Invalid connection settings.');
-    if(kind==='planning' && (typeof planId!=='string' || !planId || !['edit','read'].includes(String(access)))) throw Error('Choose a plan and plan access.');
+    if(kind==='planning' && (typeof planId!=='string' || !planId)) throw Error('Choose a plan and plan access.');
     if(kind==='worker' && access==='delegate') throw Error('Workers cannot delegate missions.');
     if(rootId!==undefined) {
       if(typeof rootId!=='string') throw Error('Invalid connection.');

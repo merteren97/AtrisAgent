@@ -1,3 +1,5 @@
+import { discover, discoveryNames } from './mcp-discovery';
+import { assetTools, createAssetRunner } from './mcp-assets';
 import { connectionRegistry, linkAllows, workerQueue, type Link } from './mcp-links';
 import type { Application } from 'express';
 import type Database from 'better-sqlite3';
@@ -25,6 +27,7 @@ type Dependencies = {
 };
 type Job = { id:string; name:string; args:string; state:string; result:string|null };
 type Live = {
+  allGrants: Map<string,{context:string; queue:Set<string>; editsOnly:boolean}>;
   readGrants: Map<string,string>;
   transport?: Awaited<ReturnType<typeof openExternalMcp>>;
   tunnel?: TunnelHandle;
@@ -39,7 +42,7 @@ const str = {type:'string',minLength:1,maxLength:12000};
 const tool = (name:string, description:string, properties:Args={}, required=Object.keys(properties)) =>
   ({name,description,inputSchema:{type:'object',properties,required,additionalProperties:false}});
 const requests = [
-  ...actionTools, ...PLANNING_MCP_TOOLS,
+  ...actionTools, ...PLANNING_MCP_TOOLS, ...assetTools,
   tool('plan_list','List plans in the connected workspace'),
   tool('plan_create','Create a planning document',{title:str,content:str}),
   tool('planning_handoff','Snapshot a plan and start an orchestrator mission with the default team',{planId:str}),
@@ -48,22 +51,25 @@ const requests = [
 ];
 // New tools require individual review unless explicitly classified here.
 const readable = new Set([
-  'workspace_list_files','workspace_search','workspace_read_file','workspace_read_files','workspace_tree',
-  'plan_list','plan_read','board_read','plan_history_list','mission_status',
+  'workspace_read_range','workspace_file_info','workspace_list_files','workspace_search','workspace_read_file','workspace_read_files','workspace_tree',
+  'asset_list','plan_validate','plan_list','plan_read','board_read','plan_history_list','mission_status',
 ]);
+const edits = new Set(['workspace_write_file','workspace_apply_patch','plan_create','plan_patch','board_edit','asset_import']);
 const tools = [
   tool('chat_history','Read shared messages in order. Pass the last seq as after. Check during work for new instructions.',{after:{type:'integer',minimum:0}},[]),
   tool('chat_send','Send progress updates, tool summaries, and your final answer back to the user in the AtrisAgent chat window. Always call chat_send to report results after completing requested work. Reuse operationId on retries.',{text:str,operationId:str}),
   tool('task_status','Check a previously requested operation for approval, completion and results.',{operationId:str}),
   tool('task_list','Resume after reconnection. List recent operations and states.'),
   ...requests.map(({name,description,inputSchema:s}) => ({
-    name,description:description+(readable.has(name)?' May require desktop approval.':' Requires desktop approval.')+
+    name,description:description+(readable.has(name)?' May require desktop approval.':' Requires desktop or session approval.')+
       ' Supply a unique operationId, reuse on retry and poll task_status only if pending or running.',
     ...(readable.has(name) ? {annotations:{readOnlyHint:true,openWorldHint:false}} : {}),
     inputSchema:{...s, properties:{...s.properties,operationId:{type:'string',maxLength:100}},required:[...('required' in s ? s.required || [] : []),'operationId']},
   })),
 ];
 const sharedTools = [
+  tool('tools_search','Find allowed tools by keyword. Omit query for a concise catalog. Use tools_describe then session_call.',{sessionId:str,query:{type:'string',maxLength:128}},['sessionId']),
+  tool('tools_describe','Get the input schema of one allowed tool before session_call.',{sessionId:str,name:str}),
   tool('session_list','List sessions attached to this connection. Check for unread messages and assignments before each turn.'),
   tool('session_tools','Discover tools enabled for an attached session.',{sessionId:str}),
   tool('session_call','Call a tool on an attached session using its sessionId. Never mix conversations.',{sessionId:str,name:str,arguments:{type:'object'}}),
@@ -109,6 +115,7 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
       PRIMARY KEY(chat,id), FOREIGN KEY(chat,id) REFERENCES external_jobs(chat,id) ON DELETE CASCADE);
     UPDATE external_jobs SET state='interrupted', result='Check workspace before trying again.' WHERE state='running';
   `);
+  const runAsset=createAssetRunner(deps.store);
   const live = new Map<string,Live>();
   const running = new Map<string,AbortController>();
   // Keep the lifetime policy when a stopped chat is reopened after a desktop restart.
@@ -178,9 +185,10 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
       unread:!!db.prepare('SELECT 1 FROM external_messages WHERE chat=? AND delivered=0 LIMIT 1').get(link.id),
       assigned:!!assignments.info(link.id),
     }));
-    if(name==='session_call'||name==='session_tools') {
+    if(name==='session_call'||name==='session_tools'||name==='tools_search'||name==='tools_describe') {
       const link=session(requireText(input.sessionId,100));
       if(link.rootId!==chat||root.workspaceId!==link.workspaceId) throw Error('Session not attached.');
+      if(name==='tools_search'||name==='tools_describe') return discover(available(link),input,name==='tools_describe');
       if(name==='session_tools') return available(link);
       const target=requireText(input.name,100);
       if(!available(link).some(t=>t.name===target)||!input.arguments||Array.isArray(input.arguments)||typeof input.arguments!=='object') throw Error('Tool unavailable.');
@@ -198,6 +206,7 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
       try { if(session(target).rootId===chat) abortReads(target); }
       catch { abortReads(target); }
     }
+    for(const target of current?.allGrants.keys()??[]) revoke(target,current);
     live.delete(chat);
     current?.transport?.close();
     current?.tunnel?.stop();
@@ -226,9 +235,10 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
         return {state:'submitted'};
       }
     }
-    if(link.kind==='planning' && PLANNING_MCP_TOOLS.some(t=>t.name===name)) {
+    if(link.kind==='planning' && (PLANNING_MCP_TOOLS.some(t=>t.name===name) || name==='planning_handoff' || assetTools.some(t=>t.name===name))) {
       if(args.planId!==undefined && args.planId!==link.planId) throw Error('Wrong plan.');
-      args.planId=link.planId;
+      if(assetTools.some(t=>t.name===name)) delete args.planId;
+      else args.planId=link.planId;
     }
     if(name==='chat_send') return message(chat,'agent',args.text,operationId);
     if(name==='chat_history') {
@@ -263,7 +273,13 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
       db.prepare('INSERT INTO external_activity VALUES(?,?,(SELECT max(seq) FROM external_messages WHERE chat=?),?)')
         .run(chat,id,chat,context??null);
     })();
-    if(context && readable.has(name) && live.get(link.rootId)?.readGrants.get(chat)===context && !running.has(chat)) {
+    const grant=live.get(link.rootId)?.allGrants.get(chat);
+    if(context && grant?.context===context && (!grant.editsOnly || readable.has(name) || edits.has(name))) {
+      grant.queue.add(id);
+      drain(chat);
+      return {operationId:id,state:job(chat,id)!.state};
+    }
+    if(!grant && context && readable.has(name) && live.get(link.rootId)?.readGrants.get(chat)===context && !running.has(chat)) {
       return runRead(chat,job(chat,id)!,context);
     }
     return {operationId:id,state:'pending'};
@@ -275,7 +291,7 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
     if(current && !regenerate && !(recover && current.status==='error')) return;
     stop(chat);
     if (regenerate) forget(chat);
-    const state:Live={readGrants:new Map(),status:'starting',changed:regenerate,lastActivityAt:now()};
+    const state:Live={allGrants:new Map(),readGrants:new Map(),status:'starting',changed:regenerate,lastActivityAt:now()};
     live.set(chat,state);
     try {
       const endpoint=mode==='remote' && !temporaryRoots.has(chat) ? stableEndpoint(chat) : undefined;
@@ -291,7 +307,7 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
             .run(chat,endpoint!.origin,JSON.stringify(value));
         },
       };
-      const transport=await openExternalMcp({stable:endpoint ? {...endpoint,grants} : undefined,remote:mode==='remote',tools:()=>[...sharedTools,...available(root)],call:async(name,args)=>{
+      const transport=await openExternalMcp({stable:endpoint ? {...endpoint,grants} : undefined,remote:mode==='remote',advertise:mode==='remote' ? name=>discoveryNames.has(name) : undefined,tools:()=>[...sharedTools,...available(root)],call:async(name,args)=>{
         if(live.get(chat)!==state) throw Error('Session closed.');
         return shared(chat,name,args);
       }});
@@ -338,6 +354,7 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
       const {assignmentId,...params}=args;
       return executeAction(assignments.scope(link,assignmentId,item.name,params),item.name,params,signal);
     }
+    if(assetTools.some(t=>t.name===item.name)) return runAsset(link,item.name,args,signal);
     switch(item.name) {
       case 'planning_handoff': return deps.handoff(workspaceId,requireText(args.planId,100),randomUUID());
       case 'mission_start': {
@@ -384,12 +401,72 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
       result=safe(String(error));
     } finally {
       active.delete(controller);
-      if(!active.size) reads.delete(chat);
+      if(!active.size) { reads.delete(chat); queueMicrotask(()=>drain(chat)); }
       try { touch(session(chat).rootId); } catch {}
     }
     if(db.open) db.prepare('UPDATE external_jobs SET state=?,result=? WHERE chat=? AND id=?').run(state,result,chat,item.id);
     return {operationId:item.id,state,result};
   }
+  function revoke(chat:string,state:Live|undefined) {
+    if(state?.allGrants.delete(chat)) running.get(chat)?.abort();
+    state?.readGrants.delete(chat);
+    abortReads(chat);
+  }
+
+  function allowAll(chat:string,body:Args) {
+    const link=session(chat);
+    const state=live.get(link.rootId);
+    const context=readContext(link);
+    if(!context || body.context!==context || !state?.transport?.snapshot().connected ||
+        link.access==='read' || running.has(chat) || reads.has(chat))
+      throw Error('Connection changed or busy. Refresh and retry.');
+    const ids=body.ids;
+    const editsOnly=body.action==='allowEdits';
+    if(!Array.isArray(ids) || ids.length>10 || new Set(ids).size!==ids.length)
+      throw Error('Invalid operation selection.');
+    const queue=new Set<string>();
+    // Only approve the exact displayed requests, in their original submission order.
+    const pending=db.prepare(`SELECT j.id FROM external_jobs j JOIN external_activity a USING(chat,id)
+      WHERE j.chat=? AND j.state='pending' AND a.context=? ORDER BY j.rowid`).pluck().all(chat,context) as string[];
+    for(const id of pending) {
+      if(!ids.includes(id)) continue;
+      const item=job(chat,id)!;
+      if(!linkAllows(link,item.name,JSON.parse(item.args))) throw Error('Operation outside session scope.');
+      queue.add(id);
+    }
+    if(queue.size!==ids.length) throw Error('Request changed. Refresh and retry.');
+    if(editsOnly) {
+      for(const id of queue) {
+        const {name}=job(chat,id)!;
+        if(!readable.has(name) && !edits.has(name)) queue.delete(id);
+      }
+    }
+    state.allGrants.set(chat,{context,queue,editsOnly});
+    state.readGrants.set(chat,context);
+    drain(chat);
+  }
+
+  function drain(chat:string) {
+    if(!db.open || running.has(chat) || reads.has(chat)) return;
+    let link:Link;
+    try { link=session(chat); } catch { return; }
+    const state=live.get(link.rootId);
+    const grant=state?.allGrants.get(chat);
+    if(!grant) return;
+    if(grant.context!==readContext(link) || !state?.transport?.snapshot().connected) {
+      revoke(chat,state);
+      return;
+    }
+    for(const id of grant.queue) {
+      grant.queue.delete(id);
+      const item=job(chat,id);
+      if(item?.state!=='pending') continue;
+      if(!db.prepare('SELECT 1 FROM external_activity WHERE chat=? AND id=? AND context=?').get(chat,id,grant.context)) continue;
+      decide(chat,id,true);
+      break;
+    }
+  }
+
   function allowReads(chat:string,body:Args) {
     const link=session(chat);
     const state=live.get(link.rootId);
@@ -407,7 +484,10 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
         throw Error('Read request changed. Refresh and retry.');
       return item;
     });
-    if(body.session) state.readGrants.set(chat,context);
+    if(body.session) {
+      state.allGrants.delete(chat);
+      state.readGrants.set(chat,context);
+    }
     return Promise.all(selected.map(item=>runRead(chat,item,context)));
   }
   function decide(chat:string,id:string,allow:boolean) {
@@ -427,6 +507,7 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
       .then(value=>finish('completed',value),error=>finish(controller.signal.aborted?'cancelled':'failed',String(error)))
       .finally(()=>{
         running.delete(chat);
+        drain(chat);
         try { touch(session(chat).rootId); } catch {}
       });
   }
@@ -436,7 +517,10 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
     const context=readContext(link);
     return {
       readContext:context,
+      allSession:!!context && state?.allGrants.get(chat)?.context===context && !state.allGrants.get(chat)?.editsOnly,
+      editSession:!!context && state?.allGrants.get(chat)?.context===context && !!state.allGrants.get(chat)?.editsOnly,
       readSession:!!context && state?.readGrants.get(chat)===context,
+      workspaceId:link.workspaceId,planId:link.planId,
       kind:link.kind,rootId:link.rootId,webProvider:geminiRoots.has(link.rootId)?'gemini':undefined,temporary:temporaryRoots.has(link.rootId),assignment:assignments.info(chat),
       access:session(chat).access, status:state?.status??'stopped', error:state?.error, changed:state?.changed,
       stable:link.rootId===process.env.ATRIS_MCP_ROOT && link.mode==='remote' && !temporaryRoots.has(link.rootId),
@@ -448,8 +532,8 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
         WHERE j.chat=? ORDER BY state='pending' DESC,state='running' DESC,j.rowid DESC LIMIT 30`)
         .all(context??null,chat).map(row=>{
           const {currentContext,args,...item}=row as Job & {currentContext:number};
-          const safeArgs=args?safe(args):args;
-          return {...item,args:item.state==='pending'?safeArgs:safeArgs?.slice(0,1200),readEligible:!!currentContext && readable.has(item.name)};
+          const safeArgs=item.name==='asset_import' ? safe({...JSON.parse(args),data:'[binary]'}) : args?safe(args):args;
+          return {...item,currentContext:!!currentContext,args:item.state==='pending'?safeArgs:safeArgs?.slice(0,1200),readEligible:!!currentContext && readable.has(item.name)};
         }),
     };
   }
@@ -525,15 +609,14 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
         switch(action) {
           case 'start': case 'regenerate': await start(rootId,action==='regenerate',true); break;
           case 'stop': stop(rootId); forget(rootId); break;
+          case 'allowEdits': case 'allowAll': touch(rootId); allowAll(chat,req.body); break;
           case 'allowReads': touch(rootId); await allowReads(chat,req.body); break;
           case 'revokeReads':
-            live.get(rootId)?.readGrants.delete(chat);
-            abortReads(chat);
+            revoke(chat,live.get(rootId));
             break;
           case 'detach':
             if(chat===rootId) throw Error('This is the main connection.');
-            live.get(rootId)?.readGrants.delete(chat);
-            abortReads(chat);
+            revoke(chat,live.get(rootId));
             db.prepare('UPDATE external_scopes SET root=NULL WHERE chat=?').run(chat);
             break;
           case 'cancelWorker': touch(rootId); assignments.end(chat,id); break;
@@ -558,6 +641,11 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
     for(const chat of new Set([...live.keys(),...running.keys(),...assignments.ids()])) {
       try { session(chat); }
       catch { stop(chat); running.get(chat)?.abort(); assignments.abort(chat); temporaryRoots.delete(chat); geminiRoots.delete(chat); }
+    }
+    for(const state of live.values()) {
+      if(!state.transport?.snapshot().connected) {
+        for(const chat of state.allGrants.keys()) revoke(chat,state);
+      }
     }
     const cutoff = now() - idleTimeoutMs;
     for(const [rootId, state] of [...live.entries()]) {

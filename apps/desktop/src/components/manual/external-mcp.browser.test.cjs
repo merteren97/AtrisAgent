@@ -25,6 +25,11 @@ async function run() {
     const root={id:'source',rootId:'source',workspaceId:'fixture',title:'Gemini Web',kind:'manual',mode:'remote',status:'ready',connected:true};
     const connections=[root,{...root,id:'plan',title:'Authentication review',kind:'planning'},{...root,id:'worker',title:'Code review',kind:'worker',assigned:true}];
     await page.route(origin+'/api/**',async r=>{
+      if(r.request().url().includes('/assets?')) {
+        assert.equal(r.request().headers()['content-type'],'application/octet-stream');
+        assert.equal(new URL(r.request().url()).searchParams.get('mimeType'),'image/png');
+        return r.fulfill({status:201,json:{path:'assets/ship 1.png'}});
+      }
       const req=r.request(), body=req.postDataJSON()||{};
       if(req.url().includes('/api/mcp/connections')) {
         if(req.method()==='GET') return r.fulfill({json:connections});
@@ -61,7 +66,20 @@ async function run() {
             job.state='completed';
           }
         }
-        if(body.action==='revokeReads') data.readSession=false;
+        if(body.action==='allowAll'){
+          assert.equal(body.context,'test');
+          data.allSession=true;
+          data.readSession=true;
+          for(const id of body.ids) {
+            const job=data.jobs.find(j=>j.id===id);
+            assert(job && job.currentContext);
+            job.state='completed';
+          }
+        }
+        if(body.action==='revokeReads'){
+          data.readSession=false;
+          data.allSession=false;
+        }
         if(body.action==='decide') data.jobs[0].state=body.allow?'completed':'denied';
         return r.fulfill({json:data});
       }
@@ -125,13 +143,25 @@ async function run() {
     await summary.waitFor();
     assert((await summary.boundingBox()).height<=40);
     await shot('grouped');
+    Object.assign(data,{kind:'planning',workspaceId:'fixture',planId:'plan'});
+    await page.setViewportSize({width:440,height:620});
+    await button('Attach images to this plan').waitFor();
+    await page.locator('section[aria-label="External MCP chat"] input[type=file]').setInputFiles({
+      name:'ship.png',mimeType:'image/png',buffer:Buffer.from('iVBORw0KGgo=', 'base64')
+    });
+    await page.waitForFunction(()=>document.querySelector('textarea[aria-label="Message external agent"]')?.value==='![](assets/ship%201.png)');
+    await shot('planning-attachment');
+    await page.getByLabel('Message external agent').fill('');
+    data.kind='manual';
+    await page.setViewportSize({width:720,height:600});
     await summary.click();
     assert.equal(await page.locator('details[data-mcp-activity][open] details').count(),29);
     await summary.click();
+    assert((await page.locator('section[aria-label="External MCP chat"] > header').boundingBox()).height<=40);
     await button('Details').click();
     await page.getByText('Gemini permissions',{exact:true}).click();
     await page.getByText(/In Gemini, open/).waitFor();
-    await button('Hide').click();
+    await button('Hide details').click();
     data.jobs=Array.from({length:4},(_,i)=>({id:'r'+i,afterSeq:2,state:'pending',readEligible:true,
       name:'workspace_read_file',args:JSON.stringify({path:'docs/'+i+'.md'})}));
     await button('Allow 4 reads').waitFor();
@@ -144,13 +174,26 @@ async function run() {
     await page.locator('details[data-mcp-activity] > summary').getByText('4 actions',{exact:true}).waitFor();
     await button('Details').click();
     await button('Allow reads for session').click();
+    await button('Details').click();
     await button('Revoke reads').click();
     await button('Revoke reads').waitFor({state:'hidden'});
-    data.jobs=[{id:'test',name:'workspace_run_command',state:'pending',args:JSON.stringify({command:'npm test'})}];
+    await button('Hide details').click();
+    data.jobs=[{id:'test',name:'workspace_run_command',state:'pending',currentContext:true,args:JSON.stringify({command:'npm test'})}];
     await page.setViewportSize({width:1024,height:800});
     await page.evaluate(()=>document.documentElement.classList.remove('dark'));
     await button('Allow once').waitFor();
     await shot('active');
+    await button('Allow all for session').click();
+    await page.getByText(/This allows all permitted tools for this chat/).waitFor();
+    await button('Confirm allow all').click();
+    assert.equal(data.allSession,true);
+    assert.equal(data.readSession,true);
+    assert.equal(data.jobs[0].state,'completed');
+    await button('Details').click();
+    await button('Revoke all').click();
+    await button('Revoke all').waitFor({state:'hidden'});
+    data.jobs=[{id:'deny-test',name:'workspace_run_command',state:'pending',args:JSON.stringify({command:'npm test'})}];
+    await button('Deny').waitFor();
     await button('Deny').click();
     await button('Deny').waitFor({state:'hidden'});
     assert.equal(data.jobs[0].name,'workspace_run_command');
