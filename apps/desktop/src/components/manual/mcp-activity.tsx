@@ -53,6 +53,17 @@ const labels: Record<string, string> = {
   board_edit: 'Edit board',
   plan_history_list: 'Plan history',
   mission_status: 'Mission status',
+  agent_spawn: 'Start CLI worker',
+  agent_send_message: 'Message worker',
+  agent_questions: 'Worker questions',
+  agent_answer: 'Answer worker',
+  agent_stop: 'Stop worker',
+  agent_list_models: 'List CLI models',
+  agent_await: 'Wait for worker',
+  agent_status: 'Worker status',
+  agent_result: 'Worker result',
+  agent_list: 'List workers',
+  agent_read_messages: 'Read worker messages',
   mission_start: 'Start mission',
   planning_handoff: 'Planning handoff',
 };
@@ -682,7 +693,9 @@ export function McpReview({ pending, busy, decide, allowReads, allowAll, session
   const ids = reads.map(job => job.id);
   const displayed = reads.length ? reads : [current];
   const allowAllIds = pending.filter(job => job.currentContext).map(job => job.id);
-  const warning = ['mission_start', 'planning_handoff'].includes(current.name)
+  const warning = ['agent_spawn', 'agent_send_message'].includes(current.name)
+    ? t('Check the instructions and access level. A CLI worker can act in your workspace.')
+    : ['mission_start', 'planning_handoff'].includes(current.name)
     ? t('The default team will run this mission under your workspace policy. Stopping this connection will not stop the mission.')
     : current.name === 'workspace_git'
       ? t('Git commands run in your workspace as your local user. The output is shared with the client.')

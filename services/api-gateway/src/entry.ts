@@ -1,6 +1,6 @@
 import { CoordinationMCP, getControlPlaneBridgeScriptPath } from '@atris-agent-code/coordination-mcp';
 import { configureRuntimeControlPlaneBridge } from '@atris-agent-code/runtime-host';
-import { app, server, eventBus, workspaceManager, orchestrator, runtimeHost, shutdownCoordinator, startupRecovery, startBackgroundStartupRecovery, db, manualConversationStore, planningStore, executionStore, liveCoordinatorV4 } from './index';
+import { app, server, missionQuestions, eventBus, workspaceManager, orchestrator, runtimeHost, shutdownCoordinator, startupRecovery, startBackgroundStartupRecovery, db, manualConversationStore, planningStore, executionStore, liveCoordinatorV4 } from './index';
 import { ControlPlaneGrantRegistry } from './control-plane-grants';
 import { installControlPlaneRoutes, type ControlPlaneServices, type PlanBoardUpdateRecord } from './control-plane-router';
 import { installProjectMemoryRoutes } from './project-memory-routes';
@@ -28,12 +28,13 @@ const coordination = new CoordinationMCP({
   db,
   workspacePath: process.cwd(),
 });
-const grants = new ControlPlaneGrantRegistry();
+const grants = new ControlPlaneGrantRegistry(missionQuestions);
 const manualIntegrations = new ManualIntegrationGateway(new IntegrationBroker(async call => call.integrationId === 'github'), readGithubCliToken);
 const missionIntegrations = new ManualIntegrationGateway(new IntegrationBroker(async call => call.integrationId === 'github'), readGithubCliToken);
 manualCoordination.setIntegrationGateway(manualIntegrations);
 
 const controlPlaneServices: ControlPlaneServices = {
+  missionQuestions,
   coordination,
   eventBus,
   workspaceManager,

@@ -53,7 +53,10 @@ async function runTests() {
   assert(session.token === secretToken && session.serverName === 'atris' && session.runtimeToken === runtimeToken, 'Runtime grant and sidecar token are attached to the exact Atris agent session');
 
   const codexArgs = codexControlPlaneArgs(session);
-  assert(ATRIS_MCP_ALLOWED_TOOLS.length === 20, 'ATRIS_MCP_ALLOWED_TOOLS exposes all 20 control-plane tools');
+  assert(ATRIS_MCP_ALLOWED_TOOLS.length === 28 && ATRIS_MCP_ALLOWED_TOOLS.includes('agent_questions') && ATRIS_MCP_ALLOWED_TOOLS.includes('agent_answer'), 'Full control plane includes question tools');
+  const restricted=prepareControlPlaneSession({...options,enableCoordinationMcp:false,workerChannel:()=> 'aw.fixture'},'worker')!;
+  const workerArgs=codexControlPlaneArgs(restricted).join(' ');
+  assert(restricted.workerOnly===true && workerArgs.includes('agent_ask') && !workerArgs.includes('agent_spawn') && !workerArgs.includes('aw.fixture'),'Worker channel is restricted and not exposed on argv');
   assert(
     ['agent_list_models', 'agent_steer', 'agent_stop', 'task_revise', 'plan_mutate', 'artifact_list', 'artifact_read', 'task_get_changed_files', 'task_get_diff']
       .every((tool) => (ATRIS_MCP_ALLOWED_TOOLS as readonly string[]).includes(tool)),

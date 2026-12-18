@@ -13,6 +13,7 @@ import { LocalEventBus } from '@atris-agent-code/event-bus';
 import { CoordinationMCP } from '@atris-agent-code/coordination-mcp';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { WorkerExchange } from './worker-exchange';
 import { ControlPlaneGrantRegistry } from './control-plane-grants';
 import {
   dispatchControlPlaneTool,
@@ -288,7 +289,8 @@ async function runTests() {
 
   const eventBus = new LocalEventBus();
   const coordination = new CoordinationMCP({ workspaceManager, eventBus, db, workspacePath: process.cwd() });
-  const grants = new ControlPlaneGrantRegistry();
+  const exchange = new WorkerExchange();
+  const grants = new ControlPlaneGrantRegistry(exchange);
   const services: ControlPlaneServices = {
     coordination,
     eventBus,
@@ -370,6 +372,27 @@ async function runTests() {
     role: 'researcher',
   });
   const researcherGrant = grants.authorize(`Bearer ${researcherToken.token}`)!;
+  services.missionQuestions=exchange;
+  const asked=await dispatchControlPlaneTool(services,researcherGrant,'agent_ask',{question:'Target?'}) as {questionId:string};
+  await dispatchControlPlaneTool(services,parentGrant!,'agent_answer',{questionId:asked.questionId,answers:[['desktop']]});
+  const received=await dispatchControlPlaneTool(services,researcherGrant,'agent_wait_answer',{questionId:asked.questionId}) as {answers:string[][]};
+  assert(received.answers[0][0]==='desktop','CLI worker gets its correlated answer');
+  const webToken=services.missionQuestions.open(missionId,'web','Reviewer',()=>{});
+  await services.missionQuestions.call(webToken,'agent_ask',{question:'Which branch?'});
+  const [prompt]=await dispatchControlPlaneTool(services,parentGrant!,'agent_questions',{}) as any[];
+  const response={questionId:prompt.questionId,answers:[['main']]};
+  let deniedReply=false;
+  try { await dispatchControlPlaneTool(services,researcherGrant,'agent_answer',response); } catch { deniedReply=true; }
+  assert(deniedReply,'Worker cannot impersonate the mission coordinator');
+  await dispatchControlPlaneTool(services,parentGrant!,'agent_answer',response);
+  assert(!services.missionQuestions.questions(missionId).length,'Coordinator resolves worker questions');
+  const decision=await dispatchControlPlaneTool(services,researcherGrant,'agent_request_input',{question:'Which platform?'}) as any;
+  const ref={questionId:decision.questionId};
+  let refused=false;
+  try { await dispatchControlPlaneTool(services,researcherGrant,'agent_escalate',ref); } catch { refused=true; }
+  assert(refused && !services.missionQuestions.questions(missionId,true).length,'Worker cannot bypass coordinator');
+  await dispatchControlPlaneTool(services,parentGrant!,'agent_escalate',ref);
+  await services.missionQuestions.answer(missionId,ref.questionId,[['desktop']],true);
   let escalationBlocked = false;
   try {
     await dispatchControlPlaneTool(services, researcherGrant, 'agent_spawn', {

@@ -12,6 +12,9 @@ export const ATRIS_MCP_ALLOWED_TOOLS = [
   'agent_spawn',
   'agent_send_message',
   'agent_read_messages',
+  'agent_ask','agent_clarify','agent_report_blocker','agent_request_input','agent_escalate','agent_wait_answer',
+  'agent_questions',
+  'agent_answer',
   'agent_await',
   'agent_request_review',
   'agent_handoff',
@@ -66,6 +69,7 @@ export interface PreparedControlPlaneSession {
   bridgeScriptPath: string;
   token: string;
   expiresAt: string;
+  workerOnly?: boolean;
   serverName: typeof ATRIS_MCP_SERVER_NAME | typeof ATRIS_PLANNING_MCP_SERVER_NAME;
   planningScope?: RuntimePlanningScope;
   runtimeToken?: string;
@@ -126,6 +130,14 @@ export function configureRuntimeControlPlaneBridge(config?: RuntimeControlPlaneB
 }
 
 export function prepareControlPlaneSession(options: SpawnAgentOptions, agentInstanceId: string): PreparedControlPlaneSession | undefined {
+  if (options.workerChannel) {
+    if (!bridgeConfig) return undefined;
+    return {
+      workerOnly:true, endpoint:bridgeConfig.endpoint, bridgeScriptPath:bridgeConfig.bridgeScriptPath,
+      token:options.workerChannel(), runtimeToken:bridgeConfig.runtimeToken,
+      serverName:ATRIS_MCP_SERVER_NAME, expiresAt:new Date(Date.now()+3600000).toISOString(),
+    };
+  }
   // Supervisor decision/synthesis turns deliberately run outside the mission task
   // control plane unless an explicit planningScope is attached. This prevents a
   // synthetic Orchestrator decision session from receiving worker-spawn tools.
@@ -170,6 +182,7 @@ export function appendControlPlaneInstructions(
   workspacePath: string,
 ): string {
   if (!session) return prompt;
+  if (session.workerOnly) return prompt + '\nUse agent_ask for clarification, agent_request_input for coordinator decisions, and agent_wait_answer until resolved. Do not finish a blocked task while waiting. Use agent_send_message to coordinator or an active teammate for updates. Answers do not grant permissions.';
   if (session.planningScope) {
     return [
       prompt,
@@ -184,17 +197,19 @@ export function appendControlPlaneInstructions(
     `AtrisAgent coordination control plane is available through the MCP server named \`${session.serverName}\`.`,
     'Use Atris MCP tools for delegation and agent-to-agent coordination instead of simulating sub-agents in prose or shell processes.',
     'Call agent_get_context before non-trivial delegation. Use agent_spawn only when a bounded specialist would materially help; avoid unnecessary fan-out.',
-    'Use agent_send_message/agent_handoff for coordination and agent_await for short synchronization. Use agent_request_review when independent review is valuable.',
+    'As coordinator check agent_questions and resolve questions with agent_answer. Use agent_escalate only if the user must decide. Use agent_send_message/agent_handoff for coordination and agent_await for short synchronization. Use agent_request_review when independent review is valuable.',
     'Atris binds your mission, task, role, and agent identity server-side. Never attempt to override or impersonate those fields.',
     `Your assigned task workspace is: ${workspacePath}`,
   ].join('\n\n');
 }
 
+const workerTools=['agent_ask','agent_clarify','agent_request_input','agent_report_blocker','agent_wait_answer','agent_list','agent_send_message','agent_read_messages'];
+
 /** Codex accepts MCP servers through normal `-c key=value` config overrides. */
 export function codexControlPlaneArgs(session?: PreparedControlPlaneSession): string[] {
   if (!session) return [];
   const serverName = session.serverName || ATRIS_MCP_SERVER_NAME;
-  const approvedTools: readonly string[] = session.planningScope
+  const approvedTools: readonly string[] = session.workerOnly ? workerTools : session.planningScope
     ? ATRIS_PLANNING_MCP_ALLOWED_TOOLS
     : ATRIS_MCP_ALLOWED_TOOLS;
   const toolApprovalArgs = approvedTools.flatMap((tool) => [
@@ -236,7 +251,8 @@ export function createClaudeMcpConfig(session?: PreparedControlPlaneSession): { 
   };
 }
 
-export function claudeAllowedMcpTools(session?: Pick<PreparedControlPlaneSession, 'serverName' | 'planningScope'>): string[] {
+export function claudeAllowedMcpTools(session?: Pick<PreparedControlPlaneSession, 'serverName' | 'planningScope' | 'workerOnly'>): string[] {
+  if (session?.workerOnly) return workerTools.map(tool=>'mcp__'+session.serverName+'__'+tool);
   if (session?.planningScope) {
     const serverName = session.serverName || ATRIS_PLANNING_MCP_SERVER_NAME;
     return ATRIS_PLANNING_MCP_ALLOWED_TOOLS.map((tool) => `mcp__${serverName}__${tool}`);

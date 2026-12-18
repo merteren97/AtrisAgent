@@ -1,3 +1,4 @@
+import { ManualWorkerQuestions } from './worker-questions';
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
   formatCleanModelDisplayName,
@@ -456,6 +457,7 @@ export function ManualSwarmInspector({
           )}
         </DialogHeader>
 
+        {open && <ManualWorkerQuestions key={agentId} agentId={agentId}/>}
         <Tabs
           value={effectiveTab}
           onValueChange={(value) => onTabChange(value as SwarmInspectorTab)}

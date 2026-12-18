@@ -57,6 +57,11 @@ async function run() {
         }
         if(body.action==='stop') {data.status='stopped';delete data.url;}
         if(body.action==='send') data.messages.push({seq:1,author:'user',body:body.text,sent:Date.now(),delivered:0});
+        if(body.action==='answerWorker') {
+          assert.equal(body.id,'question-1');
+          assert.deepEqual(body.answers,[['main'],['Use the existing store']]);
+          data.workerQuestions=[];
+        }
         if(body.action==='allowReads'){
           assert.equal(body.context,'test');
           if(body.session) data.readSession=true;
@@ -151,6 +156,16 @@ async function run() {
     });
     await page.waitForFunction(()=>document.querySelector('textarea[aria-label="Message external agent"]')?.value==='![](assets/ship%201.png)');
     await shot('planning-attachment');
+    data.workerQuestions=[{questionId:'question-1',agentName:'Backend',questions:[
+      {question:'Which branch?',custom:false,options:[{label:'main'},{label:'develop'}]},
+      {question:'Where should we store sessions?',options:[]}
+    ]}];
+    await page.getByText('Which branch?',{exact:true}).waitFor();
+    await page.getByRole('radio',{name:'main',exact:true}).check();
+    await page.getByLabel('Where should we store sessions?',{exact:true}).fill('Use the existing store');
+    await shot('worker-questions');
+    await button('Reply').click();
+    await page.getByText('Which branch?',{exact:true}).waitFor({state:'hidden'});
     await page.getByLabel('Message external agent').fill('');
     data.kind='manual';
     await page.setViewportSize({width:720,height:600});

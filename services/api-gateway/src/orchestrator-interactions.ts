@@ -6,6 +6,7 @@ import type { AgentEvent, QuestionAsked, QuestionCorrelation } from '@atris-agen
 
 export type QuestionStatus = 'pending' | 'delivering' | 'delivered' | 'accepted' | 'delivery_failed' | 'rejected' | 'cancelled' | 'stale';
 export interface OrchestratorQuestion extends QuestionAsked {
+  coordinatorOnly?: boolean;
   status: QuestionStatus;
   answers?: string[][];
   clientRequestId?: string;
@@ -23,6 +24,7 @@ export interface QuestionReplyResult {
   question: OrchestratorQuestion;
 }
 export interface QuestionRuntime {
+  runtimeQuestionRole?(question: QuestionAsked): string | undefined;
   isRuntimeQuestionActive(question: QuestionAsked): boolean;
   respondToRuntimeQuestion(question: QuestionAsked, answers: string[][]): Promise<void>;
   rejectRuntimeQuestion(question: QuestionAsked): Promise<void>;
@@ -31,6 +33,7 @@ export interface OrchestratorInteractionsDependencies {
   sqlite: BetterSqlite3.Database;
   eventBus: LocalEventBus;
   runtimeHost: QuestionRuntime;
+  missionQuestions?: import('./worker-exchange').WorkerExchange;
 }
 
 const RESOLVED = new Set<QuestionStatus>(['accepted', 'rejected', 'cancelled', 'stale']);
@@ -215,6 +218,7 @@ export function validateQuestionAnswers(question: QuestionAsked, value: unknown)
 }
 
 export class OrchestratorInteractions {
+  private readonly routed = new Map<string, { missionId:string; questionId:string }>();
   readonly store: OrchestratorQuestionStore;
   private readonly unsubscribe: () => void;
   constructor(private readonly dependencies: OrchestratorInteractionsDependencies) {
@@ -227,15 +231,65 @@ export class OrchestratorInteractions {
         ('question_asked', 'question_replied', 'question_rejected', 'task_completed', 'task_failed', 'agent_cancelled', 'mission_completed', 'mission_failed')
         ORDER BY sequence, created_at`).all() as { payload: string }[]) this.store.ingest(JSON.parse(row.payload));
     }
-    this.unsubscribe = dependencies.eventBus.on('*', event => this.store.ingest(event));
+    this.unsubscribe = dependencies.eventBus.on('*', event => {
+      this.store.ingest(event);
+      if (event.type === 'question_asked') this.routeWorkerPrompt(event);
+      if (this.routed.size && ['question_replied','question_rejected','task_completed','task_failed',
+        'agent_cancelled','mission_completed','mission_failed'].includes(event.type)) this.closeResolved();
+    });
   }
 
-  dispose(): void { this.unsubscribe(); }
+  private routeWorkerPrompt(event: QuestionAsked): void {
+    const { missionQuestions, runtimeHost } = this.dependencies;
+    const role = runtimeHost.runtimeQuestionRole?.(event);
+    if (!missionQuestions || !role || role.toLowerCase() === 'orchestrator') return;
+    const { missionId, questionId, agentInstanceId, taskId } = event;
+    const current = this.store.get(missionId,questionId);
+    if (!current || current.coordinatorOnly || current.status !== 'pending' || !matches(current,event)) return;
+    this.store.update(missionId,questionId,{coordinatorOnly:true});
+    if (!event.questions.length) return;
+    const token = missionQuestions.open(missionId,agentInstanceId,role,()=>{},taskId);
+    this.routed.set(token,{missionId,questionId});
+    missionQuestions.ask(token,event.questions,'question',true,async answers=>{
+      const result = await this.deliver(missionId,questionId,{clientRequestId:randomUUID(),answers},
+        answers === null ? 'cancel' : 'reply',true);
+      if (!result.delivered && !result.providerAccepted) throw Error('Worker response delivery failed.');
+      missionQuestions.close(token);
+      this.routed.delete(token);
+    });
+  }
+
+  private closeResolved(): void {
+    for (const [token,{missionId,questionId}] of this.routed) {
+      const current = this.store.get(missionId,questionId);
+      if (current && !RESOLVED.has(current.status)) continue;
+      this.dependencies.missionQuestions?.close(token);
+      this.routed.delete(token);
+    }
+  }
+
+  dispose(): void {
+    this.unsubscribe();
+    for (const token of this.routed.keys()) this.dependencies.missionQuestions?.close(token);
+    this.routed.clear();
+  }
 
   private assertMission(missionId: string): { status: string } {
     const mission = this.dependencies.sqlite.prepare('SELECT status FROM missions WHERE id = ?').get(missionId) as { status: string } | undefined;
     if (!mission) throw new InteractionError(404, 'Mission not found.');
     return mission;
+  }
+
+  // Ephemeral MCP questions use the existing authenticated question routes and
+  // never expose the worker capability or the private CLI session identifier.
+  private pendingMcp(missionId:string):OrchestratorQuestion[] {
+    return (this.dependencies.missionQuestions?.questions(missionId,true)??[]).map(q=>({
+      type:'question_asked', missionId, agentInstanceId:q.agentId, taskId:q.taskId,
+      requestId:q.questionId, questionId:q.questionId, id:q.questionId,
+      runtimeSessionId:q.questionId, adapterId:'mcp', status:'pending',
+      timestamp:q.createdAt, updatedAt:q.createdAt,
+      questions:q.questions.map(p=>({...p,header:p.header||q.agentName})),
+    }));
   }
 
   list(missionId: string): { questions: OrchestratorQuestion[] } {
@@ -248,16 +302,34 @@ export class OrchestratorInteractions {
         this.store.update(missionId, question.questionId, { status: 'stale', error: 'Originating session or task attempt is no longer pending. Retry the task for a new question.' });
       }
     }
-    return { questions: this.store.list(missionId) };
+    const pending=['completed','failed','cancelled'].includes(mission.status)?[]:this.pendingMcp(missionId);
+    this.closeResolved();
+    return { questions: [...pending,...this.store.list(missionId).filter(q=>!q.coordinatorOnly)] };
   }
 
   async respond(missionId: string, questionId: string, body: unknown, action: 'reply' | 'cancel' = 'reply'): Promise<QuestionReplyResult> {
+    return this.deliver(missionId,questionId,body,action,false);
+  }
+
+  private async deliver(missionId:string, questionId:string, body:unknown, action:'reply'|'cancel', routed:boolean): Promise<QuestionReplyResult> {
     const mission = this.assertMission(missionId);
     if (!body || typeof body !== 'object') throw new InteractionError(400, 'A response body is required.');
     const input = body as Record<string, unknown>;
     if (typeof input.clientRequestId !== 'string' || !/^[A-Za-z0-9_.:-]{1,160}$/.test(input.clientRequestId)) throw new InteractionError(400, 'clientRequestId is required (1–160 identifier characters).');
     const question = this.store.get(missionId, questionId);
-    if (!question) throw new InteractionError(404, 'Question not found in this mission.');
+    if (Boolean(question?.coordinatorOnly) !== routed) throw new InteractionError(404,'Question not found in this mission.');
+    if (!question) {
+      const exchange=this.dependencies.missionQuestions;
+      const active=this.pendingMcp(missionId).find(q=>q.questionId===questionId);
+      if(!exchange || !active) throw new InteractionError(404,'Question not found in this mission.');
+      if(['completed','failed','cancelled'].includes(mission.status)) throw new InteractionError(409,'Mission ended.');
+      const answers=action==='reply'?validateQuestionAnswers(active,input.answers):null;
+      try { await exchange.answer(missionId,questionId,answers,true); }
+      catch { throw new InteractionError(409,'Invalid answer or expired question.'); }
+      const now=new Date().toISOString();
+      return result({...active,answers:answers??[],clientRequestId:input.clientRequestId,status:answers?'accepted':'rejected',
+        updatedAt:now,acceptedAt:now,deliveredAt:now,providerAcceptedAt:now});
+    }
     const answers = action === 'reply' ? validateQuestionAnswers(question, input.answers) : [];
     // Check duplicate key/body even for already-resolved requests, without sending twice.
     if (['completed', 'failed', 'cancelled'].includes(mission.status) && !RESOLVED.has(question.status)) {

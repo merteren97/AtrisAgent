@@ -94,6 +94,7 @@ export interface PlanBoardUpdateRecord {
 }
 
 export interface ControlPlaneServices {
+  missionQuestions?: import('./worker-exchange').WorkerExchange;
   coordination: CoordinationMCP;
   eventBus: LocalEventBus;
   workspaceManager: WorkspaceManager;
@@ -891,6 +892,19 @@ export async function dispatchControlPlaneTool(
     });
   }
   switch (tool) {
+    case 'agent_ask': case 'agent_clarify': case 'agent_report_blocker': case 'agent_request_input':
+    case 'agent_wait_answer':
+      return services.grants.ask(grant,tool,args);
+    case 'agent_escalate':
+    case 'agent_questions':
+    case 'agent_answer': {
+      if(callerRole(grant)!=='orchestrator' || !services.missionQuestions)
+        throw Object.assign(Error('Only the mission coordinator can handle questions.'),{status:403});
+      if(tool==='agent_escalate') return services.missionQuestions.escalate(grant.missionId,cleanString(args.questionId,100)??'');
+      if(tool==='agent_questions') return services.missionQuestions.questions(grant.missionId,false);
+      if(!Array.isArray(args.answers)) throw Error('Provide answers.');
+      return services.missionQuestions.answer(grant.missionId,cleanString(args.questionId,100)??'',args.answers);
+    }
     case 'agent_get_context': {
       const [mission, activity, agents] = await Promise.all([
         services.coordination.getWorkspaceContext(undefined, grant.missionId, grant.taskId),
@@ -1144,6 +1158,8 @@ export async function dispatchControlPlaneTool(
 
       const initialViews = await Promise.all(agentIds.map((agentId) => requireMissionAgent(services, grant.missionId, agentId)));
       const watchedAgentIds = new Set(agentIds);
+      const pendingQuestions=()=>callerRole(grant)==='orchestrator'
+        ? services.missionQuestions?.questions(grant.missionId,false).filter(q=>watchedAgentIds.has(q.agentId))??[] : [];
       const watchedTaskToAgent = new Map<string, string>();
       for (const view of initialViews) {
         if (view.taskId) watchedTaskToAgent.set(view.taskId, view.id);
@@ -1206,6 +1222,7 @@ export async function dispatchControlPlaneTool(
           checking = true;
           try {
             const states = await fetchCurrentStates();
+            if(pendingQuestions().length) { finish(false,false,states); return; }
             if (isSatisfied(states)) {
               finish(true, false, states);
               return;
@@ -1315,6 +1332,7 @@ export async function dispatchControlPlaneTool(
         completed: waitResult.completed,
         timedOut: waitResult.timedOut,
         states: enrichedStates,
+        questions: pendingQuestions(),
       };
     }
 

@@ -1,3 +1,6 @@
+import { WorkerExchange, workerCommunicationTools } from './worker-exchange';
+import { agentTools, McpTeams } from './mcp-agent-tools';
+import type { ManualSubagentManager } from './manual-subagents';
 import { discover, discoveryNames } from './mcp-discovery';
 import { assetTools, createAssetRunner } from './mcp-assets';
 import { connectionRegistry, linkAllows, workerQueue, type Link } from './mcp-links';
@@ -15,6 +18,8 @@ import { actionTools, executeAction, validateAction } from './external-mcp-actio
 type Args = Record<string, unknown>;
 type TunnelHandle = { start(): void; stop(): void };
 type Dependencies = {
+  missionQuestions?: WorkerExchange;
+  manager?: ()=>ManualSubagentManager|undefined;
   store: PlanningStore;
   fenced(id:string): boolean;
   handoff(workspaceId:string,planId:string,id:string):Promise<unknown>;
@@ -42,7 +47,7 @@ const str = {type:'string',minLength:1,maxLength:12000};
 const tool = (name:string, description:string, properties:Args={}, required=Object.keys(properties)) =>
   ({name,description,inputSchema:{type:'object',properties,required,additionalProperties:false}});
 const requests = [
-  ...actionTools, ...PLANNING_MCP_TOOLS, ...assetTools,
+  ...actionTools, ...PLANNING_MCP_TOOLS, ...assetTools, ...agentTools,
   tool('plan_list','List plans in the connected workspace'),
   tool('plan_create','Create a planning document',{title:str,content:str}),
   tool('planning_handoff','Snapshot a plan and start an orchestrator mission with the default team',{planId:str}),
@@ -52,6 +57,7 @@ const requests = [
 // New tools require individual review unless explicitly classified here.
 const readable = new Set([
   'workspace_read_range','workspace_file_info','workspace_list_files','workspace_search','workspace_read_file','workspace_read_files','workspace_tree',
+  'agent_status','agent_result','agent_list','agent_questions','agent_list_models',
   'asset_list','plan_validate','plan_list','plan_read','board_read','plan_history_list','mission_status',
 ]);
 const edits = new Set(['workspace_write_file','workspace_apply_patch','plan_create','plan_patch','board_edit','asset_import']);
@@ -74,12 +80,14 @@ const sharedTools = [
   tool('session_tools','Discover tools enabled for an attached session.',{sessionId:str}),
   tool('session_call','Call a tool on an attached session using its sessionId. Never mix conversations.',{sessionId:str,name:str,arguments:{type:'object'}}),
 ];
+const workerQuestions = workerCommunicationTools.filter(t=>['agent_ask','agent_clarify','agent_request_input','agent_report_blocker','agent_wait_answer' ].includes(t.name));
 const workerTools = [
+  ...workerQuestions.map(t=>({...t,inputSchema:{...t.inputSchema,properties:{...t.inputSchema.properties,assignmentId:str},required:[...t.inputSchema.required,'assignmentId']}})),
   tool('worker_next','Get current role, instructions and assignmentId. Use this ID for workspace operations and your final answer.'),
   tool('worker_complete','Return the final answer for the active assignment. Follow the requested format.',{assignmentId:str,answer:{...str,maxLength:64000}}),
 ];
 function available(link:Link) {
-  const allowed=tools.filter(t=>linkAllows(link,t.name));
+  const allowed=tools.filter(t=>linkAllows(link,t.name) && !(link.kind==='worker' && t.name.startsWith('agent_')));
   if(link.kind!=='worker') return allowed;
   return [...workerTools,...allowed.map(t=>!t.name.startsWith('workspace_') ? t : {...t,inputSchema:{...t.inputSchema,
     properties:{...t.inputSchema.properties,assignmentId:str},required:[...t.inputSchema.required,'assignmentId']}})];
@@ -135,6 +143,7 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
   const cleanupIntervalMs = deps.cleanupIntervalMs ?? DEFAULT_CLEANUP_INTERVAL_MS;
   const now = deps.now ?? (() => Date.now());
   const createTunnel = deps.createTunnel ?? ((origin:string, onState:(state:TunnelState)=>void) => new QuickTunnel(origin, onState));
+  const teams=new McpTeams(deps.manager??(()=>undefined));
   const registry=connectionRegistry(db,deps.fenced);
   const session=registry.get;
   function touch(rootId:string) {
@@ -163,7 +172,15 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
     timer.unref();
     graceTimers.set(rootId, timer);
   }
+  const missionQuestions=deps.missionQuestions??new WorkerExchange();
+  const channels=new Map<string,string>();
+  function closeChannel(assignment:string) {
+    const token=channels.get(assignment);
+    if(token) missionQuestions.close(token);
+    channels.delete(assignment);
+  }
   const assignments=workerQueue(session,(chat,assignment)=>{
+    closeChannel(assignment);
     if(!db.open) return;
     abortReads(chat);
     running.get(chat)?.abort();
@@ -201,6 +218,7 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
   }
   function stop(chat:string) {
     clearGrace(chat);
+    teams.closeRoot(chat);
     const current = live.get(chat);
     for(const target of reads.keys()) {
       try { if(session(target).rootId===chat) abortReads(target); }
@@ -227,6 +245,16 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
     if(!POLLING_TOOLS.has(name)) touch(link.rootId);
     const {operationId,...args}=input;
     if(link.kind==='worker') {
+      if(workerQuestions.some(t=>t.name===name)) {
+        const work=assignments.info(chat);
+        if(!work || args.assignmentId!==work.assignmentId) throw Error('Assignment expired.');
+        let token=channels.get(work.assignmentId);
+        if(!token) {
+          token=missionQuestions.open(work.missionId,work.agentInstanceId??chat,link.title,()=>touch(link.rootId),work.taskId);
+          channels.set(work.assignmentId,token);
+        }
+        return missionQuestions.call(token,name,args);
+      }
       if(name==='worker_next') return assignments.info(chat)??{state:'waiting'};
       if(name==='worker_complete') {
         if(reads.has(chat)||running.has(chat)||db.prepare("SELECT 1 FROM external_jobs WHERE chat=? AND state='pending'").get(chat)) throw Error('Resolve pending operations first.');
@@ -350,6 +378,12 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
     const {cwd,workspaceId}=link;
     const args=JSON.parse(item.args);
     if(!linkAllows(link,item.name,args)) throw Error('Tool outside the session permissions.');
+    if(item.name.startsWith('agent_')) {
+      const context=readContext(link);
+      if(!context || !db.prepare('SELECT 1 FROM external_activity WHERE chat=? AND id=? AND context=?').get(chat,item.id,context))
+        throw Error('Worker authorization expired.');
+      return teams.run(link,context,item.name,args,signal);
+    }
     if(link.kind==='worker') {
       const {assignmentId,...params}=args;
       return executeAction(assignments.scope(link,assignmentId,item.name,params),item.name,params,signal);
@@ -511,11 +545,17 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
         try { touch(session(chat).rootId); } catch {}
       });
   }
+  function missionQuestionsFor(chat:string) {
+    const token=channels.get(assignments.info(chat)?.assignmentId??'');
+    return token ? missionQuestions.pendingFor(token).filter(q=>q.kind==='user') : [];
+  }
   function snapshot(chat:string) {
     const link=session(chat);
     const state=live.get(link.rootId);
     const context=readContext(link);
     return {
+      workerQuestions:link.kind==='worker'
+        ? missionQuestionsFor(chat) : teams.pending(chat,context),
       readContext:context,
       allSession:!!context && state?.allGrants.get(chat)?.context===context && !state.allGrants.get(chat)?.editsOnly,
       editSession:!!context && state?.allGrants.get(chat)?.context===context && !!state.allGrants.get(chat)?.editsOnly,
@@ -614,9 +654,18 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
           case 'revokeReads':
             revoke(chat,live.get(rootId));
             break;
+          case 'answerWorker':
+            touch(rootId);
+            if(session(chat).kind==='worker') {
+              const work=assignments.info(chat);
+              if(!work || !missionQuestionsFor(chat).some(q=>q.questionId===id)) throw Error('Question expired.');
+              await missionQuestions.answer(work.missionId,requireText(id),req.body.answers,true);
+            } else await teams.answer(chat,readContext(session(chat)),requireText(id),req.body.answers);
+            break;
           case 'detach':
             if(chat===rootId) throw Error('This is the main connection.');
             revoke(chat,live.get(rootId));
+            teams.close(chat);
             db.prepare('UPDATE external_scopes SET root=NULL WHERE chat=?').run(chat);
             break;
           case 'cancelWorker': touch(rootId); assignments.end(chat,id); break;
@@ -638,6 +687,7 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
     } catch(e) { res.status(400).json({error:safe(e instanceof Error?e.message:e)}); }
   }
   const cleanup=setInterval(()=>{
+    teams.check(chat=>readContext(session(chat)));
     for(const chat of new Set([...live.keys(),...running.keys(),...assignments.ids()])) {
       try { session(chat); }
       catch { stop(chat); running.get(chat)?.abort(); assignments.abort(chat); temporaryRoots.delete(chat); geminiRoots.delete(chat); }

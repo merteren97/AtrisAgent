@@ -1,3 +1,4 @@
+import { WorkerQuestions, type WorkerQuestion } from './worker-questions';
 import { openConnector, openGemini, takeGeminiLaunch, type Connector } from './web-agent';
 import { AllowAllControl, groupActivity, McpActivity, McpReview, type McpJob } from './mcp-activity';
 import { Fragment, useEffect, useRef, useState } from 'react';
@@ -32,6 +33,7 @@ import { useI18n } from '@/stores/language-store';
 
 type Mode = 'local' | 'remote';
 interface Snapshot {
+  workerQuestions?: WorkerQuestion[];
   workspaceId?: string;
   planId?: string;
   webProvider?: 'gemini';
@@ -789,6 +791,8 @@ export function ExternalMcpChat({
         </div>
       </div>
 
+      {!pair && <WorkerQuestions items={data?.workerQuestions??[]} disabled={busy}
+        answer={(id,answers)=>act('answerWorker',{id,answers})}/>}
       {(pair || pending.length > 0) && (
         <div className="mx-auto max-h-[45%] w-full max-w-3xl overflow-y-auto px-3 py-1">
           {pair ? (

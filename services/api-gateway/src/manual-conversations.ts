@@ -1880,6 +1880,15 @@ export function installManualConversations(app: Application, sqlite: Database.Da
       ...(combined.length ? { latestSeq: combined[combined.length - 1].seq } : {}),
     }));
   }));
+  app.get('/api/manual/agents/:id/subagents/questions', route((req,res)=>{
+    const agent=store.agent(idParam(req,'id'));
+    res.set('Cache-Control','no-store');
+    res.json({questions:store.subagents.exchange.questions(agent.id,true)});
+  }));
+  app.post('/api/manual/agents/:id/subagents/questions/:questionId', route(async(req,res)=>{
+    const agent=store.agent(idParam(req,'id'));
+    res.json(await store.subagents.exchange.answer(agent.id,idParam(req,'questionId'),req.body?.answers,true));
+  }));
   app.get('/api/manual/agents/:id/subagents/approvals', route((req, res) => {
     const agent = store.agent(idParam(req, 'id'));
     res.set('Cache-Control', 'no-store');

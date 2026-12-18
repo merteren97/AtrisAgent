@@ -1971,6 +1971,13 @@ export class RuntimeHost {
     return adapter;
   }
 
+  runtimeQuestionRole(question: QuestionAsked): string | undefined {
+    const active = this.activeSessions.get(question.agentInstanceId);
+    if (active?.missionId === question.missionId && active.taskId === question.taskId
+      && active.attemptId === question.attemptId) return active.role;
+    return undefined;
+  }
+
   isRuntimeQuestionActive(question: QuestionAsked): boolean {
     return Boolean(this.questionAdapter(question));
   }

@@ -62,6 +62,7 @@ import { PlanningStore } from './planning-store';
 import { createPlanningMediaAccess, installPlanningRoutes } from './planning-routes';
 import { installPlanningShareRoutes } from './planning-share-routes';
 import { installPlanningShareWorkspaceRoutes } from './planning-share-workspaces';
+import { WorkerExchange } from './worker-exchange';
 import { installExternalMcp } from './external-mcp';
 import { installPlanningChatRoutes } from './planning-chat';
 import { findPlanningHandoffSource, installPlanningHandoffRoutes } from './planning-handoff';
@@ -737,7 +738,9 @@ export const liveCoordinatorV4 = new LiveCoordinatorV4({
 shutdownCoordinator.addCleanup(async () => {
   await liveCoordinatorV4.close().catch(() => undefined);
 });
-const externalMcp = installExternalMcp(app, sqlite, { ...planningHandoffOptions,
+export const missionQuestions=new WorkerExchange();
+const externalMcp = installExternalMcp(app, sqlite, { ...planningHandoffOptions, missionQuestions,
+  manager: () => manualCoordination.subagentManager(),
   async handoff(workspaceId, planId, id) {
     const result = await submitHandoff(workspaceId, planId, { id, target: 'orchestrator', options: {} });
     return { missionId: result.missionId, status: result.status };
@@ -754,7 +757,7 @@ app.get('/api/planning-source/:target/:targetId', (req, res) => {
   res.json(findPlanningHandoffSource(sqlite, target, String(req.params.targetId)));
 });
 installAttachmentRoutes(app, attachmentStore, (workspaceId) => isDeletionFenced('workspace', workspaceId));
-export const orchestratorInteractions = registerOrchestratorInteractions(app, { sqlite, eventBus, runtimeHost });
+export const orchestratorInteractions = registerOrchestratorInteractions(app, { sqlite, eventBus, runtimeHost, missionQuestions });
 
 function routeParam(value: string | string[]): string {
   return Array.isArray(value) ? value[0] || '' : value;

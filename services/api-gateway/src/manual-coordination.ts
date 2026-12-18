@@ -12,6 +12,9 @@ const MANUAL_SUBAGENT_TOOLS = new Set([
   'agent_spawn',
   'agent_list',
   'agent_send_message',
+  'agent_questions',
+  'agent_answer',
+  'agent_escalate',
   'agent_read_messages',
   'agent_await',
   'agent_stop',
@@ -207,6 +210,13 @@ export function installManualCoordinationCallRoute(app: Express, jsonParser: any
     if (req.headers.origin) return void res.status(403).json({error:'Browser requests are not accepted.'});
     try {
       const tool = String(req.body?.tool || '');
+      const bearer=req.headers.authorization;
+      if (bearer?.startsWith('Bearer aw.')) {
+        const manager=manualCoordination.subagentManager();
+        if(!manager) return void res.sendStatus(503);
+        const result=await manager.exchange.call(bearer.slice(7),tool,req.body?.arguments??{});
+        return void res.json({result});
+      }
       if (tool === 'integration_list' || tool === 'integration_call') {
         const identity = manualCoordination.integrationIdentity(req.headers.authorization);
         const gateway = manualCoordination.integrationGateway();
@@ -236,6 +246,11 @@ export function installManualCoordinationCallRoute(app: Express, jsonParser: any
           }
           case 'agent_list': result = manager.list(parent.agentId); break;
           case 'agent_send_message': result = await manager.sendMessage(parent, args); break;
+          case 'agent_questions': result = manager.exchange.questions(parent.agentId,false); break;
+          case 'agent_escalate': result = manager.exchange.escalate(parent.agentId,args.questionId); break;
+          case 'agent_answer':
+            if(!Array.isArray(args.answers)) throw Error('Answers required.');
+            result = await manager.exchange.answer(parent.agentId,args.questionId,args.answers); break;
           case 'agent_read_messages': result = manager.readMessages(parent.agentId, args); break;
           case 'agent_await': result = await manager.awaitSubagents(parent.agentId, args); break;
           case 'agent_stop': result = manager.stop(parent.agentId, args); break;

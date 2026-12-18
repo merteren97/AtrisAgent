@@ -518,6 +518,7 @@ async function run() {
     {
       const lifecycleDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atris-manual-sub-life-'));
       const approvalsResponded: Array<{ id: string; decision: string }> = [];
+      const delivered:string[][][]=[];
       const questionsRejected: Array<{ sid: string; reqId: string }> = [];
       let cancelResolved = false;
       let shutdownResolved = false;
@@ -544,6 +545,7 @@ async function run() {
           respondToApproval: async (reqId, decision) => {
             approvalsResponded.push({ id: reqId, decision });
           },
+          respondToQuestion: async (_sid, _reqId, answers) => { delivered.push(answers); },
           rejectQuestion: async (sid, reqId) => {
             questionsRejected.push({ sid, reqId });
           },
@@ -589,8 +591,8 @@ async function run() {
         });
         assert.deepEqual(approvalsResponded, [{ id: 'apr-1', decision: 'rejected' }]);
 
-        // question_asked records statusMessage + board + rejects headless question
-        activeBus.emit({
+        // A question remains live until its owner answers or cancels.
+        const nativeQuestion = {
           id: 'ev-q',
           type: 'question_asked',
           missionId: activeOpts.missionId,
@@ -602,11 +604,26 @@ async function run() {
           requestId: 'req-1',
           questions: [{ header: 'Confirm', question: 'Which branch?', options: [] }],
           timestamp: new Date().toISOString(),
-        });
-        assert.equal(questionsRejected.length, 1);
+        };
+        activeBus.emit({...nativeQuestion,type:'question_asked'});
+        assert.equal(questionsRejected.length, 0);
+        const [question] = lifeManager.exchange.questions(lifeParent.agentId);
+        assert.equal(question.questions[0].question,'Which branch?');
+        await assert.rejects(lifeManager.exchange.answer('other',question.questionId,null));
+        const waiting=await lifeManager.awaitSubagents(lifeParent.agentId,{agentId:question.agentId});
+        assert.equal(waiting.timedOut,false);
+        assert.equal(waiting.completed,false);
         lifeSwarm = lifeManager.readSwarmState({ id: lifeParent.agentId, name: lifeParent.name, runtimeType: lifeParent.runtimeType });
         assert.match(lifeSwarm?.members.find((m) => m.name === 'interactive-worker')?.statusMessage || '', /Which branch\?/);
 
+        await lifeManager.exchange.answer(lifeParent.agentId,question.questionId,null);
+        assert.equal(questionsRejected.length,1);
+        assert.equal(lifeManager.exchange.questions(lifeParent.agentId).length,0);
+        activeBus.emit({...nativeQuestion,type:'question_asked',requestId:'req-2',questionId:'q-2',id:'ev-q2'});
+        const [followup]=lifeManager.exchange.questions(lifeParent.agentId);
+        await lifeManager.exchange.answer(lifeParent.agentId,followup.questionId,[['main']]);
+        assert.deepEqual(delivered,[[['main']]]);
+        assert.equal(lifeManager.exchange.questions(lifeParent.agentId).length,0);
         // task_failed surfaces failed=true and error in readSwarmState
         activeBus.emit({
           id: 'ev-fail',
