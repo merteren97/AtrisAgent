@@ -30,7 +30,7 @@ test('policy rejects unsafe paths, links, special files, non-enumerated argument
   await assert.rejects(run('run_command', { command: 'npm test && whoami' }), /Invalid/);
   await assert.rejects(run('run_command', { command: 'npm test', cwd: temp }), /Unknown/);
   await assert.rejects(run('not_a_tool', {}), /Unknown/);
-  assert.equal(new Set(actionTools.map(tool => tool.name)).size, 10);
+  assert.equal(new Set(actionTools.map(tool => tool.name)).size, 12);
 });
 
 test('edits use exact revisions, unique matching, exclusive creation and cancellation', async t => {
@@ -231,4 +231,108 @@ test('generalized workspace_run_command runs safe single commands and blocks she
   ]) {
     assert.throws(() => validateAction(root, 'workspace_run_command', { command: unsafe }), /Invalid/);
   }
+});
+
+test('workspace_read_range reads line ranges from files >64 KiB up to 4 MiB and enforces boundaries', async t => {
+  const { root, run, temp } = fixture(t);
+  const { hash: smallHash } = await run('read_file', { path: 'source.ts' }) as { hash: string };
+  const smallRange = await run('read_range', { path: 'source.ts', startLine: 1, endLine: 2 }) as {
+    path: string; content: string; startLine: number; endLine: number; totalLines: number; hash: string;
+  };
+  assert.deepEqual(smallRange, {
+    path: 'source.ts',
+    content: 'line one\nline two',
+    startLine: 1,
+    endLine: 2,
+    totalLines: 3,
+    hash: smallHash,
+  });
+
+  // File larger than 64 KiB (~120 KiB)
+  const bigLines = Array.from({ length: 2000 }, (_, i) => `row-${String(i + 1).padStart(4, '0')}: ${'x'.repeat(50)}`);
+  const bigFile = path.join(root, 'large.log');
+  fs.writeFileSync(bigFile, bigLines.join('\n') + '\n');
+  await assert.rejects(run('read_file', { path: 'large.log' }), /64 KiB/);
+
+  const mid = await run('read_range', { path: 'large.log', startLine: 500, endLine: 502 }) as {
+    content: string; startLine: number; endLine: number; totalLines: number; hash: string;
+  };
+  assert.equal(mid.content, bigLines.slice(499, 502).join('\n'));
+  assert.equal(mid.startLine, 500);
+  assert.equal(mid.endLine, 502);
+  assert.equal(mid.totalLines, 2001);
+  assert.match(mid.hash, /^[a-f0-9]{64}$/);
+
+  const pastEnd = await run('read_range', { path: 'large.log', startLine: 5000, endLine: 5010 }) as {
+    content: string; startLine: number; endLine: number; totalLines: number;
+  };
+  assert.equal(pastEnd.content, '');
+  assert.equal(pastEnd.endLine, 2001);
+
+  // Output > 64 KiB rejected
+  await assert.rejects(run('read_range', { path: 'large.log', startLine: 1, endLine: 1500 }), /64 KiB/);
+
+  // Source > 4 MiB rejected
+  const hugeFile = path.join(root, 'huge.txt');
+  fs.writeFileSync(hugeFile, Buffer.alloc(4 * 1024 * 1024 + 1, 'a'));
+  await assert.rejects(run('read_range', { path: 'huge.txt', startLine: 1, endLine: 1 }), /4 MiB/);
+
+  // Sensitive and binary files rejected
+  fs.writeFileSync(path.join(root, 'secret-note.md'), 'token=abcdefghijklmn\nline2');
+  await assert.rejects(run('read_range', { path: 'secret-note.md', startLine: 1, endLine: 2 }), /sensitive/);
+  fs.writeFileSync(path.join(root, 'bin.dat'), '\0abc');
+  await assert.rejects(run('read_range', { path: 'bin.dat', startLine: 1, endLine: 1 }), /UTF-8/);
+
+  // Invalid line arguments and path traversal
+  for (const args of [
+    { path: 'source.ts', startLine: 0, endLine: 1 },
+    { path: 'source.ts', startLine: 1.5, endLine: 2 },
+    { path: 'source.ts', startLine: 3, endLine: 2 },
+    { path: 'source.ts', startLine: 1 },
+    { path: 'source.ts', startLine: 1, endLine: 1, extra: true },
+  ]) {
+    assert.throws(() => validateAction(root, 'workspace_read_range', args), /Invalid|Unknown/);
+  }
+  fs.symlinkSync(temp, path.join(root, 'escape'), 'junction');
+  for (const unsafePath of ['../source.ts', '.env', 'secrets.json', '.git/config', 'escape/x', 'missing.ts']) {
+    assert.throws(() => validateAction(root, 'workspace_read_range', { path: unsafePath, startLine: 1, endLine: 1 }));
+  }
+  await assert.rejects(run('read_range', { path: 'source.ts', startLine: 1, endLine: 1 }, AbortSignal.abort()), /abort/i);
+});
+
+test('workspace_file_info returns safe metadata, hash and size and enforces path protections', async t => {
+  const { root, run, temp } = fixture(t);
+  const { hash: readHash } = await run('read_file', { path: 'source.ts' }) as { hash: string };
+  const info = await run('file_info', { path: 'source.ts' }) as {
+    path: string; size: number; hash: string; modifiedAt: string; binary: boolean; lines: number | null;
+  };
+  assert.equal(info.path, 'source.ts');
+  assert.equal(info.size, Buffer.byteLength('line one\nline two\n'));
+  assert.equal(info.hash, readHash);
+  assert.equal(info.binary, false);
+  assert.equal(info.lines, 2);
+  assert.ok(!Number.isNaN(Date.parse(info.modifiedAt)));
+  assert.equal('ino' in info, false);
+
+  // Empty file and binary file
+  fs.writeFileSync(path.join(root, 'empty.txt'), '');
+  const emptyInfo = await run('file_info', { path: 'empty.txt' }) as { size: number; lines: number; binary: boolean };
+  assert.equal(emptyInfo.size, 0);
+  assert.equal(emptyInfo.lines, 0);
+  assert.equal(emptyInfo.binary, false);
+
+  fs.writeFileSync(path.join(root, 'bin.dat'), Buffer.from([0, 1, 2, 3]));
+  const binInfo = await run('file_info', { path: 'bin.dat' }) as { size: number; lines: number | null; binary: boolean; hash: string };
+  assert.equal(binInfo.size, 4);
+  assert.equal(binInfo.binary, true);
+  assert.equal(binInfo.lines, null);
+  assert.match(binInfo.hash, /^[a-f0-9]{64}$/);
+
+  // Path traversal, links, directories, missing files
+  fs.mkdirSync(path.join(root, 'sub'));
+  fs.symlinkSync(temp, path.join(root, 'escape'), 'junction');
+  for (const unsafePath of ['../source.ts', '.env', 'secrets.json', '.git/config', 'escape/x', 'sub', 'missing.ts']) {
+    assert.throws(() => validateAction(root, 'workspace_file_info', { path: unsafePath }));
+  }
+  assert.throws(() => validateAction(root, 'workspace_file_info', { path: 'source.ts', extra: 1 }), /Unknown/);
 });

@@ -133,6 +133,63 @@ test('manual MCP: approval, exactly-once retries, scoped mission, rotation, dura
   const scoped=(sessionId:string,name:string,args:Record<string,unknown>={})=>call('session_call',{sessionId,name,arguments:args});
   const denied=async(sessionId:string,name:string,params:Record<string,unknown>)=>
     assert((await client.callTool({name:'session_call',arguments:{sessionId,name,arguments:params}})).isError);
+  const planCatalog=await call('tools_search',{sessionId:planning.id,query:'asset'});
+  assert(planCatalog.some((entry:{name:string})=>entry.name==='asset_import'));
+  assert.deepEqual(await call('tools_search',{sessionId:planning.id,query:'workspace_run_command'}),[]);
+  assert((await client.callTool({name:'tools_describe',arguments:{sessionId:planning.id,name:'workspace_run_command'}})).isError);
+  assert((await client.callTool({name:'tools_search',arguments:{sessionId:randomUUID()}})).isError);
+  const expanded=await send({...link,access:'build'},endpoint);
+  assert.equal((await call('tools_describe',{sessionId:expanded.id,name:'workspace_run_command'})).name,'workspace_run_command');
+  await denied(expanded.id,'plan_read',{operationId:'wrong',planId:'other',path:'plan.md'});
+  await denied(expanded.id,'mission_start',{operationId:'launch',request:'run'});
+  manual.remove(expanded.id);
+  const grantAll={action:'allowAll',context,ids:['auto1']};
+  await call('workspace_write_file',{...args,operationId:'auto1',path:'auto1.txt'});
+  await assert.rejects(send({...grantAll,context:'stale'}));
+  await assert.rejects(send({...grantAll,ids:['auto1','unknown']}));
+  assert(!existsSync(join(dir,'auto1.txt')));
+  assert.equal((await send(grantAll)).allSession,true);
+  await call('workspace_write_file',{...args,operationId:'auto2',path:'auto2.txt'});
+  for(let i=0;i<100 && (await call('task_status',{operationId:'auto2'})).state!=='completed';i++) await delay(20);
+  assert.equal(readFileSync(join(dir,'auto1.txt'),'utf8'),'hello');
+  assert.equal(readFileSync(join(dir,'auto2.txt'),'utf8'),'hello');
+  assert.equal((await scoped(planning.id,'plan_validate',{operationId:'validate'})).state,'pending');
+  await send({action:'decide',id:'validate',allow:true},base+'/'+planning.id+'/mcp');
+  for(let i=0;i<100 && (await scoped(planning.id,'task_status',{operationId:'validate'})).state==='running';i++) await delay(10);
+  const validation=await scoped(planning.id,'task_status',{operationId:'validate'});
+  assert.equal(validation.state,'completed',validation.result);
+  assert.equal(JSON.parse(validation.result).planId,planId);
+  await denied(planning.id,'asset_list',{operationId:'foreign',planId:'other'});
+  const planUrl=base+'/'+planning.id+'/mcp';
+  const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+  const planJob=async(name:string,params:Record<string,unknown>)=>{
+    const operationId=randomUUID();
+    await scoped(planning.id,name,{operationId,...params});
+    await send({action:'decide',id:operationId,allow:true},planUrl);
+    for(let i=0;i<100;i++) {
+      const result=await scoped(planning.id,'task_status',{operationId});
+      if(result.state==='running') { await delay(10); continue; }
+      assert.equal(result.state,'completed',result.result);
+      return JSON.parse(result.result);
+    }
+    throw Error('Plan job timed out');
+  };
+  const imported=await planJob('asset_import',{filename:'ship.png',mimeType:'image/png',data:png});
+  assert.equal(imported.file.path,'assets/ship.png');
+  assert.equal((await planJob('asset_read',{path:imported.file.path})).data,png);
+  assert.equal((await send({action:'revokeReads'})).allSession,false);
+  assert.equal((await call('workspace_write_file',{...args,operationId:'after',path:'after.txt'})).state,'pending');
+  await send({action:'decide',id:'after',allow:false});
+  const limitedGrant=await send({action:'allowEdits',ids:[],context});
+  assert.equal(limitedGrant.editSession,true);
+  assert.equal(limitedGrant.allSession,false);
+  const queued=await call('workspace_write_file',{...args,operationId:'limitedEdit',path:'limited.txt'});
+  assert.notEqual(queued.state,'pending');
+  assert.equal((await call('mission_start',{operationId:'stillAsk',request:'Run tests'})).state,'pending');
+  await send({action:'decide',id:'stillAsk',allow:false});
+  for(let i=0;i<100 && (await call('task_status',{operationId:'limitedEdit'})).state==='running';i++) await delay(10);
+  assert.equal(readFileSync(join(dir,'limited.txt'),'utf8'),'hello');
+  await send({action:'revokeReads'});
   await denied(planning.id,'workspace_read_file',{operationId:'no',path:'file.txt'});
   await denied(planning.id,'plan_read',{operationId:'no',planId:'other',path:'plan.md'});
   assert.equal((await scoped(planning.id,'plan_read',{operationId:'doc',path:'plan.md'})).state,'pending');
@@ -392,7 +449,13 @@ test('temporary remote MCP roots: validation, idle timeout, polling, pending wor
       });
       return { status: res.status, body: res.text ? JSON.parse(res.text) : undefined };
     };
-    return { callTool, access_token };
+    async function listedTools() {
+      const response=await http('/mcp',JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/list',params:{}}),{
+        'content-type':'application/json',accept:'application/json, text/event-stream',authorization:'Bearer '+access_token,
+      });
+      return JSON.parse(response.text).result.tools.map((tool:{name:string})=>tool.name) as string[];
+    }
+    return { callTool, access_token, listedTools };
   };
 
   // Paired temporary worker: pending jobs/assignments skip idle timeout, polling tools do not extend, worker_complete closes after grace & preserves history.
@@ -617,15 +680,21 @@ test('Gemini planning, generic attachment pairing guard, errored root recovery, 
       });
       return { status: res.status, body: res.text ? JSON.parse(res.text) : undefined };
     };
-    return { callTool, access_token };
+    async function listedTools() {
+      const response=await http('/mcp',JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/list',params:{}}),{
+        'content-type':'application/json',accept:'application/json, text/event-stream',authorization:'Bearer '+access_token,
+      });
+      return JSON.parse(response.text).result.tools.map((tool:{name:string})=>tool.name) as string[];
+    }
+    return { callTool, access_token, listedTools };
   };
 
-  // 1. Gemini planning validation: invalid planId or non-read/edit access rejected; valid read/edit + initialMessage allowed.
+  // 1. Reject unknown plans and invalid access levels.
   assert.equal((await postJson(connectionsUrl, {
     workspaceId: 'project', mode: 'remote', webProvider: 'gemini', kind: 'planning', access: 'read', planId: 'missing-plan',
   })).status, 400);
   assert.equal((await postJson(connectionsUrl, {
-    workspaceId: 'project', mode: 'remote', webProvider: 'gemini', kind: 'planning', access: 'delegate', planId,
+    workspaceId: 'project', mode: 'remote', webProvider: 'gemini', kind: 'planning', access: 'invalid', planId,
   })).status, 400);
 
   const gemPlanRoot = await postJson(connectionsUrl, {
@@ -644,6 +713,12 @@ test('Gemini planning, generic attachment pairing guard, errored root recovery, 
   // Verify scope isolation and approval flow on Gemini planning root.
   const planTunnel = tunnels[0];
   const planClient = await pairClient(planRootId, planTunnel);
+  const advertised=await planClient.listedTools();
+  assert(advertised.includes('tools_search') && advertised.includes('tools_describe') && advertised.includes('session_call'));
+  assert(!advertised.includes('plan_read'));
+  const dynamic=await planClient.callTool('tools_search',{sessionId:planRootId,query:'asset'});
+  const found=JSON.parse(dynamic.body.result.content[0].text).map((tool:{name:string})=>tool.name);
+  assert(found.includes('asset_read') && !found.includes('asset_import'));
   const wrongPlan = await planClient.callTool('plan_read', { operationId: 'wp1', planId: 'other-plan', path: 'plan.md' });
   assert.equal(wrongPlan.body.result?.isError, true);
   const outsideScope = await planClient.callTool('workspace_read_file', { operationId: 'ws1', path: 'file.txt' });

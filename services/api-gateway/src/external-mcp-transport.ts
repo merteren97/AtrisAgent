@@ -30,6 +30,7 @@ interface SavedGrant {
 interface ExternalOptions {
   stable?: { origin:string; port:number; grants?:GrantStore };
   remote: boolean;
+  advertise?: (name:string) => boolean;
   tools: () => ReadonlyArray<{ name: string; inputSchema: object }>;
   call: (name: string, args: Record<string, unknown>) => Promise<unknown>;
 }
@@ -241,7 +242,7 @@ export async function openExternalMcp(options: ExternalOptions) {
       lastSeen = Date.now();
       const server = new Server({name:'atrisagent',version:'1.0.0'}, {capabilities:{tools:{}}});
       const transport = new StreamableHTTPServerTransport({sessionIdGenerator:undefined, enableJsonResponse:true});
-      server.setRequestHandler(ListToolsRequestSchema, async () => ({tools}));
+      server.setRequestHandler(ListToolsRequestSchema, async () => ({tools:options.advertise ? tools.filter(t=>options.advertise!(t.name)) : tools}));
       server.setRequestHandler(CallToolRequestSchema, async ({params}) => {
         try {
           if (!authenticated() || !tools.some(tool => tool.name === params.name)) throw new Error();

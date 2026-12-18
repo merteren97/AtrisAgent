@@ -21,6 +21,7 @@ export interface McpJob {
   path?: string;
   result?: string;
   readEligible?: boolean;
+  currentContext?: boolean;
   afterSeq?: number | null;
 }
 
@@ -617,17 +618,70 @@ function target(job: McpJob): string {
     .join('\n');
 }
 
-export function McpReview({ pending, busy, decide, allowReads, sessionNotice }: {
+export function AllowAllControl({
+  busy,
+  onConfirm,
+  variant = 'outline',
+}: {
+  busy: boolean;
+  onConfirm: (editsOnly?: boolean) => void;
+  variant?: 'outline' | 'default';
+}) {
+  const { t } = useI18n();
+  const [confirming, setConfirming] = useState(false);
+
+  if (!confirming) {
+    return (
+      <Button size="sm" variant={variant} disabled={busy} onClick={() => setConfirming(true)}>
+        {t('Allow all for session')}
+      </Button>
+    );
+  }
+
+  return (
+    <div role="alert" className="w-full space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs">
+      <p className="leading-5 text-foreground">
+        {t('This allows all permitted tools for this chat without asking again, including workspace tools, commands, Git, and delegation/missions within scope. Applies to this current chat only until stopped or re-paired.')}
+      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" variant="outline" disabled={busy} onClick={() => setConfirming(false)}>
+          {t('Cancel')}
+        </Button>
+        <Button
+          size="sm"
+          variant="destructive"
+          disabled={busy}
+          onClick={() => {
+            setConfirming(false);
+            onConfirm();
+          }}
+        >
+          {t('Confirm allow all')}
+        </Button>
+        <Button size="sm" variant="outline" disabled={busy}
+          title={t('Keep commands, Git and missions under individual review.')}
+          onClick={() => { setConfirming(false); onConfirm(true); }}>
+          {t('Reads and edits only')}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+export function McpReview({ pending, busy, decide, allowReads, allowAll, sessionNotice }: {
   pending: McpJob[];
   busy: boolean;
   decide: (id: string, allow: boolean) => void;
   allowReads?: (ids: string[], session: boolean) => void;
+  allowAll?: (ids: string[], editsOnly?: boolean) => void;
   sessionNotice?: string;
 }) {
   const { t } = useI18n();
   const current = pending[pending.length - 1];
   const reads = current.readEligible ? pending.filter(job => job.readEligible).reverse() : [];
   const ids = reads.map(job => job.id);
+  const displayed = reads.length ? reads : [current];
+  const allowAllIds = pending.filter(job => job.currentContext).map(job => job.id);
   const warning = ['mission_start', 'planning_handoff'].includes(current.name)
     ? t('The default team will run this mission under your workspace policy. Stopping this connection will not stop the mission.')
     : current.name === 'workspace_git'
@@ -642,7 +696,7 @@ export function McpReview({ pending, busy, decide, allowReads, sessionNotice }: 
         {t('Review request · {count} pending', { count: pending.length })}
       </h2>
       <ol className="max-h-32 divide-y divide-border overflow-auto rounded-lg bg-background px-3">
-        {(reads.length ? reads : [current]).map(job => (
+        {displayed.map(job => (
           <li key={job.id} className="flex flex-wrap items-baseline gap-x-3 py-1.5">
             <strong className="font-medium">{t(label(job))}</strong>
             <pre className="min-w-0 flex-1 basis-48 whitespace-pre-wrap font-mono text-[11px] [overflow-wrap:anywhere]">
@@ -669,6 +723,7 @@ export function McpReview({ pending, busy, decide, allowReads, sessionNotice }: 
             {t('Allow reads for session')}
           </Button>
         )}
+        {allowAll && <AllowAllControl key={JSON.stringify(allowAllIds)} busy={busy} onConfirm={editsOnly => allowAll(allowAllIds, editsOnly)} />}
       </div>
     </div>
   );

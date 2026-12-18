@@ -88,9 +88,9 @@ export function McpSetup({workspaceId,kind,planId,onCreated,onCancel,draft}:Setu
   const { t } = useI18n();
   const links=useMcpLinks(workspaceId);
   const [selection,setRoot]=useState('');
-  const [gemini,setGemini]=useState(false);
   const [extension,setExtension]=useState(false);
-  const [launchProvider,setLaunchProvider]=useState<Connector|''>('');
+  const [provider,setProvider]=useState<Connector|''>('');
+  const isGemini=provider==='gemini';
   const active=useRef(false);
   useEffect(()=>{active.current=true;return ()=>{active.current=false;};},[]);
   const [includeDraft,setIncludeDraft]=useState(false);
@@ -98,9 +98,9 @@ export function McpSetup({workspaceId,kind,planId,onCreated,onCancel,draft}:Setu
   const chats=sharedChats(links,workspaceId,planId);
   const current=chats.find(link=>link.id===view);
   const paired=geminiRoots(links,workspaceId);
-  const rootId=gemini && selection==='auto' ? paired.length===1 ? paired[0].id : '' : selection;
-  const ambiguous=gemini && selection==='auto' && paired.length>1;
-  const roots=gemini ? paired : links.filter(link=>!link.webProvider);
+  const rootId=isGemini && selection==='auto' ? paired.length===1 ? paired[0].id : '' : selection;
+  const ambiguous=isGemini && selection==='auto' && paired.length>1;
+  const roots=isGemini ? paired : links.filter(link=>!link.webProvider && (!provider || link.mode==='remote'));
   const [mode,setMode]=useState<McpLink['mode']>('local');
   const [temporary,setTemporary]=useState(false);
   const [title,setTitle]=useState('');
@@ -108,11 +108,23 @@ export function McpSetup({workspaceId,kind,planId,onCreated,onCancel,draft}:Setu
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState('');
   const root=roots.find(l=>l.id===rootId && l.status==='ready' && l.rootId===l.id && !l.temporary);
+  function selectProvider(next:Connector|'') {
+    setProvider(next);
+    setIncludeDraft(false);
+    setExtension(false);
+    setError('');
+    if(next==='gemini') {
+      setRoot('auto');
+      return;
+    }
+    if(next) setMode('remote');
+    if(selection==='auto' || (next && root?.mode==='local')) setRoot('');
+  }
   async function create() {
     if(busy) return;
     setBusy(true);setError('');
     try {
-      const request=gemini ? geminiRequest(workspaceId,kind,access,root) : {
+      const request=isGemini ? geminiRequest(workspaceId,kind,access,root) : {
         workspaceId,kind,temporary:!rootId && mode==='remote' && temporary,
         title:t(labels[kind])+' MCP',access,rootId:rootId||undefined,mode:root?.mode??mode
       };
@@ -120,15 +132,15 @@ export function McpSetup({workspaceId,kind,planId,onCreated,onCancel,draft}:Setu
       const link=await createLink({...request,planId,title:title.trim()||request.title,
         initialMessage:includeDraft && kind!=='worker' ? draft?.trim() || undefined : undefined});
       if(!active.current || link.workspaceId!==workspaceId || link.kind!==kind) return;
-      if(gemini) {
+      if(isGemini) {
         if(!root) beginGeminiSetup(link.id);
         if (root && extension) {
           void openConnector('gemini',link.id,kind==='worker').catch(()=>{});
         } else {
           void openGemini(!root).catch(()=>{});
         }
-      } else if (launchProvider && link.mode==='remote') {
-        void openConnector(launchProvider,link.id,kind==='worker').catch(()=>{});
+      } else if (provider && link.mode==='remote') {
+        void openConnector(provider,link.id,kind==='worker').catch(()=>{});
       }
       onCreated(link);
     } catch(e) {setError(String(e));} finally {setBusy(false);}
@@ -148,40 +160,36 @@ export function McpSetup({workspaceId,kind,planId,onCreated,onCancel,draft}:Setu
         <ExternalMcpChat compact key={current.id} id={current.id} title={current.title} mode={current.mode}/>
       </DialogContent>
     </Dialog>}
-    <div className="flex gap-1 rounded-lg bg-muted p-1">
-      {['MCP','Gemini Web'].map((name,index)=><Button key={name} type="button" size="sm" className="flex-1" aria-pressed={gemini===(index===1)}
-        variant={gemini===(index===1)?'outline':'ghost'} disabled={busy} onClick={()=>{setGemini(index===1);setIncludeDraft(false);setLaunchProvider('');setExtension(false);setRoot(index?'auto':'');setError('');}}>{name}</Button>)}
-    </div>
-    <label className="grid gap-2 text-xs font-medium">{t('Session name')}
-      <input value={title} onChange={e=>setTitle(e.target.value)} maxLength={80} placeholder={`${t(labels[kind])} MCP`} className="min-w-0 rounded-lg border border-border bg-background px-3 py-2 text-sm focus-visible:ring-2 focus-visible:ring-ring" />
-    </label>
-    <ExistingConnection links={roots} rootId={rootId} select={id=>{setRoot(id);setIncludeDraft(false);setLaunchProvider('');setExtension(false);}}/>
-    {gemini && root && <label className="flex items-center gap-2 text-xs">
-      <input type="checkbox" checked={extension} onChange={e=>setExtension(e.target.checked)} />
-      {t('Open with extension')}
-    </label>}
-    {!gemini && (root?.mode??mode)==='remote' && <label className="flex items-center gap-2 text-xs">
+    <label className="grid min-w-0 gap-2 text-xs font-medium">
       {t('Browser connector')}
-      <select value={launchProvider} onChange={e=>setLaunchProvider(e.target.value as Connector|'')}
-        className="h-8 min-w-0 flex-1 rounded-md border border-input bg-background px-2">
+      <select value={provider} disabled={busy} onChange={e=>selectProvider(e.target.value as Connector|'')}
+        className="h-9 w-full min-w-0 rounded-lg border border-input bg-background px-2 text-sm focus-visible:ring-2 focus-visible:ring-ring">
         <option value="">{t('Off')}</option>
         <option value="gemini">Gemini</option><option value="chatgpt">ChatGPT</option><option value="claude">Claude</option>
       </select>
+    </label>
+    <label className="grid gap-2 text-xs font-medium">{t('Session name')}
+      <input value={title} onChange={e=>setTitle(e.target.value)} maxLength={80} placeholder={`${t(labels[kind])} MCP`} className="min-w-0 rounded-lg border border-border bg-background px-3 py-2 text-sm focus-visible:ring-2 focus-visible:ring-ring" />
+    </label>
+    <ExistingConnection links={roots} rootId={rootId} select={id=>{setRoot(id);setIncludeDraft(false);setExtension(false);}}/>
+    {isGemini && root && <label className="flex items-center gap-2 text-xs">
+      <input type="checkbox" checked={extension} onChange={e=>setExtension(e.target.checked)} />
+      {t('Open with extension')}
     </label>}
     {ambiguous && <p role="status" className="text-xs">{t('Choose an available connection.')}</p>}
     {kind!=='worker' && draft?.trim() && draft.length<=12000 && <label className="flex gap-2 text-xs">
       <input type="checkbox" checked={includeDraft} onChange={e=>setIncludeDraft(e.target.checked)}/>
       {t('Queue my current draft as the first MCP message (text only).')}
     </label>}
-    <ConnectionChoice kind={kind} reuse={gemini||!!rootId} mode={mode} change={setMode} access={access} setAccess={setAccess}/>
-    {!gemini && !rootId && mode==='remote' && <label className="flex items-center gap-2 text-xs">
+    <ConnectionChoice kind={kind} reuse={isGemini||!!rootId} mode={mode} change={next=>{setMode(next);if(next==='local'&&provider)setProvider('');}} access={access} setAccess={setAccess}/>
+    {!isGemini && !rootId && mode==='remote' && <label className="flex items-center gap-2 text-xs">
       <input type="checkbox" checked={temporary} onChange={e=>setTemporary(e.target.checked)} />
       {kind==='worker' ? t('Temporary worker · Closes after the assignment or 30 minutes of inactivity.') : t('Temporary tunnel · Closes after 30 minutes of inactivity. Local chat history is kept.')}
     </label>}
     {error && <p role="alert" className="break-words text-xs text-destructive">{error}</p>}
     <div className="sticky bottom-0 flex flex-wrap justify-end gap-2 border-t border-border bg-background py-2">
       <Button type="button" variant="ghost" disabled={busy} onClick={onCancel}>{t('Cancel')}</Button>
-      <Button type="button" disabled={busy||ambiguous||!workspaceId||!!rootId&&!root} onClick={()=>void create()}>{busy && <Loader2 className="size-4 animate-spin"/>}{root?t('Use connection'):gemini?t('Set up Gemini'):t('Create & connect')}</Button>
+      <Button type="button" disabled={busy||ambiguous||!workspaceId||!!rootId&&!root} onClick={()=>void create()}>{busy && <Loader2 className="size-4 animate-spin"/>}{root?t('Use connection'):isGemini?t('Set up Gemini'):t('Create & connect')}</Button>
     </div>
   </div>;
 }

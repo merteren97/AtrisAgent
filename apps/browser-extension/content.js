@@ -75,7 +75,7 @@
         : 'Read chat_history for instructions and send updates and the final reply via chat_send.';
     return (
       `Use the AtrisAgent MCP app. Call session_list and select only session ${normalizedId}. ` +
-      `Use session_tools and session_call for this session. ${tail}`
+      `Use tools_search, tools_describe and session_call for this session. ${tail}`
     );
   }
 
