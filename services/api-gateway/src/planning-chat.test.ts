@@ -1575,7 +1575,7 @@ for (const autoApprove of [false, true]) {
       try {
         await codexFixture.controller.send('w', created.id, input('mcp-sync'));
         await until(() => Boolean(codexFixture.adapters[0]?.options) || codexFixture.controller.get('w',created.id).status==='failed');
-        assert(codexFixture.adapters[0]?.options,codexFixture.controller.get('w',created.id).error);
+        assert(codexFixture.adapters[0]?.options, codexFixture.controller.get('w', created.id).error ?? 'Expected Codex planning options');
         const opts = codexFixture.adapters[0].options!;
         assert.equal(opts.enableCoordinationMcp, true);
         assert.deepEqual(opts.planningScope, { workspaceId: 'w', planId: created.id, mode: 'planning_only' });
