@@ -910,6 +910,20 @@ for (const runtime of ['codex', 'claude_code', 'opencode', 'antigravity'] as con
   const create = (id: string) => ({ id, title: 'Independent', catalogId: 'catalog-route', reasoning: 'high' });
   try {
     assert.deepEqual(await f.controller.listConversations('w', 'p'), []);
+    // Workspace defaults are scoped by user, saved after a successful change and applied to new chats.
+    const independent = fixture();
+    const defaults = new Map<string, 'auto_safe' | 'supervised'>();
+    independent.options.permissions = {
+      workspacePermission: (workspace, user) => defaults.get(JSON.stringify([workspace,user])),
+      saveWorkspacePermission: (workspace, user, mode) => defaults.set(JSON.stringify([workspace,user]),mode === 'auto_safe' ? mode : 'supervised'),
+    };
+    try {
+      await independent.controller.createConversation('w','p',create(a),'alice');
+      await independent.controller.updateConversation('w','p',a,{permissionMode:'auto_safe'},{userId:'alice'});
+      assert.equal((await independent.controller.createConversation('w','p',create(b),'alice')).codexPermissionMode,'approve-for-me');
+      const other = create('10000000-0000-4000-8000-000000000003');
+      assert.equal((await independent.controller.createConversation('w','p',other,'bob')).codexPermissionMode,'ask-for-approval');
+    } finally { await independent.controller.close(); }
     const [first, duplicate] = await Promise.all([f.controller.createConversation('w', 'p', create(a)), f.controller.createConversation('w', 'p', create(a))]);
     assert.deepEqual(first, duplicate);
     await assert.rejects(f.controller.createConversation('w', 'p', { ...create(a), title: 'Different' }), /different create/);

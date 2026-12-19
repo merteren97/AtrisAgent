@@ -555,6 +555,7 @@ export const manualTr: TranslationDictionary = {
   Inspect: 'İncele',
   Members: 'Üyeler',
   Coordinator: 'Koordinatör',
+  Actions: 'Aksiyonlar',
   Subagents: 'Alt Ajanlar',
   'Load older messages': 'Eski mesajları yükle',
   'No board messages recorded yet.': 'Henüz kaydedilmiş pano mesajı yok.',

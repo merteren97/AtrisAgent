@@ -206,7 +206,7 @@ export async function executePlanningMcpTool(input: ExecutePlanningMcpToolInput)
         if (!docPath) failPlanningTool('plan_patch requires a non-empty "path".');
         const mode = args.mode === 'append' || args.mode === 'replace' || args.mode === 'patch'
           ? args.mode
-          : (Array.isArray(args.patches) ? 'patch' : '');
+          : (Array.isArray(args.patches) || typeof args.patches === 'string' ? 'patch' : '');
         if (!mode) failPlanningTool('plan_patch requires "mode" ("patch", "append", or "replace").');
 
         return await input.store.withPlanLock(workspaceId, planId, () => {

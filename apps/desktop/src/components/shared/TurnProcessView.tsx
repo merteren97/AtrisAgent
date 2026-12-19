@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import {
   formatCleanModelDisplayName,
   formatRuntimeCliLabel,
@@ -557,9 +557,9 @@ function SubagentActivityCard({
   const originLabel = origin === 'native' ? t('Native') : origin === 'managed' ? t('Cross-CLI') : undefined;
 
   return (
-    <details className="group/subagent rounded-xl border border-border/70 bg-card/70 px-3 py-2 text-xs transition-colors open:border-border">
-      <summary className="flex cursor-pointer list-none items-center justify-between gap-2 select-none">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
+    <details className="@container group/subagent rounded-xl border border-border/70 bg-card/70 px-3 py-2 text-xs transition-colors open:border-border">
+      <summary className="flex cursor-pointer list-none flex-wrap items-center justify-between gap-2 select-none">
+        <div className="flex min-w-0 basis-full flex-wrap items-center gap-2 @[34rem]:flex-1 @[34rem]:flex-nowrap">
           {hasExpandable && (
             <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none group-open/subagent:rotate-90" />
           )}
@@ -574,7 +574,7 @@ function SubagentActivityCard({
           )}
           <span className="min-w-0 truncate font-medium text-foreground">{label}</span>
           {hasRichIdentity ? (
-            <div className="flex min-w-0 shrink-0 items-center gap-1">
+            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1">
               {runtime && (
                 <span className="rounded-md border border-border/70 bg-muted/50 px-1.5 py-0.5 text-[10px] text-foreground/85">
                   {formatRuntimeCliLabel(runtime)}
@@ -598,7 +598,7 @@ function SubagentActivityCard({
             </div>
           ) : (
             legacyBadge && (
-              <span className="max-w-[220px] shrink-0 truncate rounded-md border border-border/70 bg-muted/50 px-1.5 py-0.5 text-[10px] text-muted-foreground">
+              <span className="max-w-[min(100%,220px)] truncate rounded-md border border-border/70 bg-muted/50 px-1.5 py-0.5 text-[10px] text-muted-foreground">
                 {legacyBadge}
               </span>
             )
@@ -740,6 +740,8 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
   swarm,
   onOpenSubagent,
   settled = false,
+  pinned = false,
+  renderAction,
   openArtifact: controlledArtifact,
   onOpenArtifact,
 }: {
@@ -751,6 +753,8 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
   swarm?: SharedSwarmSummary;
   onOpenSubagent?: (conversationId: string, label?: string) => void;
   settled?: boolean;
+  pinned?: boolean;
+  renderAction?: (id: string) => React.ReactNode;
   openArtifact?: TArtifact | null;
   onOpenArtifact?: (artifact: TArtifact | null) => void;
 }) {
@@ -761,7 +765,30 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
   const setActiveArtifact = isControlled ? onOpenArtifact : setInternalArtifact;
 
   const normalizedSteps = useMemo<Array<TurnProcessStep<TArtifact>>>(() => {
-    if (steps && steps.length > 0) return steps;
+    if (steps?.length) {
+      // Some adapters emit the start and the result in different message snapshots.
+      // Preserve first-seen ordering and the original detail when the result omits it.
+      type Tool = NonNullable<TurnProcessStep<TArtifact>['tools']>[number];
+      const seen = new Map<string, Tool>();
+      return steps.map(step => {
+        if (!step.tools?.length) return step;
+        const unique: Tool[] = [];
+        for (const tool of step.tools) {
+          const identity = JSON.stringify([tool.name,tool.id]);
+          const previous = seen.get(identity);
+          if (tool.id && !tool.artifact && previous) {
+            const detail = tool.detail ?? previous.detail;
+            const output = tool.output ?? previous.output;
+            if (previous.status === 'running' || tool.status !== 'running') Object.assign(previous,tool,{detail,output});
+          } else {
+            const copy = {...tool};
+            if (tool.id && !tool.artifact) seen.set(identity,copy);
+            unique.push(copy);
+          }
+        }
+        return {...step,tools:unique};
+      });
+    }
     const trimmed = thinking?.trim() ? thinking : undefined;
     if (!trimmed && !(tools && tools.length > 0)) return [];
     return [{
@@ -830,29 +857,9 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
     };
   }, [normalizedSteps, settled, t]);
 
-  const [railOpen, setRailOpen] = useState<boolean>(stats.hasRunningTool);
-  const prevRunningRef = useRef<boolean>(stats.hasRunningTool);
-
-  useEffect(() => {
-    if (prevRunningRef.current !== stats.hasRunningTool) {
-      prevRunningRef.current = stats.hasRunningTool;
-      setRailOpen(stats.hasRunningTool);
-    }
-  }, [stats.hasRunningTool]);
-
-  if (!stats.hasRailContent && !stats.artifacts.length) {
+  // Native details owns disclosure state across streaming updates and tool completion.
+  if (!stats.hasRailContent && (pinned || !stats.artifacts.length)) {
     return null;
-  }
-
-  const memberByConv = new Map<string, SharedSwarmMember>();
-  const memberByName = new Map<string, SharedSwarmMember>();
-  for (const m of swarm?.members || []) {
-    if (m.conversationId) memberByConv.set(m.conversationId.toLowerCase(), m);
-    memberByName.set(m.name.toLowerCase(), m);
-  }
-  const subagentByConv = new Map<string, SharedSwarmSubagent>();
-  for (const s of swarm?.subagents || []) {
-    if (s.conversationId) subagentByConv.set(s.conversationId.toLowerCase(), s);
   }
 
   const buildSummaryLabel = (): string => {
@@ -918,11 +925,11 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
   };
 
   return (
-    <div className={settled ? "mt-2.5 space-y-2" : "mb-2.5 space-y-2"}>
+    <div data-turn-activity={pinned ? 'pinned' : 'inline'} className={pinned
+      ? 'mx-auto w-full min-w-0 max-w-4xl shrink-0 px-2 py-1'
+      : settled ? 'mt-2.5 space-y-2' : 'mb-2.5 space-y-2'}>
       {stats.hasRailContent && (
         <details
-          open={railOpen}
-          onToggle={(event) => setRailOpen(event.currentTarget.open)}
           className="group/rail rounded-xl border border-border/65 bg-card/45 text-xs transition-colors open:border-border/85 open:bg-card/65"
         >
           <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2 select-none text-muted-foreground hover:text-foreground">
@@ -944,82 +951,56 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
             )}
           </summary>
 
-          <div className="border-t border-border/50 px-3 py-2.5" aria-label={t('Activity details')}>
+          <div className={`border-t border-border/50 px-3 py-2.5 ${pinned ? 'max-h-[clamp(5rem,calc(60vh-18rem),18rem)] overflow-y-auto overscroll-contain [overflow-wrap:anywhere]' : ''}`} aria-label={t('Activity details')}>
             <div className="ml-1.5 space-y-2 border-l border-border/60 pl-3">
-              {normalizedSteps.map((step) => {
-                const trimmedThinking = step.thinking?.trim();
-                const firstThinkingLine = trimmedThinking
-                  ? trimmedThinking.split(/\r?\n/).map((line) => line.trim()).find(Boolean) || ''
-                  : '';
-                const stepTools = (step.tools || []).filter((tool) => !tool.artifact);
-                const stepInterim = step.interimText?.trim();
-
-                if (!trimmedThinking && !stepTools.length && !stepInterim) {
-                  return null;
-                }
-
-                return (
-                  <div key={step.id} className="space-y-1.5">
-                    {trimmedThinking && (
-                      <details className="group/thought rounded-lg px-2 py-1 text-xs transition-colors hover:bg-muted/30">
-                        <summary className="flex cursor-pointer list-none items-center gap-2 select-none text-muted-foreground hover:text-foreground">
-                          <ChevronRight className="h-3 w-3 shrink-0 transition-transform duration-150 motion-reduce:transition-none group-open/thought:rotate-90" />
-                          <Brain className="h-3.5 w-3.5 shrink-0 text-primary/80" />
-                          <span className="min-w-0 truncate font-medium text-foreground/90 tabular-nums">
-                            {step.thinkingTokens
-                              ? t('Thought · {count} tokens', { count: formatTokenCount(step.thinkingTokens) })
-                              : t('Thought')}
-                          </span>
-                          {firstThinkingLine && (
-                            <span className="min-w-0 flex-1 truncate text-muted-foreground/75 group-open/thought:hidden">
-                              {firstThinkingLine}
-                            </span>
-                          )}
-                        </summary>
-                        <div className="mt-1.5 border-l border-primary/25 pl-2.5 whitespace-pre-wrap break-words leading-relaxed text-muted-foreground">
-                          {trimmedThinking}
-                        </div>
-                      </details>
-                    )}
-
-                    {stepTools.length > 0 && (
-                      <div className="space-y-1">
-                        {stepTools.map((tool) => {
-                          if (isSubagentTool(tool)) {
-                            const convId = tool.subagent?.conversationId;
-                            const member = convId
-                              ? memberByConv.get(convId.toLowerCase())
-                              : (tool.subagent?.role ? memberByName.get(tool.subagent.role.toLowerCase()) : undefined);
-                            const subagentMeta = convId ? subagentByConv.get(convId.toLowerCase()) : undefined;
-                            return (
-                              <SubagentActivityCard
-                                key={tool.id}
-                                tool={tool}
-                                member={member}
-                                subagentMeta={subagentMeta}
-                                onOpenSubagent={onOpenSubagent}
-                              />
-                            );
-                          }
-                          return <ToolActivityRow key={tool.id} tool={tool} settled={settled} />;
-                        })}
+              {normalizedSteps.map(step => step.interimText?.trim() && (
+                <div key={step.id} className="rounded-lg bg-muted/25 px-2.5 py-1.5 text-xs leading-relaxed text-foreground/85 whitespace-pre-wrap break-words">
+                  {step.interimText.trim()}
+                </div>
+              ))}
+              {stats.thoughtCount > 0 && (
+                <details key="thoughts" className="group/thought min-w-0">
+                  <summary className="flex cursor-pointer list-none items-center gap-2 py-1 font-medium">
+                    <ChevronRight className="size-3.5 shrink-0 group-open/thought:rotate-90" />
+                    <Brain className="size-3.5 shrink-0 text-primary/80" />
+                    {stats.thoughtCount === 1 ? t('Thought') : t('{count} thoughts', {count:stats.thoughtCount})}
+                  </summary>
+                  <div className="divide-y divide-border/50 border-l border-primary/25 pl-2.5">
+                    {normalizedSteps.map(step => step.thinking?.trim() && (
+                      <div key={step.id} className="py-1.5 whitespace-pre-wrap [overflow-wrap:anywhere] leading-relaxed text-muted-foreground">
+                        {step.thinkingTokens ? <div className="mb-1 text-[10px] tabular-nums">{t('Thought · {count} tokens', { count:formatTokenCount(step.thinkingTokens) })}</div> : null}
+                        {step.thinking.trim()}
                       </div>
-                    )}
-
-                    {stepInterim && (
-                      <div className="rounded-lg bg-muted/25 px-2.5 py-1.5 text-xs leading-relaxed text-foreground/85 whitespace-pre-wrap break-words">
-                        {stepInterim}
-                      </div>
-                    )}
+                    ))}
                   </div>
-                );
-              })}
+                </details>
+              )}
+              {stats.nonSubagentTools.length > 0 && (
+                <details key="actions" className="group/actions min-w-0">
+                  <summary className="flex cursor-pointer list-none items-center gap-2 py-1 font-medium">
+                    <ChevronRight className="size-3.5 group-open/actions:rotate-90" />
+                    {t('Actions')} · {stats.nonSubagentTools.length}
+                  </summary>
+                  <div className="space-y-1">
+                    {stats.nonSubagentTools.map(tool => renderAction?.(tool.id) ?? <ToolActivityRow key={tool.id} tool={tool} settled={settled} />)}
+                  </div>
+                </details>
+              )}
+              {stats.subagents.length > 0 && (
+                <details key="subagents" className="group/agents min-w-0">
+                  <summary className="flex cursor-pointer list-none items-center gap-2 py-1 font-medium">
+                    <ChevronRight className="size-3.5 group-open/agents:rotate-90" />
+                    {t('Subagents')} · {stats.subagents.length}
+                  </summary>
+                  <SubagentActivityCards subagents={stats.subagents} swarm={swarm} onOpenSubagent={onOpenSubagent} />
+                </details>
+              )}
             </div>
           </div>
         </details>
       )}
 
-      {stats.artifacts.length > 0 && (
+      {!pinned && stats.artifacts.length > 0 && (
         <div className="space-y-2" aria-label={t('Artifacts')}>
           {stats.artifacts.map((tool) => {
             const artifact = tool.artifact!;

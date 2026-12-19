@@ -545,6 +545,13 @@ export function ChatComposer() {
             <div className="flex min-w-0 flex-wrap items-center gap-0.5">
               <PermissionModeSelector
                 scopeKey={permissionScopeKey}
+                onWorkspacePreference={mode => {
+                  if (!workspaceId || missionId || isV4Thread || mode === 'full_access') return;
+                  const current = useOrchestratorPreferencesStore.getState().conversations[scopeKey];
+                  if (current) return;
+                  if (mode === 'read_only') updatePreferences({workMode:'plan'});
+                  else updatePreferences({trustMode:mode === 'auto_safe' ? 'Autonomous' : 'Balanced'});
+                }}
                 scopeType={missionId ? 'mission' : 'workspace'}
                 runtimeType={activeCoordinatorModel?.runtimeType || 'codex'}
                 role={isV4Thread ? 'orchestrator' : (isReadOnlyWorkMode ? 'researcher' : 'builder')}

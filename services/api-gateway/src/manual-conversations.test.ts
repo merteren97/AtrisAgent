@@ -10,13 +10,30 @@ import { LocalEventBus } from '@atris-agent-code/event-bus';
 import express from 'express';
 import type { AddressInfo } from 'node:net';
 import type { RuntimeHost, runCommand } from '@atris-agent-code/runtime-host';
-import { ManualConversationStore, installManualConversations, parseManualTranscript } from './manual-conversations';
+import { attachManagedWorkers, type ManualMessage, ManualConversationStore, installManualConversations, parseManualTranscript } from './manual-conversations';
 import { LiveProjectChanges } from './live-project-changes';
 import { isLocalDataRequest } from './local-data-access';
 import { manualContentTitle } from './manual-titles';
 import { verifyManualCodexCompatibility } from './manual-codex-compatibility';
 import { manualCoordination } from './manual-coordination';
 import { parseAntigravityModelsOutput, resolveAntigravityCliRoute } from '../../runtime-host/src/antigravity-model-catalog';
+
+{
+  const transcript: ManualMessage[] = [
+    {id:'first',role:'user',text:'Review'},
+    {id:'answer',role:'assistant',text:'Done'},
+    {id:'next',role:'user',text:'Follow up'},
+    {id:'later',role:'assistant',text:'Ready'},
+  ];
+  const worker = {id:'spawn', name:'agent_spawn', summary:'Review', status:'completed' as const,
+    parentPromptId:'first', subagent:{conversationId:'worker-a',role:'review'}};
+  const result = attachManagedWorkers(transcript, [worker, {...worker, parentPromptId:undefined}]);
+  assert.equal(result[1].tools?.length,1);
+  assert.equal(result[3].tools,undefined);
+  assert.equal(transcript[1].tools,undefined);
+  assert.deepEqual(attachManagedWorkers(result,[worker]),result);
+  assert.deepEqual(attachManagedWorkers(transcript.slice(2),[worker]),transcript.slice(2));
+}
 
 // Keep compatibility coverage in the existing manual route test entry point.
 {
@@ -1604,15 +1621,20 @@ try {
       assert.equal((await goodPatch.json()).codexPermissionMode, 'full-access');
 
       const savedAgent = prodStore.agent(parentId);
-      assert.equal(prodStore.codexDefault('hub-user-prod'), 'full-access');
-      assert.equal(prodStore.codexDefault('another-user'), undefined);
+      assert.equal(prodStore.codexDefault('hub-user-prod', 'ws-prod-1'), 'ask-for-approval');
+      assert.equal(prodStore.codexDefault('another-user','ws-prod-1'), undefined);
       assert.equal(prodStore.codexLaunchMode(savedAgent, 'hub-user-prod'), 'full-access');
       assert.equal(prodStore.codexLaunchMode(savedAgent, 'another-user'), 'ask-for-approval');
       assert.equal(prodStore.codexLaunchMode({ ...savedAgent, policyRevision: 3 }, 'hub-user-prod'), 'ask-for-approval');
       assert.equal(prodStore.codexLaunchMode({ ...savedAgent, id: 'other-agent' }, 'hub-user-prod'), 'ask-for-approval');
       assert.equal(prodStore.agent(parentId).codexPermissionMode, 'full-access');
       const downgradedAgent = prodStore.updateCodexPermissions(parentId, 'ask-for-approval', 'full-access', false, {userId: 'hub-user-prod'});
-      assert.equal(prodStore.codexDefault('hub-user-prod'), 'ask-for-approval');
+      assert.equal(prodStore.codexDefault('hub-user-prod','ws-prod-1'), 'ask-for-approval');
+      assert.equal(prodStore.codexDefault('hub-user-prod','ws-other'), undefined);
+      prodStore.executionStore!.saveWorkspacePermission('ws-other', 'hub-user-prod','auto_safe');
+      assert.equal(prodStore.codexDefault('hub-user-prod','ws-other'), 'approve-for-me');
+      assert.equal(prodStore.codexDefault('hub-user-prod','ws-prod-1'), 'ask-for-approval');
+      assert.equal(prodStore.codexDefault('another-user','ws-other'), undefined);
       assert.equal(downgradedAgent.codexPermissionMode, 'ask-for-approval');
       assert.equal(prodStore.agent(parentId).codexPermissionMode, 'ask-for-approval');
 

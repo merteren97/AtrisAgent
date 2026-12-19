@@ -182,7 +182,6 @@ export const ManualChatContent = memo(function ManualChatContent({
   );
   return (
     <>
-      {!settled && process}
       {content.text && (
         <MarkdownContent
           content={content.text}
@@ -191,7 +190,7 @@ export const ManualChatContent = memo(function ManualChatContent({
           onLocalFileLink={!user ? handleFileLink : undefined}
         />
       )}
-      {settled && process}
+      {process}
       {content.attachments.length > 0 && <div aria-label={t('Sent attachments')} className="mt-2 flex flex-wrap gap-2">{content.attachments.map((attachment, index) => <SentAttachment key={`${attachment.path}:${index}`} attachment={attachment} agentId={agentId} />)}</div>}
       {images.length > 0 && <div aria-label={t('Generated image previews')} className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">{images.map(image => <ProjectImagePreview key={image.path} image={image} cwd={cwd} open={selectedPath === image.path} onOpenChange={open => setSelectedPath(open ? image.path : null)} />)}</div>}
       <ArtifactPreviewDialog

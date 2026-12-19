@@ -7,6 +7,7 @@ import { CHAT_HISTORY_PAGE_SIZE, LatestMessagesButton, LoadOlderMessages, useCha
 import { RuntimeBrandIcon } from '@/components/runtime/runtime-brand-icon';
 import { PlanningSwarm } from './planning-swarm';
 import { ManualComposer, addManualFiles } from '@/components/manual/manual-composer';
+import { TurnProcessView } from '@/components/shared/TurnProcessView';
 import { ArtifactPreviewDialog, AssistantTurnProcess, findMatchingArtifact } from '@/components/manual/manual-chat-content';
 import { ManualQuestionCard } from '@/components/manual/manual-question';
 import { PermissionModeSelector } from '@/components/shared/PermissionModeSelector';
@@ -982,6 +983,14 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
   }, [allTools]);
   const handleDocumentChange = useCallback((path: string) => onChange.current(path), []);
   const handleLoadReview = useCallback((proposal: PlanningChatProposal) => { void loadReview(proposal); }, [workspaceId, planId, request]);
+  const activity = useMemo(() => {
+    const messages = chat?.messages ?? [];
+    const prompt = [...messages].reverse().find(message => message.role === 'user');
+    const turnId = prompt?.turnId;
+    const rows = messages.filter(message => turnId && message.turnId === turnId && message.role === 'assistant');
+    const hasRunningTool = rows.some(row => row.tools?.some(tool => !tool.artifact && tool.status === 'running'));
+    return {turnId, hasRunningTool, steps:rows.map(({id,thinking,thinkingTokens,tools}) => ({id,thinking,thinkingTokens,tools}))};
+  }, [chat?.messages]);
   const visibleMessages = useMemo(() => chat?.messages.slice(historyStart) || [], [chat?.messages, historyStart]);
   const addIncomingFiles = (incoming: File[]) => {
     if (!incoming.length) return;
@@ -1032,7 +1041,8 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
         {visibleMessages.map((message, index) => (
           <PlanningMessageRow
             key={message.id}
-            message={message}
+            message={message.role === 'assistant' && activity.turnId && message.turnId === activity.turnId
+              ? {...message,thinking:undefined,tools:message.tools?.filter(tool=>tool.artifact)} : message}
             showAuthor={index === 0 || visibleMessages[index - 1].role !== message.role}
             proposals={proposalsByTurn.get(message.turnId) || EMPTY_PROPOSALS}
             running={running}
@@ -1052,7 +1062,7 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
             onResolveArtifact={resolveArtifact}
           />
         ))}
-        {running && !chat?.questions?.length && !chat?.approvals?.length && (
+        {running && !activity.hasRunningTool && !chat?.questions?.length && !chat?.approvals?.length && (
           <div role="status" className="flex items-center gap-2 text-xs text-muted-foreground">
             <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-primary" />
             <span className="truncate">{chat?.activity || t('Thinking…')}</span>
@@ -1060,17 +1070,17 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
         )}
       </div>
     </div>
+    </div>
+    <TurnProcessView pinned key={key + ':' + activity.turnId} steps={activity.steps}
+      settled={!running} onOpenSubagent={openWorker} />
     {scroll.detached && (
-      <div className="pointer-events-none absolute inset-x-0 bottom-3 z-10 flex justify-center">
-        <div className="pointer-events-auto">
-          <LatestMessagesButton onClick={() => {
-            setHistoryAnchor(undefined);
-            scroll.jumpToLatest();
-          }} />
-        </div>
+      <div className="flex shrink-0 justify-center pb-1">
+        <LatestMessagesButton onClick={() => {
+          setHistoryAnchor(undefined);
+          scroll.jumpToLatest();
+        }} />
       </div>
     )}
-    </div>
     <div className="max-h-[60%] shrink-0 overflow-y-auto border-t border-border/70 px-1 pt-2">
       <div className="mx-auto w-full max-w-4xl">
         {retryMessage && (

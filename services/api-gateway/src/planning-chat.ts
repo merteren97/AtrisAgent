@@ -127,6 +127,7 @@ export interface PlanningConversationSummary {
 export interface PlanningChatAdapter extends Pick<BaseRuntimeAdapter,
   'configureProfile' | 'probeCapabilities' | 'spawnAgent' | 'cancel' | 'shutdown'>, Partial<Pick<BaseRuntimeAdapter, 'respondToApproval'>> {}
 export interface PlanningChatOptions {
+  permissions?: Pick<import('./execution-store').ExecutionStore, 'workspacePermission' | 'saveWorkspacePermission'>;
   store: PlanningChatStorage;
   runtimeHost: Pick<RuntimeHost, 'getModelCatalogService' | 'getAccountProfileManager'>;
   /** A new adapter on the supplied PRIVATE bus; never return RuntimeHost's shared adapter. */
@@ -415,12 +416,21 @@ function scanPlanUpdateFences(output: string): { blocks: string[]; incomplete: b
   return { blocks, incomplete: false };
 }
 
+// Some CLI bridges serialize a structured MCP argument, or each array item, once.
+function decodePatchJson(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  try { return JSON.parse(value); } catch { return value; }
+}
+
 export function parseDocumentPatches(value: unknown): PlanningDocumentPatch[] {
+  value = decodePatchJson(value);
   if (!Array.isArray(value) || value.length === 0 || value.length > 64) {
     return fail('Expected 1–64 document patches.');
   }
-  return value.map(entry => {
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return fail('Invalid document patch entry.');
+  return value.map((raw, index) => {
+    const entry = decodePatchJson(raw);
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry))
+      return fail(`Invalid document patch entry at patches[${index}]. Use {"find":"original text","replace":"new text"} or mode "replace" with content.`);
     const patch = entry as { find?: unknown; replace?: unknown };
     if (typeof patch.find !== 'string' || !patch.find.length || typeof patch.replace !== 'string'
       || patch.find.includes('\0') || patch.replace.includes('\0')) {
@@ -688,7 +698,7 @@ export class PlanningChatController {
         this.conversations.get(JSON.stringify([w,p,item.id]))?.policyRevision ?? 1}));
     });
   }
-  async createConversation(w: string, p: string, body: { id: string; title?: string; catalogId: string; reasoning?: string }): Promise<PlanningConversation> {
+  async createConversation(w: string, p: string, body: { id: string; title?: string; catalogId: string; reasoning?: string }, userId?: string): Promise<PlanningConversation> {
     if (this.closed) return fail('Planning chat is shutting down.', 503);
     if (!body || typeof body.id !== 'string' || !CONVERSATION_UUID.test(body.id)) return fail('Conversation ID must be a UUID.');
     if (Object.keys(body).some(key => !['id', 'title', 'catalogId', 'reasoning'].includes(key))) return fail('Unsupported conversation create field.');
@@ -706,9 +716,12 @@ export class PlanningChatController {
       const { descriptor, profile, resolvedReasoning } = await this.resolveModel(catalogId, reasoning);
       if (this.closed) return fail('Planning chat is shutting down.', 503);
       const now = new Date().toISOString();
+      const preference = this.options.permissions?.workspacePermission(w, userId);
       const conversation: PlanningConversation = { id, title, workspaceId: w, planId: p, runtimeType: profile.runtimeType,
         catalogId, model: descriptor.runtimeModelId, accountProfileId: profile.id, reasoning: resolvedReasoning,
-        createdAt: now, updatedAt: now, closedAt: null, codexPermissionMode: profile.runtimeType === 'codex' ? 'ask-for-approval' : 'read-only', openCodeAutoApprove: false, creationFingerprint: fingerprint };
+        createdAt: now, updatedAt: now, closedAt: null, codexPermissionMode: profile.runtimeType === 'codex' ? unifiedPermissionModeToCodexMode(preference ?? 'supervised') : 'read-only',
+        ...(profile.runtimeType !== 'codex' && preference ? { permissionMode: preference } : {}),
+        openCodeAutoApprove: profile.runtimeType === 'opencode' && preference === 'auto_safe', creationFingerprint: fingerprint };
       this.persist(w, p, conversation);
       return publicConversation(conversation);
     });
@@ -803,6 +816,10 @@ export class PlanningChatController {
       }
       if (this.closed) return fail('Planning chat is shutting down.', 503);
       next.updatedAt = new Date().toISOString(); this.persist(w, p, next);
+      if (authContext?.userId && (requested !== undefined || body.codexPermissionMode !== undefined || body.openCodeAutoApprove !== undefined)) {
+        this.options.permissions?.saveWorkspacePermission(w, authContext.userId, current.runtimeType === 'codex'
+          ? codexModeToUnifiedPermissionMode(next.codexPermissionMode) : next.permissionMode ?? 'supervised');
+      }
       if (body.openCodeAutoApprove === true) {
         const active = engine.active.get(engine.key(w, p));
         for (const [approvalId, entry] of active?.approvals || []) {
@@ -2101,7 +2118,7 @@ export function installPlanningChatRoutes(app: Application, options: PlanningCha
   };
   app.get(ROOT, route((_req, res, w, p) => res.json(controller.get(w, p))));
   app.get(`${ROOT}/conversations`, route(async (_req, res, w, p) => res.json(await controller.listConversations(w, p))));
-  app.post(`${ROOT}/conversations`, route(async (req, res, w, p) => res.json(await controller.createConversation(w, p, req.body))));
+  app.post(`${ROOT}/conversations`, route(async (req, res, w, p) => res.json(await controller.createConversation(w, p, req.body, planningUser(req)))));
   const conversation = (req: Request, w: string, p: string) => controller.conversation(w, p, required(req.params.conversationId, 'conversation ID'));
   const thread = `${ROOT}/conversations/:conversationId`;
   const team = (req:Request,w:string,p:string) => {
@@ -2121,13 +2138,17 @@ export function installPlanningChatRoutes(app: Application, options: PlanningCha
     }
     return res.json(state);
   }));
-  app.patch(thread, route(async (req, res, w, p) => {
+  function planningUser(req: Request) {
     const authReq = req as AuthenticatedRequest & { atrisUser?: { id?: unknown } };
     const userId = typeof authReq.atrisAuth?.session?.user?.id === 'string'
       ? authReq.atrisAuth.session.user.id.trim()
       : typeof authReq.atrisUser?.id === 'string'
         ? authReq.atrisUser.id.trim()
         : undefined;
+    return userId;
+  }
+  app.patch(thread, route(async (req, res, w, p) => {
+    const userId = planningUser(req);
     return res.json(await controller.updateConversation(w, p, required(req.params.conversationId, 'conversation ID'), req.body, { userId }));
   }));
   app.post(`${thread}/messages`, route(async (req, res, w, p) => res.status(202).json(await conversation(req, w, p).send(w, p, req.body, true))));

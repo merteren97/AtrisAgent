@@ -499,6 +499,7 @@ export interface PermissionModeSelectorProps {
   side?: 'top' | 'bottom' | 'left' | 'right';
   compactTrigger?: boolean;
   planningRevision?: number;
+  onWorkspacePreference?: (mode: UnifiedPermissionMode) => void;
 }
 
 export interface PermissionModeTransitionParams {
@@ -916,6 +917,7 @@ export function PermissionModeSelector({
   side = 'top',
   compactTrigger = false,
   planningRevision,
+  onWorkspacePreference,
 }: PermissionModeSelectorProps) {
   const { t } = useI18n();
   const hasExplicitSupportedLiveModes = supportedLiveModes !== undefined;
@@ -973,6 +975,7 @@ export function PermissionModeSelector({
         setRevision(record.revision || 0);
         if (record.revision > 0) {
           hydratedRevisionRef.current = record.revision;
+          if (scopeType === 'workspace' && record.requestedMode !== 'full_access') onWorkspacePreference?.(record.requestedMode);
           setSavedMode(record.requestedMode);
           setDraftMode(record.requestedMode);
         }

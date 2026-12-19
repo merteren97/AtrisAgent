@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import type { TimelineItem } from '@/stores/mission-store';
-import { prepareTimeline } from './chat-timeline';
+import { prepareTimeline, splitLatestActivity } from './chat-timeline';
 import { tailWindow } from '@/lib/timeline-window';
 
 function item(overrides: Partial<TimelineItem>): TimelineItem {
@@ -48,4 +48,21 @@ assert.equal(
   'historical thinking remains available inside the expandable activity group',
 );
 
+const fresh = item({type:'user_message',content:'New task'});
+const prior = item({eventType:'agent_thought',content:'Previous thought'});
+const next = prepareTimeline([prior,fresh],true);
+assert(!next.some(entry => entry.kind==='thinking'));
+assert.equal(next[0]?.kind,'activity');
+const pinned = splitLatestActivity(prepareTimeline([
+  prior, fresh,
+  item({eventType:'tool_call_started',metadata:{toolCallId:'a',toolName:'Read'}}),
+  item({eventType:'tool_call_completed',metadata:{toolCallId:'a',success:true}}),
+],true));
+assert.equal(pinned.key,fresh.id);
+assert.equal(pinned.actions.size,1);
+assert.equal(pinned.steps[0].tools?.[0].status,'completed');
+assert.equal(pinned.history.length,2);
+const finished = splitLatestActivity(prepareTimeline([fresh, prior, item({eventType:'task_created',content:'Task ready'})], false));
+assert.equal(finished.steps[0].thinking, prior.content);
+assert.equal(finished.history[1].kind, 'activity');
 console.log('chat timeline projection tests passed');

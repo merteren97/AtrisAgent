@@ -53,6 +53,14 @@ async function run() {
     })) as { path: string; revision: string };
     assert.notEqual(patched.revision, read1.revision);
 
+    for (const patches of [[JSON.stringify({ find: 'Patched body.', replace: 'Patched body.' })],
+      JSON.stringify([{ find: 'Patched body.', replace: 'Patched body.' }])]) {
+      await executePlanningMcpTool({ store, workspaceId: 'ws-1', planId, role: 'researcher', tool: 'plan_patch',
+        args: { path:'plan.md', expectedRevision:patched.revision, patches }, allowWorkspacePlanSwitch:false });
+    }
+    await assert.rejects(executePlanningMcpTool({store, workspaceId:'ws-1', planId, role:'researcher', tool:'plan_patch',
+      args:{path:'plan.md',expectedRevision:patched.revision,patches:['bad JSON']},allowWorkspacePlanSwitch:false}), /patches\[0\]/);
+
     // Omitting expectedRevision on an existing document is rejected (strict OCC)
     await assert.rejects(
       executePlanningMcpTool({

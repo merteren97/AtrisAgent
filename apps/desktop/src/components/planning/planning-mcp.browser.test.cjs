@@ -76,7 +76,11 @@ async function run() {
         if (tail.endsWith('/target')) {question=false;return route.fulfill({json:{status:'answered'}});}
         return route.fulfill({json:{revision:liveTurn?2:1,status:liveTurn?'running':'complete',activePermissionMode:liveTurn?'auto_safe':undefined,messages:[
           {id:'one',turnId:'turn',role:'user',content:'Review the desktop release plan and check for risks.'},
-          {id:'two',turnId:'turn',role:'assistant',content:'### Release checklist\n\nThree workers are checking the release.\n\n- **API** · Check backward compatibility.\n- **Desktop** · Verify installer signatures.\n- **QA** · All 12 checks passed.\n\nI will update the board when the remaining reviews finish.'}
+          {id:'two',turnId:'turn',role:'assistant',...(liveTurn?{thinking:'Checking the release checklist against the workspace.',tools:[
+            {id:'read-1',name:'read_file',summary:'Read release checklist',status:'completed'},
+            {id:'test-1',name:'run_command',summary:'Run desktop tests',status:'running'},
+            {id:'worker-1',name:'agent_spawn',summary:'Review API',status:'completed',subagent:{conversationId:'review',role:'API review',typeName:'Antigravity',model:'Gemini Helium (Medium)',outcome:'completed'}}
+          ]}:{}),content:'### Release checklist\n\nThree workers are checking the release.\n\n- **API** · Check backward compatibility.\n- **Desktop** · Verify installer signatures.\n- **QA** · All 12 checks passed.\n\nI will update the board when the remaining reviews finish.'}
         ],proposals:[],queue:[],questions:[],approvals:[]}});
       }
       if (url.pathname === '/api/mcp/connections') {
@@ -238,6 +242,71 @@ async function run() {
     assert(await page.getByRole('button',{name:'Save for next open'}).isEnabled());
     assert.equal(await page.getByText(/This role is read-only/).count(),0);
     await shot('permissions-live');
+    await page.keyboard.press('Escape');
+    await page.getByRole('radiogroup',{name:'Permission mode'}).waitFor({state:'hidden'});
+    const pin=page.locator('[data-turn-activity=pinned]');
+    await pin.locator('summary').first().click({timeout:4000});
+    await pin.getByText(/Actions · 2/).click({timeout:4000});
+    await pin.getByText(/Subagents · 1/).click({timeout:4000});
+    assert.equal(await page.locator('[data-turn-activity=inline]').count(),0);
+    await shot('pinned');
+    await page.setViewportSize({width:320,height:630});
+    await fits();
+    const transcript=page.locator('[data-chat-message]').first();
+    await transcript.evaluate(el=>{
+      let scroller=el.parentElement;
+      while(scroller && !['auto','scroll'].includes(getComputedStyle(scroller).overflowY)) scroller=scroller.parentElement;
+      if(!scroller || scroller.clientHeight<100) throw Error('Not enough space for messages');
+      scroller.scrollTop=0;
+    });
+    await page.getByRole('button',{name:'Latest messages'}).waitFor({timeout:4000});
+    await pin.getByText(/Actions · 2/).click();
+    await pin.getByText(/Subagents · 1/).click();
+    await shot('pinned-narrow');
+    await page.getByRole('button',{name:'Latest messages'}).click();
+    await page.getByRole('button',{name:'Latest messages'}).waitFor({state:'hidden',timeout:4000});
+    await page.evaluate(async () => {
+      const { default: React } = await import('/node_modules/.vite/deps/react.js');
+      const client = await import('/node_modules/.vite/deps/react-dom_client.js');
+      const { TurnProcessView } = await import('/src/components/shared/TurnProcessView.tsx');
+      document.getElementById('fixture').style.display='none';
+      const node=document.createElement('div');
+      document.body.prepend(node);
+      node.className='p-3';
+      const root=(client.default || client).createRoot(node);
+      window.activity = status => root.render(React.createElement(TurnProcessView,{settled:status==='completed',tools:[
+        {id:'tool',name:'run_command',summary:'Check workspace',status},
+        {id:'worker',name:'agent_spawn',summary:'Review plan',status:'completed',subagent:{conversationId:'review',role:'Review',typeName:'Antigravity',model:'Gemini Helium (Medium)',outcome:'completed'}}
+      ]}));
+      window.activity('running');
+    });
+    const rail=page.locator('details[class~="group/rail"]:visible').first();
+    await rail.locator(':scope > summary').click({timeout:5000});
+    await rail.getByText(/Actions · 1/).click({timeout:5000});
+    await rail.getByText(/Subagents · 1/).click({timeout:5000});
+    await page.evaluate(()=>window.activity('completed'));
+    await rail.getByText(/Worked/).first().waitFor({timeout:4000});
+    assert.equal(await rail.locator('details[open]').count(),2);
+    await shot('activity');
+    await page.setViewportSize({width:320,height:600});
+    await page.evaluate(async()=>{
+      document.documentElement.classList.remove('dark');
+      const {useLanguageStore}=await import('/src/stores/language-store.ts');
+      useLanguageStore.getState().setLanguage('tr');
+    });
+    await rail.getByText(/Aksiyonlar · 1/).waitFor({timeout:3000});
+    assert(await rail.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+    const card=rail.locator('details[class~="group/subagent"] summary');
+    assert(await card.evaluate(el=>{
+      const [identity,status]=Array.from(el.children).map(child=>child.getBoundingClientRect());
+      return identity.width>0 && (identity.bottom<=status.top || identity.right<=status.left);
+    }));
+    await shot('activity-tr');
+    await page.evaluate(async()=>{(await import('/src/stores/language-store.ts')).useLanguageStore.getState().setLanguage('en');});
+    await rail.locator(':scope > summary').click();
+    await page.evaluate(()=>window.activity('running'));
+    await rail.getByText(/Working/).first().waitFor({timeout:4000});
+    assert.equal(await rail.evaluate(el=>el.open),false);
     assert.deepEqual(errors, []);
     console.log('PASS Planning MCP provider, arrow navigation, close/reopen, plan isolation and layout');
   } finally {

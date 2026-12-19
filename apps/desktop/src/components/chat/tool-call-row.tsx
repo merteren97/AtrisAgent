@@ -165,7 +165,7 @@ function resultPreview(value: unknown): string | undefined {
   return preview ? compactText(preview, MAX_RESULT_PREVIEW) : undefined;
 }
 
-function toolCallStatus(item: TimelineItem): ToolCallStatus {
+export function toolCallStatus(item: TimelineItem): ToolCallStatus {
   const metadata = item.metadata || {};
   const eventType = item.eventType || '';
   const state = (scalarText(metadata.status) || scalarText(metadata.state))?.toLowerCase();
@@ -189,7 +189,7 @@ function toolCallStatus(item: TimelineItem): ToolCallStatus {
   return 'unknown';
 }
 
-function toolName(item: TimelineItem): string {
+export function toolName(item: TimelineItem): string {
   const metadataName = scalarText(item.metadata?.toolName) || scalarText(item.metadata?.tool) || scalarText(item.metadata?.name);
   if (metadataName) return metadataName;
 
