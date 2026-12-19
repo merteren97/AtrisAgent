@@ -8,6 +8,7 @@ import { useManualStore } from '@/stores/manual-store';
 import { useMissionStore } from '@/stores/mission-store';
 import { useWorkspaceStore } from '@/stores/workspace-store';
 import { useSettingsStore } from '@/stores/settings-store';
+import { approveChanges, retryableApprovals, type ApprovalFile, type ChangeResult } from './change-approval';
 import { textRows, unifiedRows, type DiffRow } from './change-diff';
 import { useI18n } from '@/stores/language-store';
 
@@ -130,6 +131,9 @@ export function ChangesList({ root, title, project, builder = false }: { root: s
   const [loadError, setLoadError] = useState('');
   const [actionStatus, setActionStatus] = useState<{ text: string; error?: boolean }>();
   const [pending, setPending] = useState(false);
+  const [approvalProgress, setApprovalProgress] = useState<{ processed: number; total: number }>();
+  const [retryFiles, setRetryFiles] = useState<ApprovalFile[]>([]);
+  const [reviewFresh, setReviewFresh] = useState(false);
   const [confirm, setConfirm] = useState<{ action: ChangeAction; files: ChangeFile[] }>();
   const files = data?.files || [];
   const current = files.find(file => file.path === opened);
@@ -162,7 +166,7 @@ export function ChangesList({ root, title, project, builder = false }: { root: s
           const previous = listCache.get(root);
           const next = previous && JSON.stringify(previous) === JSON.stringify(result) ? previous : result;
           cache(listCache, root, next, 24);
-          setData(next); setLoadError('');
+          setData(next); setLoadError(''); setReviewFresh(true);
         }
       } catch (error) {
         if (!controller.signal.aborted) setLoadError(error instanceof Error ? error.message : t('Changes could not be loaded.'));
@@ -194,19 +198,41 @@ export function ChangesList({ root, title, project, builder = false }: { root: s
     if (!confirm || pending) return;
     const { action, files: targets } = confirm;
     setPending(true); setConfirm(undefined); setActionStatus(undefined);
+    setRetryFiles([]);
     try {
-      const result = await apiRequest<{ completed: string[]; error?: string; conflicts?: Array<{ path: string; reason: string }> }>(`${root}/resolve`, { method: 'POST', body: JSON.stringify({ action, files: targets.map(({ path, revision }) => ({ path, revision })) }) });
-      const verb = action === 'approve' ? t('Approved') : action === 'apply' ? t('Applied') : action === 'discard' ? t('Discarded') : t('Undone');
+      const submit = (files: Array<{ path: string; revision?: string }>) =>
+        apiRequest<ChangeResult>(`${root}/resolve`, { method: 'POST', body: JSON.stringify({ action, files }) });
+      if (action === 'approve') {
+        const selection = targets.map(({ path, revision }) => ({ path, revision: revision! }));
+        const result = await approveChanges(selection, submit,
+          processed => setApprovalProgress({ processed, total: selection.length }),
+          t('Approval could not be confirmed.'));
+        const issues = result.conflicts.map(item => `${item.path}: ${item.reason}`);
+        if (result.error) issues.unshift(result.error);
+        setActionStatus({
+          text: issues.length ? [`${t('Approved')} ${result.completed.length}/${targets.length}`, ...issues].join('\n')
+            : `${t('Approved')}: ${result.completed.length}`,
+          error: issues.length > 0,
+        });
+        setReviewFresh(false);
+        setRetryFiles(result.retry);
+        select(new Map());
+        if (opened && result.completed.includes(opened)) open(undefined);
+        return;
+      }
+      const result = await submit(targets.map(({ path, revision }) => ({ path, revision })));
+      const verb = action === 'apply' ? t('Applied') : action === 'discard' ? t('Discarded') : t('Undone');
       const issue = result.error || result.conflicts?.map(item => `${item.path}: ${item.reason}`).join('\n');
       setActionStatus(issue ? { text: `${verb} ${result.completed.length}/${targets.length}.\n${issue}`, error: true } : { text: `${verb}: ${result.completed.length}` });
       select(new Map());
       if (opened && result.completed.includes(opened)) open(undefined);
     } catch (error) { setActionStatus({ text: error instanceof Error ? error.message : t('The selected changes could not be updated.'), error: true }); }
-    finally { setPending(false); refresh(value => value + 1); }
+    finally { setApprovalProgress(undefined); setPending(false); refresh(value => value + 1); }
   };
 
   const show = (action: ChangeAction, targets: ChangeFile[]) => setConfirm({ action, files: targets });
   const blocked = pending || Boolean(loadError);
+  const retryTargets = reviewFresh && retryFiles.length ? retryableApprovals(retryFiles, files) : [];
   return <div className="@container/review flex h-full min-h-0 min-w-0 flex-col">
     <header className="flex shrink-0 items-center justify-between gap-2 border-b px-3 py-2">
       <div className="min-w-0">{title && <p className="truncate text-xs font-semibold" title={title}>{title}</p>}
@@ -218,6 +244,15 @@ export function ChangesList({ root, title, project, builder = false }: { root: s
     </p>}
     {(loadError || data?.error) && <p role="alert" className="border-b bg-destructive/5 px-3 py-2 text-xs text-destructive">{loadError || data?.error}</p>}
     {data?.mode === 'project' && <p role="status" className="shrink-0 border-b px-3 py-2 text-xs text-muted-foreground">{data.preparing ? t('Recording starting versions…') : data.notice || t('Edits are saved directly in the project folder. Approve clears reviewed changes; Undo restores the version before this conversation.')}</p>}
+    {approvalProgress && <div role="status" className="shrink-0 space-y-1 border-b px-3 py-2 text-xs tabular-nums">
+      <span>{t('Approving files… {processed} / {total}', approvalProgress)}</span>
+      <progress className="block h-1.5 w-full accent-primary" aria-label={t('Approval progress')}
+        max={approvalProgress.total} value={approvalProgress.processed} />
+    </div>}
+    {retryTargets.length > 0 && <Button size="sm" variant="outline" className="mx-3 mt-2 self-start"
+      disabled={blocked} onClick={() => show('approve', retryTargets)}>
+      <RefreshCw />{t('Retry remaining ({count})', { count: retryTargets.length })}
+    </Button>}
     {actionStatus && <p role={actionStatus.error ? 'alert' : 'status'} className={cn('max-h-28 overflow-y-auto whitespace-pre-wrap break-words border-b px-3 py-2 text-xs', actionStatus.error ? 'text-destructive' : 'text-emerald-700 dark:text-emerald-400')}>{actionStatus.text}</p>}
     {!data ? <ReviewEmpty>{!loadError && t('Loading changes…')}</ReviewEmpty> : data.mode === 'direct' ? <ReviewEmpty><strong className="text-foreground">{t('Direct workspace session')}</strong><p>{t('This conversation edits the registered folder directly and does not record undo history.')}</p></ReviewEmpty> : !files.length ? <ReviewEmpty><strong className="text-foreground">{t('No changes yet')}</strong></ReviewEmpty> : <>
       <div className="flex shrink-0 items-center justify-between gap-2 border-b px-3 py-1.5 text-[11px] text-muted-foreground">{selectable.length > 0 && <label className="flex items-center gap-2"><input type="checkbox" className={checkboxStyle} checked={visibleSelection.length === selectable.length} ref={input => { if (input) input.indeterminate = visibleSelection.length > 0 && visibleSelection.length < selectable.length; }} onChange={event => select(event.target.checked ? new Map(selectable.map(file => [file.path, file.revision!])) : new Map())} />{t('Select all')}</label>}<span className="ml-auto tabular-nums">{visibleSelection.length ? `${visibleSelection.length} / ` : ''}{files.length}</span></div>

@@ -740,7 +740,8 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
   swarm,
   onOpenSubagent,
   settled = false,
-  pinned = false,
+  pinned,
+  contextControl,
   renderAction,
   openArtifact: controlledArtifact,
   onOpenArtifact,
@@ -753,7 +754,8 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
   swarm?: SharedSwarmSummary;
   onOpenSubagent?: (conversationId: string, label?: string) => void;
   settled?: boolean;
-  pinned?: boolean;
+  pinned?: 'manual' | 'planning' | 'orchestrator';
+  contextControl?: React.ReactNode;
   renderAction?: (id: string) => React.ReactNode;
   openArtifact?: TArtifact | null;
   onOpenArtifact?: (artifact: TArtifact | null) => void;
@@ -858,7 +860,7 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
   }, [normalizedSteps, settled, t]);
 
   // Native details owns disclosure state across streaming updates and tool completion.
-  if (!stats.hasRailContent && (pinned || !stats.artifacts.length)) {
+  if (!contextControl && !stats.hasRailContent && (pinned || !stats.artifacts.length)) {
     return null;
   }
 
@@ -926,13 +928,16 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
 
   return (
     <div data-turn-activity={pinned ? 'pinned' : 'inline'} className={pinned
-      ? 'mx-auto w-full min-w-0 max-w-4xl shrink-0 px-2 py-1'
+      ? `mx-auto w-full min-w-0 shrink-0 py-1 ${pinned === 'orchestrator' ? 'max-w-4xl px-4' : pinned === 'manual' ? 'px-4' : 'px-3'}`
       : settled ? 'mt-2.5 space-y-2' : 'mb-2.5 space-y-2'}>
+      {contextControl && <div className={`relative mx-auto flex w-full justify-end ${pinned==='orchestrator'?'':'max-w-3xl'}`}>
+        <div className={stats.hasRailContent ? 'absolute right-1 top-1 z-10' : ''}>{contextControl}</div>
+      </div>}
       {stats.hasRailContent && (
         <details
-          className="group/rail rounded-xl border border-border/65 bg-card/45 text-xs transition-colors open:border-border/85 open:bg-card/65"
+          className={`group/rail rounded-xl border border-border/65 bg-card/45 text-xs transition-colors open:border-border/85 open:bg-card/65 ${pinned === 'manual' || pinned === 'planning' ? 'mx-auto w-full max-w-3xl' : ''}`}
         >
-          <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2 select-none text-muted-foreground hover:text-foreground">
+          <summary className={`flex cursor-pointer list-none items-center gap-2 px-3 py-2 select-none text-muted-foreground hover:text-foreground ${contextControl?'pr-24':''}`}>
             <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none group-open/rail:rotate-90" />
             {stats.hasRunningTool ? (
               <Loader2 aria-label={t('Working')} className="h-3.5 w-3.5 shrink-0 animate-spin motion-reduce:animate-none text-primary" />

@@ -1,3 +1,5 @@
+import { Popover } from 'radix-ui';
+import { ChatContextControl } from '../shared/ChatContextControl';
 import { WorkerQuestions, type WorkerQuestion } from './worker-questions';
 import { openConnector, openGemini, takeGeminiLaunch, type Connector } from './web-agent';
 import { PlanningSwarm } from '../planning/planning-swarm';
@@ -185,6 +187,56 @@ function request(id: string, body?: Record<string, unknown>) {
   );
 }
 export const startMcp = (id: string) => request(id, { action: 'start' });
+
+type Grant = 'ask' | 'reads' | 'edits' | 'all';
+
+function SessionPermissions({ mode, disabled, canEdit, notice, apply }: {
+  mode: Grant;
+  disabled: boolean;
+  canEdit: boolean;
+  notice?: string;
+  apply: (grant: Grant) => void;
+}) {
+  const { t } = useI18n();
+  const [choice, choose] = useState(mode);
+  const labels = { ask: t('Ask each time'), reads: t('Reads'), edits: t('Reads and edits only'), all: t('All permitted tools') };
+  const options: Grant[] = mode === 'ask' ? ['reads'] : ['ask'];
+  if (canEdit && mode !== 'edits') options.push('edits');
+  if (canEdit && mode !== 'all') options.push('all');
+  const title = t('Session permissions');
+  return <Popover.Root onOpenChange={() => choose(mode)}>
+    <Popover.Trigger asChild>
+      <button type="button" disabled={disabled} title={title} aria-label={title}
+        className="inline-flex h-8 min-w-0 max-w-[45%] items-center gap-1.5 rounded-lg px-2 text-xs font-medium hover:bg-muted disabled:opacity-50">
+        <ShieldCheck className={mode === 'ask' ? 'size-4 shrink-0 text-muted-foreground' : 'size-4 shrink-0 text-primary'} />
+        <span className="truncate">{labels[mode]}</span>
+      </button>
+    </Popover.Trigger>
+    <Popover.Portal>
+      <Popover.Content aria-label={title} side="top" align="start" sideOffset={8} collisionPadding={10}
+        className="z-50 max-h-[min(75vh,var(--radix-popover-content-available-height))] w-[min(330px,calc(100vw-24px))] space-y-3 overflow-y-auto rounded-xl border bg-popover p-3 text-xs text-popover-foreground shadow-xl">
+        <div className="flex flex-wrap items-center justify-between gap-1"><strong>{title}</strong><span className="text-muted-foreground">{labels[mode]}</span></div>
+        <p className="leading-5 text-muted-foreground">{t('Future requests in this chat only. Pending requests still need review. Access ends on stop or re-pairing.')}</p>
+        <div className="grid gap-1">
+          {options.map(option => <button key={option} type="button" aria-pressed={choice === option}
+            className="flex items-center justify-between rounded-lg border px-3 py-2.5 text-left hover:bg-muted aria-pressed:border-primary aria-pressed:bg-primary/10"
+            onClick={() => choose(option)}>{labels[option]}{choice === option && <Check className="size-4"/>}</button>)}
+        </div>
+        {choice !== mode && <>
+          {choice === 'reads' && <p className="leading-5">{notice}</p>}
+          {choice === 'edits' && <p className="leading-5">{t('The client can read and change files within its access scope without asking.')}</p>}
+          {choice === 'all' && <p className="rounded-lg bg-destructive/10 p-2 leading-5">{t('This may include commands, Git changes and launching workers within the connection scope.')}</p>}
+          <Popover.Close asChild>
+            <Button type="button" className="w-full" size="sm" variant={choice === 'all' ? 'destructive' : 'default'}
+              disabled={disabled} onClick={() => apply(choice)}>
+              {choice === 'ask' ? t('Revoke access') : choice === 'all' ? t('Confirm allow all') : t('Apply for session')}
+            </Button>
+          </Popover.Close>
+        </>}
+      </Popover.Content>
+    </Popover.Portal>
+  </Popover.Root>;
+}
 
 export function ExternalMcpChat({
   id,
@@ -751,10 +803,10 @@ export function ExternalMcpChat({
             return (
               <Fragment key={m.seq}>
                 <article
-                  className={`max-w-[92%] rounded-2xl border px-4 py-3 text-sm shadow-xs ${
+                  className={`min-w-0 rounded-2xl text-sm ${
                     isUser
-                      ? 'self-end border-primary/25 bg-primary/8'
-                      : 'self-start border-border bg-card'
+                      ? 'max-w-[92%] self-end rounded-br-md border border-primary/15 bg-primary/8 px-4 py-3'
+                      : 'w-full self-start px-1 py-2'
                   }`}
                 >
                   <header className="mb-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
@@ -827,13 +879,13 @@ export function ExternalMcpChat({
         </div>
       )}
 
-      <div className={'mx-auto w-full max-w-3xl ' + (compact ? 'p-3 pt-1' : 'p-5 pt-2')}>
+      <div className={'mx-auto w-full max-w-3xl shrink-0 ' + (compact ? 'p-3 pt-1' : 'p-5 pt-2')}>
         {(error || pollError) && <p role="alert" className="mb-2 break-words text-sm text-destructive">{error || pollError}</p>}
         <form
-          className="flex items-end gap-3 rounded-2xl border border-border bg-card p-3 focus-within:border-primary"
+          className="flex flex-wrap items-center gap-1 rounded-2xl border border-border bg-card p-2 shadow-sm transition-colors focus-within:border-primary/60 focus-within:ring-2 focus-within:ring-primary/10"
           onSubmit={e => {
             e.preventDefault();
-            if (draft.trim()) void act('send', { id: draftId.current, text: draft });
+            if (!busy && draft.trim()) void act('send', { id: draftId.current, text: draft });
           }}
         >
           {canAttach && <>
@@ -866,8 +918,28 @@ export function ExternalMcpChat({
                 e.currentTarget.form?.requestSubmit();
               }
             }}
-            className="min-w-0 flex-1 resize-none bg-transparent p-1 text-sm outline-none"
+            className="order-first min-w-0 basis-full resize-none bg-transparent px-2 py-1.5 text-sm outline-none"
           />
+          <SessionPermissions
+            key={[data?.readContext, data?.access,data?.allSession,data?.editSession,data?.readSession].join(':')}
+            mode={data?.allSession ? 'all' : data?.editSession ? 'edits' : data?.readSession ? 'reads' : 'ask'}
+            disabled={busy || !allowReads || (data?.kind === 'worker' && !data.assignment)}
+            canEdit={!!allowAll} notice={sessionNotice}
+            apply={grant => {
+              if (grant === 'ask') void act('revokeReads');
+              else if (grant === 'reads') allowReads?.([], true);
+              else allowAll?.([], grant === 'edits');
+            }}
+          />
+          <div className="ml-auto">
+            {!!data?.messages.length && <ChatContextControl
+              entries={[{role:'activity',tools:groups.get(null)}, ...data.messages.map(m => ({
+                role:m.author === 'user' ? 'user' : 'assistant', text:m.body, tools:groups.get(m.seq),
+              }))]}
+              disabled={busy || !!draft}
+              prepare={text => { setDraft(text); draftId.current = crypto.randomUUID(); }}
+            />}
+          </div>
           <Button aria-label={t('Send message')} size="icon" disabled={busy || !draft.trim()}>
             <ArrowUp className="size-4" />
           </Button>

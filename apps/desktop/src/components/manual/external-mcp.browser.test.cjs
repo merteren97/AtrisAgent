@@ -81,7 +81,14 @@ async function run() {
             job.state='completed';
           }
         }
+        if(body.action==='allowEdits'){
+          assert.deepEqual(body.ids,[]);
+          assert.equal(body.context,'test');
+          data.editSession=true;
+          data.readSession=true;
+        }
         if(body.action==='revokeReads'){
+          data.editSession=false;
           data.readSession=false;
           data.allSession=false;
         }
@@ -103,6 +110,19 @@ async function run() {
       useManualStore.setState({mode:'manual',creating:false});
       const app=(client.default||client).createRoot(document.getElementById('fixture'));
       app.render(React.createElement(ManualWorkspace));
+      window.openPlanFixture=async()=>{
+        const {usePlanningStore}=await import('/src/stores/planning-store.ts');
+        const agent={id:'agent',conversationId:'manual-plan',name:'Plan execution',catalogId:'codex:model',
+          model:'GPT',runtimeType:'codex',cwd:'/workspace',providerSessionId:'preview',accountProfileId:'test'};
+        const conversation={id:'manual-plan',workspaceId:'fixture',title:'Plan',agents:[agent]};
+        useManualStore.setState({creating:false,conversations:{fixture:[conversation]},drafts:{}});
+        useManualStore.getState().select(conversation);
+        app.render(React.createElement(ManualWorkspace));
+        window.linkPlan=()=>usePlanningStore.getState().rememberSource('manual','manual-plan',{
+          workspaceId:'fixture',snapshotPath:'/workspace/saved plan',planId:'plan',executionId:'run',
+        });
+        window.planDraft=()=>useManualStore.getState().drafts.agent || '';
+      };
       window.openMcpCatalog=async()=>{
         const {IntegrationsView}=await import('/src/components/integrations/IntegrationsView.tsx');
         app.render(React.createElement(IntegrationsView));
@@ -193,11 +213,49 @@ async function run() {
     await button('Revoke reads').click();
     await button('Revoke reads').waitFor({state:'hidden'});
     await button('Hide details').click();
+    const permissions=button('Session permissions');
+    for(const option of ['Reads','Reads and edits only','All permitted tools']){
+      await permissions.click();
+      await button(option).click();
+      if(option==='All permitted tools') await shot('session-menu');
+      await button(option==='All permitted tools'?'Confirm allow all':'Apply for session').click();
+      await permissions.getByText(option,{exact:true}).waitFor();
+      await permissions.click();
+      await button('Ask each time').click();
+      await button('Revoke access').click();
+      await permissions.getByText('Ask each time').waitFor();
+    }
+    await button('Chat context and recovery').click();
+    await page.getByText('Preview recovery draft').click();
+    await shot('recovery');
+    await button('Insert recovery draft').click();
+    const input=page.getByLabel('Message external agent');
+    assert.match(await input.inputValue(),/Do not replay/);
+    await input.fill('');
     data.jobs=[{id:'test',name:'workspace_run_command',state:'pending',currentContext:true,args:JSON.stringify({command:'npm test'})}];
     await page.setViewportSize({width:1024,height:800});
     await page.evaluate(()=>document.documentElement.classList.remove('dark'));
     await button('Allow once').waitFor();
     await shot('active');
+    await permissions.click();
+    await button('All permitted tools').click();
+    await button('Confirm allow all').click();
+    await permissions.getByText('All permitted tools',{exact:true}).waitFor();
+    assert.equal(data.jobs[0].state,'pending');
+    await permissions.click();
+    await button('Ask each time').click();
+    await button('Revoke access').click();
+    await permissions.getByText('Ask each time').waitFor();
+    await page.setViewportSize({width:360,height:720});
+    await page.evaluate(async()=>{(await import('/src/stores/language-store.ts')).useLanguageStore.getState().setLanguage('tr');});
+    await button('Oturum izinleri').waitFor();
+    await shot('approval-tr');
+    await button('Oturum izinleri').click();
+    await button('İzin kapsamındaki tüm araçlar').click();
+    await shot('permissions-tr');
+    await page.keyboard.press('Escape');
+    await page.evaluate(async()=>{(await import('/src/stores/language-store.ts')).useLanguageStore.getState().setLanguage('en');});
+    await page.setViewportSize({width:1024,height:800});
     await button('Allow all for session').click();
     await page.getByText(/This allows all permitted tools for this chat/).waitFor();
     await button('Confirm allow all').click();
@@ -235,6 +293,20 @@ async function run() {
     await page.getByLabel('Quick Tunnel',{exact:true}).check();
     await page.setViewportSize({width:1024,height:960});
     await shot('access');
+    await page.evaluate(()=>window.openPlanFixture());
+    await button('Explore this project').waitFor();
+    const suggest=button('Analyze plan.md');
+    assert.equal(await suggest.count(),0);
+    await page.evaluate(()=>window.linkPlan());
+    await suggest.waitFor();
+    assert.equal(await page.evaluate(()=>window.planDraft()),'');
+    await page.evaluate(async()=>{(await import('/src/stores/language-store.ts')).useLanguageStore.getState().setLanguage('tr');});
+    await button("plan.md'yi analiz et").waitFor();
+    await shot('manual-plan');
+    await page.evaluate(async()=>{(await import('/src/stores/language-store.ts')).useLanguageStore.getState().setLanguage('en');});
+    await suggest.click();
+    assert.equal(await page.evaluate(()=>window.planDraft()),'Analyze plan.md — /workspace/saved plan/plan.md');
+    await suggest.waitFor({state:'hidden'});
     assert.deepEqual(errors,[]);
     console.log('Passed MCP setup, copy, queue, rotation, approval, stop and overflow checks',output);
   } finally {await browser.close();await vite.close()}

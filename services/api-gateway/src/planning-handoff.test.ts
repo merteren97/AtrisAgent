@@ -97,7 +97,7 @@ async function fixture(t: TestContext) {
 const manual = (extra: Partial<PlanningHandoffInput> = {}): PlanningHandoffInput => ({ id: randomUUID(), target: 'manual', catalogId: 'codex:model', ...extra });
 const orchestrator = (extra: Partial<PlanningHandoffInput> = {}): PlanningHandoffInput => ({ id: randomUUID(), target: 'orchestrator', ...extra });
 
-test('Manual prepares real durable records, immutable Markdown/assets and source backlink; restart replay uses the frozen model/prompt', async t => {
+test('Manual prepares real durable records, immutable Markdown/assets and source backlink; restart replay uses the frozen model and an empty draft', async t => {
   const f = await fixture(t);
   const post = await f.listen();
   const input = manual();
@@ -120,12 +120,12 @@ test('Manual prepares real durable records, immutable Markdown/assets and source
   for (const relative of ['plan.md', 'research/findings.md', 'assets/reference.txt']) {
     const absolute = path.join(result.execution.snapshotPath, relative);
     assert(path.isAbsolute(absolute));
-    assert(result.prompt.includes(JSON.stringify(absolute)));
     assert.equal(fs.statSync(absolute).isFile(), true);
   }
-  assert(result.prompt.includes('# Frozen plan'));
-  assert(result.prompt.includes('Actual frozen evidence.'));
-  assert(result.prompt.includes(result.source.href));
+  assert.equal(result.prompt, '');
+  assert.equal(result.source.snapshotPath, result.execution.snapshotPath);
+  assert.match(fs.readFileSync(path.join(result.source.snapshotPath, 'plan.md'), 'utf8'), /# Frozen plan/);
+  assert.match(fs.readFileSync(path.join(result.source.snapshotPath, 'research/findings.md'), 'utf8'), /Actual frozen evidence/);
   assert.equal(fs.readFileSync(path.join(result.execution.snapshotPath, 'assets/reference.txt'), 'utf8'), 'asset bytes');
   const live = f.store.readDocument('workspace', 'plan', 'plan.md');
   f.store.writeDocument('workspace', 'plan', { path: 'plan.md', content: '# Live changed', expectedRevision: live.revision });
@@ -159,8 +159,8 @@ test('handoff includes the frozen board revision, manifest and body context', as
   const f = await fixture(t);
   const initial = f.store.readBoard('workspace', 'plan')!;
   const board = f.store.writeBoard('workspace', 'plan', { expectedRevision: initial.revision, board: { ...initial.board, sections: [{ id: 'design', title: 'Design', kind: 'section', body: 'Board-only implementation detail.' }] } });
-  const result = await (await f.listen())(manual());
-  assert.equal(result.status, 201);
+  const result = await (await f.listen())(orchestrator());
+  assert.equal(result.status, 202);
   assert.equal(result.body.execution.boardRevision, board.revision);
   assert(result.body.prompt.includes(`Board revision: ${board.revision}`));
   assert(result.body.prompt.includes('Board-only implementation detail.'));

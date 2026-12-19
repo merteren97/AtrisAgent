@@ -37,7 +37,7 @@ import { useAuthSession } from '@/lib/auth-session';
 import { getAuthToken } from '@/lib/token-provider';
 import { isTauriRuntime } from '@/lib/secure-storage';
 import { useWorkspaceStore } from '@/stores/workspace-store';
-import { useManualStore, type ManualAgent, type ManualConversation } from '@/stores/manual-store';
+import { supportsChat, useManualStore, type ManualAgent, type ManualConversation } from '@/stores/manual-store';
 import { useMissionStore } from '@/stores/mission-store';
 import { useSettingsStore } from '@/stores/settings-store';
 import { useAccountStore } from '@/stores/account-store';
@@ -563,7 +563,6 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
         conversation?: ManualConversation;
         agent?: ManualAgent;
         missionId?: string;
-        prompt: string;
       }>(`${planApi(workspaceId, planId)}/handoff`, {
         method: 'POST',
         timeoutMs: 0,
@@ -578,13 +577,12 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
       if (target === 'manual' && result.conversation && result.agent) {
         store.rememberSource('manual', result.conversation.id, result.source);
         await useManualStore.getState().refresh(workspaceId);
-        useManualStore.getState().setDraft(result.agent.id, result.prompt);
         useManualStore.getState().select(result.conversation);
         if (isTauriRuntime()) {
           try {
             const launch = await apiRequest(`/manual/agents/${result.agent.id}/launch`, { method: 'POST' });
             await invoke('manual_terminal_start', { request: launch });
-            useManualStore.getState().setSurface(result.conversation.id, 'code');
+            useManualStore.getState().setSurface(result.conversation.id, supportsChat(result.agent.runtimeType) ? 'chat' : 'code');
           } catch (cause) {
             useManualStore.getState().setSurface(result.conversation.id, 'chat');
             console.warn('Plan agent is ready; native launch can be retried.', cause);

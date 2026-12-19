@@ -1754,4 +1754,98 @@ for (const autoApprove of [false, true]) {
   }
 }
 
+// Per-turn prompt budgeting, narrow-read guidance, history deduplication, and 400/INVALID_ARGUMENT checkpoint.
+{
+  const f = fixture('antigravity');
+  let fullPrompt = '';
+  f.options.store.prepareChatPrompt = (_w, _p, _turn, prompt) => {
+    fullPrompt = prompt;
+    return path.join(process.cwd(), 'fixture-budget-task.md');
+  };
+  f.store.documents.set('w:p:plan.md', { content: '# Big plan\n' + 'p'.repeat(120_000), revision: 'rev-plan-big' });
+  f.store.documents.set('w:p:research/context.md', { content: '# Big research\n' + 'r'.repeat(80_000), revision: 'rev-res-big' });
+  const largeRequest = 'Large planning request marker: KEEP_ME_INTACT. ' + 'x'.repeat(12_500);
+  // Seed consecutive duplicate messages and a trailing duplicate of the current request
+  for (let i = 0; i < 6; i += 1) {
+    f.store.appendMessage('w', 'p', {
+      id: `dup-u-${i}`, role: 'user', text: 'Repeated question about architecture', createdAt: new Date().toISOString(),
+      planningChat: { version: 1, kind: 'start', turnId: `t-dup-${i}`, clientMessageId: `c-dup-${i}`, catalogId: 'catalog-route', sessionId: 'old' },
+    });
+    f.store.appendMessage('w', 'p', {
+      id: `dup-done-${i}`, role: 'system', text: '', createdAt: new Date().toISOString(),
+      planningChat: { version: 1, kind: 'state', turnId: `t-dup-${i}`, status: 'complete' },
+    });
+  }
+  f.store.appendMessage('w', 'p', {
+    id: 'trailing-retry-user', role: 'user', text: largeRequest, createdAt: new Date().toISOString(),
+    planningChat: { version: 1, kind: 'start', turnId: 't-trailing', clientMessageId: 'c-trailing', catalogId: 'catalog-route', sessionId: 'old' },
+  });
+  f.store.appendMessage('w', 'p', {
+    id: 'trailing-retry-fail', role: 'system', text: '', createdAt: new Date().toISOString(),
+    planningChat: { version: 1, kind: 'state', turnId: 't-trailing', status: 'failed', error: 'Error: 400 items exceeded limit' },
+  });
+  try {
+    await f.controller.send('w', 'p', { ...input('budget-agy'), text: largeRequest });
+    await until(() => Boolean(f.adapters[0]?.options));
+    const wrapper = f.adapters[0].options!.prompt;
+    assert(wrapper.length < 2_000);
+    assert.match(wrapper, /1–2 simultaneous calls/);
+    assert.match(fullPrompt, /1–2 simultaneous read calls/);
+    assert.match(fullPrompt, /KEEP_ME_INTACT/, 'Current user request must never be dropped');
+    assert.match(fullPrompt, /"revision":"rev-plan-big"/, 'Document revision must be preserved');
+    assert.match(fullPrompt, /"truncated":true/);
+    assert(fullPrompt.length < 48_000, `Expected tightly bounded Antigravity large-request prompt, got ${fullPrompt.length}`);
+    // Consecutive duplicate user messages collapse to one occurrence
+    const repeatedCount = (fullPrompt.match(/Repeated question about architecture/g) || []).length;
+    assert.equal(repeatedCount, 1, 'Consecutive duplicate history messages must be deduplicated');
+    // Trailing duplicate of the current user request is not repeated inside history JSON
+    const markerCount = (fullPrompt.match(/KEEP_ME_INTACT/g) || []).length;
+    assert.equal(markerCount, 1, 'Current user request must not be duplicated in recent history');
+    // Non-400/INVALID_ARGUMENT error ("400 items exceeded limit") must not trigger checkpoint wording
+    assert.doesNotMatch(fullPrompt, /Prior turn checkpoint/);
+    assert.match(fullPrompt, /Previous turn failed: Error: 400 items exceeded limit/);
+    f.adapters[0].emit('task_completed', { result: 'Bounded response.' });
+  } finally {
+    await f.controller.close();
+  }
+
+  // 400/INVALID_ARGUMENT failure produces a compact checkpoint using journal tools & modifiedPaths without raw outputs.
+  const fcp = fixture('antigravity');
+  let resumePrompt = '';
+  fcp.options.store.prepareChatPrompt = (_w, _p, _turn, prompt) => {
+    resumePrompt = prompt;
+    return path.join(process.cwd(), 'fixture-checkpoint-task.md');
+  };
+  try {
+    await fcp.controller.send('w', 'p', input('cp-fail'));
+    await until(() => Boolean(fcp.adapters[0]?.options));
+    fcp.adapters[0].emit('tool_call_started', { toolCallId: 'tc-1', toolName: 'read_file', args: { Path: 'plan.md' } });
+    fcp.adapters[0].emit('tool_call_completed', { toolCallId: 'tc-1', toolName: 'read_file', success: true, result: 'RAW_SECRET_OUTPUT_SHOULD_NOT_APPEAR' });
+    fcp.adapters[0].emit('tool_call_started', { toolCallId: 'tc-2', toolName: 'write_file', args: { Path: 'research/context.md' } });
+    fcp.adapters[0].emit('tool_call_completed', { toolCallId: 'tc-2', toolName: 'write_file', success: true, result: 'ANOTHER_RAW_OUTPUT_OMIT' });
+    fcp.adapters[0].emit('tool_call_started', { toolCallId: 'tc-3', toolName: 'run_command', args: { CommandLine: 'echo fail' } });
+    fcp.store.documents.set('w:p:research/context.md', { content: 'Updated before 400', revision: 'rev-after-write' });
+    fcp.adapters[0].emit('task_failed', { error: '400 INVALID_ARGUMENT: Request payload exceeds limit' });
+    const failedState = fcp.controller.get('w', 'p');
+    assert.equal(failedState.status, 'failed');
+    assert.deepEqual(failedState.modifiedPaths, ['research/context.md']);
+
+    await fcp.controller.send('w', 'p', { ...input('cp-resume'), text: 'Continue safely from where we stopped.' });
+    await until(() => Boolean(fcp.adapters[1]?.options));
+    assert.match(resumePrompt, /Prior turn checkpoint \(failed with 400 INVALID_ARGUMENT/);
+    assert.match(resumePrompt, /Completed operations recorded in journal/);
+    assert.match(resumePrompt, /read_file/);
+    assert.match(resumePrompt, /write_file/);
+    assert.match(resumePrompt, /Incomplete\/failed tool records in prior turn: 1\./);
+    assert.match(resumePrompt, /Modified paths detected: research\/context\.md\./);
+    assert.match(resumePrompt, /Verify current file\/board state with narrow reads/);
+    assert.match(resumePrompt, /Do not automatically replay completed or side-effecting operations\./);
+    assert.doesNotMatch(resumePrompt, /RAW_SECRET_OUTPUT_SHOULD_NOT_APPEAR/);
+    assert.doesNotMatch(resumePrompt, /ANOTHER_RAW_OUTPUT_OMIT/);
+    fcp.adapters[1].emit('task_completed', { result: 'Verified and resumed.' });
+  } finally {
+    await fcp.controller.close();
+  }
+}
+
 console.log('Planning chat: HTTP lifecycle, restart, CAS proposals, cancellation, model validation, independent conversations, archive/reopen, controls, native approval replies and portable attachments passed. No provider processes launched.');

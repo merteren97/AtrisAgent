@@ -7,6 +7,8 @@ import { CHAT_HISTORY_PAGE_SIZE, LatestMessagesButton, LoadOlderMessages, useCha
 import { RuntimeBrandIcon } from '@/components/runtime/runtime-brand-icon';
 import { PlanningSwarm } from './planning-swarm';
 import { ManualComposer, addManualFiles } from '@/components/manual/manual-composer';
+import { invalidRequest } from '../shared/chat-context';
+import { ChatContextControl } from '@/components/shared/ChatContextControl';
 import { TurnProcessView } from '@/components/shared/TurnProcessView';
 import { ArtifactPreviewDialog, AssistantTurnProcess, findMatchingArtifact } from '@/components/manual/manual-chat-content';
 import { ManualQuestionCard } from '@/components/manual/manual-question';
@@ -1071,7 +1073,9 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
       </div>
     </div>
     </div>
-    <TurnProcessView pinned key={key + ':' + activity.turnId} steps={activity.steps}
+    <TurnProcessView pinned="planning" key={key + ':' + activity.turnId} steps={activity.steps}
+      contextControl={chat?.messages.length ? <ChatContextControl entries={chat.messages} error={chat.error ?? undefined}
+        disabled={busy || running} prepare={text=>update(key,{draft:preferences.draft ? preferences.draft+'\n\n'+text : text})}/> : undefined}
       settled={!running} onOpenSubagent={openWorker} />
     {scroll.detached && (
       <div className="flex shrink-0 justify-center pb-1">
@@ -1083,7 +1087,7 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
     )}
     <div className="max-h-[60%] shrink-0 overflow-y-auto border-t border-border/70 px-1 pt-2">
       <div className="mx-auto w-full max-w-4xl">
-        {retryMessage && (
+        {retryMessage && !invalidRequest(chat?.error ?? '') && (
           <div className="mb-2 flex flex-wrap items-center gap-2">
             {updateFailure && (
               <Button

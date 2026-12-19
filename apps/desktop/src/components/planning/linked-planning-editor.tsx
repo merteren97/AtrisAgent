@@ -22,7 +22,7 @@ import { useAuthSession } from '@/lib/auth-session';
 import { uploadPlanningMedia } from '@/lib/planning-share-media';
 import { isTauriRuntime } from '@/lib/secure-storage';
 import { useAccountStore } from '@/stores/account-store';
-import { useManualStore, type ManualAgent, type ManualConversation } from '@/stores/manual-store';
+import { supportsChat, useManualStore, type ManualAgent, type ManualConversation } from '@/stores/manual-store';
 import { useMissionStore } from '@/stores/mission-store';
 import { useOrchestratorPreferencesStore } from '@/stores/orchestrator-preferences-store';
 import { useSettingsStore } from '@/stores/settings-store';
@@ -307,7 +307,6 @@ function Editor({
         conversation?: ManualConversation;
         agent?: ManualAgent;
         missionId?: string;
-        prompt: string;
       }>(base + '/handoff', {
         method: 'POST',
         timeoutMs: 0,
@@ -322,13 +321,12 @@ function Editor({
       if (target === 'manual' && result.conversation && result.agent) {
         store.rememberSource('manual', result.conversation.id, result.source);
         await useManualStore.getState().refresh(rawWorkspaceId);
-        useManualStore.getState().setDraft(result.agent.id, result.prompt);
         useManualStore.getState().select(result.conversation);
         if (isTauriRuntime()) {
           try {
             const launch = await apiRequest(`/manual/agents/${result.agent.id}/launch`, { method: 'POST' });
             await invoke('manual_terminal_start', { request: launch });
-            useManualStore.getState().setSurface(result.conversation.id, 'code');
+            useManualStore.getState().setSurface(result.conversation.id, supportsChat(result.agent.runtimeType) ? 'chat' : 'code');
           } catch (cause) {
             useManualStore.getState().setSurface(result.conversation.id, 'chat');
             console.warn('Plan agent is ready; native launch can be retried.', cause);

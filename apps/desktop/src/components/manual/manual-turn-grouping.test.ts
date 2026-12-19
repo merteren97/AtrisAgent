@@ -27,7 +27,7 @@ function tool(id: string, name = 'read_file', status: ManualToolItem['status'] =
 
 test('the current activity keeps one thought section and collapses a repeated call ID without mutating the input', () => {
   const start = tool('same','read_file','running');
-  const html = renderToStaticMarkup(createElement(TurnProcessView, {pinned:true, steps:[
+  const html = renderToStaticMarkup(createElement(TurnProcessView, {pinned:'manual', steps:[
     {id:'start',thinking:'Checking',tools:[start]},
     {id:'end',thinking:'Reviewing',tools:[tool('same','read_file','completed')]},
   ]}));

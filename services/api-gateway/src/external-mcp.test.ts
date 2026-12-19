@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { WorkerExchange } from './worker-exchange';
-import { mkdtempSync, existsSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, existsSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
@@ -824,4 +824,176 @@ test('Gemini planning, generic attachment pairing guard, errored root recovery, 
   assert.equal(gemTunnel.stopped, readyBefore.stopped + 1);
   assert.equal(tunnels.length, 3);
   assert.equal(tunnels[2].started, 1);
+});
+
+test('bounded workspace reads: duplicate hints, freshness, session isolation, concurrency cap, and safe cancellation', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'atris-mcp-budget-'));
+  const db = new Database(':memory:');
+  db.exec('CREATE TABLE workspaces(id TEXT PRIMARY KEY, path TEXT NOT NULL)');
+  db.prepare('INSERT INTO workspaces VALUES(?,?)').run('project', dir);
+  const app = express();
+  app.use(express.json());
+  installManualConversations(app, db, {} as never, dir);
+
+  const largeContent = 'A'.repeat(5000);
+  const updatedContent = 'B'.repeat(5000);
+  writeFileSync(join(dir, 'large.txt'), largeContent, 'utf8');
+  writeFileSync(join(dir, 'small.txt'), 'tiny', 'utf8');
+  mkdirSync(join(dir, 'tree'));
+  for (let i = 0; i < 40; i++) writeFileSync(join(dir, 'tree', `f${i}.txt`), `item-${i}`, 'utf8');
+
+  const external = installExternalMcp(app, db, {
+    store: new PlanningStore(() => ({ id: 'project', path: dir })),
+    fenced: () => false,
+    async handoff() { return {}; },
+    async startOrchestrator() { return { missionId: 'm' }; },
+  });
+  const server = app.listen(0, '127.0.0.1');
+  t.after(() => { external.close(); server.close(); db.close(); rmSync(dir, { recursive: true, force: true }); });
+  await once(server, 'listening');
+  const addr = server.address();
+  assert(addr && typeof addr === 'object');
+  const base = `http://127.0.0.1:${addr.port}/api/manual/conversations`;
+
+  // 1. Planning path: duplicate hints for repeated large identical reads, preserving content & freshness.
+  const ops = external.planningOperations;
+  const approvals: string[] = [];
+  const makeScope = (agentId: string, signal = new AbortController().signal, readOnly = true) => ({
+    agentId, workspaceId: 'project', planId: 'plan-budget', cwd: dir,
+    autoEdit: false, readOnly, signal,
+    approve: async (tool: string) => { approvals.push(tool); },
+  });
+
+  const p1 = await ops.execute(makeScope('plan-a'), 'workspace_read_file', { path: 'large.txt' }) as Record<string, unknown>;
+  assert.equal(p1.content, largeContent);
+  assert.equal(p1._hint, undefined);
+
+  const p2 = await ops.execute(makeScope('plan-a'), 'workspace_read_file', { path: 'large.txt' }) as Record<string, unknown>;
+  assert.equal(p2.content, largeContent);
+  assert.equal(p2.hash, p1.hash);
+  assert.match(String(p2._hint ?? ''), /Repeated identical read #2/);
+
+  const p3 = await ops.execute(makeScope('plan-a'), 'workspace_read_file', { path: 'large.txt' }) as Record<string, unknown>;
+  assert.equal(p3.content, largeContent);
+  assert.match(String(p3._hint ?? ''), /Repeated identical read #3/);
+
+  // Small reads never emit duplicate hints.
+  const s1 = await ops.execute(makeScope('plan-a'), 'workspace_read_file', { path: 'small.txt' }) as Record<string, unknown>;
+  const s2 = await ops.execute(makeScope('plan-a'), 'workspace_read_file', { path: 'small.txt' }) as Record<string, unknown>;
+  assert.equal(s1.content, 'tiny');
+  assert.equal(s2._hint, undefined);
+
+  // Separate session/agentId does not inherit duplicate hint state.
+  const other = await ops.execute(makeScope('plan-b'), 'workspace_read_file', { path: 'large.txt' }) as Record<string, unknown>;
+  assert.equal(other.content, largeContent);
+  assert.equal(other._hint, undefined);
+
+  // Mutating write updates content, is approved once, and next read returns fresh content without stale hint.
+  await ops.execute(makeScope('plan-a', undefined, false), 'workspace_write_file', {
+    path: 'large.txt', expectedHash: p1.hash, content: updatedContent,
+  });
+  assert.deepEqual(approvals, ['workspace_write_file']);
+  const afterEdit = await ops.execute(makeScope('plan-a'), 'workspace_read_file', { path: 'large.txt' }) as Record<string, unknown>;
+  assert.equal(afterEdit.content, updatedContent);
+  assert.notEqual(afterEdit.hash, p1.hash);
+  assert.equal(afterEdit._hint, undefined);
+
+  const afterEditRepeat = await ops.execute(makeScope('plan-a'), 'workspace_read_file', { path: 'large.txt' }) as Record<string, unknown>;
+  assert.equal(afterEditRepeat.content, updatedContent);
+  assert.match(String(afterEditRepeat._hint ?? ''), /Repeated identical read #2/);
+
+  // Restore original content for MCP Web checks.
+  writeFileSync(join(dir, 'large.txt'), largeContent, 'utf8');
+
+  // Planning path: concurrent workspace reads capped at 2 with safe cancellation for queued waiters.
+  const ac3 = new AbortController();
+  const treeCalls = [
+    ops.execute(makeScope('plan-conc'), 'workspace_tree', { path: 'tree', depth: 1 }),
+    ops.execute(makeScope('plan-conc'), 'workspace_tree', { path: 'tree', depth: 1 }),
+    ops.execute(makeScope('plan-conc', ac3.signal), 'workspace_tree', { path: 'tree', depth: 1 }),
+    ops.execute(makeScope('plan-conc'), 'workspace_tree', { path: 'tree', depth: 1 }),
+  ];
+  ac3.abort(new Error('cancelled-queued'));
+  const settled = await Promise.allSettled(treeCalls);
+  assert.equal(settled[0].status, 'fulfilled');
+  assert.equal(settled[1].status, 'fulfilled');
+  assert.equal(settled[2].status, 'rejected');
+  assert.equal(settled[3].status, 'fulfilled');
+
+  // 2. MCP Web path: duplicate hints, idempotency, freshness, revoke reset, and bounded batch allowReads.
+  const send = async (body: unknown, url: string) => {
+    const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const json = await res.json();
+    assert(res.ok, JSON.stringify(json));
+    return json;
+  };
+  const chatId = randomUUID();
+  await send({ id: chatId, workspaceId: 'project', mcpMode: 'local', mcpAccess: 'edit', title: 'Budget Web' }, base);
+  const { url, bearer } = await send({ action: 'start' }, `${base}/${chatId}/mcp`);
+  const client = new Client({ name: 'budget-test', version: '1' });
+  await client.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { authorization: `Bearer ${bearer}` } } }));
+  t.after(() => client.close());
+  const call = async (name: string, args: Record<string, unknown>) => {
+    const response = await client.callTool({ name, arguments: args });
+    assert(!response.isError, `${name}: ${JSON.stringify(response.content)}`);
+    return JSON.parse((response.content as { text: string }[])[0].text);
+  };
+
+  // Seed read grant.
+  assert.equal((await call('workspace_read_file', { operationId: 'seed', path: 'small.txt' })).state, 'pending');
+  const ctx = (await send({ action: 'revokeReads' }, `${base}/${chatId}/mcp`)).readContext;
+  await send({ action: 'allowReads', ids: ['seed'], context: ctx, session: true }, `${base}/${chatId}/mcp`);
+
+  const w1 = await call('workspace_read_file', { operationId: 'wl1', path: 'large.txt' });
+  assert.equal(w1.state, 'completed');
+  const w1Data = JSON.parse(w1.result);
+  assert.equal(w1Data.content, largeContent);
+  assert.equal(w1Data._hint, undefined);
+
+  const w2 = await call('workspace_read_file', { operationId: 'wl2', path: 'large.txt' });
+  assert.equal(w2.state, 'completed');
+  const w2Data = JSON.parse(w2.result);
+  assert.equal(w2Data.content, largeContent);
+  assert.equal(w2Data.hash, w1Data.hash);
+  assert.match(String(w2Data._hint ?? ''), /Repeated identical read #2/);
+
+  // Idempotent retry on same operationId returns stored result identically.
+  const w2Retry = await call('workspace_read_file', { operationId: 'wl2', path: 'large.txt' });
+  assert.equal(w2Retry.state, 'completed');
+  assert.equal(w2Retry.result, w2.result);
+
+  // Content change clears duplicate hint and delivers fresh content.
+  writeFileSync(join(dir, 'large.txt'), updatedContent, 'utf8');
+  const wFresh = await call('workspace_read_file', { operationId: 'wl3', path: 'large.txt' });
+  const wFreshData = JSON.parse(wFresh.result);
+  assert.equal(wFreshData.content, updatedContent);
+  assert.equal(wFreshData._hint, undefined);
+
+  // revokeReads clears duplicate history; next read after re-grant has no hint.
+  await send({ action: 'revokeReads' }, `${base}/${chatId}/mcp`);
+  for (const opId of ['b1', 'b2', 'b3', 'b4']) {
+    assert.equal((await call('workspace_tree', { operationId: opId, path: 'tree', depth: 1 })).state, 'pending');
+  }
+  const batchCtx = (await send({ action: 'revokeReads' }, `${base}/${chatId}/mcp`)).readContext;
+  await send({ action: 'allowReads', ids: ['b1', 'b2', 'b3', 'b4'], context: batchCtx, session: true }, `${base}/${chatId}/mcp`);
+  for (const opId of ['b1', 'b2', 'b3', 'b4']) {
+    const status = await call('task_status', { operationId: opId });
+    assert.equal(status.state, 'completed', status.result);
+  }
+  const wAfterRevoke = await call('workspace_read_file', { operationId: 'wl4', path: 'large.txt' });
+  assert.equal(JSON.parse(wAfterRevoke.result).content, updatedContent);
+  assert.equal(JSON.parse(wAfterRevoke.result)._hint, undefined);
+
+  // Cancellation via revokeReads safely settles in-flight/queued workspace reads.
+  const raceReads = Promise.all([
+    call('workspace_tree', { operationId: 'x1', path: 'tree', depth: 1 }),
+    call('workspace_tree', { operationId: 'x2', path: 'tree', depth: 1 }),
+    call('workspace_tree', { operationId: 'x3', path: 'tree', depth: 1 }),
+    call('workspace_tree', { operationId: 'x4', path: 'tree', depth: 1 }),
+  ]);
+  await send({ action: 'revokeReads' }, `${base}/${chatId}/mcp`);
+  const raceResults = await raceReads;
+  for (const res of raceResults) {
+    assert(['completed', 'cancelled', 'pending'].includes(res.state), `unexpected state: ${res.state}`);
+  }
 });

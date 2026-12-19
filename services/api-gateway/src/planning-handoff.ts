@@ -241,7 +241,7 @@ export async function executeSharedPlanHandoff(
       href: `/api/planning-share-workspaces/${encodeURIComponent(workspaceId)}/plans/${encodeURIComponent(sharedPlanId)}/executions/${encodeURIComponent(execution.id)}`,
     };
     const prepared: Prepared = {
-      prompt: buildPrompt(execution, source),
+      prompt: input.target === 'manual' ? '' : buildPrompt(execution, source),
       source,
       title,
       ...(agent ? { agent } : {}),
@@ -348,7 +348,7 @@ export function installPlanningHandoffRoutes(app: Application, options: Planning
       }
       if (execution.target !== input.target || execution.targetId) conflict();
       const source = sourceFor(execution);
-      const prepared: Prepared = { prompt: buildPrompt(execution, source), source, title: plan.title,
+      const prepared: Prepared = { prompt: input.target === 'manual' ? '' : buildPrompt(execution, source), source, title: plan.title,
         ...(agent ? { agent } : {}), options: { ...input.options,
           ...(input.catalogId ? { modelCatalogId: input.catalogId } : {}),
           ...(input.reasoning ? { reasoningLevel: input.reasoning } : {}) },
@@ -366,7 +366,7 @@ export function installPlanningHandoffRoutes(app: Application, options: Planning
     if (!result) {
       checkFence(w);
       if (input.target === 'manual') {
-        // No launch/discovery/provider calls. Native launch and prompt seeding belong to the desktop.
+        // No launch/discovery/provider calls. Manual chat starts empty. The desktop offers the snapshot as a suggestion.
         result = sqlite.transaction(() => {
           const conversation = options.manualStore.create(w, prepared.title, prepared.agent!.conversationId);
           const [agent] = options.manualStore.saveBatch([prepared.agent!]);

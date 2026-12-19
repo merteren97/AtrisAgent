@@ -148,6 +148,11 @@ async function testManualTrustAndChanges(page, url) {
       { path: 'a.ts', state: 'pending', revision: 'fixture-revision-a', status: 'modified', restorable: true },
       { path: 'b.ts', state: 'pending', revision: 'fixture-revision-b', status: 'added', restorable: true },
     ];
+    recorded.seedBulk = () => {
+      pendingFiles = Array.from({length:401}, (_,i)=>({
+        path:'src/file-'+i+'.ts', state:'pending', revision:'rev-'+i, status:'modified', restorable:true,
+      }));
+    };
     const fetch = window.fetch;
     window.fetch = async (input, options) => {
       const u = new URL(input);
@@ -156,6 +161,12 @@ async function testManualTrustAndChanges(page, url) {
       if (u.pathname.endsWith('/turn-started')) return new Response(null, { status: 204 });
       if (u.pathname.endsWith('/changes/resolve')) {
         const action = JSON.parse(options.body); recorded.actions.push(action);
+        if (action.files[0].revision === 'rev-200') await new Promise(resolve => { recorded.resume = resolve; });
+        if (action.files.length === 200 && action.files[0].revision === 'rev-0') {
+          pendingFiles = pendingFiles.slice(199);
+          return Response.json({completed:action.files.slice(0,199).map(file=>file.path),
+            conflicts:[{path:'src/file-199.ts',reason:'File busy'}]});
+        }
         const completed = action.files.map(item => item.path);
         pendingFiles = pendingFiles.filter(item => !completed.includes(item.path));
         return Response.json({ completed, conflicts: [] });
@@ -228,6 +239,21 @@ async function testManualTrustAndChanges(page, url) {
     { action: 'approve', files: [{ path: 'a.ts', revision: 'fixture-revision-a' }] },
     { action: 'undo', files: [{ path: 'b.ts', revision: 'fixture-revision-b' }] },
   ]);
+  await page.evaluate(() => window.manualReview.seedBulk());
+  await review.getByRole('button', {name:'Refresh changes'}).click();
+  await review.getByRole('button', {name:'Approve all'}).click();
+  const confirmApproval = page.getByRole('button', {name:'Approve changes',exact:true});
+  await confirmApproval.click();
+  await review.getByText('Approving files… 200 / 401').waitFor();
+  await page.waitForFunction(()=>!!window.manualReview.resume);
+  await page.evaluate(()=>window.manualReview.resume());
+  await review.getByText(/src\/file-199\.ts: File busy/).waitFor();
+  await review.getByRole('button', {name:'Retry remaining (1)'}).click();
+  await confirmApproval.click();
+  await review.getByText('No changes yet',{exact:true}).waitFor();
+  const bulk = await page.evaluate(()=>window.manualReview.actions.slice(2));
+  assert.deepEqual(bulk.map(item=>item.files.length),[200,200,1,1]);
+  assert.deepEqual(bulk[3].files,[{path:'src/file-199.ts',revision:'rev-199'}]);
   // Verify Latest messages button is horizontally centered above Changed files (when present) and above composer (when absent).
   await page.evaluate(() => {
     window.manualReview.questions = [];
