@@ -186,6 +186,9 @@ async function runTests() {
     }, 'planning-agent-1')!;
     assert(Boolean(planningSession) && planningSession.serverName === 'atris_workspace', 'Planning scope prepares an atris_workspace MCP session even when enableCoordinationMcp is false');
     assert((issuedPlanningScope as any)?.planId === 'plan-1' && (issuedPlanningScope as any)?.mode === 'planning_only', 'Planning scope is forwarded to the server-side grant issuer');
+    const team = prepareControlPlaneSession({...options,planningScope:planningSession.planningScope,planningCoordinator:()=>secretToken},'team')!;
+    assert(controlPlaneEnv(team).ATRIS_MANUAL_COORDINATION==='1' && controlPlaneEnv(team).ATRIS_CONTROL_PLANE_TOKEN===secretToken,'Managed Planning uses the shared coordination bridge');
+    assert(claudeAllowedMcpTools(team).includes('mcp__atris_workspace__agent_spawn') && codexControlPlaneArgs(team).some(a=>a.includes('agent_spawn')),'Planning coordinator discovers delegation tools');
     const codexPlanningArgs = codexControlPlaneArgs(planningSession);
     assert(codexPlanningArgs.some((arg) => arg.includes('mcp_servers.atris_workspace.command')), 'Codex uses atris_workspace server name for planning sessions');
     assert(codexPlanningArgs.includes('mcp_servers.atris_workspace.tools.plan_patch.approval_mode="approve"'), 'Codex pre-approves planning MCP tools under atris_workspace');

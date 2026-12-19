@@ -32,6 +32,7 @@ const grants = new ControlPlaneGrantRegistry(missionQuestions);
 const manualIntegrations = new ManualIntegrationGateway(new IntegrationBroker(async call => call.integrationId === 'github'), readGithubCliToken);
 const missionIntegrations = new ManualIntegrationGateway(new IntegrationBroker(async call => call.integrationId === 'github'), readGithubCliToken);
 manualCoordination.setIntegrationGateway(manualIntegrations);
+manualCoordination.rules = () => coordination.getWorkspaceRules();
 
 const controlPlaneServices: ControlPlaneServices = {
   missionQuestions,

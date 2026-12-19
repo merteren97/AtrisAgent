@@ -1,5 +1,6 @@
 import { WorkerQuestions, type WorkerQuestion } from './worker-questions';
 import { openConnector, openGemini, takeGeminiLaunch, type Connector } from './web-agent';
+import { PlanningSwarm } from '../planning/planning-swarm';
 import { AllowAllControl, groupActivity, McpActivity, McpReview, type McpJob } from './mcp-activity';
 import { Fragment, useEffect, useRef, useState } from 'react';
 import {
@@ -33,6 +34,7 @@ import { useI18n } from '@/stores/language-store';
 
 type Mode = 'local' | 'remote';
 interface Snapshot {
+  managedTeam?: boolean;
   workerQuestions?: WorkerQuestion[];
   workspaceId?: string;
   planId?: string;
@@ -791,6 +793,8 @@ export function ExternalMcpChat({
         </div>
       </div>
 
+      {!pair && data?.managedTeam && data.access==='delegate' && data.kind!=='worker' &&
+        <PlanningSwarm key={id} base={'/manual/conversations/'+encodeURIComponent(id)+'/mcp'} running={false} external/>}
       {!pair && <WorkerQuestions items={data?.workerQuestions??[]} disabled={busy}
         answer={(id,answers)=>act('answerWorker',{id,answers})}/>}
       {(pair || pending.length > 0) && (

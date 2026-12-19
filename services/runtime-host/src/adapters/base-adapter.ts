@@ -63,6 +63,7 @@ export interface SpawnAgentOptions {
   enableCoordinationMcp?: boolean;
   /** Managed workers receive only a short-lived communication capability. */
   workerChannel?: () => string;
+  planningCoordinator?: () => string;
   planningScope?: { workspaceId: string; planId: string; mode: 'planning_only' | 'workspace_planning' };
   mcpServerScript?: string;
   mcpConfigPath?: string;

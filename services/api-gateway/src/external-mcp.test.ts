@@ -38,6 +38,20 @@ test('manual MCP: approval, exactly-once retries, scoped mission, rotation, dura
   assert(addr && typeof addr==='object');
   const base='http://127.0.0.1:'+addr.port+'/api/manual/conversations';
   const id=randomUUID();
+  const ops=external.planningOperations;
+  const approvals:string[]=[];
+  const turn={agentId:'planning-test',workspaceId:'project',planId:'p',cwd:dir,autoEdit:false,readOnly:true,
+    signal:new AbortController().signal,approve:async(name:string)=>{approvals.push(name);}};
+  for (const name of ['workspace_write_file','workspace_run_command','asset_import','plan_patch','planning_handoff','mission_start']) {
+    assert(ops.tools.some(tool=>tool.name===name));
+    await assert.rejects(ops.execute(turn,name,{}),/Read-only/);
+  }
+  await assert.rejects(ops.execute(turn,'plan_read',{planId:'other'}),/outside/);
+  const write={path:'sample.txt',content:'hello',expectedHash:'new'};
+  await ops.execute({...turn,readOnly:false},'workspace_write_file',write);
+  assert.match(JSON.stringify(await ops.execute(turn,'workspace_read_file',{path:'sample.txt'})),/hello/);
+  await ops.execute({...turn,readOnly:false,autoEdit:true},'workspace_write_file',{...write,path:'auto.txt'});
+  assert.deepEqual(approvals,['workspace_write_file']);
   const send=async(body:unknown,url=base+'/'+id+'/mcp')=>{
     const res=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     const result=await res.json();

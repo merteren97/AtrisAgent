@@ -5,10 +5,11 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { MarkdownContent } from '@/components/chat/markdown-content';
 import { CHAT_HISTORY_PAGE_SIZE, LatestMessagesButton, LoadOlderMessages, useChatHistoryScroll } from '@/components/chat/chat-history';
 import { RuntimeBrandIcon } from '@/components/runtime/runtime-brand-icon';
+import { PlanningSwarm } from './planning-swarm';
 import { ManualComposer, addManualFiles } from '@/components/manual/manual-composer';
 import { ArtifactPreviewDialog, AssistantTurnProcess, findMatchingArtifact } from '@/components/manual/manual-chat-content';
 import { ManualQuestionCard } from '@/components/manual/manual-question';
-import { CodexPermissions } from '@/components/manual/codex-permissions';
+import { PermissionModeSelector } from '@/components/shared/PermissionModeSelector';
 import { ChatQueuePanel } from '@/components/shared/ChatQueuePanel';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
@@ -26,7 +27,7 @@ import { PlanningDiffView } from './planning-diff-view';
 import { PlanningMedia } from './planning-media';
 import { flattenBoard } from './planning-board-model';
 import { extractChatImages, extractEmbeddedMarkdownImagePaths, extractPlanningAssetPath, ChatImageGallery, normalizeImagePath } from '@/components/chat/chat-image-preview';
-import type { CodexPermissionMode } from '@atris-agent-code/domain';
+import { codexModeToUnifiedPermissionMode } from '@atris-agent-code/domain';
 import {
   EMPTY_PLANNING_CHAT, planningChatDisplayText, planningChatKey, usePlanningChatStore,
    type PlanningChatProposal, type PlanningChatState, type PlanningConversation, type PlanningChatInput, type PlanningChatMessage,
@@ -180,6 +181,7 @@ export const PlanningMessageRow = memo(function PlanningMessageRow({
   onDocumentChange,
   onLoadReview,
   onResolveArtifact,
+  onOpenSubagent,
 }: {
   message: PlanningChatMessage;
   showAuthor: boolean;
@@ -197,6 +199,7 @@ export const PlanningMessageRow = memo(function PlanningMessageRow({
   onPreviewAttachment: (path: string) => void;
   onDocumentChange: (path: string) => void;
   onLoadReview: (proposal: PlanningChatProposal) => void;
+  onOpenSubagent?: (conversationId:string,label?:string)=>void;
   onResolveArtifact: (messageTools: ManualToolItem[] | undefined, path: string) => void;
 }) {
   const { t } = useI18n();
@@ -243,7 +246,7 @@ export const PlanningMessageRow = memo(function PlanningMessageRow({
   return (
     <article data-chat-message style={MESSAGE_ROW_STYLE} className={message.role === 'user' ? 'ml-auto max-w-[90%] rounded-xl bg-secondary px-4 py-3' : `min-w-0 space-y-2${showAuthor ? '' : ' !mt-3'}`}>
       {showAuthor && <p className={`text-[11px] font-medium text-muted-foreground ${message.role === 'user' ? 'mb-2' : ''}`}>{message.role === 'user' ? t('You') : message.role === 'assistant' ? t('Assistant') : t('Activity')}{message.partial && running && message.turnId === activeTurnId ? ` · ${t('Writing')}` : ''}</p>}
-      {hasProcess && <AssistantTurnProcess thinking={message.thinking} thinkingTokens={message.thinkingTokens} tools={message.tools} cwd={workspacePath} openArtifact={openArtifact} onOpenArtifact={onOpenArtifact} />}
+      {hasProcess && <AssistantTurnProcess onOpenSubagent={onOpenSubagent} thinking={message.thinking} thinkingTokens={message.thinkingTokens} tools={message.tools} cwd={workspacePath} openArtifact={openArtifact} onOpenArtifact={onOpenArtifact} />}
       {text && (message.role === 'assistant' ? <div className="min-w-0 text-sm leading-relaxed [overflow-wrap:anywhere] [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_table]:block [&_table]:max-w-full [&_table]:overflow-x-auto">
         <MarkdownContent content={text} cwd={workspacePath} workspaceId={workspaceId} planId={planId} onLocalImageLink={images.length ? handleImageLink : undefined} onLocalFileLink={handleFileLink} />
         {galleryImages.length > 0 && <ChatImageGallery images={galleryImages} workspaceId={workspaceId} planId={planId} />}
@@ -669,6 +672,10 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
   const [attachmentPreview, setAttachmentPreview] = useState<string>();
   const [openArtifact, setOpenArtifact] = useState<ManualToolArtifact | null>(null);
 
+  const [workerTarget,setWorkerTarget] = useState<{conversationId:string;label:string}>();
+  const openWorker = useCallback((conversationId:string,label?:string)=>{
+    setWorkerTarget({conversationId,label:label || 'Worker'});
+  },[]);
   const [draggingFiles, setDraggingFiles] = useState(false);
   const dragDepth = useRef(0);
   const artifactLookup = useRef(0);
@@ -877,10 +884,18 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
       return true;
     } catch (cause) { if (alive.current) setActionError(errorText(cause)); return false; }
   };
-  const applyPermissions = async (mode: CodexPermissionMode, _now: boolean, confirmed: boolean) => {
-    await onPatch({ codexPermissionMode: mode, ...(mode === 'full-access' ? { fullAccessConfirmed: confirmed } : {}) });
-    return true;
-  };
+  // The preview has no planningScope input. Match the CLI's explicit workspace write grant.
+  const permissions = <PermissionModeSelector key={key} scopeKey={key} scopeType="thread"
+    runtimeType={conversation.runtimeType} role={conversation.runtimeType === 'openai_compatible' ? 'researcher' : 'builder'} scope="planning" workspaceId={workspaceId} sessionId={conversation.id}
+    planningRevision={conversation.policyRevision ?? 1} compactTrigger align="start"
+    transport={conversation.runtimeType === 'codex' ? 'app-server' : conversation.runtimeType === 'opencode' ? 'http-session' : 'print'}
+    initialMode={conversation.runtimeType === 'codex' ? codexModeToUnifiedPermissionMode(conversation.codexPermissionMode)
+      : conversation.permissionMode ?? (conversation.openCodeAutoApprove ? 'auto_safe' : 'supervised')}
+    live={running} liveMode={chat?.activePermissionMode} disabled={busy} liveControlAvailable={false}
+    liveControlReason={t('Permission changes take effect on the next planning turn.')}
+    onApplyMode={async (mode, context) => {
+      await onPatch({ permissionMode: mode, fullAccessConfirmation: context.fullAccessConfirmation });
+    }} />;
   const replyApproval = async (id: string, turnId: string, decision: 'allow' | 'deny') => {
     if (actionBusy.current) return;
     actionBusy.current = true; setBusy(true); setActionError(undefined);
@@ -997,7 +1012,7 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
         </div>
       </div>
     )}
-    <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-border/50 px-4 text-[11px]"><span className="flex min-w-0 items-center gap-2 text-muted-foreground"><span className={`h-1.5 w-1.5 shrink-0 rounded-full ${running ? 'animate-pulse bg-primary' : failed ? 'bg-amber-500' : chat ? 'bg-emerald-500' : 'bg-muted-foreground/50'}`} /><span className="truncate">{planningCliName(conversation.runtimeType)}</span></span>{running ? <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-[10px]" disabled={busy} aria-label={t('Stop response')} onClick={() => void stop()}><Square className="mr-1 h-2.5 w-2.5" />{t('Interrupt')}</Button> : <span className="shrink-0 text-[10px] text-muted-foreground">{t('Plan + board')}</span>}</div>
+    {(running || failed || !chat) && <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-border/50 px-4 text-[11px]"><span className="flex min-w-0 items-center gap-2 text-muted-foreground"><span className={`h-1.5 w-1.5 shrink-0 rounded-full ${running ? 'animate-pulse bg-primary' : failed ? 'bg-amber-500' : chat ? 'bg-emerald-500' : 'bg-muted-foreground/50'}`} /><span className="truncate">{planningCliName(conversation.runtimeType)}</span></span>{running ? <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-[10px]" disabled={busy} aria-label={t('Stop response')} onClick={() => void stop()}><Square className="mr-1 h-2.5 w-2.5" />{t('Interrupt')}</Button> : <span className="shrink-0 text-[10px] text-muted-foreground">{t('Plan + board')}</span>}</div>}
     <div className="relative flex min-h-0 flex-1 flex-col">
     <div ref={scroll.viewport} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain select-text" onScroll={() => {
       scroll.onScroll();
@@ -1033,6 +1048,7 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
             onPreviewAttachment={setAttachmentPreview}
             onDocumentChange={handleDocumentChange}
             onLoadReview={handleLoadReview}
+            onOpenSubagent={openWorker}
             onResolveArtifact={resolveArtifact}
           />
         ))}
@@ -1055,7 +1071,7 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
       </div>
     )}
     </div>
-    <div className="shrink-0 border-t border-border/70 px-4 pt-2">
+    <div className="max-h-[60%] shrink-0 overflow-y-auto border-t border-border/70 px-1 pt-2">
       <div className="mx-auto w-full max-w-4xl">
         {retryMessage && (
           <div className="mb-2 flex flex-wrap items-center gap-2">
@@ -1088,7 +1104,7 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
           </div>
         )}
         {!model && <p className="mb-2 text-xs leading-5 text-muted-foreground">{t('This model is unavailable. Choose another verified model using Model & CLI below.')}</p>}
-        {chat?.approvals?.map(approval => <div key={approval.id} className="mb-3 rounded-xl border border-primary/25 bg-primary/5 p-3"><p className="text-xs font-semibold">{t('OpenCode needs your approval')}</p><p className="mt-2 break-words text-xs leading-5 text-muted-foreground">{approval.description}</p>{approval.command && <pre className="mt-2 overflow-auto rounded-lg bg-background p-2 text-[11px]">{approval.command}</pre>}{approval.error && <p role="alert" className="mt-2 text-xs text-destructive">{approval.error}</p>}<div className="mt-3 flex gap-2"><Button size="sm" variant="outline" disabled={busy || approval.status === 'replying'} onClick={() => void replyApproval(approval.id, approval.turnId, 'deny')}>{t('Deny')}</Button><Button size="sm" disabled={busy || approval.status === 'replying'} onClick={() => void replyApproval(approval.id, approval.turnId, 'allow')}>{t('Allow once')}</Button></div></div>)}
+        {chat?.approvals?.map(approval => <div key={approval.id} className="mb-3 rounded-xl border border-primary/25 bg-primary/5 p-3"><p className="text-xs font-semibold">{approval.id.startsWith('mcp-') ? 'MCP' : t('OpenCode needs your approval')}</p><p className="mt-2 break-words text-xs leading-5 text-muted-foreground">{approval.description}</p>{approval.command && <pre className="mt-2 max-h-44 overflow-auto rounded-lg bg-background p-2 text-[11px]">{approval.command}</pre>}{approval.error && <p role="alert" className="mt-2 text-xs text-destructive">{approval.error}</p>}<div className="mt-3 flex gap-2"><Button size="sm" variant="outline" disabled={busy || approval.status === 'replying'} onClick={() => void replyApproval(approval.id, approval.turnId, 'deny')}>{t('Deny')}</Button><Button size="sm" disabled={busy || approval.status === 'replying'} onClick={() => void replyApproval(approval.id, approval.turnId, 'allow')}>{t('Allow once')}</Button></div></div>)}
         {chat?.questions?.map(question => (
           <div key={question.id} className="mb-3">
             <ManualQuestionCard
@@ -1101,6 +1117,7 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
             />
           </div>
         ))}
+        <PlanningSwarm key={base} base={base} running={running} tools={allTools} target={workerTarget} />
         <ChatQueuePanel
           items={(chat?.queue || []).map(item => ({
             id: item.id,
@@ -1115,7 +1132,7 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
           onRetry={itemId => void retryQueued(itemId)}
           onCancel={itemId => void cancelQueued(itemId)}
         />
-        <ManualComposer key={conversation.id} surface="planning" agent={controlAgent} agents={conversations} native live={Boolean(chat) && !loadError} pending={busy} sendDisabled={!model} draft={preferences.draft} files={files} onDraft={value => update(key, { draft: value })} onAddFiles={addIncomingFiles} onRemoveFile={file => usePlanningChatStore.getState().updateFiles(key, current => current.filter(item => item !== file))} onSend={() => void send()} onApply={applyModel} autoApprove={conversation.runtimeType === 'opencode' ? { available: Boolean(chat), enabled: conversation.openCodeAutoApprove } : undefined} onAutoApprove={async enabled => { await onPatch({ openCodeAutoApprove: enabled }); }} permissionControl={conversation.runtimeType === 'codex' ? <CodexPermissions agent={controlAgent} live={false} disabled={busy} onApply={applyPermissions} /> : undefined} statusText={planningComposerStatusText({ running, busy, status: dismissed ? undefined : chat?.status, updateFailure })} />
+        <ManualComposer key={conversation.id} surface="planning" agent={controlAgent} agents={conversations} native live={Boolean(chat) && !loadError} pending={busy} sendDisabled={!model} draft={preferences.draft} files={files} onDraft={value => update(key, { draft: value })} onAddFiles={addIncomingFiles} onRemoveFile={file => usePlanningChatStore.getState().updateFiles(key, current => current.filter(item => item !== file))} onSend={() => void send()} onApply={applyModel} permissionControl={permissions} statusText={planningComposerStatusText({ running, busy, status: dismissed ? undefined : chat?.status, updateFailure })} />
       </div>
     </div>
     <Dialog open={!!review} onOpenChange={open => { if (!open && !busy) setReview(undefined); }}>

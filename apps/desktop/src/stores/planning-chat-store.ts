@@ -1,12 +1,13 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
-import type { CodexPermissionMode, RuntimeType } from '@atris-agent-code/domain';
+import type { UnifiedPermissionMode, CodexPermissionMode, RuntimeType } from '@atris-agent-code/domain';
 import type { ManualQuestion, ManualToolItem } from '@/stores/manual-store';
 
 export interface PlanningConversation {
   id: string; title: string; workspaceId: string; planId: string;
   runtimeType: RuntimeType; catalogId: string; model: string; accountProfileId: string;
   reasoning?: string; createdAt: string; updatedAt: string; closedAt: string | null;
+  permissionMode?: UnifiedPermissionMode; policyRevision?: number;
   codexPermissionMode: CodexPermissionMode; openCodeAutoApprove: boolean;
 }
 export interface PlanningChatInput { id: string; text: string; catalogId: string; reasoning?: string; attachmentPaths?: string[] }
@@ -29,6 +30,7 @@ export interface PlanningQueuedMessage {
   error?: string | null;
 }
 export interface PlanningChatState {
+  activePermissionMode?: UnifiedPermissionMode;
   messages: PlanningChatMessage[]; proposals: PlanningChatProposal[];
   status: 'idle' | 'running' | 'complete' | 'failed' | 'cancelled' | 'interrupted';
   turnId: string | null; revision: number; error?: string; activity?: string;

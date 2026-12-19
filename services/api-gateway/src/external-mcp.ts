@@ -5,6 +5,7 @@ import { discover, discoveryNames } from './mcp-discovery';
 import { assetTools, createAssetRunner } from './mcp-assets';
 import { connectionRegistry, linkAllows, workerQueue, type Link } from './mcp-links';
 import type { Application } from 'express';
+import { installWorkerTeamRoutes } from './worker-team-routes';
 import type Database from 'better-sqlite3';
 import { createHash, randomUUID } from 'node:crypto';
 import { redactSensitiveString, redactSensitiveValue } from '@atris-agent-code/event-bus';
@@ -13,7 +14,7 @@ import { PLANNING_MCP_TOOLS, executePlanningMcpTool } from './planning-mcp-tools
 import { stableEndpoint } from './stable-mcp';
 import { openExternalMcp, type GrantStore } from './external-mcp-transport';
 import { QuickTunnel, type TunnelState } from './quick-tunnel';
-import { actionTools, executeAction, validateAction } from './external-mcp-actions';
+import { actionTools, executeAction, validateAction, isGitMutating } from './external-mcp-actions';
 
 type Args = Record<string, unknown>;
 type TunnelHandle = { start(): void; stop(): void };
@@ -375,7 +376,6 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
   }
   async function execute(chat:string, item:Job, signal:AbortSignal) {
     const link=session(chat);
-    const {cwd,workspaceId}=link;
     const args=JSON.parse(item.args);
     if(!linkAllows(link,item.name,args)) throw Error('Tool outside the session permissions.');
     if(item.name.startsWith('agent_')) {
@@ -388,6 +388,11 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
       const {assignmentId,...params}=args;
       return executeAction(assignments.scope(link,assignmentId,item.name,params),item.name,params,signal);
     }
+    return executeWorkspace(link,item,args,signal);
+  }
+
+  async function executeWorkspace(link:Link,item:Job,args:Args,signal:AbortSignal) {
+    const {cwd,workspaceId,id:chat}=link;
     if(assetTools.some(t=>t.name===item.name)) return runAsset(link,item.name,args,signal);
     switch(item.name) {
       case 'planning_handoff': return deps.handoff(workspaceId,requireText(args.planId,100),randomUUID());
@@ -554,6 +559,7 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
     const state=live.get(link.rootId);
     const context=readContext(link);
     return {
+      managedTeam:teams.hasTeam(chat,context),
       workerQuestions:link.kind==='worker'
         ? missionQuestionsFor(chat) : teams.pending(chat,context),
       readContext:context,
@@ -639,6 +645,11 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
   // This management surface is mounted behind the normal desktop auth/entitlement gates.
   const path='/api/manual/conversations/:id/mcp';
   app.route(path).get(handle).post(handle);
+  installWorkerTeamRoutes(app,path,req=>{
+    const link=session(String(req.params.id));
+    if(link.kind==='worker'||link.access!=='delegate') throw Error('Delegation unavailable.');
+    return teams.desktopTeam(link.id,readContext(link));
+  });
   async function handle(req:import('express').Request,res:import('express').Response) {
     res.setHeader('Cache-Control','no-store');
     try {
@@ -706,6 +717,26 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
   },cleanupIntervalMs);
   cleanup.unref();
   return {
+    planningOperations: {
+      tools: requests.filter(tool => !tool.name.startsWith('agent_')),
+      async execute(scope: {agentId:string; workspaceId:string; cwd:string; planId:string; readOnly:boolean;
+        autoEdit:boolean; signal:AbortSignal; approve:(tool:string,args:Args)=>Promise<void>}, name:string, args:Args) {
+        if (!this.tools.some(tool=>tool.name===name)) throw Error('Unknown planning operation.');
+        if (args.workspaceId !== undefined || args.cwd !== undefined || (args.planId !== undefined && args.planId !== scope.planId))
+          throw Error('Tool outside the current planning context.');
+        const link:Link={id:scope.agentId,rootId:scope.agentId,title:'Planning',kind:'planning',mode:'local',
+          access:'delegate',workspaceId:scope.workspaceId,planId:scope.planId,cwd:scope.cwd};
+        if (name==='planning_handoff') args={planId:scope.planId};
+        const read=readable.has(name) || name==='asset_read' || name==='workspace_git_diff' ||
+          (name==='workspace_git' && !isGitMutating(args));
+        if (scope.readOnly && !read) throw Error('Read-only planning turn.');
+        if (actionTools.some(t=>t.name===name)) validateAction(link.cwd,name,args);
+        scope.signal.throwIfAborted();
+        if (!read && !(scope.autoEdit && edits.has(name))) await scope.approve(name,args);
+        scope.signal.throwIfAborted();
+        return executeWorkspace(link,{id:randomUUID(),name,args:'',state:'running',result:null},args,scope.signal);
+      },
+    },
     dispatch(work:Parameters<typeof assignments.dispatch>[0]) {
       const link=session(work.linkId);
       if(temporaryRoots.has(link.rootId)) {

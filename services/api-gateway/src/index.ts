@@ -486,7 +486,7 @@ app.use(cors({
   },
 }));
 // Agent-only grants provide a narrower boundary than the desktop runtime token.
-installManualCoordinationCallRoute(app, express.json({limit:'32kb'}));
+installManualCoordinationCallRoute(app, express.json({limit:'256kb'}));
 app.use(planningMedia.middleware);
 app.use(createRuntimeTokenMiddleware(RUNTIME_TOKEN));
 const localApiRateLimiter = rateLimit({
@@ -746,6 +746,7 @@ const externalMcp = installExternalMcp(app, sqlite, { ...planningHandoffOptions,
     return { missionId: result.missionId, status: result.status };
   },
 });
+manualCoordination.planningOperations = externalMcp.planningOperations;
 runtimeHost.setExternalWorker(externalMcp.dispatch, missionId => {
   const row = sqlite.prepare("SELECT options FROM conversation_turns WHERE mission_id=? AND json_valid(options) AND json_type(options,'$.externalMcpRoles')='object' AND started_at IS NOT NULL ORDER BY rowid DESC LIMIT 1").get(missionId) as {options:string}|undefined;
   return row ? JSON.parse(row.options).externalMcpRoles : undefined;

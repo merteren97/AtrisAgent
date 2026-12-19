@@ -1645,6 +1645,24 @@ async function run() {
     });
     assert.equal(reloadedSwarm?.members.length, 3);
 
+    // Inactive history must not exhaust the roster across turns.
+    const rotation={...parent,agentId:'rotation-test'};
+    let oldest='';
+    for(let i=0;i<17;i++){
+      const item=await manager.spawn(rotation,{name:'test-'+i,instruction:'Check',cli:'Codex CLI'});
+      if(!i) oldest=String(item.id);
+      const done=await manager.awaitSubagents(rotation.agentId,{agentId:item.id,timeoutMs:3000});
+      assert.equal(done.completed,true);
+    }
+    assert.equal(manager.list(rotation.agentId).archivedCount,1);
+    assert.equal((manager.list(rotation.agentId).subagents as unknown[]).length,16);
+    assert(manager.readSubagentTranscript(rotation.agentId,oldest)?.messages.length);
+    const finished=(manager.list(rotation.agentId).subagents as {id:string}[])[0];
+    assert.throws(()=>manager.archiveSubagent(parent.agentId,finished.id),/Unknown worker/);
+    assert(manager.archiveSubagent(rotation.agentId,finished.id).archived);
+    assert(manager.readSubagentTranscript(rotation.agentId,finished.id)?.messages.length);
+    assert.equal(manager.list(rotation.agentId).archivedCount,2);
+
     console.log('Manual cross-CLI subagent tests passed.');
   } finally {
     await manager.closeAll();

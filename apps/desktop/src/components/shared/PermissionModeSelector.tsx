@@ -498,6 +498,7 @@ export interface PermissionModeSelectorProps {
   align?: 'start' | 'center' | 'end';
   side?: 'top' | 'bottom' | 'left' | 'right';
   compactTrigger?: boolean;
+  planningRevision?: number;
 }
 
 export interface PermissionModeTransitionParams {
@@ -520,6 +521,7 @@ export interface PermissionModeTransitionParams {
   t: (key: string, vars?: Record<string, string | number>) => string;
   onApplyMode?: PermissionModeSelectorProps['onApplyMode'];
   resolveUserId?: (explicitUserId?: string) => Promise<string | undefined>;
+  conversationPreference?: boolean;
   persistPreference?: (payload: Record<string, unknown>) => Promise<{
     preference: PermissionPreferenceResponse;
     effectivePolicy: EffectiveExecutionPolicy;
@@ -606,6 +608,7 @@ export async function executePermissionModeTransition(params: PermissionTransiti
     onLiveConfirmed?.(draftMode);
   }
 
+  if (params.conversationPreference) return;
   const saved = await persistPreference({
     scopeKey,
     scopeType,
@@ -847,7 +850,7 @@ export function PermissionModePopoverBody({
         </Button>
         {live && supportsAnyLiveTransition ? (
           <>
-            {runtimeType === 'codex' && (
+            {(runtimeType === 'codex' || !liveControlAvailable) && (
               <Button
                 type="button"
                 variant="outline"
@@ -912,6 +915,7 @@ export function PermissionModeSelector({
   align = 'end',
   side = 'top',
   compactTrigger = false,
+  planningRevision,
 }: PermissionModeSelectorProps) {
   const { t } = useI18n();
   const hasExplicitSupportedLiveModes = supportedLiveModes !== undefined;
@@ -953,12 +957,12 @@ export function PermissionModeSelector({
     setConfirmedLiveMode(liveMode);
     setPendingMode(null);
     setDraftMode(liveMode ?? initialMode);
-    setRevision(0);
+    setRevision(planningRevision ?? 0);
     setFullAccessConfirmed(false);
     setServerEffective(null);
     setError(undefined);
 
-    if (typeof window === 'undefined' || !scopeKey) return;
+    if (planningRevision !== undefined || typeof window === 'undefined' || !scopeKey) return;
     let cancelled = false;
     void apiRequest<PermissionPreferenceResponse>(
       `/permissions/preference?scopeKey=${encodeURIComponent(scopeKey)}&scopeType=${encodeURIComponent(scopeType)}`,
@@ -979,7 +983,7 @@ export function PermissionModeSelector({
     return () => {
       cancelled = true;
     };
-  }, [scopeKey, scopeType]);
+  }, [scopeKey, scopeType, planningRevision]);
 
   // Refresh live effective policy preview from backend while popover is open.
   useEffect(() => {
@@ -1091,6 +1095,7 @@ export function PermissionModeSelector({
         revision,
         t,
         onApplyMode,
+        conversationPreference: planningRevision !== undefined,
         onLiveConfirmed: (confirmedMode) => {
           setConfirmedLiveMode(confirmedMode);
         },
@@ -1211,11 +1216,11 @@ export function PermissionModeSelector({
           )}
         >
           <TriggerIcon className={cn('h-3.5 w-3.5 shrink-0', triggerIconClass)} />
-          <span className="truncate">{triggerText}</span>
+          {!(compactTrigger && scope === 'planning') && <span className="truncate">{triggerText}</span>}
           {showWarningDot && (
             <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" aria-hidden="true" />
           )}
-          <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
+          {!(compactTrigger && scope === 'planning') && <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />}
         </Button>
       </Popover.Trigger>
 
@@ -1224,7 +1229,8 @@ export function PermissionModeSelector({
           align={align}
           side={side}
           sideOffset={8}
-          className="z-50 max-h-[min(85vh,740px)] w-[min(400px,calc(100vw-1.5rem))] overflow-y-auto rounded-xl border border-border bg-popover p-3 text-popover-foreground shadow-xl outline-none"
+          collisionPadding={8}
+          className="z-50 max-h-[min(85vh,740px,var(--radix-popover-content-available-height))] w-[min(400px,calc(100vw-1.5rem))] overflow-y-auto rounded-xl border border-border bg-popover p-3 text-popover-foreground shadow-xl outline-none"
         >
           <PermissionModePopoverBody
             runtimeType={runtimeType}

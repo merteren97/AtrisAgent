@@ -397,6 +397,8 @@ const tools = [
 ];
 
 const manualTools = [
+  ...tools.filter(tool => tool.name === 'workspace_get_rules'),
+  ...['agent_status','agent_result'].map(name=>({name,description:'Read state and available output of one managed worker in this chat.',inputSchema:{type:'object',properties:{agentId:{type:'string'}},required:['agentId']}})),
   {name:'workspace_get_state',description:'List active agents and file claims in your workspace.',inputSchema:{type:'object',properties:{}}},
   {name:'workspace_join',description:'Announce your task summary to agents in the workspace.',inputSchema:{type:'object',properties:{summary:{type:'string'}},required:['summary']}},
   {name:'workspace_claim_paths',description:'Claim workspace-relative paths atomically before editing. Stop on conflicts.',inputSchema:{type:'object',properties:{paths:{type:'array',items:{type:'string'}},intent:{type:'string'}},required:['paths','intent']}},
@@ -516,7 +518,7 @@ if (manual && !workerOnly) {
 
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const controller = new AbortController();
-  const requestTimeoutMs = request.params.name === 'agent_await'
+  const requestTimeoutMs = request.params.name === 'agent_await' || (manual && /^(workspace_|asset_|mission_|plan_|planning_|board_)/.test(request.params.name))
     ? 130_000
     : request.params.name.startsWith('github__')
       ? 65_000
