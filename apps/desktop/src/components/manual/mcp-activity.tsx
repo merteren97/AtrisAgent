@@ -692,7 +692,7 @@ export function McpReview({ pending, busy, decide, allowReads, allowAll, session
   const reads = current.readEligible ? pending.filter(job => job.readEligible).reverse() : [];
   const ids = reads.map(job => job.id);
   const displayed = reads.length ? reads : [current];
-  const allowAllIds = pending.filter(job => job.currentContext).map(job => job.id);
+  const allowAllIds = displayed.filter(job => job.currentContext).map(job => job.id);
   const warning = ['agent_spawn', 'agent_send_message'].includes(current.name)
     ? t('Check the instructions and access level. A CLI worker can act in your workspace.')
     : ['mission_start', 'planning_handoff'].includes(current.name)
@@ -703,12 +703,12 @@ export function McpReview({ pending, busy, decide, allowReads, allowAll, session
         ? t('Commands run as your local user. The output is shared with the client.')
         : t('Results are shared with the connected client.');
   return (
-    <div className="space-y-2 rounded-xl border border-primary/35 bg-card p-3 text-xs">
+    <div className="space-y-2.5 rounded-2xl border border-primary/25 bg-card p-3 text-xs shadow-sm">
       <h2 className="flex items-center gap-2 font-semibold">
         <ShieldCheck className="size-4 text-primary" />
         {t('Review request · {count} pending', { count: pending.length })}
       </h2>
-      <ol className="max-h-32 divide-y divide-border overflow-auto rounded-lg bg-background px-3">
+      <ol className="max-h-32 divide-y divide-border overflow-auto rounded-lg border bg-muted/40 px-3">
         {displayed.map(job => (
           <li key={job.id} className="flex flex-wrap items-baseline gap-x-3 py-1.5">
             <strong className="font-medium">{t(label(job))}</strong>
@@ -718,7 +718,9 @@ export function McpReview({ pending, busy, decide, allowReads, allowAll, session
           </li>
         ))}
       </ol>
-      <p className="leading-4 text-muted-foreground">{(reads.length && allowReads && sessionNotice) || warning}</p>
+      <p className={['workspace_git','workspace_run_command','agent_spawn','mission_start','planning_handoff'].includes(current.name)
+        ? 'rounded-lg border-l-2 border-amber-500 bg-amber-500/10 px-2.5 py-2 leading-5'
+        : 'leading-5 text-muted-foreground'}>{(reads.length && allowReads && sessionNotice) || warning}</p>
       <div className="flex flex-wrap items-center gap-2">
         <Button size="sm" variant="outline" disabled={busy} onClick={() => decide(current.id, false)}>
           {reads.length > 1 ? t('Deny first') : t('Deny')}
@@ -736,7 +738,7 @@ export function McpReview({ pending, busy, decide, allowReads, allowAll, session
             {t('Allow reads for session')}
           </Button>
         )}
-        {allowAll && <AllowAllControl key={JSON.stringify(allowAllIds)} busy={busy} onConfirm={editsOnly => allowAll(allowAllIds, editsOnly)} />}
+        {allowAll && allowAllIds.length > 0 && <AllowAllControl key={JSON.stringify(allowAllIds)} busy={busy} onConfirm={editsOnly => allowAll(allowAllIds, editsOnly)} />}
       </div>
     </div>
   );

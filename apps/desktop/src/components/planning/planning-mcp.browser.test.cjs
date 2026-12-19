@@ -249,7 +249,19 @@ async function run() {
     await pin.getByText(/Actions · 2/).click({timeout:4000});
     await pin.getByText(/Subagents · 1/).click({timeout:4000});
     assert.equal(await page.locator('[data-turn-activity=inline]').count(),0);
+    const assertAligned = async host => {
+      const edges=await host.evaluate(node=>['[data-turn-activity=pinned] > details','form > div'].map(selector=>{
+        const rect=node.querySelector(selector).getBoundingClientRect();
+        return [rect.left,rect.right];
+      }));
+      assert.deepEqual(edges[0],edges[1],JSON.stringify(edges));
+    };
+    await assertAligned(page.locator('#fixture'));
     await shot('pinned');
+    await page.getByRole('button',{name:'Chat context and recovery'}).click();
+    await page.getByText('Latest turn calls').waitFor();
+    await shot('planning-context');
+    await page.keyboard.press('Escape');
     await page.setViewportSize({width:320,height:630});
     await fits();
     const transcript=page.locator('[data-chat-message]').first();
@@ -262,6 +274,7 @@ async function run() {
     await page.getByRole('button',{name:'Latest messages'}).waitFor({timeout:4000});
     await pin.getByText(/Actions · 2/).click();
     await pin.getByText(/Subagents · 1/).click();
+    await assertAligned(page.locator('#fixture'));
     await shot('pinned-narrow');
     await page.getByRole('button',{name:'Latest messages'}).click();
     await page.getByRole('button',{name:'Latest messages'}).waitFor({state:'hidden',timeout:4000});
@@ -307,6 +320,29 @@ async function run() {
     await page.evaluate(()=>window.activity('running'));
     await rail.getByText(/Working/).first().waitFor({timeout:4000});
     assert.equal(await rail.evaluate(el=>el.open),false);
+    await page.evaluate(async()=>{
+      const {default:React}=await import('/node_modules/.vite/deps/react.js');
+      const client=await import('/node_modules/.vite/deps/react-dom_client.js');
+      const {ManualComposer}=await import('/src/components/manual/manual-composer.tsx');
+      const {TurnProcessView}=await import('/src/components/shared/TurnProcessView.tsx');
+      document.documentElement.classList.add('dark');
+      const host=document.createElement('div');
+      host.className='bg-background';
+      document.body.prepend(host);
+      host.id='manual-alignment';
+      const agent={id:'codex',runtimeType:'codex',name:'Codex',model:'GPT-5.3 Codex',codexPermissionMode:'approve-for-me'};
+      (client.default||client).createRoot(host).render(React.createElement(React.Fragment,null,
+        React.createElement(TurnProcessView,{pinned:'manual',settled:true,tools:[{id:'read',name:'read_file',summary:'Read workspace',status:'completed'}]}),
+        React.createElement(ManualComposer,{agent,agents:[agent],native:true,live:false,pending:false,draft:'',files:[]})
+      ));
+    });
+    const manual=page.locator('#manual-alignment');
+    await manual.locator('form').waitFor({timeout:5000});
+    for (const width of [1242,768,360]) {
+      await page.setViewportSize({width,height:760});
+      await assertAligned(manual);
+      if(width===1242) await manual.screenshot({path:path.join(output,'manual-alignment.png'),animations:'disabled'});
+    }
     assert.deepEqual(errors, []);
     console.log('PASS Planning MCP provider, arrow navigation, close/reopen, plan isolation and layout');
   } finally {

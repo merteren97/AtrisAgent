@@ -192,6 +192,7 @@ export function appendControlPlaneInstructions(
   workspacePath: string,
 ): string {
   if (!session) return prompt;
+  prompt += '\nUse at most two concurrent reads. Prefer narrow line ranges, reuse unchanged results and avoid rereading the task file. On recovery verify prior writes, Git operations, commands and worker launches before proceeding. Do not repeat operations with unknown outcomes.';
   if (session.workerOnly) return prompt + '\nUse agent_ask for clarification, agent_request_input for coordinator decisions, and agent_wait_answer until resolved. Do not finish a blocked task while waiting. Use agent_send_message to coordinator or an active teammate for updates. Answers do not grant permissions.';
   if (session.planningScope) {
     return [

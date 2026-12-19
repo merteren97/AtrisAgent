@@ -5,7 +5,8 @@ import { ExternalMcpChat } from './external-mcp';
 import { Unplug, Bot, Code2, MessageSquare, Plus, Square, X, Loader2, RotateCcw, ImagePlus } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { RuntimeBrandIcon, RUNTIME_BRANDS } from '@/components/runtime/runtime-brand-icon';
-import { useManualStore, type ManualAgent, type ManualMessage, type ManualQuestion, type ManualQueuedPrompt } from '@/stores/manual-store';
+import { usePlanningStore } from '@/stores/planning-store';
+import { supportsChat, useManualStore, type ManualAgent, type ManualMessage, type ManualQuestion, type ManualQueuedPrompt } from '@/stores/manual-store';
 import { useMissionStore } from '@/stores/mission-store';
 import { useWorkspaceStore } from '@/stores/workspace-store';
 import { useAccountStore, type DiscoveredModel } from '@/stores/account-store';
@@ -28,6 +29,7 @@ import { ManualAgentSwitcher } from './manual-agent-switcher';
 import { ManualMemory } from './manual-memory';
 import { findMatchingArtifact, ManualChatContent } from './manual-chat-content';
 import { LatestMessagesButton, LoadOlderMessages, useChatHistoryScroll } from '@/components/chat/chat-history';
+import { ChatContextControl } from '@/components/shared/ChatContextControl';
 import { TurnProcessView } from '@/components/shared/TurnProcessView';
 import { ChatChangeSummary } from '@/components/chat/chat-change-summary';
 import { useManualChatHistory } from './use-manual-chat-history';
@@ -52,7 +54,6 @@ const EMPTY_QUEUED: ManualQueuedPrompt[] = [];
 const MESSAGE_ROW_STYLE: CSSProperties = { contentVisibility: 'auto', containIntrinsicSize: 'auto 120px' };
 const OPTIMISTIC_BUSY_MS = 4500;
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
-const supportsChat = (kind?: string) => ['claude_code', 'codex', 'opencode', 'antigravity'].includes(kind || '');
 const cliName = (kind: string) => ({ claude_code: 'Claude Code', codex: 'Codex', opencode: 'OpenCode', antigravity: 'Antigravity', openai_compatible: 'Local / API' }[kind] || kind);
 const selectStyle = 'h-9 w-full min-w-0 rounded-md border border-input bg-background px-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
 
@@ -191,6 +192,27 @@ function ConnectedManualComposer(
       onDraft={value => setDraft(agentId, value)}
       onRemoveFile={file => updateAttachments(agentId, current => current.filter(item => item !== file))}
     />
+  );
+}
+
+function PlanSuggestion({ conversationId, agentId, workspaceId }: {
+  conversationId: string;
+  agentId: string;
+  workspaceId: string;
+}) {
+  const { t } = useI18n();
+  const source = usePlanningStore(state => state.sources[`manual:${conversationId}`]);
+  const hasDraft = useManualStore(state => Boolean(state.drafts[agentId]));
+  if (!source?.snapshotPath || source.workspaceId !== workspaceId || hasDraft) return null;
+
+  const folder = source.snapshotPath.replace(/[\\/]+$/, '');
+  const file = folder + (folder.includes('\\') ? '\\' : '/') + 'plan.md';
+  const label = t('Analyze plan.md');
+  return (
+    <Button type="button" size="sm" variant="outline" className="rounded-full border-primary/40 bg-primary/10 text-xs text-foreground"
+      title={file} onClick={() => useManualStore.getState().setDraft(agentId, `${label} — ${file}`)}>
+      {label}
+    </Button>
   );
 }
 
@@ -914,7 +936,9 @@ export function ManualWorkspace() {
                   {hasOlder ? <LoadOlderMessages onLoad={loadOlder} loading={status?.loading} error={status?.pageError} />
                     : truncated && <p className="text-xs text-muted-foreground">{t('Showing recent messages from this long session.')}</p>}
                   {historyLoading && <p role="status" className="text-xs text-muted-foreground">{t('Syncing Codex history… Displayed messages remain available while records arrive.')}</p>}
-                  {!messages.length && <div className="py-8"><RuntimeBrandIcon runtimeId={agent.runtimeType} className="mb-4 h-9 w-9 text-foreground" /><h3 className="text-xl font-semibold tracking-tight">{t('What would you like to work on?')}</h3><p className="mt-2 max-w-lg text-sm leading-6 text-muted-foreground">{t('Message {name}, choose a model in the composer, or open Code for the live terminal. Each agent keeps its own conversation.', { name: agent.name })}</p><div className="mt-5 flex flex-wrap gap-2">{['Explore this project', 'Review recent changes', 'Help me plan a task'].map(prompt => <Button key={prompt} size="sm" variant="outline" className="rounded-full text-xs" onClick={() => setDraft(agent.id, t(prompt))}>{t(prompt)}</Button>)}</div></div>}
+                  {!messages.length && <div className="py-8"><RuntimeBrandIcon runtimeId={agent.runtimeType} className="mb-4 h-9 w-9 text-foreground" /><h3 className="text-xl font-semibold tracking-tight">{t('What would you like to work on?')}</h3><p className="mt-2 max-w-lg text-sm leading-6 text-muted-foreground">{t('Message {name}, choose a model in the composer, or open Code for the live terminal. Each agent keeps its own conversation.', { name: agent.name })}</p><div className="mt-5 flex flex-wrap gap-2">
+                    {workspaceId && !historyLoading && <PlanSuggestion conversationId={conversation.id} agentId={agent.id} workspaceId={workspaceId} />}
+                    {['Explore this project', 'Review recent changes', 'Help me plan a task'].map(prompt => <Button key={prompt} size="sm" variant="outline" className="rounded-full text-xs" onClick={() => setDraft(agent.id, t(prompt))}>{t(prompt)}</Button>)}</div></div>}
                     {groupedTurns.map((turn, index) => {
                       const prevTurn = index > 0 ? groupedTurns[index - 1] : undefined;
                       const prevRole = prevTurn ? (prevTurn.kind === 'message' ? prevTurn.message.role : 'assistant') : undefined;
@@ -1001,9 +1025,14 @@ export function ManualWorkspace() {
               </div>
             </div>
             </div>
-            {pinnedTurn && <TurnProcessView pinned key={agent.id + ':' + turnRenderKeys[turnRenderKeys.length - 1]}
-              steps={pinnedTurn.processSteps} swarm={snapshot?.swarm} onOpenSubagent={handleOpenSubagent}
-              settled={pinnedTurn.failed || !live || observation?.state === 'completed' || observation?.state === 'ready'} />}
+            {messages.length > 0 && <TurnProcessView pinned="manual" key={agent.id + ':' + turnRenderKeys[turnRenderKeys.length - 1]}
+              contextControl={<ChatContextControl entries={messages} disabled={Boolean(pending)}
+                prepare={text=>{
+                  const prior=useManualStore.getState().drafts[agent.id];
+                  setDraft(agent.id,prior ? prior+'\n\n'+text : text);
+                }}/>}
+              steps={pinnedTurn?.processSteps} swarm={snapshot?.swarm} onOpenSubagent={handleOpenSubagent}
+              settled={pinnedTurn?.failed || !live || observation?.state === 'completed' || observation?.state === 'ready'} />}
             {scroll.detached && <div className="flex shrink-0 justify-center pb-1"><LatestMessagesButton onClick={scroll.jumpToLatest} /></div>}
             <ChatChangeSummary endpoint={`/manual/conversations/${encodeURIComponent(conversation.id)}/changes?summary=1`} />
              {supportsChat(agent.runtimeType) && (

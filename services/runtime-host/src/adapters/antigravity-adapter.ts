@@ -27,7 +27,12 @@ import type {
 } from '@atris-agent-code/domain';
 import { appendStagedAttachmentsToPrompt, BaseRuntimeAdapter, resolveAdapterAccessMode, stageWorkspaceAttachments, type SessionContinuityCapabilities, type SpawnAgentOptions } from './base-adapter';
 import { translatePermissionForRuntime } from '../permission-translator';
-import { parseAntigravityStreamLine } from './antigravity-stream';
+import {
+  extractAntigravityStderrDiagnostics,
+  formatAntigravityErrorDiagnostics,
+  isUnityMcpToolName,
+  parseAntigravityStreamLine,
+} from './antigravity-stream';
 import {
   AntigravityStreamTransport,
   MAX_TURN_OUTPUT_CHARS,
@@ -1676,13 +1681,21 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
 
         this.emitEvent({ id: crypto.randomUUID(), type: 'agent_tool_call', missionId: context.missionId, taskId: context.taskId, agentInstanceId: sessionId, toolName, args: parsed.args || {}, ...correlation, timestamp });
         if (isToolDone) {
+          let toolResult = parsed.error || parsed.output || '';
+          if (isToolError && isUnityMcpToolName(toolName) && !toolResult.includes('[Unity MCP tool error')) {
+            toolResult = toolResult
+              ? `[Unity MCP tool error: ${toolName}] ${redactSecrets(toolResult)}`
+              : `[Unity MCP tool error: ${toolName}] Tool execution failed.`;
+          } else if (isToolError && toolResult) {
+            toolResult = redactSecrets(toolResult);
+          }
           this.emitEvent({
             id: crypto.randomUUID(),
             type: 'tool_call_completed',
             missionId: context.missionId,
             agentInstanceId: sessionId,
             toolName,
-            result: parsed.error || parsed.output || '',
+            result: toolResult,
             success: !isToolError,
             ...correlation,
             timestamp,
@@ -1719,9 +1732,32 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
       this.recordProviderUsage(sessionId, parsed.raw);
       if (this.terminalSessions.has(sessionId)) return;
       if (!parsed.success) {
+        let errorMessage = parsed.error || `Antigravity task failed${parsed.status ? ` (${parsed.status})` : ''}`;
+        const hasStructuredStreamDetails = Boolean(
+          parsed.errorDiagnostics
+          && parsed.errorDiagnostics.fieldViolations.length > 0,
+        );
+        if (!hasStructuredStreamDetails) {
+          const stderr = this.stderrBuffers.get(sessionId)?.trim();
+          const stderrDiag = stderr ? extractAntigravityStderrDiagnostics(stderr) : undefined;
+          // A tool-level Unity failure in stderr must not replace the terminal model error.
+          if (stderrDiag && !stderrDiag.isUnityMcpToolError && (stderrDiag.isInvalidArgument || stderrDiag.fieldViolations.length > 0)) {
+            const formattedStderr = formatAntigravityErrorDiagnostics(stderrDiag);
+            if (formattedStderr && !errorMessage.includes(formattedStderr)) {
+              const streamAlreadyHasCode = Boolean(
+                parsed.errorCode !== undefined
+                || parsed.errorStatus
+                || /\b(?:INVALID_ARGUMENT|400)\b/i.test(errorMessage),
+              );
+              errorMessage = streamAlreadyHasCode
+                ? `${errorMessage} | ${formattedStderr}`
+                : formattedStderr;
+            }
+          }
+        }
         this.recordTerminalOutcome(sessionId, {
           kind: 'failed',
-          error: redactSecrets(parsed.error || `Antigravity task failed${parsed.status ? ` (${parsed.status})` : ''}`),
+          error: redactSecrets(errorMessage),
         });
         return;
       }
@@ -1875,7 +1911,10 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
     if (this.terminalSessions.has(sessionId) || this.isSessionCancelled(sessionId)) return;
 
     const stderr = this.stderrBuffers.get(sessionId)?.trim();
-    const detail = stderr ? `\n${stderr}` : '';
+    const stderrDiag = stderr ? extractAntigravityStderrDiagnostics(stderr) : undefined;
+    const detail = stderrDiag
+      ? `\n${formatAntigravityErrorDiagnostics(stderrDiag)}`
+      : (stderr ? `\n${stderr}` : '');
     if (code === 0) {
       const result = this.accumulatedOutputBySession.get(sessionId)?.trim() || this.lastOutputBySession.get(sessionId)?.trim() || 'Antigravity task completed';
       this.recordTerminalOutcome(sessionId, { kind: 'completed', result }, false);

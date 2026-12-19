@@ -43,6 +43,54 @@ type Live = {
 const DEFAULT_IDLE_TIMEOUT_MS = 30 * 60_000;
 const DEFAULT_WORKER_GRACE_MS = 5_000;
 const DEFAULT_CLEANUP_INTERVAL_MS = 1_000;
+const MAX_CONCURRENT_WORKSPACE_READS = 2;
+const LARGE_READ_THRESHOLD_BYTES = 4096;
+const MAX_READ_FINGERPRINTS_PER_CHAT = 64;
+const WORKSPACE_READ_TOOLS = new Set([
+  'workspace_read_range','workspace_file_info','workspace_list_files','workspace_search',
+  'workspace_read_file','workspace_read_files','workspace_tree','workspace_git_diff','asset_read',
+]);
+function isWorkspaceRead(name:string, args:Args): boolean {
+  return WORKSPACE_READ_TOOLS.has(name) || (name==='workspace_git' && !isGitMutating(args));
+}
+function canonicalizeValue(value:unknown): unknown {
+  if(Array.isArray(value)) return value.map(canonicalizeValue);
+  if(value && typeof value==='object') {
+    return Object.fromEntries(
+      Object.entries(value as Record<string,unknown>)
+        .sort(([a],[b])=>a.localeCompare(b))
+        .map(([k,v])=>[k,canonicalizeValue(v)]),
+    );
+  }
+  return value;
+}
+function readRequestKey(name:string, args:Args): string {
+  return createHash('sha256').update(JSON.stringify([name,canonicalizeValue(args)])).digest('hex');
+}
+function duplicateReadHint(name:string, repeatCount:number, bytes:number): string {
+  const base=`Repeated identical read #${repeatCount} of this ${name} result (${bytes} bytes unchanged).`;
+  switch(name) {
+    case 'workspace_read_file':
+      return `${base} Reuse prior context, or use workspace_read_range / workspace_file_info for targeted checks.`;
+    case 'workspace_read_files':
+      return `${base} Reuse prior context or request only changed paths.`;
+    case 'workspace_read_range':
+      return `${base} Reuse prior context or adjust startLine/endLine.`;
+    case 'workspace_tree':
+    case 'workspace_list_files':
+      return `${base} Reuse prior listing or narrow the path/depth.`;
+    case 'workspace_search':
+      return `${base} Reuse prior matches or refine the query/path.`;
+    default:
+      return `${base} Reuse prior context instead of re-reading unchanged data.`;
+  }
+}
+function attachReadHint(value:unknown, hint:string): unknown {
+  if(value && typeof value==='object' && !Array.isArray(value)) {
+    return {...(value as Record<string,unknown>), _hint: hint};
+  }
+  return value;
+}
 const POLLING_TOOLS = new Set(['task_status', 'task_list', 'chat_history', 'worker_next', 'session_list', 'session_tools']);
 const str = {type:'string',minLength:1,maxLength:12000};
 const tool = (name:string, description:string, properties:Args={}, required=Object.keys(properties)) =>
@@ -222,9 +270,10 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
     teams.closeRoot(chat);
     const current = live.get(chat);
     for(const target of reads.keys()) {
-      try { if(session(target).rootId===chat) abortReads(target); }
-      catch { abortReads(target); }
+      try { if(session(target).rootId===chat) { abortReads(target); clearReadState(target); } }
+      catch { abortReads(target); clearReadState(target); }
     }
+    clearReadState(chat);
     for(const target of current?.allGrants.keys()??[]) revoke(target,current);
     live.delete(chat);
     current?.transport?.close();
@@ -420,6 +469,88 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
         return executeAction(cwd,item.name,args,signal);
     }
   }
+  type ReadSlotWaiter = { signal:AbortSignal; resolve:()=>void; reject:(error:unknown)=>void; onAbort:()=>void };
+  type ReadLimiterState = { active:number; queue:ReadSlotWaiter[] };
+  type ReadFingerprint = { contentHash:string; count:number; bytes:number };
+  type ReadHistoryEntry = { context?:string; entries:Map<string,ReadFingerprint> };
+  const readLimiters=new Map<string,ReadLimiterState>();
+  const readHistory=new Map<string,ReadHistoryEntry>();
+  function clearReadState(chat:string) {
+    readHistory.delete(chat);
+  }
+  async function acquireReadSlot(chat:string, signal:AbortSignal): Promise<()=>void> {
+    signal.throwIfAborted();
+    let state=readLimiters.get(chat);
+    if(!state) {
+      state={active:0, queue:[]};
+      readLimiters.set(chat,state);
+    }
+    if(state.active<MAX_CONCURRENT_WORKSPACE_READS) {
+      state.active++;
+    } else {
+      await new Promise<void>((resolve,reject)=>{
+        const waiter:ReadSlotWaiter={
+          signal, resolve, reject,
+          onAbort:()=>{
+            const idx=state!.queue.indexOf(waiter);
+            if(idx>=0) state!.queue.splice(idx,1);
+            if(!state!.active && !state!.queue.length) readLimiters.delete(chat);
+            reject(signal.reason ?? new Error('Read cancelled.'));
+          },
+        };
+        signal.addEventListener('abort',waiter.onAbort,{once:true});
+        state!.queue.push(waiter);
+      });
+    }
+    let released=false;
+    return ()=>{
+      if(released) return;
+      released=true;
+      const current=readLimiters.get(chat);
+      if(!current) return;
+      current.active=Math.max(0,current.active-1);
+      while(current.active<MAX_CONCURRENT_WORKSPACE_READS && current.queue.length) {
+        const next=current.queue.shift()!;
+        next.signal.removeEventListener('abort',next.onAbort);
+        if(next.signal.aborted) {
+          next.reject(next.signal.reason ?? new Error('Read cancelled.'));
+          continue;
+        }
+        current.active++;
+        next.resolve();
+      }
+      if(!current.active && !current.queue.length) readLimiters.delete(chat);
+    };
+  }
+  function noteReadResult(chat:string, context:string|undefined, name:string, args:Args, serialized:string): string|undefined {
+    const bytes=Buffer.byteLength(serialized,'utf8');
+    const contentHash=createHash('sha256').update(serialized).digest('hex');
+    const key=readRequestKey(name,args);
+    let bucket=readHistory.get(chat);
+    if(!bucket || bucket.context!==context) {
+      bucket={context, entries:new Map()};
+      // Planning agent IDs can change each turn. Bound idle histories even without a detach event.
+      if (readHistory.size >= 256) {
+        const oldest = readHistory.keys().next().value;
+        if (oldest !== undefined) readHistory.delete(oldest);
+      }
+      readHistory.set(chat,bucket);
+    }
+    const previous=bucket.entries.get(key);
+    bucket.entries.delete(key);
+    const sameContent=previous?.contentHash===contentHash;
+    const count=sameContent ? previous.count+1 : 1;
+    bucket.entries.set(key,{contentHash,count,bytes});
+    while(bucket.entries.size>MAX_READ_FINGERPRINTS_PER_CHAT) {
+      const oldest=bucket.entries.keys().next().value;
+      if(oldest===undefined) break;
+      bucket.entries.delete(oldest);
+    }
+    if(count>=2 && bytes>=LARGE_READ_THRESHOLD_BYTES) {
+      return duplicateReadHint(name,count,bytes);
+    }
+    return undefined;
+  }
   const reads=new Map<string,Set<AbortController>>();
   function abortReads(chat:string) {
     for(const controller of reads.get(chat)??[]) controller.abort();
@@ -430,15 +561,24 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
     db.prepare("UPDATE external_jobs SET state='running' WHERE chat=? AND id=?").run(chat,item.id);
     active.add(controller);
     reads.set(chat,active);
+    const parsedArgs=JSON.parse(item.args) as Args;
+    const workspaceRead=isWorkspaceRead(item.name,parsedArgs);
+    let releaseSlot:(()=>void)|undefined;
     let state='completed', result:string;
     try {
       if(context!==readContext(session(chat))) throw Error('Read authorization expired.');
-      result=safe(await execute(chat,item,controller.signal));
+      if(workspaceRead) releaseSlot=await acquireReadSlot(chat,controller.signal);
       if(controller.signal.aborted || context!==readContext(session(chat))) throw Error('Read authorization expired.');
+      const rawValue=await execute(chat,item,controller.signal);
+      if(controller.signal.aborted || context!==readContext(session(chat))) throw Error('Read authorization expired.');
+      const rawSerialized=safe(rawValue);
+      const hint=workspaceRead ? noteReadResult(chat,context,item.name,parsedArgs,rawSerialized) : undefined;
+      result=hint ? safe(attachReadHint(rawValue,hint)) : rawSerialized;
     } catch(error) {
       state=controller.signal.aborted?'cancelled':'failed';
       result=safe(String(error));
     } finally {
+      releaseSlot?.();
       active.delete(controller);
       if(!active.size) { reads.delete(chat); queueMicrotask(()=>drain(chat)); }
       try { touch(session(chat).rootId); } catch {}
@@ -449,6 +589,7 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
   function revoke(chat:string,state:Live|undefined) {
     if(state?.allGrants.delete(chat)) running.get(chat)?.abort();
     state?.readGrants.delete(chat);
+    clearReadState(chat);
     abortReads(chat);
   }
 
@@ -734,7 +875,21 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
         scope.signal.throwIfAborted();
         if (!read && !(scope.autoEdit && edits.has(name))) await scope.approve(name,args);
         scope.signal.throwIfAborted();
-        return executeWorkspace(link,{id:randomUUID(),name,args:'',state:'running',result:null},args,scope.signal);
+        const workspaceRead=isWorkspaceRead(name,args);
+        let releaseSlot:(()=>void)|undefined;
+        try {
+          if(workspaceRead) releaseSlot=await acquireReadSlot(scope.agentId,scope.signal);
+          scope.signal.throwIfAborted();
+          const rawValue=await executeWorkspace(link,{id:randomUUID(),name,args:'',state:'running',result:null},args,scope.signal);
+          scope.signal.throwIfAborted();
+          if(workspaceRead) {
+            const hint=noteReadResult(scope.agentId,scope.planId,name,args,safe(rawValue));
+            if(hint) return attachReadHint(rawValue,hint);
+          }
+          return rawValue;
+        } finally {
+          releaseSlot?.();
+        }
       },
     },
     dispatch(work:Parameters<typeof assignments.dispatch>[0]) {
@@ -757,5 +912,6 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
     clearInterval(cleanup);
     for(const chat of live.keys()) stop(chat);
     for(const controller of running.values()) controller.abort();
+    readHistory.clear();
   }};
 }

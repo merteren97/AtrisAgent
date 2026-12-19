@@ -14,6 +14,8 @@ import type {
   WorkerTermination,
 } from '@atris-agent-code/domain';
 
+export const supportsChat = (kind?: string) => ['claude_code', 'codex', 'opencode', 'antigravity'].includes(kind || '');
+
 export interface ManualAgent {
   id: string; conversationId: string; name: string; catalogId: string; runtimeType: RuntimeType;
   reasoning?: string; model: string; accountProfileId: string; providerSessionId: string; cwd: string; createdAt: string;

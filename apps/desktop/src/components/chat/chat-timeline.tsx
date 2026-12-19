@@ -6,6 +6,7 @@ import { EventCard } from './event-card';
 import { ActivityGroup } from './activity-group';
 import { ThinkingStrip } from './thinking-strip';
 import { ToolCallRow, toolCallStatus, toolName } from './tool-call-row';
+import { useOrchestratorPreferences } from '@/stores/orchestrator-preferences-store';
 import { useMissionStore, type TimelineItem } from '@/stores/mission-store';
 import { useWorkspaceStore } from '@/stores/workspace-store';
 import { useAgentStore } from '@/stores/agent-store';
@@ -16,6 +17,7 @@ import { OrchestratorQuestions } from '@/components/orchestrator/orchestrator-qu
 import { OrchestratorWorkCard } from '@/components/orchestrator/orchestrator-work-card';
 import { useAccountStore } from '@/stores/account-store';
 import { useI18n } from '@/stores/language-store';
+import { ChatContextControl } from '@/components/shared/ChatContextControl';
 import { TurnProcessView, type TurnProcessStep } from '@/components/shared/TurnProcessView';
 import { ArtifactPreviewDialog, type SharedToolArtifact, type SharedToolItem } from '@/components/shared/ArtifactPreviewDialog';
 
@@ -303,6 +305,12 @@ export function ChatTimeline() {
   }), [detailMode, timeline]);
   const renderTimeline = useMemo(() => prepareTimeline(visibleTimeline, liveMission && detailMode !== 'summary'), [detailMode, liveMission, visibleTimeline]);
   const activity = useMemo(() => splitLatestActivity(renderTimeline), [renderTimeline]);
+  const {draft,setDraft}=useOrchestratorPreferences();
+  const contextEntries=useMemo(()=>[
+    ...visibleTimeline.filter(item=>item.type!=='event'||item.eventType==='agent_error')
+      .map(item=>({role:item.type,content:item.content})),
+    ...activity.steps.map(step=>({role:'activity',thinking:step.thinking,tools:step.tools})),
+  ],[visibleTimeline,activity]);
   const timelineWindow = useMemo(() => tailWindow(activity.history, visibleEntryCount), [activity, visibleEntryCount]);
 
   useEffect(() => {
@@ -566,7 +574,10 @@ export function ChatTimeline() {
         cwd={activeWorkspace?.path}
         onClose={() => setOpenArtifact(null)}
       />
-      <TurnProcessView pinned key={activeMissionId + ':' + activity.key} steps={activity.steps} settled={!liveMission}
+      <TurnProcessView pinned="orchestrator"
+        contextControl={activeMissionId && contextEntries.length ? <ChatContextControl entries={contextEntries}
+          prepare={text=>setDraft(draft?draft+'\n\n'+text:text)}/> : undefined}
+        key={activeMissionId + ':' + activity.key} steps={activity.steps} settled={!liveMission}
         renderAction={id => {
           const item = activity.actions.get(id);
           return item && <ToolCallRow key={id} item={item} />;
