@@ -70,6 +70,7 @@ export interface PreparedControlPlaneSession {
   token: string;
   expiresAt: string;
   workerOnly?: boolean;
+  planningCoordinator?: boolean;
   serverName: typeof ATRIS_MCP_SERVER_NAME | typeof ATRIS_PLANNING_MCP_SERVER_NAME;
   planningScope?: RuntimePlanningScope;
   runtimeToken?: string;
@@ -130,6 +131,14 @@ export function configureRuntimeControlPlaneBridge(config?: RuntimeControlPlaneB
 }
 
 export function prepareControlPlaneSession(options: SpawnAgentOptions, agentInstanceId: string): PreparedControlPlaneSession | undefined {
+  if (options.planningCoordinator && options.planningScope && bridgeConfig) {
+    return {
+      planningCoordinator: true, planningScope: options.planningScope,
+      endpoint: bridgeConfig.endpoint, bridgeScriptPath: bridgeConfig.bridgeScriptPath,
+      token: options.planningCoordinator(), runtimeToken: bridgeConfig.runtimeToken,
+      serverName: ATRIS_PLANNING_MCP_SERVER_NAME, expiresAt: new Date(Date.now()+8*3600000).toISOString(),
+    };
+  }
   if (options.workerChannel) {
     if (!bridgeConfig) return undefined;
     return {
@@ -169,6 +178,7 @@ export function revokeControlPlaneAgent(agentInstanceId: string): void {
 export function controlPlaneEnv(session?: PreparedControlPlaneSession): NodeJS.ProcessEnv {
   if (!session) return {};
   const environment: NodeJS.ProcessEnv = {
+    ...(session.planningCoordinator ? { ATRIS_MANUAL_COORDINATION: '1' } : {}),
     ATRIS_CONTROL_PLANE_URL: session.endpoint,
     ATRIS_CONTROL_PLANE_TOKEN: session.token,
   };
@@ -188,6 +198,9 @@ export function appendControlPlaneInstructions(
       prompt,
       `AtrisAgent planning control plane is available through the MCP server named \`${session.serverName}\`.`,
       'Use `plan_read`, `plan_patch`, `board_read`, `board_edit`, `plan_history_list`, and `plan_repair` for atomic plan/board updates instead of emitting large `atris-plan-update` fenced JSON blocks or writing `board.json` directly.',
+      ...(session.planningCoordinator ? [
+        'You coordinate a persistent planning team. Check agent_list and agent_questions before reporting status. Prefer managed agent_spawn with agent_list_models for visible workers. Use agent_await, agent_result and agent_read_messages to verify results. Resolve worker questions with agent_answer and only use agent_escalate when the user must decide.',
+      ] : []),
       'Atris binds your workspace, plan, and role server-side. Never attempt to override or impersonate those fields.',
       `Your assigned workspace is: ${workspacePath}`,
     ].join('\n\n');
@@ -203,13 +216,21 @@ export function appendControlPlaneInstructions(
   ].join('\n\n');
 }
 
+const planningTeamTools = [
+  ...ATRIS_PLANNING_MCP_ALLOWED_TOOLS,
+  'workspace_tree','workspace_read_files','workspace_list_files','workspace_search','workspace_read_file',
+  'workspace_read_range','workspace_file_info','workspace_write_file','workspace_apply_patch',
+  'workspace_git_diff','workspace_git','workspace_run_command',
+  'asset_list','asset_read','asset_import','plan_validate','plan_list','plan_create',
+  'planning_handoff','mission_start','mission_status',
+  'agent_list_models','agent_list','agent_status','agent_result','agent_questions','agent_answer','agent_escalate','agent_await','agent_read_messages','agent_stop','agent_send_message','agent_spawn','workspace_get_state','workspace_read_messages','workspace_join','workspace_claim_paths','workspace_release_paths','workspace_send_message'];
 const workerTools=['agent_ask','agent_clarify','agent_request_input','agent_report_blocker','agent_wait_answer','agent_list','agent_send_message','agent_read_messages'];
 
 /** Codex accepts MCP servers through normal `-c key=value` config overrides. */
 export function codexControlPlaneArgs(session?: PreparedControlPlaneSession): string[] {
   if (!session) return [];
   const serverName = session.serverName || ATRIS_MCP_SERVER_NAME;
-  const approvedTools: readonly string[] = session.workerOnly ? workerTools : session.planningScope
+  const approvedTools: readonly string[] = session.workerOnly ? workerTools : session.planningCoordinator ? planningTeamTools : session.planningScope
     ? ATRIS_PLANNING_MCP_ALLOWED_TOOLS
     : ATRIS_MCP_ALLOWED_TOOLS;
   const toolApprovalArgs = approvedTools.flatMap((tool) => [
@@ -251,11 +272,11 @@ export function createClaudeMcpConfig(session?: PreparedControlPlaneSession): { 
   };
 }
 
-export function claudeAllowedMcpTools(session?: Pick<PreparedControlPlaneSession, 'serverName' | 'planningScope' | 'workerOnly'>): string[] {
+export function claudeAllowedMcpTools(session?: Pick<PreparedControlPlaneSession, 'serverName' | 'planningScope' | 'workerOnly' | 'planningCoordinator'>): string[] {
   if (session?.workerOnly) return workerTools.map(tool=>'mcp__'+session.serverName+'__'+tool);
   if (session?.planningScope) {
     const serverName = session.serverName || ATRIS_PLANNING_MCP_SERVER_NAME;
-    return ATRIS_PLANNING_MCP_ALLOWED_TOOLS.map((tool) => `mcp__${serverName}__${tool}`);
+    return (session.planningCoordinator ? planningTeamTools : ATRIS_PLANNING_MCP_ALLOWED_TOOLS).map((tool) => `mcp__${serverName}__${tool}`);
   }
   const serverName = session?.serverName || ATRIS_MCP_SERVER_NAME;
   const readOnlyGithub = ['get_me','get_file_contents','search_repositories','search_code','search_issues','search_pull_requests','list_issues','issue_read','list_pull_requests','pull_request_read','list_branches','list_commits','get_commit','get_label','list_tags','get_tag','list_releases','get_latest_release','get_release_by_tag'];

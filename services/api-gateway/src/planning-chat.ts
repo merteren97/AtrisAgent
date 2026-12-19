@@ -1,4 +1,10 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { manualCoordination } from './manual-coordination';
+import { installWorkerTeamRoutes } from './worker-team-routes';
+
+export function planningParentId(workspaceId:string,planId:string,conversationId='default') {
+  return 'planning-' + createHash('sha256').update(JSON.stringify([workspaceId,planId,conversationId])).digest('hex');
+}
 import fs from 'node:fs';
 import path from 'node:path';
 import { validatePlanningBoard, type PlanningBoardVersion } from './planning-store';
@@ -8,6 +14,7 @@ export type { PlanningConversation } from './planning-conversations';
 import type { Application, Request, Response } from 'express';
 import {
   isFullAccessConfirmationValid,
+  isUnifiedPermissionMode, unifiedPermissionModeToCodexMode, codexModeToUnifiedPermissionMode, type UnifiedPermissionMode,
   isRoleAllowedByProfile,
   type AccountProfile,
   type FullAccessConfirmationScope,
@@ -71,6 +78,7 @@ export interface PlanningQueuedMessage {
   error?: string | null;
 }
 export interface PlanningChatState {
+  activePermissionMode?: UnifiedPermissionMode;
   messages: PlanningChatMessage[]; status: PlanningChatStatus; turnId: string | null;
   revision: number; proposals: PlanningChatProposal[]; error?: string; activity?: string;
   catalogId?: string; reasoning?: string; sessionId?: string; updatedAt?: string;
@@ -145,13 +153,15 @@ const STREAM_FLUSH_MS = 150;
 const ROOT = '/api/planning/:workspaceId/plans/:planId/chat';
 type Journal = { kind: 'start' | 'delta' | 'thought' | 'tools' | 'answer' | 'state' | 'notice' | 'proposal'; turnId: string; [key: string]: unknown };
 interface ActiveTurn {
+  permissionMode?: UnifiedPermissionMode;
+  releaseCoordination?: () => void;
   turnId: string; sessionId: string; adapter?: PlanningChatAdapter; closed: boolean;
   startedAt: string; startedAtMs: number; runtimeType?: string; model?: string;
   unsubscribe?: () => void; timer?: ReturnType<typeof setTimeout>; launchTimer?: ReturnType<typeof setTimeout>;
   run?: Promise<void>; promptPrepared?: boolean;
   revisions?: Map<string, string | null>;
   conversation?: PlanningConversation;
-  approvals?: Map<string, { approval: PlanningChatApproval; decision?: 'allow' | 'deny'; reply?: Promise<void>; delivered?: boolean }>;
+  approvals?: Map<string, { approval: PlanningChatApproval; decision?: 'allow' | 'deny'; resolveMcp?: (allowed:boolean)=>void; reply?: Promise<void>; delivered?: boolean }>;
   streamTimer?: ReturnType<typeof setTimeout>;
   pendingText?: string;
   pendingThinking?: string;
@@ -632,6 +642,7 @@ export class PlanningChatController {
   private queues = new Map<string, Array<{ item: PlanningQueuedMessage; input: PlanningChatInput }>>();
   private queueTimers = new Set<ReturnType<typeof setTimeout>>();
   private policyRevision = 1;
+  private fullAccessPlanId?: string;
   private fullAccessConfirmedInSession = false;
   private fullAccessConfirmation?: FullAccessConfirmationScope;
   private fullAccessUserId?: string;
@@ -673,7 +684,8 @@ export class PlanningChatController {
           this.persist(w, p, legacy); entries.push(legacy);
         }
       }
-      return entries.map(publicConversation);
+      return entries.map(item=>({...publicConversation(item),policyRevision:item.id==='default'?this.policyRevision:
+        this.conversations.get(JSON.stringify([w,p,item.id]))?.policyRevision ?? 1}));
     });
   }
   async createConversation(w: string, p: string, body: { id: string; title?: string; catalogId: string; reasoning?: string }): Promise<PlanningConversation> {
@@ -723,7 +735,7 @@ export class PlanningChatController {
     const engine = this.conversation(w, p, id);
     return engine.locked(engine.key(w, p), () => this.locked(JSON.stringify(['registry', w, p]), async () => {
       if (!body || typeof body !== 'object' || Array.isArray(body)) return fail('Expected conversation settings.');
-      const allowed = ['title', 'catalogId', 'reasoning', 'closed', 'codexPermissionMode', 'fullAccessConfirmed', 'fullAccessConfirmation', 'openCodeAutoApprove'];
+      const allowed = ['title', 'catalogId', 'reasoning', 'closed', 'permissionMode', 'codexPermissionMode', 'fullAccessConfirmed', 'fullAccessConfirmation', 'openCodeAutoApprove'];
       if (Object.keys(body).some(key => !allowed.includes(key))) return fail('Unsupported conversation setting.');
       const current = this.registry(w, p).find(item => item.id === id)!;
       // Model/Codex preferences are snapshotted at acceptance and only affect the next turn.
@@ -741,11 +753,21 @@ export class PlanningChatController {
         if (typeof body.closed !== 'boolean') return fail('closed must be boolean.');
         next.closedAt = body.closed ? current.closedAt || new Date().toISOString() : null;
       }
-      if (body.codexPermissionMode !== undefined || body.fullAccessConfirmed !== undefined || body.fullAccessConfirmation !== undefined) {
-        if (current.runtimeType !== 'codex') return fail('Codex permissions only apply to Codex conversations.');
-        if (!['read-only', 'ask-for-approval', 'approve-for-me', 'full-access'].includes(String(body.codexPermissionMode))) return fail('Invalid Codex permission mode.');
+      const requested = body.permissionMode;
+      if (requested !== undefined) {
+        if (!isUnifiedPermissionMode(requested) || body.codexPermissionMode !== undefined || body.openCodeAutoApprove !== undefined)
+          return fail('Invalid permission mode.');
+        if (current.runtimeType==='codex') body={...body,codexPermissionMode:unifiedPermissionModeToCodexMode(requested)};
+        else {
+          next.permissionMode=requested;
+          if (current.runtimeType==='opencode') next.openCodeAutoApprove=requested==='auto_safe'||requested==='full_access';
+        }
+      }
+      if (requested !== undefined || body.codexPermissionMode !== undefined || body.fullAccessConfirmed !== undefined || body.fullAccessConfirmation !== undefined) {
+        if (requested===undefined && current.runtimeType !== 'codex') return fail('Codex permissions only apply to Codex conversations.');
+        if (current.runtimeType==='codex' && !['read-only', 'ask-for-approval', 'approve-for-me', 'full-access'].includes(String(body.codexPermissionMode))) return fail('Invalid Codex permission mode.');
         const nextRevision = engine.policyRevision + 1;
-        if (body.codexPermissionMode === 'full-access') {
+        if (body.codexPermissionMode === 'full-access' || requested==='full_access') {
           if (
             !authContext?.userId
             || !isFullAccessConfirmationValid(
@@ -754,7 +776,7 @@ export class PlanningChatController {
                 userId: authContext.userId,
                 workspaceId: w,
                 sessionId: id,
-                runtimeType: 'codex',
+                runtimeType: current.runtimeType,
                 policyRevision: nextRevision,
                 scope: 'planning',
               },
@@ -762,6 +784,7 @@ export class PlanningChatController {
           ) {
             return fail('Scoped full_access confirmation is missing or invalid for this user, workspace, session, runtime, revision, and scope.');
           }
+          engine.fullAccessPlanId = p;
           engine.fullAccessConfirmedInSession = true;
           engine.fullAccessConfirmation = body.fullAccessConfirmation as FullAccessConfirmationScope;
           engine.fullAccessUserId = authContext.userId;
@@ -771,24 +794,25 @@ export class PlanningChatController {
           engine.fullAccessUserId = undefined;
         }
         engine.policyRevision = nextRevision;
-        next.codexPermissionMode = body.codexPermissionMode as PlanningConversation['codexPermissionMode'];
+        if (current.runtimeType==='codex') next.codexPermissionMode = body.codexPermissionMode as PlanningConversation['codexPermissionMode'];
       }
       if (body.openCodeAutoApprove !== undefined) {
         if (current.runtimeType !== 'opencode' || typeof body.openCodeAutoApprove !== 'boolean') return fail('OpenCode auto-approve must be a boolean on an OpenCode conversation.');
         next.openCodeAutoApprove = body.openCodeAutoApprove;
+        next.permissionMode = body.openCodeAutoApprove ? 'auto_safe' : 'supervised';
       }
       if (this.closed) return fail('Planning chat is shutting down.', 503);
       next.updatedAt = new Date().toISOString(); this.persist(w, p, next);
       if (body.openCodeAutoApprove === true) {
         const active = engine.active.get(engine.key(w, p));
         for (const [approvalId, entry] of active?.approvals || []) {
-          if (entry.decision) continue;
+          if (entry.decision || entry.resolveMcp) continue;
           void engine.replyApproval(w, p, approvalId, { decision: 'allow', turnId: active!.turnId }).catch(error => {
             if (!active!.closed) engine.finish(w, p, active!, 'failed', diagnostic(error));
           });
         }
       }
-      return publicConversation(next);
+      return {...publicConversation(next),policyRevision:engine.policyRevision};
     }));
   }
   private key(w: string, p: string): string { return JSON.stringify([w, p, this.options.conversationId || 'default']); }
@@ -880,6 +904,7 @@ export class PlanningChatController {
   ): PlanningChatState {
     const state: PlanningChatState = { messages: [], status: 'idle', turnId: null, revision: 0, proposals: [] };
     state.conversation = config && publicConversation(config);
+    state.activePermissionMode = activeTurn?.permissionMode;
     state.approvals = [...(activeTurn?.approvals?.values() || [])].filter(item => !item.delivered).map(item => ({ ...item.approval }));
     const messages = new Map<string, PlanningChatMessage>();
     const proposals = new Map<string, PlanningChatProposal>();
@@ -1032,6 +1057,17 @@ export class PlanningChatController {
       });
     }
     return summaries;
+  }
+
+  team(w:string,p:string) {
+    const thread=this.registry(w,p).find(item=>item.id===(this.options.conversationId||'default'));
+    if(!thread) return fail('Conversation not found in this plan.',404);
+    return {
+      agentId:planningParentId(w,p,this.options.conversationId),workspaceId:w,
+      name:thread.title,runtimeType:thread.runtimeType,model:thread.model,
+      cwd:fs.realpathSync(this.options.store.workspace(w).path),policyRevision:this.policyRevision,
+      maxAccessMode:(thread.runtimeType==='codex'?thread.codexPermissionMode==='read-only':thread.permissionMode==='read_only')?'read-only' as const:'workspace-write' as const,
+    };
   }
 
   get(w: string, p: string): PlanningChatState {
@@ -1321,7 +1357,7 @@ export class PlanningChatController {
       history.unshift({ role: message.role, content }); remaining -= content.length;
     }
     const mcpInstructions = [
-      'Use atris_workspace MCP only for plan/board writes. Never emit atris-plan-update blocks. Read via plan_read/board_read, then plan_patch/board_edit in small batches with expectedRevision (null for new files). Chain returned revisions. On conflict re-read and merge. Report only verified changes.',
+      'For plan and board writes use the atris_workspace MCP planning tools. Never emit atris-plan-update blocks. Read via plan_read/board_read, then plan_patch/board_edit in small batches with expectedRevision (null for new files). Chain returned revisions. On conflict re-read and merge. Report only verified changes.',
       ...(boardMode === 'edits' ? [
         'Board context is a bounded index + selected details. Pass incremental ops (1-64) to `board_edit`: update ({target:"board"|"section"|"item", id?, changes}), add_section ({op:"add_section", parentId?, index?, section}), add_item ({op:"add_item", sectionId, index?, item}), delete ({op:"delete", target:"section"|"item", id}), move ({op:"move", target:"section"|"item", id, parentId?, sectionId?, index?}).',
       ] : []),
@@ -1393,6 +1429,7 @@ export class PlanningChatController {
     if (active.closed) return;
     // Fence first, before any asynchronous cancellation can deliver late events.
     active.closed = true;
+    active.releaseCoordination?.();
     active.unsubscribe?.();
     if (active.timer) clearTimeout(active.timer);
     if (active.deadlineTimer) clearTimeout(active.deadlineTimer);
@@ -1538,7 +1575,7 @@ export class PlanningChatController {
     const entry = active.approvals?.get(approvalId);
     const adapter = active.adapter;
     if (!entry || !adapter) return fail('This approval request is stale or unknown.', 409);
-    if (!adapter.respondToApproval) return fail('This provider adapter cannot reply to native approvals.', 422);
+    if (!entry.resolveMcp && !adapter.respondToApproval) return fail('This provider adapter cannot reply to native approvals.', 422);
     if (entry.decision && entry.decision !== body.decision) return fail('This approval already has a different decision.', 409);
     if (!entry.reply) {
       entry.decision = body.decision;
@@ -1546,6 +1583,7 @@ export class PlanningChatController {
       // Capture the originating adapter/turn before yielding. Never resolve via a newer session.
       entry.reply = Promise.resolve().then(() => {
         if (active.closed || this.active.get(this.key(w, p)) !== active) return fail('This approval belongs to a stale planning turn.', 409);
+        if (entry.resolveMcp) return entry.resolveMcp(body.decision === 'allow');
         return adapter.respondToApproval!(approvalId, body.decision === 'allow' ? 'approved' : 'rejected');
       }).then(() => {
         entry.delivered = true;
@@ -1755,7 +1793,7 @@ export class PlanningChatController {
               const proposal: PlanningChatProposal = { ...update, id: randomUUID(), turnId: active.turnId,
                 baseRevision: revisions.get(update.path) ?? null, status: 'pending' };
               this.saveProposal(w, p, proposal);
-              if (this.applyProposal(w, p, proposal, proposal.baseRevision)) {
+              if (active.permissionMode !== 'read_only' && this.applyProposal(w, p, proposal, proposal.baseRevision)) {
                 appliedPaths.add(update.path);
               }
             }
@@ -1770,7 +1808,7 @@ export class PlanningChatController {
               active.approvals!.set(event.approvalId, { approval: { id: event.approvalId, turnId: active.turnId,
                 toolName: event.toolName, description: diagnostic(event.description), path: event.path, command: event.command, status: 'pending' } });
               this.append(w, p, { kind: 'state', turnId: active.turnId, activity: 'Waiting for approval' });
-              if (this.config(w, p)?.openCodeAutoApprove) {
+              if (active.conversation?.permissionMode ? active.permissionMode==='auto_safe'||active.permissionMode==='full_access' : this.config(w, p)?.openCodeAutoApprove) {
                 void this.replyApproval(w, p, event.approvalId, { decision: 'allow', turnId: active.turnId }).catch(error => {
                   if (current()) this.finish(w, p, active, 'failed', diagnostic(error));
                 });
@@ -1852,15 +1890,17 @@ export class PlanningChatController {
       const usePlanningMcp = profile.runtimeType !== 'openai_compatible';
       const rawCodexMode = active.conversation?.codexPermissionMode || 'ask-for-approval';
       const sessionIdForScope = this.options.conversationId || 'default';
+      const requested = profile.runtimeType==='codex' ? codexModeToUnifiedPermissionMode(rawCodexMode)
+        : active.conversation?.permissionMode ?? (active.conversation?.openCodeAutoApprove ? 'auto_safe' : 'supervised');
       const hasValidFullAccess = Boolean(
-        rawCodexMode === 'full-access'
-        && this.fullAccessConfirmedInSession
+        requested === 'full_access'
+        && this.fullAccessPlanId === p && this.fullAccessConfirmedInSession
         && this.fullAccessUserId
         && isFullAccessConfirmationValid(this.fullAccessConfirmation, {
           userId: this.fullAccessUserId,
           workspaceId: w,
           sessionId: sessionIdForScope,
-          runtimeType: 'codex',
+          runtimeType: profile.runtimeType,
           policyRevision: this.policyRevision,
           scope: 'planning',
         }),
@@ -1868,26 +1908,28 @@ export class PlanningChatController {
       const effectiveCodexMode = rawCodexMode === 'full-access' && !hasValidFullAccess
         ? 'ask-for-approval'
         : rawCodexMode;
+      const mode = requested==='full_access' && !hasValidFullAccess ? 'supervised' : requested;
+      active.permissionMode=mode;
       const options: SpawnAgentOptions = {
         sessionId: active.sessionId, taskId: `planning-turn-${active.turnId}`, missionId: `planning-only-${active.turnId}`,
         role: 'researcher',
-        accessMode: 'workspace-write', prompt, model: descriptor.runtimeModelId,
+        accessMode: mode==='read_only'?'read-only':'workspace-write', permissionMode:mode, prompt, model: descriptor.runtimeModelId,
         reasoningLevel: reasoning, profileId: profile.id, cwd, isolated: false,
         enableCoordinationMcp: usePlanningMcp,
         ...(usePlanningMcp ? { planningScope: { workspaceId: w, planId: p, mode: 'planning_only' as const } } : {}),
         policyRevision: this.policyRevision,
         preserveProviderSession: false,
-        ...(profile.runtimeType === 'codex'
+        ...(profile.runtimeType==='codex'?{planningControls:{codexPermissionMode:effectiveCodexMode}}:{}),
+        ...(mode==='full_access'
           ? {
-              planningControls: { codexPermissionMode: effectiveCodexMode },
-              ...(effectiveCodexMode === 'full-access' && hasValidFullAccess && this.fullAccessConfirmation && this.fullAccessUserId
+              ...(hasValidFullAccess && this.fullAccessConfirmation && this.fullAccessUserId
                 ? {
                     fullAccessConfirmation: this.fullAccessConfirmation,
                     expectedFullAccessScope: {
                       userId: this.fullAccessUserId,
                       workspaceId: w,
                       sessionId: sessionIdForScope,
-                      runtimeType: 'codex' as const,
+                      runtimeType: profile.runtimeType,
                       policyRevision: this.policyRevision,
                       scope: 'planning' as const,
                     },
@@ -1897,6 +1939,49 @@ export class PlanningChatController {
           : {}),
         ...this.profileEnvironment(profile),
       };
+      if (!current()) return;
+      if (usePlanningMcp && manualCoordination.isConfigured() && manualCoordination.subagentManager()) {
+        const parent = {agentId:planningParentId(w,p,this.options.conversationId),name:active.conversation?.title || 'Planning chat',workspaceId:w,policyRevision:this.policyRevision};
+        const abort = new AbortController();
+        const grant = manualCoordination.issue({
+          ...parent, id: parent.agentId, runtimeType: profile.runtimeType,
+          planId:p, cwd, allowDelegation:true,
+          operations: {
+            signal: abort.signal,
+            autoEdit: mode === 'auto_safe' || mode === 'full_access',
+            approve: (toolName,args) => new Promise<void>((resolve,reject) => {
+              if (!current() || abort.signal.aborted) return reject(Error('Planning turn ended.'));
+              const id = 'mcp-' + randomUUID();
+              const pending = active.approvals ??= new Map();
+              const cancel = () => {
+                pending.delete(id);
+                clearTimeout(timer);
+                abort.signal.removeEventListener('abort',cancel);
+                reject(Error('Planning approval expired.'));
+                if (current() && !abort.signal.aborted) this.append(w,p,{kind:'state',turnId:active.turnId,
+                  activity:[...pending.values()].some(item=>!item.delivered)?'Waiting for approval':'Thinking'});
+              };
+              const timer = setTimeout(cancel, 90_000);
+              abort.signal.addEventListener('abort',cancel,{once:true});
+              const preview = JSON.stringify(args,(key,value)=>/^(base64|data|chunkBase64)$/i.test(key)?'[binary]':value,2);
+              pending.set(id,{
+                approval:{id,turnId:active.turnId,toolName,description:'MCP · '+toolName,status:'pending',
+                  command:String(redactSensitiveValue(preview)).slice(0,8192)},
+                resolveMcp:(allowed:boolean)=>{
+                  clearTimeout(timer);
+                  abort.signal.removeEventListener('abort',cancel);
+                  if (allowed) resolve();
+                  else reject(Error('Planning operation denied.'));
+                },
+              });
+              this.append(w,p,{kind:'state',turnId:active.turnId,activity:'Waiting for approval'});
+            }),
+          },
+          maxAccessMode:mode==='read_only'?'read-only':'workspace-write',
+        });
+        active.releaseCoordination = () => { abort.abort(); manualCoordination.revokeToken(grant.token); };
+        Object.assign(options,{planningCoordinator:()=>grant.token});
+      }
       await adapter.spawnAgent(options);
       // Stop/timeouts can win while spawn awaits network startup. Clean up the late session too.
       if (!current()) await this.cleanup(adapter, active.sessionId);
@@ -2019,6 +2104,13 @@ export function installPlanningChatRoutes(app: Application, options: PlanningCha
   app.post(`${ROOT}/conversations`, route(async (req, res, w, p) => res.json(await controller.createConversation(w, p, req.body))));
   const conversation = (req: Request, w: string, p: string) => controller.conversation(w, p, required(req.params.conversationId, 'conversation ID'));
   const thread = `${ROOT}/conversations/:conversationId`;
+  const team = (req:Request,w:string,p:string) => {
+    const manager=manualCoordination.subagentManager();
+    if(!manager) return fail('Worker service unavailable.',503);
+    const parent=conversation(req,w,p).team(w,p);
+    return {manager,parent,id:parent.agentId};
+  };
+  installWorkerTeamRoutes(app,thread,req=>team(req,required(req.params.workspaceId,'workspace ID'),required(req.params.planId,'plan ID')));
   app.get(thread, route((req, res, w, p) => {
     const state = conversation(req, w, p).get(w, p);
     const known = typeof req.query.known === 'string' && req.query.known.trim() !== ''

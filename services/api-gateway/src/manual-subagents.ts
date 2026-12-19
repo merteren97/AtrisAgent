@@ -161,6 +161,7 @@ interface PersistedParentState {
   title?: string;
   nextBoardSeq: number;
   subagents: ManualManagedSubagentRecord[];
+  archived?: ManualManagedSubagentRecord[];
   board: ManualSwarmBoardMessage[];
   mailbox: ManualSubagentMail[];
 }
@@ -1118,9 +1119,6 @@ export class ManualSubagentManager {
 
     const state = this.ensureParentState(parent);
     const inflightBefore = this.inflightSpawnCounts.get(parent.agentId) ?? 0;
-    if (state.subagents.length + inflightBefore >= MAX_SUBAGENTS_PER_PARENT) {
-      throw Object.assign(new Error(`Maximum of ${MAX_SUBAGENTS_PER_PARENT} subagents reached for this manual session.`), { status: 429 });
-    }
     const workingBefore = state.subagents.filter((item) => item.state === 'working').length;
     if (workingBefore + inflightBefore >= MAX_CONCURRENT_PER_PARENT) {
       throw Object.assign(new Error(`Maximum of ${MAX_CONCURRENT_PER_PARENT} concurrent working subagents reached. Wait for or stop an active subagent first.`), { status: 429 });
@@ -1179,9 +1177,6 @@ export class ManualSubagentManager {
       }
 
       // Re-check caps and compute unique worker name atomically after async catalog load.
-      if (state.subagents.length >= MAX_SUBAGENTS_PER_PARENT) {
-        throw Object.assign(new Error(`Maximum of ${MAX_SUBAGENTS_PER_PARENT} subagents reached for this manual session.`), { status: 429 });
-      }
       const workingNow = state.subagents.filter((item) => item.state === 'working').length;
       if (workingNow >= MAX_CONCURRENT_PER_PARENT) {
         throw Object.assign(new Error(`Maximum of ${MAX_CONCURRENT_PER_PARENT} concurrent working subagents reached. Wait for or stop an active subagent first.`), { status: 429 });
@@ -1278,6 +1273,15 @@ export class ManualSubagentManager {
         ],
       };
 
+      // Commit the roster change only after model resolution and worktree setup succeeded.
+      if (state.subagents.length >= MAX_SUBAGENTS_PER_PARENT) {
+        const retired = state.subagents.filter(item =>
+          item.state !== 'working' && !this.activeRuns.has(item.id) && !this.pendingFollowUps.has(item.id)
+          && (item.state === 'killed' || item.state === 'stopped' || item.completedSignaled || item.failed))
+          .sort((a,b) => Number(a.state === 'waiting') - Number(b.state === 'waiting') || a.updatedAt.localeCompare(b.updatedAt))[0];
+        if (!retired) throw Object.assign(new Error('All worker slots are busy.'), {status:429});
+        this.retire(state,retired);
+      }
       state.subagents.push(record);
       if (!state.title && typeof args.swarmTitle === 'string' && args.swarmTitle.trim()) {
         state.title = args.swarmTitle.trim().slice(0, 120);
@@ -1920,7 +1924,7 @@ export class ManualSubagentManager {
       };
     });
     const unreadMessages = (state?.mailbox || []).filter((msg) => !msg.read).length;
-    return { parentAgentId, subagents, unreadMessages };
+    return { parentAgentId, subagents, unreadMessages, archivedCount:state?.archived?.length ?? 0 };
   }
 
   private async deliverMessage(
@@ -1942,6 +1946,10 @@ export class ManualSubagentManager {
     }
     const effectiveParentMax = this.resolveEffectiveParentMaxAccess(parent.agentId, parent.maxAccessMode);
     assertFollowUpAccessAllowed(target, effectiveParentMax);
+    if (target.state !== 'working' && state.subagents.filter(sub=>sub.state==='working').length
+      + (this.inflightSpawnCounts.get(parent.agentId) ?? 0) >= MAX_CONCURRENT_PER_PARENT) {
+      throw Object.assign(new Error('Too many concurrent workers.'),{status:429});
+    }
 
     const userMsgIdx = target.messages.filter((m) => m.role === 'user').length + 1;
     target.messages.push({
@@ -2131,6 +2139,11 @@ export class ManualSubagentManager {
     const reason = cleanText(args.reason, 500) || 'Stopped by parent session.';
     const stopped: string[] = [];
     for (const target of targets) {
+      if (target.state!=='working' && !this.activeRuns.has(target.id) && !this.pendingFollowUps.has(target.id)) {
+        this.retire(state,target);
+        stopped.push(target.id);
+        continue;
+      }
       this.cancelledSubagents.add(target.id);
       this.pendingFollowUps.delete(target.id);
       const active = this.activeRuns.get(target.id);
@@ -2154,6 +2167,23 @@ export class ManualSubagentManager {
     }
     this.persistNow(parentAgentId);
     return { stopped };
+  }
+
+  private retire(state: PersistedParentState, worker: ManualManagedSubagentRecord) {
+    if (worker.state==='working' || this.activeRuns.has(worker.id) || this.pendingFollowUps.has(worker.id))
+      throw Object.assign(Error('Worker is still active.'),{status:409});
+    (state.archived ??= []).push(worker);
+    state.subagents.splice(state.subagents.indexOf(worker),1);
+    this.appendBoard(state,{agent:'coordinator',kind:'status',text:'Archived @'+worker.name});
+  }
+
+  archiveSubagent(parentAgentId:string,workerId:string) {
+    const state=this.loadParentState(parentAgentId);
+    const worker=state?.subagents.find(item=>item.id===workerId);
+    if(!state || !worker) throw Object.assign(Error('Unknown worker.'),{status:404});
+    this.retire(state,worker);
+    this.persistNow(parentAgentId);
+    return {archived:true};
   }
 
   async stopSubagent(parentAgentId: string, subagentId: string, reason?: string): Promise<Record<string, unknown>> {
@@ -2261,6 +2291,11 @@ export class ManualSubagentManager {
       };
     });
 
+    for (const archived of (state.archived || []).slice().reverse()) {
+      subagents.push({conversationId:archived.id, role:archived.name, state:'stopped',
+        runtimeType:archived.runtimeType,model:formatCleanSubagentModel(archived),
+        origin:'managed',authority:'observed',outcome:managedWorkerOutcome(archived)});
+    }
     const latestBoardSeq = state.board.length ? state.board[state.board.length - 1].seq : 0;
     return {
       title: sanitizePublicText(state.title, 120) || 'Cross-CLI Subagents',
@@ -2296,7 +2331,7 @@ export class ManualSubagentManager {
     const state = this.loadParentState(parentAgentId);
     if (!state) return false;
     const target = conversationId.toLowerCase();
-    return state.subagents.some((item) => item.id.toLowerCase() === target);
+    return state.subagents.some((item) => item.id.toLowerCase() === target) || !!state.archived?.some(item=>item.id.toLowerCase()===target);
   }
 
   readSubagentTranscript(parentAgentId: string, conversationId: string): {
@@ -2307,7 +2342,7 @@ export class ManualSubagentManager {
   } | undefined {
     const state = this.loadParentState(parentAgentId);
     if (!state) return undefined;
-    const sub = this.findSubagent(state, conversationId);
+    const sub = this.findSubagent(state, conversationId) ?? state.archived?.find(item=>item.id===conversationId);
     if (!sub) return undefined;
     return {
       messages: sub.messages.map((msg) => ({ ...msg, ...(msg.tools ? { tools: [...msg.tools] } : {}) })),

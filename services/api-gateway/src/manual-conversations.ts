@@ -252,7 +252,7 @@ function resolveAuthenticatedUserId(req: Request): string | undefined {
   return undefined;
 }
 
-function sanitizeWorkerApproval(approval: ScopedPendingWorkerApproval): ScopedPendingWorkerApproval {
+export function sanitizeWorkerApproval(approval: ScopedPendingWorkerApproval): ScopedPendingWorkerApproval {
   return {
     approvalId: approval.approvalId,
     workspaceId: approval.workspaceId,
@@ -1104,7 +1104,7 @@ function sanitizeSnapshotQuestion(q: ManualQuestion): ManualQuestion {
   };
 }
 
-function sanitizeSnapshotSwarm(swarm: ManualSwarmSummary): ManualSwarmSummary {
+export function sanitizeSnapshotSwarm(swarm: ManualSwarmSummary): ManualSwarmSummary {
   const title = swarm.title ? sanitizePublicText(swarm.title, 160) : undefined;
   const goal = swarm.goal
     ? {
@@ -1149,7 +1149,7 @@ function sanitizeBoardMessage(msg: ManualSwarmBoardMessage): ManualSwarmBoardMes
   };
 }
 
-function sanitizeBoardResponse(board: ManualSwarmBoardResponse): ManualSwarmBoardResponse {
+export function sanitizeBoardResponse(board: ManualSwarmBoardResponse): ManualSwarmBoardResponse {
   return {
     ...board,
     messages: board.messages.map(sanitizeBoardMessage),
@@ -1403,7 +1403,7 @@ function foldRoleToolRuns(prefixMessages: ManualMessage[]): ManualMessage[] {
   return folded;
 }
 
-function sendPaginatedChatSnapshot(
+export function sendPaginatedChatSnapshot(
   res: Response,
   metadata: Record<string, unknown>,
   messages: ManualMessage[],
@@ -1951,6 +1951,7 @@ export function installManualConversations(app: Application, sqlite: Database.Da
     const agent = store.agent(idParam(req, 'id'));
     const subagentId = idParam(req, 'subagentId');
     const reason = req.body?.reason === undefined ? undefined : required(req.body.reason, 'stop reason', 500);
+    if (req.body?.archive === true) return res.json(store.subagents.archiveSubagent(agent.id,subagentId));
     const result = await store.subagents.stopSubagent(agent.id, subagentId, reason);
     res.json(result);
   }));

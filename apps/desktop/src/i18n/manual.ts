@@ -141,6 +141,7 @@ export const manualTr: TranslationDictionary = {
   'Permission mode': 'İzin modu',
   'I allow this Codex agent to use Full Access.': 'Bu Codex ajanının Tam Erişim kullanmasına izin veriyorum.',
   'Checking the live session…': 'Canlı oturum kontrol ediliyor…',
+  'Permission changes take effect on the next planning turn.': 'İzin değişiklikleri bir sonraki planlama turunda geçerli olur.',
   'Save for next open': 'Sonraki açılış için kaydet',
   'Save preference': 'Tercihi kaydet',
   'Apply now': 'Şimdi uygula',

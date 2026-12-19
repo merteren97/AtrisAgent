@@ -71,6 +71,14 @@ async function run() {
     exchange.close(token);
     assert((await worker.callTool({name:'agent_list',arguments:{}})).isError);
     manualCoordination.setSubagentManager(undefined);
+    const scope=manualCoordination.issue({id:'planning-test',cwd:root,name:'Plan',runtimeType:'codex',workspaceId:'ws-manual',planId:manualPlan.id});
+    const coordinator=await connect(scope.token);
+    const available=(await coordinator.listTools()).tools.map(t=>t.name);
+    for (const name of ['agent_spawn','agent_status','agent_result','agent_questions','agent_escalate','workspace_get_rules','plan_read','board_edit','github__list_issues']) assert(available.includes(name),name);
+    assert(!(await coordinator.callTool({name:'plan_read',arguments:{path:'plan.md'}})).isError);
+    assert((await coordinator.callTool({name:'plan_read',arguments:{path:'plan.md',planId:'another'}})).isError);
+    manualCoordination.revokeToken(scope.token);
+    assert((await coordinator.callTool({name:'plan_read',arguments:{path:'plan.md'}})).isError);
     const tools = await first.listTools();
     assert(tools.tools.some(tool => tool.name === 'workspace_claim_paths'));
     assert(tools.tools.some(tool => tool.name === 'github__list_issues'));

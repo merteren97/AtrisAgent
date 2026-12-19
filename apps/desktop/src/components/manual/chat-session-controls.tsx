@@ -18,7 +18,7 @@ const pickDefaultModel = (items: DiscoveredModel[], preferredCatalogId?: string)
 
 export type ChatControlAgent = Pick<ManualAgent, 'id' | 'catalogId' | 'runtimeType' | 'accountProfileId' | 'model' | 'reasoning'>;
 
-export function ChatSessionControls({ agent, agents, pending, onApply }: { agent: ChatControlAgent; agents: readonly unknown[]; pending: boolean; onApply: (model: DiscoveredModel, independent: boolean, reasoning?: string) => Promise<boolean> }) {
+export function ChatSessionControls({ agent, agents, pending, onApply, compact=false }: { compact?: boolean; agent: ChatControlAgent; agents: readonly unknown[]; pending: boolean; onApply: (model: DiscoveredModel, independent: boolean, reasoning?: string) => Promise<boolean> }) {
   const { t } = useI18n();
   const models = useAccountStore(state => state.discoveredModels);
   const current = models.find(model => model.catalogId === agent.catalogId);
@@ -77,7 +77,7 @@ export function ChatSessionControls({ agent, agents, pending, onApply }: { agent
       }
     }}>
       <Popover.Trigger asChild>
-        <Button type="button" variant={expanded ? 'secondary' : 'ghost'} size="sm" className="max-w-56 gap-2 text-xs text-muted-foreground" aria-label={t('Choose CLI and model: {model}', { model: current?.name || agent.model })}><RuntimeBrandIcon runtimeId={agent.runtimeType} className="h-4 w-4 shrink-0" /><span className="truncate">{current?.name || agent.model}</span>{!current?.supportedReasoning?.length && agent.reasoning && <span className="text-[10px] capitalize opacity-70">· {agent.reasoning}</span>}<ChevronDown className="h-3 w-3 shrink-0" /></Button>
+        <Button type="button" variant={expanded ? 'secondary' : 'ghost'} size="sm" className="min-w-0 max-w-56 gap-2 text-xs text-muted-foreground" aria-label={t('Choose CLI and model: {model}', { model: current?.name || agent.model })}><RuntimeBrandIcon runtimeId={agent.runtimeType} className="h-4 w-4 shrink-0" /><span className="truncate">{current?.name || agent.model}</span>{!current?.supportedReasoning?.length && agent.reasoning && <span className="text-[10px] capitalize opacity-70">· {agent.reasoning}</span>}<ChevronDown className="h-3 w-3 shrink-0" /></Button>
       </Popover.Trigger>
       <Popover.Portal>
         <Popover.Content side="top" align="start" sideOffset={12} collisionPadding={16} aria-label={t('CLI and model settings')} className="z-[120] flex max-h-[min(540px,var(--radix-popover-content-available-height))] w-[min(580px,calc(100vw-32px))] flex-col overflow-hidden rounded-2xl border border-border bg-popover p-4 text-popover-foreground shadow-xl outline-none">
@@ -118,7 +118,7 @@ export function ChatSessionControls({ agent, agents, pending, onApply }: { agent
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>
-    {!!current?.supportedReasoning?.length && (
+    {!compact && !!current?.supportedReasoning?.length && (
       <Popover.Root open={effortMenuOpen} onOpenChange={setEffortMenuOpen}>
         <Popover.Trigger asChild>
           <Button type="button" variant={effortMenuOpen ? 'secondary' : 'ghost'} size="sm" disabled={busy} className="h-8 gap-1 px-2 text-xs capitalize text-muted-foreground" aria-label={t('Reasoning level: {level}', { level: currentEffort || t('default') })} title={t('Change reasoning level')}><Sparkles className="h-3 w-3 shrink-0" /><span>{currentEffort || t('Default')}</span><ChevronDown className="h-3 w-3 shrink-0" /></Button>

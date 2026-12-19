@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { manualCoordination } from './manual-coordination';
+import { planningParentId } from './planning-chat';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -176,6 +178,24 @@ const update = (path: string, content: string) => `\n\`\`\`atris-plan-update\n${
   try {
     await controller.send('w', 'p', input());
     await until(() => Boolean(f.adapters[0]?.options));
+    await controller.listConversations('w','p');
+    const base='/planning/w/plans/p/chat/conversations/default';
+    const exchange=manual.subagents.exchange;
+    const team=planningParentId('w','p');
+    const channel=exchange.open(team,'reviewer','Review',()=>{});
+    const pending=exchange.ask(channel,[{question:'Release target?',options:[]}],'question',true);
+    const early=await request(base+'/swarm');
+    assert.equal(early.status,200);
+    assert.deepEqual((await early.json() as any).questions,[]);
+    const reply='/subagents/questions/'+pending.questionId;
+    assert.notEqual((await request(base+reply,'POST',{answers:[['early']]})).status,200);
+    exchange.escalate(team,pending.questionId);
+    const escalated=await request(base+'/swarm');
+    assert.equal((await escalated.json() as any).questions[0].questionId,pending.questionId);
+    assert.notEqual((await request(base.replace('default',randomUUID())+reply,'POST',{answers:[['wrong']]})).status,200);
+    assert.equal((await request(base+reply,'POST',{answers:[['desktop']]})).status,200);
+    assert.deepEqual(await exchange.call(channel,'agent_wait_answer',{questionId:pending.questionId}),{status:'answered',answers:[['desktop']]});
+    exchange.close(channel);
     streaming = setInterval(() => {
       if (emitted >= 10_000) return;
       for (let index = 0; index < 100; index += 1) {
@@ -932,7 +952,7 @@ for (const runtime of ['codex', 'claude_code', 'opencode', 'antigravity'] as con
     assert.equal(one.get('w', 'p').conversation?.closedAt, null);
     await assert.rejects(f.controller.updateConversation('w', 'p', a, { codexPermissionMode: 'full-access' }), /Scoped full_access confirmation/);
     await assert.rejects(f.controller.updateConversation('w', 'p', a, { codexPermissionMode: 'full-access', fullAccessConfirmed: true }, { userId: 'user-a' }), /Scoped full_access confirmation/);
-    assert.equal((await f.controller.updateConversation('w', 'p', a, { codexPermissionMode: 'ask-for-approval' })).codexPermissionMode, 'ask-for-approval');
+    assert.equal((await f.controller.updateConversation('w', 'p', a, { permissionMode: 'supervised' })).codexPermissionMode, 'ask-for-approval');
     await assert.rejects(f.controller.updateConversation('w', 'p', a, { openCodeAutoApprove: true }), /OpenCode/);
     await f.controller.updateConversation('w', 'p', a, {
       codexPermissionMode: 'full-access',
@@ -1550,12 +1570,39 @@ for (const autoApprove of [false, true]) {
       const realStore = new PlanningStore((id) => (id === 'w' ? { id: 'w', path: wsDir } : undefined));
       const created = realStore.create('w', { id: 'mcp-sync-plan', title: 'MCP Sync', content: '# MCP Sync\n' });
       const codexFixture = fixture('codex', realStore as any);
+      manualCoordination.configure({endpoint:'http://127.0.0.1',script:'fixture'});
+      manualCoordination.setSubagentManager({} as any);
       try {
         await codexFixture.controller.send('w', created.id, input('mcp-sync'));
-        await until(() => Boolean(codexFixture.adapters[0]?.options));
+        await until(() => Boolean(codexFixture.adapters[0]?.options) || codexFixture.controller.get('w',created.id).status==='failed');
+        assert(codexFixture.adapters[0]?.options,codexFixture.controller.get('w',created.id).error);
         const opts = codexFixture.adapters[0].options!;
         assert.equal(opts.enableCoordinationMcp, true);
         assert.deepEqual(opts.planningScope, { workspaceId: 'w', planId: created.id, mode: 'planning_only' });
+        const token=(opts as any).planningCoordinator();
+        const first=manualCoordination.subagentParent('Bearer '+token);
+        const previous=manualCoordination.planningOperations;
+        try {
+          manualCoordination.planningOperations={tools:[],async execute(scope,name,args){
+            assert.equal(scope.planId,created.id);
+            await scope.approve(name,args);
+            return 'approved';
+          }};
+          for (const decision of ['allow','deny'] as const) {
+            const result=manualCoordination.runPlanningTool('Bearer '+token,'workspace_run_command',{command:'whoami'});
+            const check=decision==='allow'?result.then(value=>assert.equal(value,'approved')):assert.rejects(result,/denied/);
+            const state=codexFixture.controller.get('w',created.id);
+            assert.equal(state.activePermissionMode,'supervised');
+            const approval=state.approvals![0];
+            assert.match(approval.id,/^mcp-/);
+            await codexFixture.controller.replyApproval('w',created.id,approval.id,{decision,turnId:approval.turnId});
+            await check;
+            assert.equal(codexFixture.controller.get('w',created.id).approvals?.length,0);
+          }
+        } finally {manualCoordination.planningOperations=previous;}
+        assert.equal(first.agentId,planningParentId('w',created.id));
+        assert.notEqual(first.agentId,planningParentId('w',created.id,'other'));
+        assert.notEqual(first.agentId,planningParentId('w','other'));
         // Simulate MCP tool writes during the turn
         realStore.writeDocument('w', created.id, { path: 'research/mcp-note.md', content: '# Note\n', expectedRevision: null });
         realStore.patchBoard('w', created.id, {
@@ -1568,8 +1615,12 @@ for (const autoApprove of [false, true]) {
         assert(done.modifiedPaths?.includes('research/mcp-note.md'));
         assert(done.modifiedPaths?.includes('board.json'));
 
+        assert.throws(()=>manualCoordination.subagentParent('Bearer '+token),/expired/);
         await codexFixture.controller.send('w', created.id, input('mcp-partial'));
         await until(() => Boolean(codexFixture.adapters[1]?.options));
+        const nextToken=(codexFixture.adapters[1].options as any).planningCoordinator();
+        assert.notEqual(token,nextToken);
+        assert.equal(manualCoordination.subagentParent('Bearer '+nextToken).agentId,first.agentId);
         assert.equal(codexFixture.controller.get('w', created.id).modifiedPaths, undefined);
         realStore.writeDocument('w', created.id, { path: 'research/partial.md', content: 'Saved', expectedRevision: null });
         codexFixture.adapters[1].emit('task_failed', { error: 'Connection lost' });
@@ -1578,6 +1629,8 @@ for (const autoApprove of [false, true]) {
         assert.deepEqual(failed.modifiedPaths, ['research/partial.md']);
       } finally {
         await codexFixture.controller.close();
+        manualCoordination.setSubagentManager(undefined);
+        manualCoordination.configure(undefined);
       }
 
       const claudeFixture = fixture('claude_code', realStore as any);

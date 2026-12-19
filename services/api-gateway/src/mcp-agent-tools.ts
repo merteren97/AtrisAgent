@@ -50,6 +50,15 @@ export class McpTeams {
       this.close(chat);
     }
   }
+  hasTeam(chat:string,context:string|undefined) {
+    const owner=this.owners.get(chat);
+    return !!owner && owner.context===context;
+  }
+  desktopTeam(chat:string,context:string|undefined) {
+    const owner=this.owners.get(chat);
+    if(!owner || owner.context!==context) throw Error('Worker session expired.');
+    return {manager:owner.manager,parent:owner.parent};
+  }
   pending(chat:string,context?:string) {
     const owner=this.owners.get(chat);
     return owner && owner.context===context ? owner.manager.exchange.questions(owner.parent.agentId,true) : [];
@@ -70,7 +79,7 @@ export class McpTeams {
     if(!owner || owner.context!==context) {
       this.close(link.id);
       const parent:ManualSubagentParent={agentId:'external-'+randomUUID(),cwd:link.cwd,workspaceId:link.workspaceId,
-        name:link.title,runtimeType:'external_mcp',maxAccessMode:'workspace-write',allowDelegation:true};
+        name:link.title,runtimeType:'external_mcp',policyRevision:1,maxAccessMode:'workspace-write',allowDelegation:true};
       owner={parent,context,root:link.rootId,manager};
       this.owners.set(link.id,owner);
     }

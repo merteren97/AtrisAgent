@@ -11,6 +11,8 @@ const MANUAL_SUBAGENT_TOOLS = new Set([
   'agent_list_models',
   'agent_spawn',
   'agent_list',
+  'agent_status',
+  'agent_result',
   'agent_send_message',
   'agent_questions',
   'agent_answer',
@@ -20,6 +22,8 @@ const MANUAL_SUBAGENT_TOOLS = new Set([
   'agent_stop',
 ]);
 
+type PlanningOperations = ReturnType<typeof import('./external-mcp').installExternalMcp>['planningOperations'];
+type TurnOperations = Pick<Parameters<PlanningOperations['execute']>[0], 'autoEdit' | 'signal' | 'approve'>;
 type Grant = {
   agentId: string;
   session?: string;
@@ -30,6 +34,8 @@ type Grant = {
   policyRevision?: number;
   maxAccessMode: 'read-only' | 'workspace-write';
   allowDelegation: boolean;
+  planId?: string;
+  operations?: TurnOperations;
   expiresAt: number;
   windowStart: number;
   requests: number;
@@ -81,6 +87,8 @@ export class ManualCoordination {
     policyRevision?: number;
     maxAccessMode?: 'read-only' | 'workspace-write';
     allowDelegation?: boolean;
+    planId?: string;
+  operations?: TurnOperations;
     mcpAccess?: 'read' | 'edit' | 'build' | 'delegate' | string;
     codexPermissionMode?: string;
   }) {
@@ -95,11 +103,13 @@ export class ManualCoordination {
       ? agent.maxAccessMode
       : (agent.mcpAccess === 'read' || agent.codexPermissionMode === 'read-only' ? 'read-only' : 'workspace-write');
     const allowDelegation = typeof agent.allowDelegation === 'boolean' ? agent.allowDelegation : true;
-    const resolved = this.resolveParentContext?.(agent.id);
+    const resolved = agent.planId ? undefined : this.resolveParentContext?.(agent.id);
     const workspaceId = agent.workspaceId ?? resolved?.workspaceId;
     const policyRevision = typeof agent.policyRevision === 'number' ? agent.policyRevision : resolved?.policyRevision;
     this.grants.set(hash(token), {
       agentId: agent.id,
+      planId: agent.planId,
+      operations: agent.operations,
       cwd: agent.cwd,
       name: agent.name,
       provider: agent.runtimeType,
@@ -156,6 +166,31 @@ export class ManualCoordination {
     return {key,grant};
   }
 
+  rules?: () => unknown;
+
+  planningOperations?: PlanningOperations;
+
+  planningTools(header: string | undefined) {
+    const {grant}=this.authorize(header);
+    return grant.planId && grant.operations && this.planningOperations ? this.planningOperations.tools : PLANNING_MCP_TOOLS;
+  }
+
+  async runPlanningTool(header:string | undefined, name:string, args:Record<string,unknown>) {
+    const {grant}=this.authorize(header);
+    if (!grant.operations || !grant.planId || !grant.workspaceId || !this.planningOperations)
+      throw Error('Planning operation unavailable.');
+    return this.planningOperations.execute({...grant.operations,agentId:grant.agentId,cwd:grant.cwd,
+      workspaceId:grant.workspaceId,planId:grant.planId,readOnly:grant.maxAccessMode==='read-only'},name,args);
+  }
+
+  planningForGrant(header: string | undefined) {
+    const {grant} = this.authorize(header);
+    if (!grant.planId) return this.planningWorkspaceForCwd(grant.cwd);
+    if (!this.planningStore || !grant.workspaceId) throw Error('Planning context unavailable.');
+    return {store:this.planningStore,workspaceId:grant.workspaceId,planId:grant.planId,
+      readOnly:grant.maxAccessMode==='read-only',operations:grant.operations};
+  }
+
   integrationIdentity(header: string | undefined): ManualIntegrationIdentity {
     const {key,grant} = this.authorize(header);
     return {agentId:grant.agentId,cwd:grant.cwd,sessionKey:key,expiresAt:grant.expiresAt};
@@ -164,7 +199,7 @@ export class ManualCoordination {
   subagentParent(header: string | undefined): ManualSubagentParent {
     const {grant} = this.authorize(header);
     if (!grant.session) grant.session = this.live.join(grant.cwd, grant.agentId, grant.name, grant.provider);
-    const resolved = this.resolveParentContext?.(grant.agentId);
+    const resolved = grant.planId ? undefined : this.resolveParentContext?.(grant.agentId);
     const workspaceId = resolved?.workspaceId ?? grant.workspaceId;
     const policyRevision = resolved?.policyRevision ?? grant.policyRevision;
     return {
@@ -185,6 +220,7 @@ export class ManualCoordination {
     if (!grant.session) grant.session = this.live.join(grant.cwd, agentId, grant.name, grant.provider);
     const session = grant.session;
     switch (tool) {
+      case 'workspace_get_rules': return this.rules?.();
       case 'heartbeat': this.live.heartbeat(agentId, session); return {ok: true};
       case 'workspace_get_state': return this.live.state(agentId, session);
       case 'workspace_join': this.live.setSummary(agentId, session, String(args.summary || '')); return {agentId};
@@ -220,14 +256,14 @@ export function installManualCoordinationCallRoute(app: Express, jsonParser: any
       if (tool === 'integration_list' || tool === 'integration_call') {
         const identity = manualCoordination.integrationIdentity(req.headers.authorization);
         const gateway = manualCoordination.integrationGateway();
-        const planning = tool === 'integration_list' ? manualCoordination.planningWorkspaceForCwd(identity.cwd) : undefined;
+        const planning = tool === 'integration_list' ? manualCoordination.planningForGrant(req.headers.authorization) : undefined;
         if (!gateway) {
-          if (tool === 'integration_list' && planning) return void res.json({ result: [...PLANNING_MCP_TOOLS] });
+          if (tool === 'integration_list' && planning) return void res.json({ result: manualCoordination.planningTools(bearer) });
           return void res.status(503).json({error:'Integration service unavailable.'});
         }
         const args = req.body?.arguments || {};
         const result = tool === 'integration_list'
-          ? [...(await gateway.list(identity)), ...(planning ? PLANNING_MCP_TOOLS : [])]
+          ? [...(await gateway.list(identity)), ...(planning ? manualCoordination.planningTools(bearer) : [])]
           : await gateway.call(identity,args.name,args.arguments);
         return void res.json({result});
       }
@@ -244,6 +280,13 @@ export function installManualCoordinationCallRoute(app: Express, jsonParser: any
             result = await manager.spawn(parent, safeSpawnArgs);
             break;
           }
+          case 'agent_status':
+          case 'agent_result': {
+            const workers = manager.list(parent.agentId).subagents as {id:string}[];
+            result = workers.find(worker=>worker.id===args.agentId);
+            if (!result) throw Error('Unknown worker.');
+            break;
+          }
           case 'agent_list': result = manager.list(parent.agentId); break;
           case 'agent_send_message': result = await manager.sendMessage(parent, args); break;
           case 'agent_questions': result = manager.exchange.questions(parent.agentId,false); break;
@@ -257,17 +300,26 @@ export function installManualCoordinationCallRoute(app: Express, jsonParser: any
         }
         return void res.json({ result });
       }
+      if (manualCoordination.planningOperations?.tools.some(t=>t.name===tool)) {
+        const planning=manualCoordination.planningForGrant(bearer);
+        if (planning && 'operations' in planning && planning.operations) {
+          const result=await manualCoordination.runPlanningTool(bearer,tool,req.body?.arguments ?? {});
+          return void res.json({result});
+        }
+      }
       if (isPlanningMcpTool(tool)) {
-        const identity = manualCoordination.integrationIdentity(req.headers.authorization);
-        const planning = manualCoordination.planningWorkspaceForCwd(identity.cwd);
+        const planning = manualCoordination.planningForGrant(req.headers.authorization);
         if (!planning) return void res.status(403).json({ error: 'Planning tools are unavailable for this workspace.' });
+        if ('readOnly' in planning && planning.readOnly && ['plan_patch','board_edit','plan_repair'].includes(tool))
+          return void res.status(403).json({error:'Read-only planning turn.'});
         const result = await executePlanningMcpTool({
           store: planning.store,
           workspaceId: planning.workspaceId,
           role: 'builder',
           tool,
           args: req.body?.arguments || {},
-          allowWorkspacePlanSwitch: true,
+          planId: 'planId' in planning ? String(planning.planId) : undefined,
+          allowWorkspacePlanSwitch: !('planId' in planning),
         });
         return void res.json({ result });
       }

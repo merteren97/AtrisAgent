@@ -41,9 +41,44 @@ async function run() {
     };
     await page.route(origin + '/planning-preview', route => route.fulfill({ contentType: 'text/html', body:
       '<!doctype html><html><head><link rel="stylesheet" href="/src/styles/globals.css"></head><body><main class="h-screen bg-muted p-2" id="fixture"></main></body></html>' }));
+    let liveTurn=false;
+    const thread = {id:'default',title:'Release plan',runtimeType:'codex',catalogId:'test-model',accountProfileId:'tester',
+      codexPermissionMode:'ask-for-approval',model:'GPT-5.2 Codex',reasoning:'medium',closedAt:null};
+    const workers=['api-review','desktop','qa'].map((name,i)=>({
+      name,conversationId:name,role:'worker',state:i===2?'waiting':'working',model:'Gemini Helium',reasoningLevel:'medium',
+      runtimeType:'antigravity',origin:'managed',authority:'controlled',outcome:i===2?'completed':'running',completedSignaled:i===2,
+      statusMessage:['Reviewing API compatibility','Checking the installer','All 12 checks passed'][i],
+    }));
+    let question=false, archived=false;
     await page.route(origin + '/api/**', async route => {
       const request = route.request();
       const url = new URL(request.url());
+      if(url.pathname.includes('/plans/native/chat/conversations')){
+        const tail=url.pathname.split('/conversations')[1];
+        if (!tail) return route.fulfill({ json:[thread] });
+        if (tail==='/default' && request.method()==='PATCH') {
+          assert.deepEqual(request.postDataJSON(),{permissionMode:'auto_safe'});
+          Object.assign(thread,{policyRevision:2,codexPermissionMode:'approve-for-me'});
+          return route.fulfill({json:thread});
+        }
+        if(tail.endsWith('/qa/stop')){
+          assert.equal(request.postDataJSON().archive,true);
+          archived=true;
+          return route.fulfill({json:{archived}});
+        }
+        if (tail.endsWith('/swarm')) return route.fulfill({json:{
+          swarm:{title:'Release readiness',members:archived?workers.slice(0,2):workers,subagents:archived?[{conversationId:'qa',role:'qa',state:'stopped',authority:'observed',origin:'managed',outcome:'completed'}]:[],latestBoardSeq:1,totalBoardCount:1},
+          questions:question?[{questionId:'target',agentName:'Coordinator',questions:[{question:'Which platform should ship first?',options:[{label:'Windows'},{label:'Linux'}],custom:false}]}]:[],
+        }});
+        if (tail.endsWith('/board')) return route.fulfill({json:{messages:[{seq:1,agent:'qa',text:'All 12 checks passed'}],totalCount:1,hasMore:false}});
+        if (tail.endsWith('/messages')) return route.fulfill({json:{revision:'abc',supported:true,messages:[
+          {id:'request',role:'user',text:'Check backward compatibility.'},{id:'reply',role:'assistant',text:'The existing clients can use the new API without a migration.'}]}});
+        if (tail.endsWith('/target')) {question=false;return route.fulfill({json:{status:'answered'}});}
+        return route.fulfill({json:{revision:liveTurn?2:1,status:liveTurn?'running':'complete',activePermissionMode:liveTurn?'auto_safe':undefined,messages:[
+          {id:'one',turnId:'turn',role:'user',content:'Review the desktop release plan and check for risks.'},
+          {id:'two',turnId:'turn',role:'assistant',content:'### Release checklist\n\nThree workers are checking the release.\n\n- **API** · Check backward compatibility.\n- **Desktop** · Verify installer signatures.\n- **QA** · All 12 checks passed.\n\nI will update the board when the remaining reviews finish.'}
+        ],proposals:[],queue:[],questions:[],approvals:[]}});
+      }
       if (url.pathname === '/api/mcp/connections') {
         if (request.method() === 'POST') {
           const body = request.postDataJSON();
@@ -124,6 +159,85 @@ async function run() {
     await dialog.waitFor({ state: 'hidden' });
     await page.setViewportSize({ width: 350, height: 630 });
     await fits();
+    const shot=async name=>{await page.evaluate(()=>document.fonts.ready);await page.screenshot({path:path.join(output,'plan-'+name+'.png'),animations:'disabled'});};
+    await shot('external');
+    await page.evaluate(async model=>{
+      const {useAccountStore}=await import('/src/stores/account-store.ts');
+      useAccountStore.setState({discoveredModels:[{...model,name:model.model,accountName:'Personal',routeLabel:'Codex CLI',available:true,availability:'available',source:'live',supportedReasoning:['low','medium','high'],defaultReasoning:'medium'}]});
+      window.mount('native');
+    },thread);
+    await page.getByRole('button',{name:/Swarm.*3 workers/}).waitFor({timeout:7000}).catch(async e=>{console.log(errors,await page.locator('body').innerText());throw e;});
+    for(const width of [320,360,420,520,640,1024]) {
+      await page.setViewportSize({width,height:width===320?600:760});
+      await page.evaluate(async width=>{
+        document.getElementById('fixture').classList.remove('p-2');
+        document.documentElement.classList.toggle('dark',width<=420);
+        const {useLanguageStore}=await import('/src/stores/language-store.ts');
+        useLanguageStore.getState().setLanguage(width<=360?'tr':'en');
+      },width);
+      await page.waitForTimeout(150);
+      await shot(width);
+      await fits();
+      assert.equal(await page.locator('form button[aria-label^="Reasoning level:"]').count(),0);
+      assert(await page.locator('form button[type=submit]').evaluate(e=>e.getBoundingClientRect().right<=innerWidth));
+    }
+    await page.setViewportSize({width:360,height:740});
+    await page.getByRole('button',{name:/Choose CLI and model/}).click();
+    await page.getByText('Reasoning level',{exact:true}).waitFor();
+    await shot('model');
+    await page.keyboard.press('Escape');
+    await page.getByRole('button',{name:/Permission mode:|Live runtime mode:/}).click();
+    await page.getByRole('radiogroup',{name:'Permission mode'}).waitFor();
+    assert.equal(await page.getByRole('radio').count(),4);
+    await shot('permissions');
+    await page.getByRole('radio',{name:/Auto-safe/}).click();
+    await page.getByRole('button',{name:'Save preference'}).click();
+    await page.getByRole('button',{name:/Permission mode: Auto-safe/}).waitFor({timeout:5000});
+    await page.setViewportSize({width:820,height:720});
+    await page.getByRole('button',{name:/Swarm.*3 workers/}).click();
+    await dialog.getByText('api-review',{exact:true}).first().waitFor();
+    await shot('swarm');
+    await page.setViewportSize({width:360,height:720});
+    await shot('swarm-narrow');
+    await fits();
+    await page.setViewportSize({width:820,height:720});
+    await dialog.getByText('api-review',{exact:true}).first().click();
+    await dialog.getByText(/existing clients/).waitFor({timeout:5000});
+    await shot('worker');
+    await page.setViewportSize({width:360,height:720});
+    await button('Stop').waitFor();
+    await shot('worker-narrow');
+    await fits();
+    question=true;
+    await page.keyboard.press('Escape');
+    await page.setViewportSize({width:420,height:760});
+    await page.getByText('Which platform should ship first?').waitFor();
+    await page.getByLabel('Windows',{exact:true}).check();
+    await shot('question');
+    await button('Reply').click();
+    await page.getByText('Which platform should ship first?').waitFor({state:'hidden'});
+    await page.setViewportSize({width:680,height:710});
+    await page.getByRole('button',{name:/Swarm.*3 workers/}).click();
+    await dialog.getByText('qa',{exact:true}).first().click();
+    await dialog.getByRole('button',{name:'Archive',exact:true}).waitFor();
+    await dialog.getByText(/existing clients/).waitFor();
+    await shot('archive');
+    await button('Archive').click();
+    await dialog.getByText('Archived',{exact:true}).waitFor({timeout:6000});
+    assert(archived);
+    await button('Inspect').click();
+    await dialog.getByText(/existing clients/).waitFor();
+    assert.equal(await button('Archive').count(),0);
+    await page.keyboard.press('Escape');
+    liveTurn=true;
+    await page.setViewportSize({width:420,height:880});
+    await page.evaluate(()=>document.documentElement.classList.add('dark'));
+    await page.getByRole('button',{name:/Live runtime mode: Auto-safe/}).click({timeout:8000});
+    await page.getByRole('radio',{name:/Supervised/}).click();
+    assert(await page.getByRole('button',{name:'Apply now'}).isDisabled());
+    assert(await page.getByRole('button',{name:'Save for next open'}).isEnabled());
+    assert.equal(await page.getByText(/This role is read-only/).count(),0);
+    await shot('permissions-live');
     assert.deepEqual(errors, []);
     console.log('PASS Planning MCP provider, arrow navigation, close/reopen, plan isolation and layout');
   } finally {

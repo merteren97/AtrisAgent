@@ -30,7 +30,7 @@ export function linkAllows(link:Link, tool:string, args?:Record<string,unknown>)
   if (link.kind==='planning') {
     const planTool=['plan_read','plan_patch','board_read','board_edit','plan_history_list','plan_repair'].includes(tool);
     const expanded=link.access==='build' || link.access==='delegate';
-    if (!planTool && !(expanded && (tool.startsWith('workspace_') || ['mission_start','mission_status','planning_handoff'].includes(tool)))) return false;
+    if (!planTool && !(expanded && (tool.startsWith('workspace_') || ['mission_start','mission_status','planning_handoff','plan_list','plan_create'].includes(tool)))) return false;
   }
   if (link.kind==='worker' && !tool.startsWith('workspace_')) return tool==='worker_next'||tool==='worker_complete';
   if (tool==='mission_start' || tool==='planning_handoff') return link.access==='delegate';

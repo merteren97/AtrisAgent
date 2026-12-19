@@ -1,9 +1,11 @@
-import type { RuntimeType, CodexPermissionMode } from '@atris-agent-code/domain';
+import type { UnifiedPermissionMode, RuntimeType, CodexPermissionMode } from '@atris-agent-code/domain';
 
 export interface PlanningConversation {
   id: string; title: string; workspaceId: string; planId: string;
   runtimeType: RuntimeType; catalogId: string; model: string; accountProfileId: string;
   reasoning?: string; createdAt: string; updatedAt: string; closedAt: string | null;
+  permissionMode?: UnifiedPermissionMode;
+  policyRevision?: number;
   codexPermissionMode: CodexPermissionMode; openCodeAutoApprove: boolean;
   /** Original create body fingerprint, retained across configuration changes. */
   creationFingerprint?: string;
@@ -23,6 +25,7 @@ export function validateConversations(value: unknown, workspaceId: string, planI
       || (item.closedAt !== null && (typeof item.closedAt !== 'string' || !Number.isFinite(Date.parse(item.closedAt))))
       || (item.reasoning !== undefined && (typeof item.reasoning !== 'string' || item.reasoning.length > 32))
       || !['read-only', 'ask-for-approval', 'approve-for-me', 'full-access'].includes(item.codexPermissionMode)
+      || (item.permissionMode !== undefined && !['read_only','supervised','auto_safe','full_access'].includes(item.permissionMode))
       || typeof item.openCodeAutoApprove !== 'boolean'
       || (item.runtimeType !== 'opencode' && item.openCodeAutoApprove)
       || (item.runtimeType !== 'codex' && item.codexPermissionMode !== 'read-only')

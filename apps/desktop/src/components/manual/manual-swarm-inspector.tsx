@@ -7,6 +7,7 @@ import {
 } from '@atris-agent-code/domain';
 import {
   AlertCircle,
+  Archive,
   ArrowLeft,
   ArrowRight,
   Bot,
@@ -202,6 +203,8 @@ export function ManualSwarmInspector({
   open,
   onOpenChange,
   agentId,
+  apiBase,
+  observed,
   cwd,
   swarm,
   tab,
@@ -215,6 +218,8 @@ export function ManualSwarmInspector({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   agentId: string;
+  apiBase?: string;
+  observed?: Map<string,ManualChatSnapshot>;
   cwd: string;
   swarm: ManualSwarmSummary;
   tab: SwarmInspectorTab;
@@ -247,7 +252,7 @@ export function ManualSwarmInspector({
   const activeTarget = transcriptStack[transcriptStack.length - 1];
   const activeMember = activeTarget
     ? swarm.members.find(
-        (m) => m.conversationId === activeTarget.conversationId || m.name === activeTarget.label,
+        (m) => m.conversationId === activeTarget.conversationId || (!m.conversationId && m.name === activeTarget.label),
       )
     : undefined;
   const activeSubagent = activeTarget
@@ -257,7 +262,8 @@ export function ManualSwarmInspector({
     ? isComplete(activeMember) || activeMember.failed || activeMember.state === 'stopped' || activeMember.state === 'killed'
       || (!!activeMember.outcome && ['failed', 'ended', 'stopped', 'killed'].includes(activeMember.outcome))
     : activeSubagent?.state === 'stopped' || (!!activeSubagent?.outcome && ['completed', 'failed', 'ended', 'stopped', 'killed'].includes(activeSubagent.outcome));
-  const activeIsManaged = isManagedWorker(activeMember);
+  const captured = activeTarget && observed?.get(activeTarget.conversationId);
+  const activeIsManaged = !captured && isManagedWorker(activeMember);
   const activeRuntime = asRuntimeType(activeMember?.runtimeType || activeSubagent?.runtimeType);
   const activeOrigin = activeMember?.origin || activeSubagent?.origin;
   const activeCleanModel = formatCleanModelDisplayName(
@@ -277,7 +283,7 @@ export function ManualSwarmInspector({
     setBoardLoading(true);
     setBoardError(null);
     try {
-      const response = await fetchSwarmBoard(agentId, beforeSeq, 50);
+      const response = await fetchSwarmBoard(agentId, beforeSeq, 50, apiBase);
       setBoardMessages((prev) => {
         if (beforeSeq === undefined) return response.messages;
         const seen = new Set(response.messages.map((m) => m.id ?? String(m.seq)));
@@ -290,7 +296,7 @@ export function ManualSwarmInspector({
     } finally {
       setBoardLoading(false);
     }
-  }, [agentId]);
+  }, [agentId,apiBase]);
 
   useEffect(() => {
     if (!open || tab !== 'board') return;
@@ -307,6 +313,11 @@ export function ManualSwarmInspector({
     setFollowUpStatus(null);
     setStopWorkerError(null);
     if (!open || tab !== 'transcript' || !activeTarget) return;
+    if (captured) {
+      setTranscriptSnapshot(captured);
+      setTranscriptLoading(false);
+      return;
+    }
 
     const abort = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
@@ -316,7 +327,7 @@ export function ManualSwarmInspector({
       if (disposed || abort.signal.aborted) return;
       if (!lastRevisionRef.current) setTranscriptLoading(true);
       try {
-        const result = await fetchSubagentMessages(agentId, activeTarget.conversationId, {
+        const result = await fetchSubagentMessages(agentId, activeTarget.conversationId, { base:apiBase,
           anchor: anchorRef.current,
           known: lastRevisionRef.current,
           signal: abort.signal,
@@ -345,7 +356,7 @@ export function ManualSwarmInspector({
       abort.abort();
       clearTimeout(timer);
     };
-  }, [open, tab, agentId, activeTarget?.conversationId]);
+  }, [open, tab, agentId, apiBase, activeTarget?.conversationId, captured]);
 
   const loadOlderTranscript = async () => {
     if (!activeTarget || !transcriptSnapshot?.hasOlder) return;
@@ -353,7 +364,7 @@ export function ManualSwarmInspector({
     if (!anchor) return;
     setTranscriptLoading(true);
     try {
-      const result = await fetchSubagentMessages(agentId, activeTarget.conversationId, {
+      const result = await fetchSubagentMessages(agentId, activeTarget.conversationId, { base:apiBase,
         anchor,
         older: true,
       });
@@ -372,7 +383,7 @@ export function ManualSwarmInspector({
   const refreshTranscriptNow = useCallback(async () => {
     if (!activeTarget) return;
     try {
-      const result = await fetchSubagentMessages(agentId, activeTarget.conversationId, {
+      const result = await fetchSubagentMessages(agentId, activeTarget.conversationId, { base:apiBase,
         anchor: anchorRef.current,
       });
       if (result.messages !== undefined) {
@@ -382,17 +393,18 @@ export function ManualSwarmInspector({
     } catch {
       // Polling loop will surface persistent errors.
     }
-  }, [agentId, activeTarget]);
+  }, [agentId, apiBase, activeTarget]);
 
-  const handleStopActiveWorker = async () => {
+  const handleStopActiveWorker = async (archive=false) => {
     if (!activeTarget || stoppingWorker) return;
     setStoppingWorker(true);
     setStopWorkerError(null);
     try {
       await apiRequest(
-        `/manual/agents/${encodeURIComponent(agentId)}/subagents/${encodeURIComponent(activeTarget.conversationId)}/stop`,
-        { method: 'POST', body: JSON.stringify({}) },
+        `${apiBase ?? `/manual/agents/${encodeURIComponent(agentId)}`}/subagents/${encodeURIComponent(activeTarget.conversationId)}/stop`,
+        { method: 'POST', body: JSON.stringify({archive}) },
       );
+      if(archive) { onTabChange('overview'); return; }
       await refreshTranscriptNow();
     } catch (error) {
       setStopWorkerError(error instanceof Error ? error.message : String(error));
@@ -409,7 +421,7 @@ export function ManualSwarmInspector({
     setFollowUpStatus(null);
     try {
       const res = await apiRequest<{ mode?: string }>(
-        `/manual/agents/${encodeURIComponent(agentId)}/subagents/${encodeURIComponent(activeTarget.conversationId)}/messages`,
+        `${apiBase ?? `/manual/agents/${encodeURIComponent(agentId)}`}/subagents/${encodeURIComponent(activeTarget.conversationId)}/messages`,
         { method: 'POST', body: JSON.stringify({ content }) },
       );
       setFollowUpDraft('');
@@ -441,7 +453,7 @@ export function ManualSwarmInspector({
   const standaloneSubagents = swarm.subagents.filter(
     (s) => !swarm.members.some((m) => m.conversationId === s.conversationId),
   );
-  const showBoardTab = swarm.totalBoardCount > 0 || swarm.members.length > 0;
+  const showBoardTab = swarm.totalBoardCount > 0 || swarm.members.some(m=>!observed?.has(m.conversationId));
   const effectiveTab: SwarmInspectorTab = !showBoardTab && tab === 'board' ? 'overview' : tab;
 
   return (
@@ -457,21 +469,21 @@ export function ManualSwarmInspector({
           )}
         </DialogHeader>
 
-        {open && <ManualWorkerQuestions key={agentId} agentId={agentId}/>}
+        {open && !apiBase && <ManualWorkerQuestions key={agentId} agentId={agentId}/>}
         <Tabs
           value={effectiveTab}
           onValueChange={(value) => onTabChange(value as SwarmInspectorTab)}
           className="flex min-h-0 min-w-0 flex-1 flex-col gap-0 overflow-hidden"
         >
           <div className="shrink-0 border-b border-border/70 px-6 py-2">
-            <TabsList className="max-w-full [&>button]:flex-none">
-              <TabsTrigger value="overview">{t('Overview & Roster')}</TabsTrigger>
+            <TabsList className="max-w-full max-sm:flex max-sm:w-full max-sm:[&>button]:flex-1 max-sm:[&>button]:px-1 max-sm:[&>button]:text-xs sm:[&>button]:flex-none">
+              <TabsTrigger value="overview"><span className="hidden sm:inline">{t('Overview & Roster')}</span><span className="sm:hidden">{t('Team')}</span></TabsTrigger>
               {showBoardTab && (
                 <TabsTrigger value="board" className="tabular-nums">
-                  {t('Board Feed ({count})', { count: swarm.totalBoardCount })}
+                  <span className="hidden sm:inline">{t('Board Feed ({count})', { count: swarm.totalBoardCount })}</span><span className="sm:hidden">{t('Board')}</span>
                 </TabsTrigger>
               )}
-              <TabsTrigger value="transcript" className="min-w-0 max-w-[40vw] !flex-initial" disabled={!activeTarget}><span className="truncate">
+              <TabsTrigger value="transcript" className="min-w-0 max-w-[40vw] sm:!flex-initial" disabled={!activeTarget}><span className="sm:hidden">{t('Worker')}</span><span className="hidden truncate sm:inline">
                 {activeTarget ? t('Worker: {label}', { label: activeTarget.label }) : t('Worker Transcript')}</span>
               </TabsTrigger>
             </TabsList>
@@ -637,6 +649,7 @@ export function ManualSwarmInspector({
                               <Bot className="h-3.5 w-3.5 shrink-0 text-primary" />
                             )}
                             <span className="min-w-0 truncate font-medium text-foreground">{sub.role}</span>
+                            {sub.origin==='managed' && sub.authority==='observed' && <Badge variant="outline">{t('Archived')}</Badge>}
                             {subCli && (
                               <Badge variant="outline" className="text-[10px]">{subCli}</Badge>
                             )}
@@ -805,6 +818,12 @@ export function ManualSwarmInspector({
                         ) : null}
                       </div>
 
+                      {activeIsManaged && activeMember?.origin==='managed' && activeMember.state!=='working' && (
+                        <Button type="button" size="sm" variant="outline" disabled={stoppingWorker}
+                          onClick={()=>void handleStopActiveWorker(true)} className="h-7 gap-1 px-2 text-xs">
+                          <Archive className="size-3"/>{t('Archive')}
+                        </Button>
+                      )}
                       {activeIsManaged && activeMember?.state === 'working' && (
                         <Button
                           type="button"
