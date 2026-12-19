@@ -78,6 +78,46 @@ export interface ManualMessage {
   tools?: ManualToolItem[];
   model?: string;
 }
+// The roster spans prompts. Workers without a reliable parent remain visible in Swarm only.
+export function attachManagedWorkers(
+  messages: ManualMessage[],
+  workers: Array<ManualToolItem & {parentPromptId?: string}>,
+): ManualMessage[] {
+  if (!workers.length) return messages;
+  const byPrompt = new Map<string, ManualToolItem[]>();
+  for (const {parentPromptId, ...tool} of workers) {
+    if (!parentPromptId || !tool.subagent?.conversationId) continue;
+    const items = byPrompt.get(parentPromptId) ?? [];
+    items.push(tool);
+    byPrompt.set(parentPromptId, items);
+  }
+  const result: ManualMessage[] = [];
+  for (let start = 0; start < messages.length;) {
+    const prompt = messages[start];
+    let end = start + 1;
+    while (end < messages.length && messages[end].role !== 'user') end++;
+    const turn = messages.slice(start, end);
+    const candidates = prompt.role === 'user' ? byPrompt.get(prompt.id) : undefined;
+    if (candidates) {
+      const parsed = turn.flatMap(message => message.tools ?? []);
+      const missing = candidates.filter(worker => !parsed.some(tool => {
+        if (tool.subagent?.conversationId)
+          return tool.subagent.conversationId.toLowerCase() === worker.subagent?.conversationId?.toLowerCase();
+        return (tool.mcpTool === 'agent_spawn' || tool.name === 'agent_spawn') &&
+          tool.subagent?.role && tool.subagent.role.toLowerCase() === worker.subagent?.role?.toLowerCase();
+      }));
+      if (missing.length) {
+        const index = turn.findIndex(message => message.role === 'assistant');
+        if (index < 0) turn.push({id:'atris-subagents-summary:' + prompt.id, role:'assistant', text:'', tools:missing});
+        else turn[index] = {...turn[index], tools:[...(turn[index].tools ?? []), ...missing]};
+      }
+    }
+    result.push(...turn);
+    start = end;
+  }
+  return result;
+}
+
 export interface ManualNamingUpdate { conversationId: string; agentId: string; agentName?: string; conversationTitle?: string }
 
 const fail = (message: string, status = 400): never => { throw Object.assign(new Error(message), { status }); };
@@ -284,6 +324,10 @@ export class ManualConversationStore {
   constructor(private sqlite: Database.Database, private dataDir = path.dirname(sqlite.name), private live?: LiveProjectChanges, private fenced: (id: string) => boolean = () => false, runtime?: RuntimeHost) {
     this.executionStore = hasExecutionTables(sqlite) ? new ExecutionStore(sqlite) : undefined;
     this.subagents = new ManualSubagentManager({
+      resolveParentPrompt: id => {
+        try { return [...this.readMessages(id).messages].reverse().find(message => message.role === 'user')?.id; }
+        catch { return undefined; } // Planning parents have no Manual transcript.
+      },
       dataDir,
       runtimeHost: runtime,
       executionStore: this.executionStore,
@@ -746,10 +790,9 @@ export class ManualConversationStore {
       return updated;
     })();
   }
-  codexDefault(userId?: string): CodexPermissionMode | undefined {
-    if (!userId) return;
-    const pref = this.executionStore?.getPermissionPreference('manual:codex-default', userId);
-    if (pref?.runtimeType === 'codex') return unifiedPermissionModeToCodexMode(pref.requestedMode);
+  codexDefault(userId: string | undefined, workspaceId: string): CodexPermissionMode | undefined {
+    const preference = this.executionStore?.workspacePermission(workspaceId, userId);
+    return preference && unifiedPermissionModeToCodexMode(preference);
   }
   updateCodexPermissions(
     id: string,
@@ -784,11 +827,7 @@ export class ManualConversationStore {
       }
       if (options?.userId && this.executionStore) {
         const requestedMode = codexModeToUnifiedPermissionMode(mode);
-        // The default is a preference only. A grant is never shared between agents.
-        this.executionStore.upsertPermissionPreference({
-          scopeKey: 'manual:codex-default', scopeType: 'manual_agent', userId: options.userId,
-          runtimeType: 'codex', requestedMode, fullAccessConfirmation: null,
-        });
+        this.executionStore.saveWorkspacePermission(this.conversation(agent.conversationId).workspaceId, options.userId, requestedMode);
         this.executionStore.upsertPermissionPreference({
           scopeKey: 'manual-launch:' + id, scopeType: 'manual_agent', userId: options.userId,
           workspaceId: this.conversation(agent.conversationId).workspaceId, sessionId: id,
@@ -1460,11 +1499,13 @@ export function installManualConversations(app: Application, sqlite: Database.Da
     Promise.resolve().then(() => handler(req, res)).catch((error) => res.status(error.status || 500).json({ error: error.message || 'Manual session operation failed.' }));
   };
   const idParam = (req: Request, key: string) => required(req.params[key], key);
-  const resolveParentAccess = (agent: ManualAgent): { maxAccessMode: 'read-only' | 'workspace-write'; mcpAccess?: string } => {
+  const resolveParentAccess = (agent: ManualAgent, userId?: string): { maxAccessMode: 'read-only' | 'workspace-write'; mcpAccess?: string } => {
     const row = sqlite.prepare('SELECT access FROM manual_mcp WHERE conversation_id = ?').get(agent.conversationId) as { access?: string } | undefined;
     const mcpAccess = row?.access;
     const liveCodexMode = store.codexSessions.get(agent.id)?.status?.()?.mode;
-    const maxAccessMode: 'read-only' | 'workspace-write' = mcpAccess === 'read' || agent.codexPermissionMode === 'read-only' || liveCodexMode === 'read-only'
+    const savedReadOnly = agent.runtimeType !== 'codex' && userId &&
+      store.executionStore?.getPermissionPreference('manual:' + agent.id, userId)?.requestedMode === 'read_only';
+    const maxAccessMode: 'read-only' | 'workspace-write' = savedReadOnly || mcpAccess === 'read' || agent.codexPermissionMode === 'read-only' || liveCodexMode === 'read-only'
       ? 'read-only'
       : 'workspace-write';
     return { maxAccessMode, mcpAccess };
@@ -1573,7 +1614,7 @@ export function installManualConversations(app: Application, sqlite: Database.Da
     if (!inputs.length || inputs.length > 30) return fail('Choose between 1 and 30 agents.');
     const ids = new Set<string>();
     const agents: ManualAgent[] = [];
-    const codexDefault = store.codexDefault(resolveAuthenticatedUserId(req));
+    const codexDefault = store.codexDefault(resolveAuthenticatedUserId(req), conversation.workspaceId);
     for (const input of inputs) {
       if (!input || typeof input !== 'object') return fail('Invalid agent request.');
       const id = required(input.id, 'agent ID');
@@ -1599,6 +1640,18 @@ export function installManualConversations(app: Application, sqlite: Database.Da
         sharedProfile: profile.profileMode === 'shared_cli', createdAt: new Date().toISOString() });
     }
     const saved = store.saveBatch(agents);
+    const userId = resolveAuthenticatedUserId(req);
+    const inherited = store.executionStore?.workspacePermission(conversation.workspaceId, userId);
+    if (userId && inherited && store.executionStore) {
+      for (const agent of saved) {
+        if (agent.runtimeType === 'codex') continue;
+        const scopeKey = 'manual:' + agent.id;
+        if (store.executionStore.getPermissionPreference(scopeKey, userId)) continue;
+        store.executionStore.upsertPermissionPreference({scopeKey,scopeType:'manual_agent',userId,
+          workspaceId:conversation.workspaceId,sessionId:agent.id,runtimeType:agent.runtimeType,
+          requestedMode:inherited,fullAccessConfirmation:null});
+      }
+    }
     store.activateChanges(conversation.id);
     res.json(batch ? saved : saved[0]);
   }));
@@ -1687,7 +1740,7 @@ export function installManualConversations(app: Application, sqlite: Database.Da
     if (agent.runtimeType === 'opencode') {
       if (isOpenCodeV2(installation.version)) {
         if (store.openCodeSessions.get(agent.id)) return fail('An OpenCode terminal is already open or starting for this agent.', 409);
-        const { maxAccessMode, mcpAccess } = resolveParentAccess(agent);
+        const { maxAccessMode, mcpAccess } = resolveParentAccess(agent, resolveAuthenticatedUserId(req));
         const policyRevision = typeof agent.policyRevision === 'number' && agent.policyRevision >= 1 ? agent.policyRevision : 1;
         const grant = manualCoordination.isConfigured()
           ? manualCoordination.issue({ ...agent, workspaceId: conversation.workspaceId, policyRevision, maxAccessMode, mcpAccess })
@@ -1709,6 +1762,11 @@ export function installManualConversations(app: Application, sqlite: Database.Da
           if (grant) manualCoordination.revokeToken(grant.token);
           throw error;
         }
+        const userId = resolveAuthenticatedUserId(req);
+        if (userId) {
+          const mode = store.executionStore?.getPermissionPreference('manual:' + agent.id, userId)?.requestedMode;
+          if (mode === 'auto_safe') store.openCodeSessions.get(agent.id)?.setAutoApprove(true);
+        }
         res.json({
           id: agent.id,
           runtimeType: agent.runtimeType,
@@ -1722,7 +1780,7 @@ export function installManualConversations(app: Application, sqlite: Database.Da
       }
       const prepared = bridge.prepareOpenCode(agent, installation.version); args = prepared.args; Object.assign(env, prepared.env);
     }
-    const { maxAccessMode: defaultMaxAccessMode, mcpAccess: defaultMcpAccess } = resolveParentAccess(agent);
+    const { maxAccessMode: defaultMaxAccessMode, mcpAccess: defaultMcpAccess } = resolveParentAccess(agent, resolveAuthenticatedUserId(req));
     const defaultPolicyRevision = typeof agent.policyRevision === 'number' && agent.policyRevision >= 1 ? agent.policyRevision : 1;
     const grant = agent.runtimeType !== 'codex' && manualCoordination.isConfigured()
       ? manualCoordination.issue({
@@ -1762,52 +1820,7 @@ export function installManualConversations(app: Application, sqlite: Database.Da
     const swarm = mergeSwarmSummaries(nativeSwarm, managedSwarm);
     // Attach inline subagent cards for any managed cross-CLI subagents not already
     // represented by a parsed tool call in the transcript (e.g. Codex/Claude/OpenCode).
-    const managedToolItems = store.subagents.buildSubagentToolItems(agent.id);
-    let messages = rawMessages;
-    if (managedToolItems.length > 0) {
-      const existingSubagentIds = new Set<string>();
-      const existingUnresolvedSpawnRoles = new Set<string>();
-      for (const msg of rawMessages) {
-        for (const tool of msg.tools || []) {
-          if (tool.subagent?.conversationId) {
-            existingSubagentIds.add(tool.subagent.conversationId.toLowerCase());
-          } else if (
-            (tool.mcpTool === 'agent_spawn' || tool.name === 'agent_spawn')
-            && tool.subagent?.role
-          ) {
-            existingUnresolvedSpawnRoles.add(tool.subagent.role.toLowerCase());
-          }
-        }
-      }
-      const missingTools = managedToolItems.filter((item) => {
-        const convId = item.subagent?.conversationId?.toLowerCase();
-        if (!convId || existingSubagentIds.has(convId)) return false;
-        const roleKey = item.subagent?.role?.toLowerCase();
-        if (roleKey && existingUnresolvedSpawnRoles.has(roleKey)) return false;
-        return true;
-      });
-      if (missingTools.length > 0) {
-        messages = rawMessages.map((msg) => ({ ...msg, ...(msg.tools ? { tools: [...msg.tools] } : {}) }));
-        let lastAssistantIdx = -1;
-        for (let i = messages.length - 1; i >= 0; i -= 1) {
-          if (messages[i].role === 'assistant') {
-            lastAssistantIdx = i;
-            break;
-          }
-        }
-        if (lastAssistantIdx >= 0) {
-          const target = messages[lastAssistantIdx];
-          target.tools = [...(target.tools || []), ...missingTools];
-        } else {
-          messages.push({
-            id: `atris-subagents-summary:${agent.id}`,
-            role: 'assistant',
-            text: '',
-            tools: missingTools,
-          });
-        }
-      }
-    }
+    const messages = attachManagedWorkers(rawMessages, store.subagents.buildSubagentToolItems(agent.id));
     const steerCapabilities = agent.runtimeType === 'opencode' && store.openCodeSessions.get(id)
       ? { mode: 'opencode_v2_inbox' as const }
       : agent.runtimeType === 'antigravity'
@@ -1930,7 +1943,7 @@ export function installManualConversations(app: Application, sqlite: Database.Da
     const conversation = store.conversation(agent.conversationId);
     const subagentId = idParam(req, 'subagentId');
     const content = required(req.body?.content, 'message content', 20_000);
-    const { maxAccessMode } = resolveParentAccess(agent);
+    const { maxAccessMode } = resolveParentAccess(agent, resolveAuthenticatedUserId(req));
     const result = await store.subagents.sendUserMessage(
       {
         agentId: agent.id,

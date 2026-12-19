@@ -28,6 +28,7 @@ import { ManualAgentSwitcher } from './manual-agent-switcher';
 import { ManualMemory } from './manual-memory';
 import { findMatchingArtifact, ManualChatContent } from './manual-chat-content';
 import { LatestMessagesButton, LoadOlderMessages, useChatHistoryScroll } from '@/components/chat/chat-history';
+import { TurnProcessView } from '@/components/shared/TurnProcessView';
 import { ChatChangeSummary } from '@/components/chat/chat-change-summary';
 import { useManualChatHistory } from './use-manual-chat-history';
 import { ManualQuestionCard, buildAntigravityQuestionKeystrokes } from './manual-question';
@@ -498,6 +499,8 @@ export function ManualWorkspace() {
   const steerMode = snapshot?.steerCapabilities?.mode ?? (agent?.runtimeType === 'antigravity' ? 'antigravity_alt_m' : 'none');
   const canUrgentSteer = steerMode === 'opencode_v2_inbox' || steerMode === 'antigravity_alt_m';
   const observation = agent ? observations[agent.id] : undefined;
+  const lastTurn = groupedTurns[groupedTurns.length - 1];
+  const pinnedTurn = lastTurn?.kind === 'assistant_turn' ? lastTurn : undefined;
   useEffect(() => {
     refreshCodexLive();
   }, [codexInputReady, observation?.state, refreshCodexLive]);
@@ -966,7 +969,8 @@ export function ManualWorkspace() {
                               cwd={agent.cwd}
                               user={false}
                               settled={index < groupedTurns.length - 1 || turn.failed || !live || observation?.state === 'completed' || observation?.state === 'ready'}
-                              processSteps={turn.processSteps}
+                              processSteps={turn === pinnedTurn ? undefined : turn.processSteps}
+                              tools={turn === pinnedTurn ? turn.allTools.filter(tool => tool.artifact) : undefined}
                               allTools={turn.allTools}
                               conversationTools={conversationTools}
                               findOlderArtifact={findOlderArtifact}
@@ -992,12 +996,15 @@ export function ManualWorkspace() {
                     })}
                      {unresolvedQuestion && !questions.length && <ManualQuestionCard key={`${agent.id}:${unresolvedQuestion.id}`} draftScope={`manual:${agent.id}`} request={unresolvedQuestion} onReply={agent.runtimeType === 'antigravity' && live ? answers => replyQuestion(unresolvedQuestion, answers) : undefined} onOpenCode={() => setSurface(conversation.id, 'code')} />}
                      {questions.map(question => <ManualQuestionCard key={`${agent.id}:${question.id}`} draftScope={`manual:${agent.id}`} request={question} onReply={live ? answers => replyQuestion(question, answers) : undefined} onOpenCode={() => setSurface(conversation.id, 'code')} />)}
-                   {live && observations[agent.id]?.state !== 'completed' && !questions.length && !unresolvedQuestion && (activity || lastVisible?.role === 'user') && <div role="status" className="flex items-center gap-2 text-xs text-muted-foreground"><Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-primary" /><span className="truncate">{activity ? (activity.failed ? t('{tool} failed', { tool: activity.toolName || t('Tool') }) : t('{tool} · working…', { tool: activity.toolName || t('Tool') })) : t('Thinking…')}</span></div>}
+                   {live && observations[agent.id]?.state !== 'completed' && !questions.length && !unresolvedQuestion && !pinnedTurn?.allTools.some(tool => !tool.artifact && tool.status === 'running') && (activity || lastVisible?.role === 'user') && <div role="status" className="flex items-center gap-2 text-xs text-muted-foreground"><Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-primary" /><span className="truncate">{activity ? (activity.failed ? t('{tool} failed', { tool: activity.toolName || t('Tool') }) : t('{tool} · working…', { tool: activity.toolName || t('Tool') })) : t('Thinking…')}</span></div>}
                 </>}
               </div>
             </div>
-            {scroll.detached && <div className="pointer-events-none absolute inset-x-0 bottom-3 z-10 flex justify-center"><div className="pointer-events-auto"><LatestMessagesButton onClick={scroll.jumpToLatest} /></div></div>}
             </div>
+            {pinnedTurn && <TurnProcessView pinned key={agent.id + ':' + turnRenderKeys[turnRenderKeys.length - 1]}
+              steps={pinnedTurn.processSteps} swarm={snapshot?.swarm} onOpenSubagent={handleOpenSubagent}
+              settled={pinnedTurn.failed || !live || observation?.state === 'completed' || observation?.state === 'ready'} />}
+            {scroll.detached && <div className="flex shrink-0 justify-center pb-1"><LatestMessagesButton onClick={scroll.jumpToLatest} /></div>}
             <ChatChangeSummary endpoint={`/manual/conversations/${encodeURIComponent(conversation.id)}/changes?summary=1`} />
              {supportsChat(agent.runtimeType) && (
                <ManualQueuePanel

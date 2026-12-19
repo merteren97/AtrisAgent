@@ -155,6 +155,14 @@ export function installPermissionRoutes(app: Application, deps: PermissionRoutes
       return;
     }
 
+    const workspaceId = scopeKey.startsWith('workspace:') ? scopeKey.slice('workspace:'.length) : undefined;
+    if (workspaceId) {
+      const preference = executionStore.getPermissionPreference('workspace-default:' + workspaceId, userId);
+      if (preference?.workspaceId === workspaceId && preference.requestedMode !== 'full_access') {
+        res.json({...preference, scopeKey, fullAccessConfirmation:null});
+        return;
+      }
+    }
     const existing = executionStore.getPermissionPreference(scopeKey, userId);
     if (existing) {
       res.json({ ...existing, scopeKey });
@@ -186,6 +194,10 @@ export function installPermissionRoutes(app: Application, deps: PermissionRoutes
     }
 
     const scopeKey = optionalString(body.scopeKey);
+    if (scopeKey?.startsWith('workspace-default:')) {
+      res.status(400).json({error:'Use a bound permission scope.'});
+      return;
+    }
     if (!scopeKey) {
       res.status(400).json({ error: 'scopeKey is required.' });
       return;
@@ -306,6 +318,7 @@ export function installPermissionRoutes(app: Application, deps: PermissionRoutes
       fullAccessConfirmation: persistedConfirmation,
     });
 
+    if (boundWorkspaceId && userId) executionStore.saveWorkspacePermission(boundWorkspaceId, userId, requestedMode);
     const translationRuntime: RuntimeType = rawRuntime ?? 'openai_compatible';
     const capabilities = getRuntimeCapabilities?.()?.[translationRuntime];
     const accessMode = body.accessMode === 'read-only' || body.accessMode === 'workspace-write'

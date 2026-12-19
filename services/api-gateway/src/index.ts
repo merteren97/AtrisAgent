@@ -560,6 +560,7 @@ installAutoSetupRoutes(app, sqlite, gatewayDataPath.dataDir);
 export const manualConversationStore = installManualConversations(app, sqlite, runtimeHost, gatewayDataPath.dataDir, liveProjectChanges, planningFence);
 installPlanningRoutes(app, planningStore, { fenced: planningFence, mediaAccess: planningMedia, sqlite });
 export const planningChat = installPlanningChatRoutes(app, {
+  permissions: executionStore,
   store: planningStore,
   runtimeHost,
   onTurnTelemetry: (entry) => {

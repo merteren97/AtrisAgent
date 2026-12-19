@@ -25,6 +25,18 @@ function tool(id: string, name = 'read_file', status: ManualToolItem['status'] =
   return { id, name, summary: `${name}:${id}`, status };
 }
 
+test('the current activity keeps one thought section and collapses a repeated call ID without mutating the input', () => {
+  const start = tool('same','read_file','running');
+  const html = renderToStaticMarkup(createElement(TurnProcessView, {pinned:true, steps:[
+    {id:'start',thinking:'Checking',tools:[start]},
+    {id:'end',thinking:'Reviewing',tools:[tool('same','read_file','completed')]},
+  ]}));
+  assert.match(html,/data-turn-activity="pinned"/);
+  assert.equal(html.match(/class="group\/thought /g)?.length,1);
+  assert.match(html,/Worked · 2 thoughts · 1 tool/);
+  assert.equal(start.status,'running');
+});
+
 test('coalesces multi-step Antigravity thought+tool loops into one assistant turn with stable first-message key', () => {
   const messages: ManualMessage[] = [
     { id: 'u1', role: 'user', text: 'Inspect the repo' },

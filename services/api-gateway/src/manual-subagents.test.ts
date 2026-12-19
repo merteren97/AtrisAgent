@@ -140,6 +140,7 @@ async function run() {
   });
 
   const manager = new ManualSubagentManager({
+    resolveParentPrompt: () => 'first-prompt',
     dataDir,
     runtimeHost: {
       getAccountProfileManager: () => ({ getProfiles: async () => profiles } as any),
@@ -246,6 +247,7 @@ async function run() {
 
     const inlineTools = manager.buildSubagentToolItems(parent.agentId);
     assert.equal(inlineTools.length, 1);
+    assert.equal(inlineTools[0].parentPromptId, 'first-prompt');
     assert.equal(inlineTools[0].toolKind, 'subagent');
     assert.equal(inlineTools[0].subagent?.conversationId, spawned.id);
     assert.equal(inlineTools[0].subagent?.origin, 'managed');

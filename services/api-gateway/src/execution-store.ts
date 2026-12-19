@@ -556,6 +556,19 @@ function mapLegacyRecordState(
 export class ExecutionStore {
   constructor(private readonly sqlite: Database.Database) {}
 
+  workspacePermission(workspaceId: string, userId?: string): UnifiedPermissionMode | undefined {
+    if (!userId || !workspaceId) return;
+    const record = this.getPermissionPreference('workspace-default:' + workspaceId, userId);
+    if (record?.workspaceId === workspaceId && record.requestedMode !== 'full_access') return record.requestedMode;
+  }
+
+  saveWorkspacePermission(workspaceId: string, userId: string, mode: UnifiedPermissionMode) {
+    if (!userId || !workspaceId) return;
+    // A full-access grant belongs only to the explicitly confirmed session.
+    this.upsertPermissionPreference({scopeType:'workspace', scopeKey:'workspace-default:' + workspaceId,
+      workspaceId, userId, requestedMode:mode === 'full_access' ? 'supervised' : mode, fullAccessConfirmation:null});
+  }
+
   getPermissionPreference(scopeKey: string, userId?: string | null): PermissionPreferenceRecord | null {
     const effectiveKey = scopedPermissionPreferenceKey(scopeKey, userId);
     const row = this.sqlite

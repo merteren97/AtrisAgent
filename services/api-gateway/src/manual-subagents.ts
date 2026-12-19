@@ -118,6 +118,7 @@ export interface ManualSubagentMail {
 }
 
 export interface ManualManagedSubagentRecord {
+  parentPromptId?: string;
   id: string;
   parentAgentId: string;
   name: string;
@@ -199,6 +200,7 @@ export interface ParentAuthoritativeContext {
 }
 
 export interface ManualSubagentManagerOptions {
+  resolveParentPrompt?: (parentId: string) => string | undefined;
   dataDir: string;
   runtimeHost?: Pick<RuntimeHost, 'getModelCatalogService' | 'getAccountProfileManager'>;
   createAdapter?: (runtimeType: RuntimeType, bus: LocalEventBus) => ManualSubagentAdapter;
@@ -583,7 +585,9 @@ export class ManualSubagentManager {
   private readonly approvalConsumers = new Map<string, Set<(approval: ScopedPendingWorkerApproval) => void | Promise<void>>>();
   private closing = false;
 
+  private readonly resolveParentPrompt?: ManualSubagentManagerOptions['resolveParentPrompt'];
   constructor(options: ManualSubagentManagerOptions) {
+    this.resolveParentPrompt = options.resolveParentPrompt;
     this.storageDir = path.resolve(options.dataDir, 'manual-subagents');
     this.runtimeHost = options.runtimeHost;
     this.createAdapter = options.createAdapter ?? defaultCreateAdapter;
@@ -1113,6 +1117,7 @@ export class ManualSubagentManager {
       throw Object.assign(new Error('agent_spawn requires a non-empty instruction.'), { status: 400 });
     }
     const role = cleanText(args.role, 64) || 'researcher';
+    const parentPromptId = this.resolveParentPrompt?.(parent.agentId);
     const effectiveParentMax = this.resolveEffectiveParentMaxAccess(parent.agentId, parent.maxAccessMode);
     const accessMode = resolveAccessMode(role, args.accessMode, effectiveParentMax);
     const verifiedCwd = resolveVerifiedWorkspaceDir(parent.cwd);
@@ -1239,6 +1244,7 @@ export class ManualSubagentManager {
 
       const resolvedIdentity = this.resolveAuthoritativeParentIdentity(parent.agentId, undefined, parent);
       const record: ManualManagedSubagentRecord = {
+        parentPromptId,
         id,
         parentAgentId: parent.agentId,
         name,
@@ -2352,7 +2358,7 @@ export class ManualSubagentManager {
     };
   }
 
-  buildSubagentToolItems(parentAgentId: string): ManualToolItem[] {
+  buildSubagentToolItems(parentAgentId: string): (ManualToolItem & {parentPromptId?: string})[] {
     const state = this.loadParentState(parentAgentId);
     if (!state || !state.subagents.length) return [];
     return state.subagents.map((sub) => {
@@ -2378,6 +2384,7 @@ export class ManualSubagentManager {
       const output = sanitizePublicText(rawOutput, 2_000);
       const detail = sanitizePublicText(sub.instruction, 240);
       return {
+        parentPromptId: sub.parentPromptId,
         id: `atris-subagent:${sub.id}`,
         name: 'agent_spawn',
         summary: `${sub.name} (${modelLabel})${statusSuffix}`,

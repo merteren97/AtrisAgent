@@ -5,7 +5,7 @@ import { MessageCard } from './message-card';
 import { EventCard } from './event-card';
 import { ActivityGroup } from './activity-group';
 import { ThinkingStrip } from './thinking-strip';
-import { ToolCallRow } from './tool-call-row';
+import { ToolCallRow, toolCallStatus, toolName } from './tool-call-row';
 import { useMissionStore, type TimelineItem } from '@/stores/mission-store';
 import { useWorkspaceStore } from '@/stores/workspace-store';
 import { useAgentStore } from '@/stores/agent-store';
@@ -16,7 +16,7 @@ import { OrchestratorQuestions } from '@/components/orchestrator/orchestrator-qu
 import { OrchestratorWorkCard } from '@/components/orchestrator/orchestrator-work-card';
 import { useAccountStore } from '@/stores/account-store';
 import { useI18n } from '@/stores/language-store';
-import { TurnProcessView } from '@/components/shared/TurnProcessView';
+import { TurnProcessView, type TurnProcessStep } from '@/components/shared/TurnProcessView';
 import { ArtifactPreviewDialog, type SharedToolArtifact, type SharedToolItem } from '@/components/shared/ArtifactPreviewDialog';
 
 const COMPACT_EVENT_TYPES = new Set([
@@ -35,8 +35,9 @@ const COMPACT_EVENT_TYPES = new Set([
   'text_delta',
   'tool_call_started',
   'tool_call_completed',
+  'tool_call_failed',
 ]);
-const TOOL_CALL_EVENT_TYPES = new Set(['agent_tool_call', 'tool_call_started', 'tool_call_completed']);
+const TOOL_CALL_EVENT_TYPES = new Set(['agent_tool_call', 'tool_call_started', 'tool_call_completed', 'tool_call_failed']);
 const BOTTOM_THRESHOLD = 32;
 const TIMELINE_ROW_STYLE: CSSProperties = { contentVisibility: 'auto', containIntrinsicSize: 'auto 120px' };
 
@@ -149,14 +150,17 @@ export function prepareTimeline(items: TimelineItem[], showLiveThinking: boolean
   let latestThinking: TimelineItem | undefined;
   for (let i = conversationalItems.length - 1; i >= 0; i--) {
     const candidate = conversationalItems[i];
+    if (candidate.type === 'user_message') break;
     if (candidate.eventType === 'agent_thought' && candidate.content.trim()) {
       latestThinking = candidate;
       break;
     }
   }
 
-  for (const item of conversationalItems) {
-    if (item.eventType === 'agent_thought' && showLiveThinking) continue;
+  let promptIndex = conversationalItems.length - 1;
+  while (promptIndex >= 0 && conversationalItems[promptIndex].type !== 'user_message') promptIndex--;
+  for (const [index, item] of conversationalItems.entries()) {
+    if (item.eventType === 'agent_thought' && showLiveThinking && index > promptIndex) continue;
     const previous = coalesced[coalesced.length - 1];
     const canMerge = item.type === 'orchestrator_message'
       && previous?.type === 'orchestrator_message'
@@ -206,6 +210,53 @@ export function prepareTimeline(items: TimelineItem[], showLiveThinking: boolean
   return result;
 }
 
+// Keep previous turns in the transcript and project only the current prompt into the fixed panel.
+export function splitLatestActivity(entries: RenderEntry[]) {
+  let start = entries.length;
+  while (start > 0) {
+    const previous = entries[start - 1];
+    if (previous.kind === 'item' && previous.item.type === 'user_message') break;
+    start--;
+  }
+  const prompt = entries[start - 1];
+  const key = prompt?.kind === 'item' ? prompt.item.id : 'initial';
+  const history = entries.slice(0, start);
+  const steps: TurnProcessStep[] = [];
+  const actions = new Map<string, TimelineItem>();
+  const tools = new Map<string, SharedToolItem>();
+  for (const entry of entries.slice(start)) {
+    if (entry.kind === 'tool') {
+      const item = entry.item;
+      const callId = metadataString(item,'toolCallId') || metadataString(item,'callId');
+      const id = callId ? JSON.stringify([streamIdentity(item),metadataString(item,'attemptId'),callId]) : item.id;
+      const previous = actions.get(id);
+      const state = toolCallStatus(item);
+      const merged = previous ? {...item, metadata:{...previous.metadata,...item.metadata,
+        status:state === 'unknown' && item.eventType === 'tool_call_completed' ? 'completed' : state}} : item;
+      const status = state === 'failure' ? 'failed' : state === 'running' ? 'running' : 'completed';
+      const name = toolName(merged);
+      actions.set(id, merged);
+      tools.set(id, {id, name, summary:name, status});
+    } else if (entry.kind === 'activity') {
+      const other = entry.items.filter(item => {
+        if (item.eventType !== 'agent_thought' || !item.content.trim()) return true;
+        steps.push({id:item.id,thinking:item.content});
+        return false;
+      });
+      if (other.length) history.push({kind:'activity',items:other});
+    } else if (entry.kind === 'thinking') {
+      steps.push({id:entry.item.id,thinking:entry.item.content});
+    } else if (entry.kind === 'item' && entry.item.type === 'orchestrator_message') {
+      const {thinking,thinkingTokens,tools:embedded} = extractTurnProcessProps(entry.item);
+      if (thinking) steps.push({id:entry.item.id,thinking,thinkingTokens});
+      for (const tool of embedded ?? []) if (!tool.artifact) tools.set(tool.id,tool);
+      history.push(entry);
+    } else history.push(entry);
+  }
+  if (tools.size) steps.push({id:'calls',tools:[...tools.values()]});
+  return {key,history,steps,actions,start};
+}
+
 export function ChatTimeline() {
   const { t } = useI18n();
   const modelsReady = useAccountStore(state => state.serviceOnline && state.discoveredModels.some(model => model.available && (!model.suitableRoles.length || model.suitableRoles.some(role => role.toLowerCase() === 'orchestrator'))));
@@ -251,7 +302,8 @@ export function ChatTimeline() {
     return type !== 'agent_message_read' && type !== 'agent_context_compacted';
   }), [detailMode, timeline]);
   const renderTimeline = useMemo(() => prepareTimeline(visibleTimeline, liveMission && detailMode !== 'summary'), [detailMode, liveMission, visibleTimeline]);
-  const timelineWindow = useMemo(() => tailWindow(renderTimeline, visibleEntryCount), [renderTimeline, visibleEntryCount]);
+  const activity = useMemo(() => splitLatestActivity(renderTimeline), [renderTimeline]);
+  const timelineWindow = useMemo(() => tailWindow(activity.history, visibleEntryCount), [activity, visibleEntryCount]);
 
   useEffect(() => {
     shouldFollowRef.current = true;
@@ -297,7 +349,7 @@ export function ChatTimeline() {
     const viewport = viewportRef.current;
     const previousHeight = viewport?.scrollHeight || 0;
     shouldFollowRef.current = false;
-    setVisibleEntryCount((current) => growTimelineWindow(current, renderTimeline.length));
+    setVisibleEntryCount((current) => growTimelineWindow(current, activity.history.length));
     requestAnimationFrame(() => {
       if (viewport) viewport.scrollTop += viewport.scrollHeight - previousHeight;
     });
@@ -404,9 +456,9 @@ export function ChatTimeline() {
   );
 
   return (
-    <div className="relative min-h-0 flex-1">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <ScrollArea
-        className="h-full"
+        className="min-h-0 flex-1"
         viewportRef={viewportRef}
         onViewportScroll={handleViewportScroll}
       >
@@ -451,6 +503,10 @@ export function ChatTimeline() {
             }
             if (item.type === 'orchestrator_message') {
               const processProps = extractTurnProcessProps(item);
+              if (timelineWindow.hiddenCount + index >= activity.start) {
+                processProps.thinking = undefined;
+                processProps.tools = processProps.tools?.filter(tool => tool.artifact);
+              }
               const hasProcess = Boolean(processProps.thinking || processProps.tools?.length);
               return (
                 <div key={item.id} className="space-y-1" style={TIMELINE_ROW_STYLE}>
@@ -510,12 +566,17 @@ export function ChatTimeline() {
         cwd={activeWorkspace?.path}
         onClose={() => setOpenArtifact(null)}
       />
+      <TurnProcessView pinned key={activeMissionId + ':' + activity.key} steps={activity.steps} settled={!liveMission}
+        renderAction={id => {
+          const item = activity.actions.get(id);
+          return item && <ToolCallRow key={id} item={item} />;
+        }} />
       {isDetached && (
         <Button
           type="button"
           variant="secondary"
           size="sm"
-          className="absolute bottom-4 right-4 z-10 h-7 rounded-full border border-border/80 bg-card/95 px-2.5 text-[10px] shadow-md backdrop-blur-sm"
+          className="mb-1 h-7 shrink-0 self-center rounded-full border border-border/80 bg-card/95 px-2.5 text-[10px] shadow-md backdrop-blur-sm"
           onClick={jumpToLatest}
           aria-label={t('Jump to latest activity')}
         >
