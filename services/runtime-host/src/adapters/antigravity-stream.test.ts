@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
-import type { ChildProcess } from 'node:child_process';
+import type { ChildProcess } from 'child_process';
 import { LocalEventBus } from '@atris-agent-code/event-bus';
 import type { AgentEvent } from '@atris-agent-code/event-schema';
 import { AntigravityAdapter } from './antigravity-adapter';
