@@ -48,7 +48,6 @@ export function useManualChatHistory(agentId: string | undefined, conversationId
     let polling = false;
     let queuedOlder = false;
     let loadingOlder = false;
-    let expanded = false;
     let memoryRevision: string | undefined;
     let syncingMemory = false;
     let failures = 0;
@@ -65,7 +64,7 @@ export function useManualChatHistory(agentId: string | undefined, conversationId
       try {
         const query = new URLSearchParams({ view: 'chat' });
         const anchor = current?.messages[0]?.id;
-        if (anchor && (older || expanded || !following.current)) query.set('anchor', anchor);
+        if (anchor && (older || !following.current)) query.set('anchor', anchor);
         if (older && anchor) query.set('older', '1');
         if (current && !older) query.set('known', current.revision);
         const result = await apiRequest<ChatSnapshot | UnchangedSnapshot>(`${base}?${query}`, { signal, cache: 'no-store' });
@@ -76,7 +75,6 @@ export function useManualChatHistory(agentId: string | undefined, conversationId
           if (!following.current && !query.has('anchor') && anchor && result.messages[0]?.id !== anchor) return;
           if (older && anchor && result.messages[0]?.id !== anchor && result.messages.some(message => message.id === anchor)) {
             preservePosition();
-            expanded = true;
           }
           current = result;
           touchManualHistoryCache(agentId, result);

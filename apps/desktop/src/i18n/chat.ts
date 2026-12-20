@@ -29,6 +29,7 @@ export const chatTr: TranslationDictionary = {
   'Start a mission...': 'Bir görev başlat...',
   'Model & Reasoning Selection': 'Model ve Akıl Yürütme Seçimi',
   'Send': 'Gönder',
+  '{count} earlier messages': '{count} önceki mesaj',
   'Show older messages': 'Geçmiş mesajları göster',
   'Loading older messages…': 'Geçmiş mesajlar yükleniyor…',
   'Older messages could not be loaded. Try again.': 'Geçmiş mesajlar yüklenemedi. Tekrar deneyin.',

@@ -43,7 +43,7 @@ function Summary({ endpoint }: { endpoint: string }) {
   const count = (status: string) => files.filter(file => file.status === status && file.state !== 'reverted').length;
   const changeCounts = ([['added', 'Added'], ['modified', 'Modified'], ['deleted', 'Deleted'], ['renamed', 'Renamed']] as const)
     .flatMap(([status, label]) => count(status) ? [`${count(status)} ${t(label)}`] : []);
-  return <div className="w-full shrink-0 px-3 pb-2 pt-1">
+  return <div className="w-full shrink-0 px-4 pt-1">
     <section aria-label={t('Changed files')} className="mx-auto flex w-full max-w-3xl items-start gap-2 rounded-xl border border-border/70 bg-card/70 px-2.5 py-1.5">
       <FileDiff aria-hidden="true" className="mt-1.5 size-4 shrink-0 text-primary" />
       <details className="group min-w-0 flex-1">

@@ -36,7 +36,7 @@ export function ChatQueuePanel({
   return (
     <TooltipProvider delayDuration={450}>
       <div aria-label={t('Queued messages')} className={cn('shrink-0 px-4 pt-2', className)}>
-        <div className="mx-auto w-full max-w-3xl space-y-1.5">
+        <div className="mx-auto max-h-36 w-full max-w-3xl space-y-1.5 overflow-y-auto overscroll-contain">
           {items.map((item) => {
             const inProgress = item.status === 'sending' || item.status === 'steering';
             const badge =

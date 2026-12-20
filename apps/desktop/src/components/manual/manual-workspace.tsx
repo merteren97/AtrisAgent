@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type CSSProperties } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { McpSetup } from './mcp-connections';
 import { ExternalMcpChat } from './external-mcp';
@@ -51,7 +51,7 @@ export { buildAntigravityQuestionKeystrokes };
 
 const EMPTY_FILES: File[] = [];
 const EMPTY_QUEUED: ManualQueuedPrompt[] = [];
-const MESSAGE_ROW_STYLE: CSSProperties = { contentVisibility: 'auto', containIntrinsicSize: 'auto 120px' };
+
 const OPTIMISTIC_BUSY_MS = 4500;
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 const cliName = (kind: string) => ({ claude_code: 'Claude Code', codex: 'Codex', opencode: 'OpenCode', antigravity: 'Antigravity', openai_compatible: 'Local / API' }[kind] || kind);
@@ -909,27 +909,8 @@ export function ManualWorkspace() {
                <span className="flex items-center gap-2 text-xs text-muted-foreground"><span className={`h-1.5 w-1.5 rounded-full ${observations[agent.id]?.state === 'attention' && live ? 'bg-warning' : live ? 'bg-success' : 'bg-muted-foreground/50'}`} />{pending === 'model' ? t('Applying model…') : live && observations[agent.id]?.state === 'attention' ? t('Needs your response') : live && observations[agent.id]?.state === 'completed' ? t('Turn finished') : live ? t('CLI connected') : t('CLI closed')}<span className="hidden sm:inline">· {t('Independent session')}</span></span>
               {!live ? <Button size="sm" variant="ghost" disabled={!native || Boolean(pending)} onClick={() => void action('open', () => launch(agent))}><RotateCcw className="mr-1 h-3 w-3" />{t('Open agent')}</Button> : <Button size="sm" variant="ghost" className={observations[agent.id]?.state === 'completed' || observations[agent.id]?.state === 'ready' ? 'text-muted-foreground opacity-50 hover:opacity-100' : undefined} disabled={Boolean(pending) && pending !== 'send'} onClick={() => interrupt(agent)}><Square className="mr-1 h-3 w-3" />{t('Interrupt')}</Button>}
             </div>
-            {snapshot?.swarm && (
-              <ManualSwarmPanel
-                agentId={agent.id}
-                swarm={snapshot.swarm}
-                onOpenOverview={() => {
-                  setSwarmInspectorTab('overview');
-                  setSwarmInspectorOpen(true);
-                }}
-                onOpenBoard={() => {
-                  setSwarmInspectorTab('board');
-                  setSwarmInspectorOpen(true);
-                }}
-                onInspectWorker={(conversationId, label) => {
-                  setSwarmTranscriptStack([{ conversationId, label }]);
-                  setSwarmInspectorTab('transcript');
-                  setSwarmInspectorOpen(true);
-                }}
-              />
-            )}
             <div className="relative flex min-h-0 flex-1 flex-col">
-            <div ref={scroll.viewport} onScroll={scroll.onScroll} className="min-h-0 flex-1 overflow-y-auto select-text">
+            <div data-chat-viewport="manual" ref={scroll.viewport} onScroll={scroll.onScroll} style={{ overflowAnchor: scroll.detached ? 'auto' : 'none' }} className="min-h-0 flex-1 overflow-y-auto select-text">
               <div ref={scroll.content} className="mx-auto w-full max-w-3xl space-y-5 px-6 py-6">
                 {!supportsChat(agent.runtimeType) ? <div className="rounded-lg border border-border p-5"><h3 className="text-sm font-medium">{t('Continue in Code')}</h3><p className="mt-2 text-sm leading-6 text-muted-foreground">{t('This provider’s structured Chat history is not connected yet. Use its interactive terminal to continue this agent.')}</p><Button className="mt-3" variant="outline" onClick={() => setSurface(conversation.id, 'code')}>{t('Open Code')}</Button></div> : <>
                   {!bound && <div role="status" className="flex items-start gap-3 rounded-xl bg-muted/40 px-4 py-3"><Code2 className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" /><p className="text-xs leading-5 text-muted-foreground">{t('Connect this CLI’s history to see its replies here.')}{' '}{agent.runtimeType === 'codex' ? t('Waiting for Codex startup. If an older CLI is waiting for hook review, reopen the agent to load the managed bridge.') : agent.runtimeType === 'antigravity' ? t('Reopen older agents once to enable their dedicated session link, then send a message.') : t('Complete CLI setup in Code and send your first message.')}<button className="ml-2 font-medium text-foreground underline underline-offset-4" onClick={() => setSurface(conversation.id, 'code')}>{t('Open terminal')}</button></p></div>}
@@ -949,7 +930,7 @@ export function ManualWorkspace() {
                       if (turn.kind === 'message') {
                         const message = turn.message;
                         return (
-                          <article key={`${agent.id}:${turnRenderKey}`} data-chat-message data-message-id={turn.anchorId} style={MESSAGE_ROW_STYLE} className={message.role === 'user' ? 'ml-auto max-w-[90%] rounded-xl bg-secondary px-4 py-3' : `min-w-0${showAuthor ? '' : ' !mt-2.5'}`}>
+                          <article key={`${agent.id}:${turnRenderKey}`} data-chat-message data-message-id={turn.anchorId} className={message.role === 'user' ? 'ml-auto max-w-[90%] rounded-xl bg-secondary px-4 py-3' : `min-w-0${showAuthor ? '' : ' !mt-2.5'}`}>
                             {showAuthor && (
                               <p className="mb-1.5 text-[11px] font-medium text-muted-foreground">
                                 {message.role === 'user' ? t('You') : (message.toolName || t('Tool'))}
@@ -980,7 +961,7 @@ export function ManualWorkspace() {
                       );
 
                       return (
-                        <article key={`${agent.id}:${turnRenderKey}`} data-chat-message data-message-id={turn.anchorId} style={MESSAGE_ROW_STYLE} className={`min-w-0${showAuthor ? '' : ' !mt-2.5'}`}>
+                        <article key={`${agent.id}:${turnRenderKey}`} data-chat-message data-message-id={turn.anchorId} className={`min-w-0${showAuthor ? '' : ' !mt-2.5'}`}>
                           {showAuthor && (
                             <p className="mb-1.5 text-[11px] font-medium text-muted-foreground">
                               {agent.autoName !== false ? t(cliName(agent.runtimeType)) : agent.name}
@@ -1025,6 +1006,7 @@ export function ManualWorkspace() {
               </div>
             </div>
             </div>
+            {scroll.detached && <div className="flex shrink-0 justify-center pb-1"><LatestMessagesButton onClick={scroll.jumpToLatest} /></div>}
             {messages.length > 0 && <TurnProcessView pinned="manual" key={agent.id + ':' + turnRenderKeys[turnRenderKeys.length - 1]}
               contextControl={<ChatContextControl entries={messages} disabled={Boolean(pending)}
                 prepare={text=>{
@@ -1033,7 +1015,28 @@ export function ManualWorkspace() {
                 }}/>}
               steps={pinnedTurn?.processSteps} swarm={snapshot?.swarm} onOpenSubagent={handleOpenSubagent}
               settled={pinnedTurn?.failed || !live || observation?.state === 'completed' || observation?.state === 'ready'} />}
-            {scroll.detached && <div className="flex shrink-0 justify-center pb-1"><LatestMessagesButton onClick={scroll.jumpToLatest} /></div>}
+            {snapshot?.swarm && (snapshot.swarm.members.length > 0 || snapshot.swarm.subagents.length > 0) && (
+              <div className="shrink-0 px-4 py-1">
+                <div className="mx-auto max-w-3xl">
+                  <ManualSwarmPanel
+                    key={agent.id}
+                    triggerLabel="Swarm"
+                    dropdownPlacement="top"
+                    agentId={agent.id}
+                    swarm={snapshot.swarm}
+                    onOpenOverview={() => {
+                      setSwarmInspectorTab('overview');
+                      setSwarmInspectorOpen(true);
+                    }}
+                    onOpenBoard={() => {
+                      setSwarmInspectorTab('board');
+                      setSwarmInspectorOpen(true);
+                    }}
+                    onInspectWorker={handleOpenSubagent}
+                  />
+                </div>
+              </div>
+            )}
             <ChatChangeSummary endpoint={`/manual/conversations/${encodeURIComponent(conversation.id)}/changes?summary=1`} />
              {supportsChat(agent.runtimeType) && (
                <ManualQueuePanel

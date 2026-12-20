@@ -1,10 +1,11 @@
 import { useState } from 'react';
+import { Popover } from 'radix-ui';
 import {
   formatCleanModelDisplayName,
   formatRuntimeCliLabel,
   type RuntimeType,
 } from '@atris-agent-code/domain';
-import { ChevronDown, ChevronUp, Loader2, MessageSquareText, Square, Users } from 'lucide-react';
+import { ChevronDown, ChevronUp, Loader2, MessageSquareText, Network, Square, Users } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { RuntimeBrandIcon } from '@/components/runtime/runtime-brand-icon';
 import { apiRequest } from '@/lib/api-client';
@@ -76,6 +77,9 @@ export function ManualSwarmPanel({
   agentId,
   swarm,
   compact = false,
+  triggerLabel,
+  summaryText,
+  dropdownPlacement,
   onOpenOverview,
   onOpenBoard,
   onInspectWorker,
@@ -83,15 +87,18 @@ export function ManualSwarmPanel({
   agentId?: string;
   swarm: ManualSwarmSummary;
   compact?: boolean;
+  triggerLabel?: string;
+  summaryText?: string;
+  dropdownPlacement?: 'top' | 'bottom';
   onOpenOverview: () => void;
   onOpenBoard: () => void;
   onInspectWorker: (conversationId: string, label: string) => void;
 }) {
-  const { t } = useI18n();
+  const { t, isTurkish } = useI18n();
   const [collapsed, setCollapsed] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [stoppingId, setStoppingId] = useState<string | null>(null);
   const [stopError, setStopError] = useState<string | null>(null);
-
   const workers = swarm.members.filter((m) => m.role !== 'coordinator');
   const workingCount = workers.filter((m) => m.state === 'working' || m.outcome === 'running').length;
   const failedCount = workers.filter((m) => Boolean(m.failed) || m.outcome === 'failed').length;
@@ -145,14 +152,250 @@ export function ManualSwarmPanel({
     }
   };
 
+  const renderMemberChip = (member: ManualSwarmMember, onAfterAction?: () => void) => {
+    const isCoordinator = member.role === 'coordinator';
+    const runtime = asRuntimeType(member.runtimeType);
+    const cliLabel = runtime ? formatRuntimeCliLabel(runtime) : undefined;
+    const modelBadge = formatCleanModelDisplayName(
+      member.modelDisplayName || member.model,
+      member.reasoningLevel,
+    );
+    const statusText = t(memberStatusLabel(member));
+    const managedWorking = Boolean(agentId) && isManagedWorker(member) && member.state === 'working';
+    const stopping = stoppingId === member.conversationId;
+    const tooltip = [
+      member.name,
+      cliLabel,
+      statusText,
+      member.cleanedUp ? t('Completed & cleaned up') : undefined,
+      modelBadge,
+      member.statusMessage,
+      member.error,
+      member.task,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    return (
+      <div
+        key={member.conversationId || member.name}
+        className={`inline-flex max-w-full min-w-0 items-center rounded-lg border text-[11px] transition-colors ${
+          member.failed || member.outcome === 'failed'
+            ? 'border-destructive/50 bg-destructive/10 text-foreground'
+            : 'border-border/70 bg-muted/30 text-foreground hover:border-primary/40 hover:bg-muted/60'
+        }`}
+      >
+        <button
+          type="button"
+          title={tooltip}
+          onClick={() => {
+            onAfterAction?.();
+            if (isCoordinator) onOpenOverview();
+            else onInspectWorker(member.conversationId, member.name);
+          }}
+          className="inline-flex min-w-0 items-center gap-1.5 px-2 py-1 text-left"
+        >
+          <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${memberDotClass(member)}`} />
+          {runtime && (
+            <RuntimeBrandIcon
+              runtimeId={runtime}
+              title={cliLabel}
+              className="h-3 w-3 shrink-0 text-primary"
+            />
+          )}
+          <span className="max-w-[120px] truncate font-medium">{member.name}</span>
+          {isCoordinator && (
+            <span className="shrink-0 rounded bg-primary/15 px-1 text-[9px] font-medium text-primary">
+              {t('coord')}
+            </span>
+          )}
+          {(member.failed || member.outcome === 'failed') && (
+            <span
+              title={member.error || t('Worker failed')}
+              className="shrink-0 rounded bg-destructive/20 px-1 py-0.2 text-[9px] font-semibold text-destructive"
+            >
+              {t('Failed')}
+            </span>
+          )}
+          {cliLabel && (
+            <span className="hidden shrink-0 text-[10px] text-foreground/75 sm:inline">{cliLabel}</span>
+          )}
+          {modelBadge && (
+            <span className="max-w-[140px] truncate text-[10px] text-muted-foreground">{modelBadge}</span>
+          )}
+          {member.statusMessage && (
+            <span className="hidden max-w-[120px] truncate text-[10px] text-muted-foreground md:inline">
+              · {member.statusMessage}
+            </span>
+          )}
+        </button>
+        {managedWorking && (
+          <button
+            type="button"
+            disabled={stopping}
+            title={t('Stop {name}', { name: member.name })}
+            aria-label={t('Stop {name}', { name: member.name })}
+            onClick={(event) => {
+              event.stopPropagation();
+              void handleStopWorker(member);
+            }}
+            className="mr-1 inline-flex h-5 shrink-0 items-center gap-1 rounded px-1.5 text-[10px] font-medium text-destructive hover:bg-destructive/15 disabled:opacity-50"
+          >
+            {stopping ? (
+              <Loader2 className="h-2.5 w-2.5 animate-spin motion-reduce:animate-none" />
+            ) : (
+              <Square className="h-2.5 w-2.5 fill-current" />
+            )}
+            <span>{t('Stop')}</span>
+          </button>
+        )}
+      </div>
+    );
+  };
+
+  const renderSubagentChip = (sub: ManualSwarmSubagent, onAfterAction?: () => void) => {
+    const runtime = asRuntimeType(sub.runtimeType);
+    const cliLabel = runtime ? formatRuntimeCliLabel(runtime) : undefined;
+    const modelBadge = formatCleanModelDisplayName(
+      sub.modelDisplayName || sub.model,
+      sub.reasoningLevel,
+    );
+    const statusText = t(subagentStatusLabel(sub));
+    const tooltip = [sub.role, cliLabel, statusText, modelBadge].filter(Boolean).join(' · ');
+
+    return (
+      <button
+        key={sub.conversationId}
+        type="button"
+        title={tooltip}
+        onClick={() => {
+          onAfterAction?.();
+          onInspectWorker(sub.conversationId, sub.role);
+        }}
+        className="inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-lg border border-border/70 bg-muted/30 px-2 py-1 text-[11px] text-foreground transition-colors hover:border-primary/40 hover:bg-muted/60"
+      >
+        <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${subagentDotClass(sub)}`} />
+        {runtime && (
+          <RuntimeBrandIcon
+            runtimeId={runtime}
+            title={cliLabel}
+            className="h-3 w-3 shrink-0 text-primary"
+          />
+        )}
+        <span className="max-w-[120px] truncate font-medium">{sub.role}</span>
+        {cliLabel && (
+          <span className="hidden shrink-0 text-[10px] text-foreground/75 sm:inline">{cliLabel}</span>
+        )}
+        {modelBadge && (
+          <span className="max-w-[140px] truncate text-[10px] text-muted-foreground">{modelBadge}</span>
+        )}
+      </button>
+    );
+  };
+
+  if (dropdownPlacement) {
+    const effectiveLabel = triggerLabel ?? title;
+    const effectiveSummary =
+      summaryText ??
+      (workers.length === 0 && standaloneSubagents.length > 0
+        ? isTurkish
+          ? 'Arşiv'
+          : 'Archive'
+        : isTurkish
+          ? `${workers.length} çalışan · ${workingCount} aktif`
+          : `${workers.length} workers · ${workingCount} active`);
+
+    const closeMenu = () => setMenuOpen(false);
+
+    return (
+      <Popover.Root open={menuOpen} onOpenChange={setMenuOpen}>
+        <Popover.Trigger type="button" data-swarm-trigger
+          className="flex w-full min-w-0 items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-left text-xs transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <Network className="size-4 shrink-0 text-primary" aria-hidden="true" />
+          <span className="shrink-0 font-medium text-foreground">{effectiveLabel}</span>
+          <span className="min-w-0 truncate tabular-nums text-muted-foreground">{effectiveSummary}</span>
+          {failedCount > 0 && (
+            <span className="shrink-0 tabular-nums text-destructive">
+              {failedCount} {isTurkish ? 'hata' : 'failed'}
+            </span>
+          )}
+          <ChevronDown
+            aria-hidden="true"
+            className={`ml-auto size-4 shrink-0 text-muted-foreground transition-transform motion-reduce:transition-none ${menuOpen ? 'rotate-180' : ''}`}
+          />
+        </Popover.Trigger>
+        <Popover.Portal>
+          <Popover.Content
+            role="region"
+            aria-label={t('{title} details', { title: effectiveLabel })}
+            side={dropdownPlacement}
+            sideOffset={6}
+            collisionPadding={8}
+            className="z-50 max-h-[min(18rem,var(--radix-popover-content-available-height))] w-[var(--radix-popover-trigger-width)] overflow-y-auto overscroll-contain rounded-xl border border-border bg-popover p-2.5 text-popover-foreground shadow-lg"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-1.5 text-xs">
+                <span className="truncate font-medium text-foreground">{title}</span>
+                {counts && (
+                  <span className="hidden shrink-0 tabular-nums text-[11px] text-muted-foreground sm:inline">
+                    · {counts}
+                  </span>
+                )}
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                  onClick={() => {
+                    closeMenu();
+                    onOpenOverview();
+                  }}
+                >
+                  {t('Roster')}
+                </Button>
+                {(swarm.totalBoardCount > 0 || swarm.members.length > 0) && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-6 gap-1 px-2 text-[11px] tabular-nums"
+                    onClick={() => {
+                      closeMenu();
+                      onOpenBoard();
+                    }}
+                  >
+                    <MessageSquareText className="h-3 w-3 text-primary" />
+                    {t('Board ({count})', { count: swarm.totalBoardCount })}
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            {stopError && (
+              <p role="alert" className="mt-1.5 truncate text-[11px] text-destructive">
+                {stopError}
+              </p>
+            )}
+
+            {totalItems > 0 && (
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                {swarm.members.map((member) => renderMemberChip(member, closeMenu))}
+                {standaloneSubagents.map((sub) => renderSubagentChip(sub, closeMenu))}
+              </div>
+            )}
+          </Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>
+    );
+  }
+
   return (
-    <div
-      className={
-        compact
-          ? 'w-full shrink-0 border-b border-border/60 bg-card/40 px-4 py-1.5'
-          : 'mx-auto w-full max-w-3xl shrink-0 border-b border-border/40 px-6 py-2'
-      }
-    >
+    <div className={compact
+      ? 'w-full shrink-0 border-b border-border/60 bg-card/40 px-4 py-1.5'
+      : 'mx-auto w-full max-w-3xl shrink-0 border-b border-border/40 px-6 py-2'}>
       <div className="flex items-center justify-between gap-2">
         <button
           type="button"
@@ -206,142 +449,8 @@ export function ManualSwarmPanel({
 
       {!collapsed && totalItems > 0 && (
         <div className="mt-2 flex flex-wrap items-center gap-1.5 pb-0.5">
-          {visibleMembers.map((member) => {
-            const isCoordinator = member.role === 'coordinator';
-            const runtime = asRuntimeType(member.runtimeType);
-            const cliLabel = runtime ? formatRuntimeCliLabel(runtime) : undefined;
-            const modelBadge = formatCleanModelDisplayName(
-              member.modelDisplayName || member.model,
-              member.reasoningLevel,
-            );
-            const statusText = t(memberStatusLabel(member));
-            const managedWorking = Boolean(agentId) && isManagedWorker(member) && member.state === 'working';
-            const stopping = stoppingId === member.conversationId;
-            const tooltip = [
-              member.name,
-              cliLabel,
-              statusText,
-              member.cleanedUp ? t('Completed & cleaned up') : undefined,
-              modelBadge,
-              member.statusMessage,
-              member.error,
-              member.task,
-            ]
-              .filter(Boolean)
-              .join(' · ');
-
-            return (
-              <div
-                key={member.conversationId || member.name}
-                className={`inline-flex max-w-full min-w-0 items-center rounded-lg border text-[11px] transition-colors ${
-                  member.failed || member.outcome === 'failed'
-                    ? 'border-destructive/50 bg-destructive/10 text-foreground'
-                    : 'border-border/70 bg-muted/30 text-foreground hover:border-primary/40 hover:bg-muted/60'
-                }`}
-              >
-                <button
-                  type="button"
-                  title={tooltip}
-                  onClick={() => {
-                    if (isCoordinator) onOpenOverview();
-                    else onInspectWorker(member.conversationId, member.name);
-                  }}
-                  className="inline-flex min-w-0 items-center gap-1.5 px-2 py-1 text-left"
-                >
-                  <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${memberDotClass(member)}`} />
-                  {runtime && (
-                    <RuntimeBrandIcon
-                      runtimeId={runtime}
-                      title={cliLabel}
-                      className="h-3 w-3 shrink-0 text-primary"
-                    />
-                  )}
-                  <span className="max-w-[120px] truncate font-medium">{member.name}</span>
-                  {isCoordinator && (
-                    <span className="shrink-0 rounded bg-primary/15 px-1 text-[9px] font-medium text-primary">
-                      {t('coord')}
-                    </span>
-                  )}
-                  {(member.failed || member.outcome === 'failed') && (
-                    <span
-                      title={member.error || t('Worker failed')}
-                      className="shrink-0 rounded bg-destructive/20 px-1 py-0.2 text-[9px] font-semibold text-destructive"
-                    >
-                      {t('Failed')}
-                    </span>
-                  )}
-                  {cliLabel && (
-                    <span className="hidden shrink-0 text-[10px] text-foreground/75 sm:inline">{cliLabel}</span>
-                  )}
-                  {modelBadge && (
-                    <span className="max-w-[140px] truncate text-[10px] text-muted-foreground">{modelBadge}</span>
-                  )}
-                  {member.statusMessage && (
-                    <span className="hidden max-w-[120px] truncate text-[10px] text-muted-foreground md:inline">
-                      · {member.statusMessage}
-                    </span>
-                  )}
-                </button>
-                {managedWorking && (
-                  <button
-                    type="button"
-                    disabled={stopping}
-                    title={t('Stop {name}', { name: member.name })}
-                    aria-label={t('Stop {name}', { name: member.name })}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      void handleStopWorker(member);
-                    }}
-                    className="mr-1 inline-flex h-5 shrink-0 items-center gap-1 rounded px-1.5 text-[10px] font-medium text-destructive hover:bg-destructive/15 disabled:opacity-50"
-                  >
-                    {stopping ? (
-                      <Loader2 className="h-2.5 w-2.5 animate-spin motion-reduce:animate-none" />
-                    ) : (
-                      <Square className="h-2.5 w-2.5 fill-current" />
-                    )}
-                    <span>{t('Stop')}</span>
-                  </button>
-                )}
-              </div>
-            );
-          })}
-
-          {visibleSubagents.map((sub) => {
-            const runtime = asRuntimeType(sub.runtimeType);
-            const cliLabel = runtime ? formatRuntimeCliLabel(runtime) : undefined;
-            const modelBadge = formatCleanModelDisplayName(
-              sub.modelDisplayName || sub.model,
-              sub.reasoningLevel,
-            );
-            const statusText = t(subagentStatusLabel(sub));
-            const tooltip = [sub.role, cliLabel, statusText, modelBadge].filter(Boolean).join(' · ');
-
-            return (
-              <button
-                key={sub.conversationId}
-                type="button"
-                title={tooltip}
-                onClick={() => onInspectWorker(sub.conversationId, sub.role)}
-                className="inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-lg border border-border/70 bg-muted/30 px-2 py-1 text-[11px] text-foreground transition-colors hover:border-primary/40 hover:bg-muted/60"
-              >
-                <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${subagentDotClass(sub)}`} />
-                {runtime && (
-                  <RuntimeBrandIcon
-                    runtimeId={runtime}
-                    title={cliLabel}
-                    className="h-3 w-3 shrink-0 text-primary"
-                  />
-                )}
-                <span className="max-w-[120px] truncate font-medium">{sub.role}</span>
-                {cliLabel && (
-                  <span className="hidden shrink-0 text-[10px] text-foreground/75 sm:inline">{cliLabel}</span>
-                )}
-                {modelBadge && (
-                  <span className="max-w-[140px] truncate text-[10px] text-muted-foreground">{modelBadge}</span>
-                )}
-              </button>
-            );
-          })}
+          {visibleMembers.map((member) => renderMemberChip(member))}
+          {visibleSubagents.map((sub) => renderSubagentChip(sub))}
 
           {hiddenCount > 0 && (
             <button
