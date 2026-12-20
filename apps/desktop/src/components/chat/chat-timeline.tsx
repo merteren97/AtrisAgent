@@ -575,7 +575,7 @@ export function ChatTimeline() {
         onClose={() => setOpenArtifact(null)}
       />
       <TurnProcessView pinned="orchestrator"
-        contextControl={activeMissionId && contextEntries.length ? <ChatContextControl entries={contextEntries}
+        contextControl={activeMissionId && contextEntries.length ? <ChatContextControl scopeId={activeMissionId} entries={contextEntries}
           prepare={text=>setDraft(draft?draft+'\n\n'+text:text)}/> : undefined}
         key={activeMissionId + ':' + activity.key} steps={activity.steps} settled={!liveMission}
         renderAction={id => {

@@ -35,6 +35,7 @@ import { useAccountStore } from '@/stores/account-store';
 import { AGENT_ROLES, parseAgentDirective } from '@/lib/agent-directive';
 import { resolveOrchestratorRoute } from '@/lib/orchestrator-route';
 import { cn } from '@/lib/utils';
+import { useSlashCommands } from '../shared/SlashCommands';
 import { useI18n } from '@/stores/language-store';
 import { IntegrationMentionOptions, matchingIntegrationMentions, useConnectedIntegrationMentions } from '@/components/integrations/integration-mentions';
 import { MentionTextarea } from '@/components/integrations/mention-textarea';
@@ -43,13 +44,6 @@ import { ComposerResizeHandle } from '@/components/shared/ComposerResizeHandle';
 import { ImageLightbox } from '@/components/shared/ImageLightbox';
 
 const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'blocked']);
-const COMMANDS = [
-  { id: 'plan', label: 'Plan without launching workers' },
-  { id: 'agent', label: 'Delegate a focused task' },
-  { id: 'review', label: 'Request a focused review' },
-  { id: 'summarize', label: 'Summarize the current work' },
-];
-
 function ComposerAttachmentChip({
   file,
   onOpen,
@@ -127,7 +121,7 @@ export function ChatComposer() {
   const [saveNotice, setSaveNotice] = useState('');
   const [delivery, setDelivery] = useState<TurnDelivery>('queue');
   const [deliveryFeedback, setDeliveryFeedback] = useState<{ effective: string; reason?: string } | null>(null);
-  const [picker, setPicker] = useState<'mention' | 'command' | null>(null);
+  const [picker, setPicker] = useState<'mention' | null>(null);
   const integrations = useConnectedIntegrationMentions(picker === 'mention');
   const [integrationNotice, setIntegrationNotice] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
@@ -183,7 +177,7 @@ export function ChatComposer() {
     (model) => model.available && (!model.suitableRoles.length || model.suitableRoles.some((role) => role.toLowerCase() === 'orchestrator')),
   );
   const filter = message.match(/@([\w-]*)$/)?.[1]?.toLowerCase() || '';
-  const commandFilter = message.match(/^\/(\w*)$/)?.[1]?.toLowerCase() || '';
+
   const queued = queuedTurns.filter((turn) => turn.missionId === missionId).length;
 
   // Determine live-steer capability for the active coordinator model/runtime
@@ -224,7 +218,13 @@ export function ChatComposer() {
     requestAnimationFrame(() => textareaRef.current?.focus());
   }, [composerInput, setComposerInput, setMessage]);
 
+  const slash = useSlashCommands({
+    surface:'orchestrator', scope:scopeKey, mission:missionId, runtime:activeCoordinatorModel?.runtimeType || 'codex',
+    model:activeCoordinatorModel?.name || preferences.selectedModel || '', input:textareaRef,
+    value:message, setValue:setMessage, attach:()=>fileRef.current?.click(), settings:()=>setSettingsOpen(true),
+  });
   const submit = async () => {
+    if (slash.intercept()) return;
     if (locked || !serviceOnline || !hasModel || route.error || (!message.trim() && !attachmentState.files.length)) return;
     if (turnWorker && !workerReady) return;
     setSending(true);
@@ -316,12 +316,6 @@ export function ChatComposer() {
     chooseMention(mention);
     setIntegrationNotice(mention !== 'github');
   };
-  const chooseCommand = (command: string) => {
-    setMessage(message.replace(/^\/\w*$/, `/${command} `));
-    setPicker(null);
-    textareaRef.current?.focus();
-  };
-
   const handleStopMission = async () => {
     if (!missionId || cancelling) return;
     setCancelling(true);
@@ -336,6 +330,7 @@ export function ChatComposer() {
   };
 
   const keyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (slash.handleKey(event)) return;
     if (event.key === 'Escape' && picker) {
       setPicker(null);
       return;
@@ -353,13 +348,11 @@ export function ChatComposer() {
     if (event.nativeEvent.isComposing || event.key !== 'Enter' || event.shiftKey) return;
     event.preventDefault();
     const role = AGENT_ROLES.find((value) => value.toLowerCase().includes(filter));
-    const command = COMMANDS.find((value) => value.id.includes(commandFilter));
+
     if (picker === 'mention' && role) chooseMention(role);
     else if (picker === 'mention') {
       const match = matchingIntegrationMentions(integrations.items, filter)[0];
       if (match) chooseIntegration(match.mention);
-    } else if (picker === 'command' && command) {
-      chooseCommand(command.id);
     } else {
       void submit();
     }
@@ -407,7 +400,7 @@ export function ChatComposer() {
             </span>
           </div>
         )}
-        <div
+        <div data-command-scope="orchestrator"
           className={cn(
             'relative rounded-2xl border bg-card px-3 pb-2 pt-3 shadow-sm transition-colors focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-ring/15',
             dragging ? 'border-primary bg-primary/5' : 'border-input',
@@ -432,9 +425,9 @@ export function ChatComposer() {
               {t('Drop files into this conversation')}
             </div>
           )}
+          {slash.popup}
           {picker && (
             <div className="absolute bottom-full left-0 z-20 mb-2 w-[min(300px,calc(100vw-2rem))] rounded-lg border border-border bg-popover p-1 shadow-lg">
-              {picker === 'mention' ? (
                 <>
                   {AGENT_ROLES.filter((role) => role.toLowerCase().includes(filter)).map((role, index) => (
                     <button
@@ -455,19 +448,6 @@ export function ChatComposer() {
                     first={!AGENT_ROLES.some((role) => role.toLowerCase().includes(filter))}
                   />
                 </>
-              ) : (
-                COMMANDS.filter((command) => command.id.includes(commandFilter)).map((command) => (
-                  <button
-                    key={command.id}
-                    type="button"
-                    onClick={() => chooseCommand(command.id)}
-                    className="block w-full rounded-md px-3 py-2 text-left hover:bg-accent"
-                  >
-                    <span className="block text-xs font-medium">/{command.id}</span>
-                    <span className="text-xs text-muted-foreground">{t(command.label)}</span>
-                  </button>
-                ))
-              )}
             </div>
           )}
 
@@ -488,7 +468,7 @@ export function ChatComposer() {
           )}
 
           <MentionTextarea
-            ref={textareaRef}
+            ref={textareaRef} {...slash.aria}
             aria-label={t('Mission message')}
             value={message}
             disabled={locked}
@@ -504,7 +484,8 @@ export function ChatComposer() {
             onChange={(event) => {
               const value = event.target.value;
               setMessage(value);
-              setPicker(/(?:^|\s)@([\w-]*)$/.test(value) ? 'mention' : /^\/\w*$/.test(value) ? 'command' : null);
+              slash.edit(value);
+              setPicker(/(?:^|\s)@([\w-]*)$/.test(value) ? 'mention' : null);
               setLocalError(null);
             }}
             onKeyDown={keyDown}
@@ -640,11 +621,10 @@ export function ChatComposer() {
                 size="icon"
                 aria-label={t('Mission commands')}
                 className="h-7 w-7 text-muted-foreground"
-                disabled={locked}
+                disabled={locked || !!message.trim()}
                 onClick={() => {
-                  setMessage('/');
-                  setPicker('command');
-                  textareaRef.current?.focus();
+                  setPicker(null);
+                  slash.show();
                 }}
               >
                 <Terminal className="h-3.5 w-3.5" />
@@ -692,7 +672,7 @@ export function ChatComposer() {
                 size="icon"
                 className="h-7 w-7 shrink-0"
                 aria-label={busy ? t('Send with {delivery} delivery', { delivery }) : missionId ? t('Continue conversation') : t('Send mission')}
-                disabled={locked || Boolean(turnWorker && !workerReady) || !serviceOnline || !hasModel || Boolean(route.error) || (!message.trim() && !attachmentState.files.length)}
+                disabled={locked || (!slash.local && (Boolean(turnWorker && !workerReady) || !serviceOnline || !hasModel || Boolean(route.error) || (!message.trim() && !attachmentState.files.length)))}
                 onClick={() => void submit()}
               >
                 {sending || attachmentState.uploading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}

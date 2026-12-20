@@ -1211,7 +1211,7 @@ export function PermissionModeSelector({
           variant="ghost"
           size="sm"
           disabled={disabled}
-          aria-label={triggerTitleAndLabel}
+          data-command-permissions aria-label={triggerTitleAndLabel}
           title={triggerTitleAndLabel}
           className={cn(
             'h-8 gap-1.5 text-xs text-muted-foreground hover:text-foreground',

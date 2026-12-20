@@ -157,6 +157,7 @@ async function testManualTrustAndChanges(page, url) {
     window.fetch = async (input, options) => {
       const u = new URL(input);
       if (u.origin !== origin) throw new Error('Unexpected external request');
+      if (u.pathname.endsWith('/activity')) return Response.json({state:recorded.activity || 'ready'});
       if (u.pathname.endsWith('/launch')) return Response.json({ id: agent.id, cwd: agent.cwd, runtimeType: agent.runtimeType });
       if (u.pathname.endsWith('/turn-started')) return new Response(null, { status: 204 });
       if (u.pathname.endsWith('/changes/resolve')) {
@@ -187,6 +188,32 @@ async function testManualTrustAndChanges(page, url) {
   const code = page.getByRole('button', { name: 'Code', exact: true });
   const chat = page.getByRole('button', { name: 'Chat', exact: true });
   const draft = page.getByRole('textbox', { name: 'Message Antigravity 1' });
+  await draft.fill('/skills');
+  await draft.press('Enter');
+  await page.getByRole('alert').getByText('Antigravity is not ready. Check Code.').waitFor();
+  assert.equal(await draft.inputValue(),'/skills');
+  await page.evaluate(()=>{window.manualReview.ready=true;window.manualReview.activity='working';});
+  await draft.fill('/cli');
+  await draft.press('Enter');
+  await page.getByText(/Wait for the CLI/).waitFor();
+  assert.deepEqual(await page.evaluate(()=>window.manualReview.writes),[]);
+  await page.evaluate(()=>{window.manualReview.activity='ready';});
+  await draft.press('Enter');
+  await page.waitForFunction(()=>window.manualReview.writes.length===1);
+  assert.deepEqual(await page.evaluate(()=>window.manualReview.writes.pop()),{id:'agy-fixture',data:'/',paste:false});
+  await chat.click();
+  await draft.fill('/skills');
+  await draft.press('Enter');
+  await page.waitForFunction(()=>window.manualReview.writes.length===1);
+  assert.deepEqual(await page.evaluate(()=>window.manualReview.writes.pop()),{id:'agy-fixture',data:'/skills',paste:true});
+  await chat.click();
+  await page.evaluate(()=>{window.manualReview.activity='unknown';});
+  await draft.fill('/mcp');
+  await draft.press('Enter');
+  await page.waitForFunction(()=>window.manualReview.writes.length===1);
+  assert.deepEqual(await page.evaluate(()=>window.manualReview.writes.pop()),{id:'agy-fixture',data:'/mcp',paste:false});
+  await chat.click();
+  await page.evaluate(()=>{window.manualReview.ready=false;window.manualReview.activity='ready';});
   const testPrompt = Array.from({ length: 120 }, (_, index) => `Fixture line ${index}: Çok satırlı bir mesajı Chat üzerinden gönder.`).join('\n');
   await draft.fill(testPrompt);
   const send = page.getByRole('button', { name: 'Send', exact: true });
