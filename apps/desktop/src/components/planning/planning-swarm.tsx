@@ -4,6 +4,7 @@ import { apiRequest } from '@/lib/api-client';
 import { useI18n } from '@/stores/language-store';
 import type { ManualSwarmSummary, ManualChatSnapshot, ManualToolItem } from '@/stores/manual-store';
 import { ManualSwarmInspector, type SwarmInspectorTab, type SwarmInspectorTarget } from '../manual/manual-swarm-inspector';
+import { ManualSwarmPanel } from '../manual/manual-swarm-panel';
 import { WorkerQuestions, type WorkerQuestion } from '../manual/worker-questions';
 
 type Approval = {approvalId:string;summary:string;workerRunId:string};
@@ -80,14 +81,40 @@ export function PlanningSwarm({base,running,external=false,tools,target}:{base:s
       await apiRequest(base+'/subagents/questions/'+encodeURIComponent(id),{method:'POST',body:JSON.stringify({answers})});
       setSnapshot(prev=>prev && {...prev,questions:prev.questions.filter(q=>q.questionId!==id)});
     }}/>}
-    <button type="button" aria-haspopup="dialog" className="mx-2 flex w-[calc(100%-1rem)] min-w-0 shrink-0 items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-xs hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
-      onClick={()=>{setTab('overview');setStack([]);setOpen(true);}}>
-      <Network className="size-4 shrink-0 text-primary"/>
-      <span className="font-medium">Swarm</span>
-      <span className="truncate text-muted-foreground">{summary}</span>
-      {failed>0 && <span className="text-destructive">{failed} {tr?'hata':'failed'}</span>}
-      <ChevronRight className="ml-auto size-4 shrink-0"/>
-    </button>
+    {external ? (
+      <button type="button" aria-haspopup="dialog" className="mx-2 flex w-[calc(100%-1rem)] min-w-0 shrink-0 items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-xs hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+        onClick={()=>{setTab('overview');setStack([]);setOpen(true);}}>
+        <Network className="size-4 shrink-0 text-primary"/>
+        <span className="font-medium">Swarm</span>
+        <span className="truncate text-muted-foreground">{summary}</span>
+        {failed>0 && <span className="text-destructive">{failed} {tr?'hata':'failed'}</span>}
+        <ChevronRight className="ml-auto size-4 shrink-0"/>
+      </button>
+    ) : (
+      <div className="w-full min-w-0 shrink-0">
+        <ManualSwarmPanel
+          swarm={swarm}
+          triggerLabel="Swarm"
+          summaryText={summary}
+          dropdownPlacement="top"
+          onOpenOverview={() => {
+            setTab('overview');
+            setStack([]);
+            setOpen(true);
+          }}
+          onOpenBoard={() => {
+            setTab('board');
+            setStack([]);
+            setOpen(true);
+          }}
+          onInspectWorker={(conversationId, label) => {
+            setStack([{ conversationId, label }]);
+            setTab('transcript');
+            setOpen(true);
+          }}
+        />
+      </div>
+    )}
     <ManualSwarmInspector observed={observed} agentId={base} apiBase={base} cwd="" swarm={swarm} open={open} onOpenChange={setOpen}
       tab={tab} onTabChange={setTab} transcriptStack={stack}
       onSelectTranscript={target=>{setStack([target]);setTab('transcript');}}

@@ -75,13 +75,15 @@ async function run() {
           {id:'request',role:'user',text:'Check backward compatibility.'},{id:'reply',role:'assistant',text:'The existing clients can use the new API without a migration.'}]}});
         if (tail.endsWith('/target')) {question=false;return route.fulfill({json:{status:'answered'}});}
         return route.fulfill({json:{revision:liveTurn?2:1,status:liveTurn?'running':'complete',activePermissionMode:liveTurn?'auto_safe':undefined,messages:[
+          ...(liveTurn ? Array.from({length:68},(_,i)=>({id:'msg-'+i,turnId:'turn-'+Math.floor(i/2),
+            role:i%2?'assistant':'user',content:i%2?'I reviewed the installer and checked the desktop release notes.':'Check the release milestone '+i+'.'})) : []),
           {id:'one',turnId:'turn',role:'user',content:'Review the desktop release plan and check for risks.'},
           {id:'two',turnId:'turn',role:'assistant',...(liveTurn?{thinking:'Checking the release checklist against the workspace.',tools:[
             {id:'read-1',name:'read_file',summary:'Read release checklist',status:'completed'},
             {id:'test-1',name:'run_command',summary:'Run desktop tests',status:'running'},
             {id:'worker-1',name:'agent_spawn',summary:'Review API',status:'completed',subagent:{conversationId:'review',role:'API review',typeName:'Antigravity',model:'Gemini Helium (Medium)',outcome:'completed'}}
           ]}:{}),content:'### Release checklist\n\nThree workers are checking the release.\n\n- **API** · Check backward compatibility.\n- **Desktop** · Verify installer signatures.\n- **QA** · All 12 checks passed.\n\nI will update the board when the remaining reviews finish.'}
-        ],proposals:[],queue:[],questions:[],approvals:[]}});
+        ],proposals:[],modifiedPaths:liveTurn?['plan.md','board.json']:[],queue:liveTurn?[{id:'q',text:'Summarize the release checks.',status:'queued'}]:[],questions:[],approvals:[]}});
       }
       if (url.pathname === '/api/mcp/connections') {
         if (request.method() === 'POST') {
@@ -199,6 +201,9 @@ async function run() {
     await page.getByRole('button',{name:/Permission mode: Auto-safe/}).waitFor({timeout:5000});
     await page.setViewportSize({width:820,height:720});
     await page.getByRole('button',{name:/Swarm.*3 workers/}).click();
+    await page.getByRole('button',{name:'Roster',exact:true}).waitFor();
+    await shot('swarm-dropdown');
+    await page.getByRole('button',{name:'Roster',exact:true}).click();
     await dialog.getByText('api-review',{exact:true}).first().waitFor();
     await shot('swarm');
     await page.setViewportSize({width:360,height:720});
@@ -222,6 +227,9 @@ async function run() {
     await page.getByText('Which platform should ship first?').waitFor({state:'hidden'});
     await page.setViewportSize({width:680,height:710});
     await page.getByRole('button',{name:/Swarm.*3 workers/}).click();
+    await page.getByRole('button',{name:'Roster',exact:true}).waitFor();
+    await shot('swarm-dropdown');
+    await page.getByRole('button',{name:'Roster',exact:true}).click();
     await dialog.getByText('qa',{exact:true}).first().click();
     await dialog.getByRole('button',{name:'Archive',exact:true}).waitFor();
     await dialog.getByText(/existing clients/).waitFor();
@@ -262,7 +270,41 @@ async function run() {
     await page.getByText('Latest turn calls').waitFor();
     await shot('planning-context');
     await page.keyboard.press('Escape');
+    const view=page.locator('[data-chat-viewport=planning]');
+    const atEnd=()=>view.evaluate(el=>el.scrollHeight-el.scrollTop-el.clientHeight<2);
+    assert.equal(await view.locator('[data-chat-message]').count(),30);
+    assert.ok(await atEnd());
+    await pin.locator('summary').first().click();
+    await view.evaluate(el=>el.scrollTop=0);
+    await page.getByText('40 earlier messages').waitFor({timeout:3000});
+    await page.getByRole('button',{name:'Latest messages'}).waitFor();
+    await shot('history');
+    const setLocale=lang=>page.evaluate(async value=>{
+      (await import('/src/stores/language-store.ts')).useLanguageStore.getState().setLanguage(value);
+    },lang);
+    await setLocale('tr');
+    await page.getByRole('button',{name:'Son mesajlara dön'}).waitFor();
+    await shot('history-tr');
+    await setLocale('en');
+    await button('Show older messages').click();
+    assert.equal(await view.locator('[data-chat-message]').count(),60);
+    await page.getByRole('button',{name:'Latest messages'}).click();
+    await page.waitForFunction(()=>document.querySelectorAll('[data-chat-viewport=planning] [data-chat-message]').length===30);
+    assert.ok(await atEnd());
+    await shot('footer');
     await page.setViewportSize({width:320,height:630});
+    await fits();
+    assert.ok(await view.evaluate(el=>el.clientHeight>=100));
+    assert.equal(await page.getByText(/^Changed files\b/).count(),0);
+    await shot('footer-short');
+    const rails=await page.evaluate(()=>['[data-turn-activity=pinned] > details','[data-swarm-trigger]',
+      '[aria-label="Queued messages"] > div','form > div'].map(selector=>{
+        const box=document.querySelector(selector)?.getBoundingClientRect();
+        return box && [box.left,box.right];
+      }));
+    assert.ok(rails.every(e=>e && e[0]===rails[0][0] && e[1]===rails[0][1]),JSON.stringify(rails));
+    await pin.locator('summary').first().click();
+    await page.setViewportSize({width:320,height:790});
     await fits();
     const transcript=page.locator('[data-chat-message]').first();
     await transcript.evaluate(el=>{

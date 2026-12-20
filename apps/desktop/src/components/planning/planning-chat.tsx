@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, FileText, History, ImagePlus, Loader2, Maximize2, Minimize2, MoreHorizontal, Plus, RefreshCw, RotateCcw, Sparkles, Square, Unplug, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -44,7 +44,7 @@ type Review = { proposal: PlanningChatProposal; document?: { content: string; re
 const suggestions = ['Create a plan and organize its board from the project context', 'Update the board from this plan and research', 'Find risks and open questions'];
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 const EMPTY_FILES: File[] = [];
-const MESSAGE_ROW_STYLE: CSSProperties = { contentVisibility: 'auto', containIntrinsicSize: 'auto 120px' };
+
 const MAX_PLANNING_CHAT_CACHE = 15;
 const planningChatCache = new Map<string, PlanningChatState>();
 const PLANNING_UPDATE_FAILURE_RE = /document update|atris-plan-update|board update|board edit|document patch|valid JSON|Invalid document path|Duplicate atris-plan-update|Duplicate update block|Too many atris-plan-update|Too many patches|Too many document update|Invalid mode|Unsupported mode|exceeds the \d+|exceeded the \d+|"content" for "|Cannot patch "|Expected 1[-–]64|Target (?:section|item)|not found in the current document|no longer exists|cannot be cleared|bodyAppend must be/i;
@@ -247,7 +247,7 @@ export const PlanningMessageRow = memo(function PlanningMessageRow({
     <p className="mt-2 whitespace-pre-wrap [overflow-wrap:anywhere]">{message.content}</p>
   </details>;
   return (
-    <article data-chat-message style={MESSAGE_ROW_STYLE} className={message.role === 'user' ? 'ml-auto max-w-[90%] rounded-xl bg-secondary px-4 py-3' : `min-w-0 space-y-2${showAuthor ? '' : ' !mt-3'}`}>
+    <article data-chat-message className={message.role === 'user' ? 'ml-auto max-w-[90%] rounded-xl bg-secondary px-4 py-3' : `min-w-0 space-y-2${showAuthor ? '' : ' !mt-3'}`}>
       {showAuthor && <p className={`text-[11px] font-medium text-muted-foreground ${message.role === 'user' ? 'mb-2' : ''}`}>{message.role === 'user' ? t('You') : message.role === 'assistant' ? t('Assistant') : t('Activity')}{message.partial && running && message.turnId === activeTurnId ? ` · ${t('Writing')}` : ''}</p>}
       {hasProcess && <AssistantTurnProcess onOpenSubagent={onOpenSubagent} thinking={message.thinking} thinkingTokens={message.thinkingTokens} tools={message.tools} cwd={workspacePath} openArtifact={openArtifact} onOpenArtifact={onOpenArtifact} />}
       {text && (message.role === 'assistant' ? <div className="min-w-0 text-sm leading-relaxed [overflow-wrap:anywhere] [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_table]:block [&_table]:max-w-full [&_table]:overflow-x-auto">
@@ -1025,7 +1025,7 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
     )}
     {(running || failed || !chat) && <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-border/50 px-4 text-[11px]"><span className="flex min-w-0 items-center gap-2 text-muted-foreground"><span className={`h-1.5 w-1.5 shrink-0 rounded-full ${running ? 'animate-pulse bg-primary' : failed ? 'bg-amber-500' : chat ? 'bg-emerald-500' : 'bg-muted-foreground/50'}`} /><span className="truncate">{planningCliName(conversation.runtimeType)}</span></span>{running ? <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-[10px]" disabled={busy} aria-label={t('Stop response')} onClick={() => void stop()}><Square className="mr-1 h-2.5 w-2.5" />{t('Interrupt')}</Button> : <span className="shrink-0 text-[10px] text-muted-foreground">{t('Plan + board')}</span>}</div>}
     <div className="relative flex min-h-0 flex-1 flex-col">
-    <div ref={scroll.viewport} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain select-text" onScroll={() => {
+    <div data-chat-viewport="planning" ref={scroll.viewport} style={{ overflowAnchor: scroll.detached ? 'auto' : 'none' }} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain select-text" onScroll={() => {
       scroll.onScroll();
       if (!scroll.following.current && !historyAnchor) setHistoryAnchor(chat?.messages[historyStart]?.id);
     }}>
@@ -1036,7 +1036,7 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
           <p className="mt-2 text-xs leading-relaxed text-muted-foreground">{t('Explore the project, clarify decisions, and refine this plan. Plan and research documents are included as context.')}</p>
            <div className="mt-4 flex flex-col items-start gap-2">{suggestions.map(suggestion => <button key={suggestion} type="button" onClick={() => { update(key, { draft: t(suggestion) }); root.current?.querySelector<HTMLTextAreaElement>('textarea')?.focus(); }} className="max-w-full rounded-lg border border-border px-3 py-2 text-left text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">{t(suggestion)}</button>)}</div>
         </div>}
-        {chat && historyStart > 0 && <LoadOlderMessages onLoad={() => {
+        {chat && historyStart > 0 && <LoadOlderMessages remaining={historyStart} onLoad={() => {
           scroll.preservePosition();
           setHistoryAnchor(chat.messages[Math.max(0, historyStart - CHAT_HISTORY_PAGE_SIZE)].id);
         }} />}
@@ -1073,10 +1073,6 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
       </div>
     </div>
     </div>
-    <TurnProcessView pinned="planning" key={key + ':' + activity.turnId} steps={activity.steps}
-      contextControl={chat?.messages.length ? <ChatContextControl entries={chat.messages} error={chat.error ?? undefined}
-        disabled={busy || running} prepare={text=>update(key,{draft:preferences.draft ? preferences.draft+'\n\n'+text : text})}/> : undefined}
-      settled={!running} onOpenSubagent={openWorker} />
     {scroll.detached && (
       <div className="flex shrink-0 justify-center pb-1">
         <LatestMessagesButton onClick={() => {
@@ -1085,8 +1081,17 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
         }} />
       </div>
     )}
-    <div className="max-h-[60%] shrink-0 overflow-y-auto border-t border-border/70 px-1 pt-2">
+    <TurnProcessView pinned="planning" key={key + ':' + activity.turnId} steps={activity.steps}
+      contextControl={chat?.messages.length ? <ChatContextControl entries={chat.messages} error={chat.error ?? undefined}
+        disabled={busy || running} prepare={text=>update(key,{draft:preferences.draft ? preferences.draft+'\n\n'+text : text})}/> : undefined}
+      settled={!running} onOpenSubagent={openWorker} />
+    <div className="max-h-[60%] shrink-0 overflow-y-auto px-1">
       <div className="mx-auto w-full max-w-4xl">
+        <div className="px-2">
+          <div className="mx-auto w-full max-w-3xl space-y-1">
+            <PlanningSwarm key={base} base={base} running={running} tools={allTools} target={workerTarget} />
+          </div>
+        </div>
         {retryMessage && !invalidRequest(chat?.error ?? '') && (
           <div className="mb-2 flex flex-wrap items-center gap-2">
             {updateFailure && (
@@ -1131,8 +1136,8 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
             />
           </div>
         ))}
-        <PlanningSwarm key={base} base={base} running={running} tools={allTools} target={workerTarget} />
         <ChatQueuePanel
+          className="px-2"
           items={(chat?.queue || []).map(item => ({
             id: item.id,
             text: item.text,

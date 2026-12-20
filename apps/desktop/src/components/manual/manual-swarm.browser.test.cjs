@@ -32,6 +32,7 @@ async function run() {
       const {default:R}=await import('/node_modules/.vite/deps/react.js');
       const client=await import('/node_modules/.vite/deps/react-dom_client.js');
       const {ManualSwarmInspector}=await import('/src/components/manual/manual-swarm-inspector.tsx');
+      const {ManualSwarmPanel}=await import('/src/components/manual/manual-swarm-panel.tsx');
       const {useLanguageStore}=await import('/src/stores/language-store.ts');
       const {configureApiRuntime}=await import('/src/lib/api-client.ts');
       configureApiRuntime({origin});
@@ -45,8 +46,15 @@ async function run() {
       function Fixture(){
         const [tab,change]=R.useState('overview');
         const [stack,setStack]=R.useState([]);
-        return R.createElement(ManualSwarmInspector,{agentId:'parent',cwd:'',open:true,swarm,tab,onTabChange:change,transcriptStack:stack,
-          onSelectTranscript:target=>{setStack([target]);change('transcript')}});
+        const [open,setOpen]=R.useState(true);
+        return R.createElement(R.Fragment,null,
+          R.createElement('div',{style:{width:'100%',maxWidth:'48rem',margin:'0 auto',padding:'0 16px',boxSizing:'border-box'}},
+            R.createElement(ManualSwarmPanel,{agentId:'parent',swarm,dropdownPlacement:'bottom',
+              onOpenOverview:()=>{change('overview');setStack([]);setOpen(true);},
+              onOpenBoard:()=>{change('board');setStack([]);setOpen(true);},
+              onInspectWorker:(conversationId,label)=>{setStack([{conversationId,label}]);change('transcript');setOpen(true);}})),
+          R.createElement(ManualSwarmInspector,{agentId:'parent',cwd:'',open,onOpenChange:setOpen,swarm,tab,onTabChange:change,transcriptStack:stack,
+            onSelectTranscript:target=>{setStack([target]);change('transcript')}}));
       }
       (client.default||client).createRoot(document.getElementById('fixture')).render(R.createElement(Fixture));
     },origin);
@@ -78,8 +86,40 @@ async function run() {
       await page.keyboard.press('End');
       await page.waitForFunction(()=>{const r=document.querySelector('[role=region]');return r.scrollHeight-r.clientHeight-r.scrollTop<2});
     }
+    // Verify compact ManualSwarmPanel dropdown behavior after closing inspector dialog
+    await page.evaluate(()=>window.language('en'));
+    await page.keyboard.press('Escape');
+    const trigger=page.getByRole('button',{name:/Cross-CLI Subagents.*6 workers · 0 active/});
+    await trigger.waitFor();
+    assert.equal(await trigger.getAttribute('aria-expanded'),'false');
+    await trigger.click();
+    assert.equal(await trigger.getAttribute('aria-expanded'),'true');
+    const dropdown=page.getByRole('region',{name:/Cross-CLI Subagents/});
+    await dropdown.waitFor();
+    const rosterBtn=dropdown.getByRole('button',{name:'Roster'});
+    const boardBtn=dropdown.getByRole('button',{name:/Board \(0\)/});
+    await rosterBtn.waitFor();
+    await boardBtn.waitFor();
+    assert.ok(await dropdown.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+    await page.keyboard.press('Escape');
+    assert.equal(await trigger.getAttribute('aria-expanded'),'false');
+    await page.waitForFunction(()=>document.activeElement?.getAttribute('aria-expanded')==='false');
+    await trigger.click();
+    await dropdown.getByRole('button',{name:/manual-ui/}).click();
+    await page.getByRole('region').getByText('End of response.').waitFor();
+    await page.keyboard.press('Escape');
+    assert.equal(await trigger.getAttribute('aria-expanded'),'false');
+    await trigger.click();
+    await boardBtn.click();
+    await page.getByRole('dialog').waitFor();
+    await page.keyboard.press('Escape');
+    await trigger.click();
+    await dropdown.getByRole('button',{name:'Roster'}).click();
+    await page.getByRole('dialog').waitFor();
+    await page.keyboard.press('Escape');
+    assert.equal(await trigger.getAttribute('aria-expanded'),'false');
     assert.deepEqual(errors,[]);
-    console.log('Worker scroll, history and roster checks passed');
+    console.log('Worker scroll, history, roster and compact panel checks passed');
   } finally {await browser.close();await vite.close();}
 }
 run().catch(e=>{console.error(e);process.exitCode=1;});
