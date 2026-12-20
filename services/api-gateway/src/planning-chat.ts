@@ -51,6 +51,7 @@ export interface PlanningChatStorage {
   appendMessage(workspaceId: string, planId: string, record: PlanningChatRecord): unknown;
   readConversations?(workspaceId: string, planId: string): PlanningConversation[];
   writeConversations?(workspaceId: string, planId: string, conversations: PlanningConversation[]): void;
+  deleteConversationMessages?(workspaceId: string, planId: string, conversationId: string): { deletedMessages: number; turnIds: string[] };
 }
 export interface PlanningChatRecord {
   id: string; role: 'user' | 'assistant' | 'system'; text: string; createdAt: string;
@@ -107,6 +108,13 @@ export interface PlanningTurnTelemetry {
   currency: string;
   usageAvailable: boolean;
   recordedAt: string;
+}
+export interface DeletePlanningConversationResult {
+  deleted: true;
+  workspaceId: string;
+  planId: string;
+  conversationId: string;
+  deletedMessages: number;
 }
 export interface PlanningConversationSummary {
   conversationId: string;
@@ -963,6 +971,54 @@ export class PlanningChatController {
       }
       return {...publicConversation(next),policyRevision:engine.policyRevision};
     }));
+  }
+  async deleteConversation(w: string, p: string, id: string): Promise<DeletePlanningConversationResult> {
+    const normalizedId = id.toLowerCase();
+    if (this.closed) return fail('Planning chat is shutting down.', 503);
+    if (normalizedId !== 'default' && !CONVERSATION_UUID.test(normalizedId)) return fail('Invalid conversation ID.');
+    if (!this.options.store.writeConversations || !this.options.store.deleteConversationMessages) {
+      return fail('Conversation deletion storage is unavailable.', 503);
+    }
+    const engineKey = JSON.stringify([w, p, normalizedId]);
+    const engine = normalizedId === 'default' ? this : this.conversations.get(engineKey);
+    const runDelete = () => this.locked(JSON.stringify(['registry', w, p]), async () => {
+      if (this.closed) return fail('Planning chat is shutting down.', 503);
+      const entries = this.registry(w, p);
+      const current = entries.find(item => item.id === normalizedId);
+      if (!current) return fail('Conversation not found in this plan.', 404);
+      const activeEngine = normalizedId === 'default' ? this : this.conversations.get(engineKey);
+      if (activeEngine?.active.has(activeEngine.key(w, p))) {
+        return fail('Stop the active turn before deleting this conversation.', 409);
+      }
+      if (!current.closedAt) {
+        return fail('Close this conversation before deleting it.', 409);
+      }
+      // Remove messages first so a failed write cannot leave orphaned history that listConversations resurrects for 'default'.
+      const { deletedMessages } = this.options.store.deleteConversationMessages!(w, p, normalizedId);
+      this.options.store.writeConversations!(w, p, entries.filter(item => item.id !== normalizedId));
+      if (activeEngine) {
+        activeEngine.queues.delete(activeEngine.key(w, p));
+        if (normalizedId === 'default') {
+          if (this.fullAccessPlanId === p) {
+            this.fullAccessPlanId = undefined;
+            this.fullAccessConfirmedInSession = false;
+            this.fullAccessConfirmation = undefined;
+            this.fullAccessUserId = undefined;
+          }
+        } else {
+          this.conversations.delete(engineKey);
+          void activeEngine.close().catch(() => undefined);
+        }
+      }
+      return {
+        deleted: true as const,
+        workspaceId: w,
+        planId: p,
+        conversationId: normalizedId,
+        deletedMessages,
+      };
+    });
+    return engine ? engine.locked(engine.key(w, p), runDelete) : runDelete();
   }
   private key(w: string, p: string): string { return JSON.stringify([w, p, this.options.conversationId || 'default']); }
   private records(w: string, p: string): PlanningChatRecord[] {
@@ -2308,6 +2364,9 @@ export function installPlanningChatRoutes(app: Application, options: PlanningCha
   app.patch(thread, route(async (req, res, w, p) => {
     const userId = planningUser(req);
     return res.json(await controller.updateConversation(w, p, required(req.params.conversationId, 'conversation ID'), req.body, { userId }));
+  }));
+  app.delete(thread, route(async (req, res, w, p) => {
+    return res.json(await controller.deleteConversation(w, p, required(req.params.conversationId, 'conversation ID')));
   }));
   app.post(`${thread}/messages`, route(async (req, res, w, p) => res.status(202).json(await conversation(req, w, p).send(w, p, req.body, true))));
   app.delete(`${thread}/queue/:itemId`, route((req, res, w, p) => res.json(conversation(req, w, p).removeQueued(w, p, required(req.params.itemId, 'queued item ID', 128)))));

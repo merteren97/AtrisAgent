@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, FileText, History, ImagePlus, Loader2, Maximize2, Minimize2, MoreHorizontal, Plus, RefreshCw, RotateCcw, Sparkles, Square, Unplug, X } from 'lucide-react';
+import { Check, FileText, History, ImagePlus, Loader2, Maximize2, Minimize2, MoreHorizontal, Plus, RefreshCw, RotateCcw, Sparkles, Square, Trash2, Unplug, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { MarkdownContent } from '@/components/chat/markdown-content';
@@ -336,6 +336,9 @@ function PlanningChatTabs({ workspaceId, planId, onDocumentChange, onClose, onEx
   const { t } = useI18n();
   const planKey = planningChatKey(workspaceId, planId);
   const selectedId = usePlanningChatStore(state => state.activeByPlan[planKey]);
+  const {isTurkish: tr} = useI18n();
+  const [deleting,setDeleting] = useState<{id:string;title:string;external:boolean}>();
+  const [deleteError,setDeleteError] = useState('');
   const [conversations, setConversations] = useState<PlanningConversation[]>([]);
   const [loading, setLoading] = useState(true); const [error, setError] = useState('');
   const [adding, setAdding] = useState(false); const [pending, setPending] = useState(false);
@@ -353,7 +356,9 @@ function PlanningChatTabs({ workspaceId, planId, onDocumentChange, onClose, onEx
     .filter(link => link.kind === 'planning' && link.workspaceId === workspaceId && link.planId === planId)
     .map(link => ({ id: 'mcp:' + link.id, title: link.title, link }));
   const openTabs = [...open, ...mcpLinks.filter(item => !hidden.includes(item.id))];
-  const closedTabs = [...closed, ...mcpLinks.filter(item => hidden.includes(item.id))];
+  const removedKey = 'atris-planning-mcp-removed:' + planKey;
+  const [removed,setRemoved] = useState(()=>readHiddenLinks(removedKey));
+  const closedTabs = [...closed, ...mcpLinks.filter(item => hidden.includes(item.id) && !removed.includes(item.id))];
   const tab = openTabs.find(item => item.id === selectedId) ?? openTabs[0];
   const selected = tab && 'runtimeType' in tab ? tab : undefined;
   const external = tab && 'link' in tab ? tab.link : undefined;
@@ -371,6 +376,11 @@ function PlanningChatTabs({ workspaceId, planId, onDocumentChange, onClose, onEx
     const initial = store.plans[planKey];
     if (!tab && !hidden.includes(id) && initial?.draft) {
       store.update(planningChatKey(workspaceId, planId, id), { draft: initial.draft, editContext: initial.editContext });
+    }
+    if (removed.includes(id)) {
+      const next = removed.filter(value=>value!==id);
+      setRemoved(next);
+      try { localStorage.setItem(removedKey,JSON.stringify(next)); } catch { /* Session only */ }
     }
     setHiddenLinks(hidden.filter(value => value !== id));
     selectTab(id);
@@ -428,6 +438,36 @@ function PlanningChatTabs({ workspaceId, planId, onDocumentChange, onClose, onEx
     const result = await apiRequest<PlanningConversation>(`${base}/${encodeURIComponent(conversation.id)}`, { method: 'PATCH', body: JSON.stringify(values) });
     if (alive.current) merge(result);
     return result;
+  };
+  const deleteClosed = async () => {
+    if (!deleting || busy.current) return;
+    busy.current = true;
+    setPending(true);
+    setDeleteError('');
+    try {
+      if (deleting.external) {
+        const next = [...removed,deleting.id];
+        localStorage.setItem(removedKey,JSON.stringify(next));
+        setRemoved(next);
+      } else {
+        await apiRequest(`${base}/${encodeURIComponent(deleting.id)}`,{method:'DELETE'});
+        if (!alive.current) return;
+        latestRequest.current++;
+        setConversations(items=>items.filter(item=>item.id!==deleting.id));
+        const key = planningChatKey(workspaceId,planId,deleting.id);
+        usePlanningChatStore.setState(state=>{
+          const plans = {...state.plans}, files = {...state.files}, staged = {...state.staged};
+          delete plans[key]; delete files[key]; delete staged[key];
+          return {plans,files,staged};
+        });
+      }
+      setDeleting(undefined);
+    } catch (cause) {
+      if (alive.current) setDeleteError(errorText(cause));
+    } finally {
+      busy.current=false;
+      if (alive.current) setPending(false);
+    }
   };
   const close = async (conversation: PlanningConversation, stopFirst = false) => {
     if (busy.current) return;
@@ -538,27 +578,22 @@ function PlanningChatTabs({ workspaceId, planId, onDocumentChange, onClose, onEx
             <DropdownMenuContent align="end" className="w-60">
               <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">{t('Reopen closed chat')}</DropdownMenuLabel>
               <DropdownMenuSeparator />
-              {closedTabs.map(item => 'link' in item ? (
-                <DropdownMenuItem key={item.id} onSelect={() => showLink(item.link)}>
-                  <Unplug className="size-3.5 shrink-0" /><span className="truncate">{item.title}</span>
-                </DropdownMenuItem>
-              ) : (
-                <DropdownMenuItem
-                  key={item.id}
-                  className="flex items-center justify-between gap-2"
+              {closedTabs.map(item => <div className="flex items-center gap-1" key={item.id}>
+                <DropdownMenuItem className="min-w-0 flex-1" disabled={pending}
                   onSelect={() => {
-                    void patch(item, { closed: false })
-                      .then(() => usePlanningChatStore.getState().select(planKey, item.id))
-                      .catch(cause => setError(errorText(cause)));
-                  }}
-                >
-                  <div className="flex min-w-0 items-center gap-2">
-                    <RuntimeBrandIcon runtimeId={item.runtimeType} className="h-3.5 w-3.5 shrink-0" />
-                    <span className="truncate">{item.title}</span>
-                  </div>
-                  <RotateCcw className="h-3 w-3 shrink-0 opacity-70" />
+                    if ('link' in item) showLink(item.link);
+                    else void patch(item,{closed:false}).then(()=>selectTab(item.id)).catch(cause=>setError(errorText(cause)));
+                  }}>
+                  {'link' in item ? <Unplug className="size-3.5 shrink-0" /> : <RuntimeBrandIcon runtimeId={item.runtimeType} className="size-3.5 shrink-0" />}
+                  <span className="flex-1 truncate">{item.title}</span>
+                  <RotateCcw className="size-3 shrink-0 opacity-70" />
                 </DropdownMenuItem>
-              ))}
+                <DropdownMenuItem disabled={pending} className="size-8 shrink-0 justify-center text-muted-foreground focus:text-destructive"
+                  aria-label={('link' in item ? (tr?'Listeden kaldır':'Remove from list') : (tr?'Sohbeti sil':'Delete chat'))+' · '+item.title}
+                  onSelect={()=>{setDeleteError('');setDeleting({id:item.id,title:item.title,external:'link' in item});}}>
+                  <Trash2 className="size-3.5" />
+                </DropdownMenuItem>
+              </div>)}
             </DropdownMenuContent>
           </DropdownMenu>
         )}
@@ -645,6 +680,25 @@ function PlanningChatTabs({ workspaceId, planId, onDocumentChange, onClose, onEx
       </div>
     )}
     <Dialog open={adding} onOpenChange={setAdding}><DialogContent className="flex max-h-[85vh] flex-col overflow-hidden sm:max-w-lg"><DialogHeader><DialogTitle>{t('New planning chat')}</DialogTitle><DialogDescription>{t('Choose a model or connect an external agent to this plan.')}</DialogDescription></DialogHeader><div className="min-h-0 overflow-y-auto"><PlanningCliSetup onCreate={create} externalSetup={externalSetup} onCancel={() => setAdding(false)} initialRuntime={selected?.runtimeType} /></div></DialogContent></Dialog>
+    <Dialog open={!!deleting} onOpenChange={value=>{if (!value && !pending) setDeleting(undefined);}}>
+      <DialogContent className="sm:max-w-sm">
+        <DialogHeader>
+          <DialogTitle>{deleting?.external ? (tr?'Listeden kaldırılsın mı?':'Remove from list?') : (tr?'Kapalı sohbet silinsin mi?':'Delete closed chat?')}</DialogTitle>
+          <DialogDescription className="break-words">
+            <strong>{deleting?.title}</strong> · {deleting?.external
+              ? (tr?'MCP bağlantısı ve geçmişi korunur.':'The MCP connection and its history will be kept.')
+              : (tr?'Sohbet geçmişi kalıcı olarak silinir. Plan belgeleri korunur.':'This permanently deletes chat history. Plan documents are kept.')}
+          </DialogDescription>
+        </DialogHeader>
+        {deleteError && <p role="alert" className="text-xs text-destructive">{deleteError}</p>}
+        <DialogFooter>
+          <Button variant="outline" disabled={pending} onClick={()=>setDeleting(undefined)}>{t('Cancel')}</Button>
+          <Button variant="destructive" disabled={pending} onClick={()=>void deleteClosed()}>
+            {deleting?.external ? (tr?'Kaldır':'Remove') : (tr?'Sil':'Delete')}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
     <Dialog open={Boolean(closing)} onOpenChange={value => { if (!value && !pending) setClosing(undefined); }}><DialogContent className="sm:max-w-md"><DialogHeader><DialogTitle>{t('Stop and close this chat?')}</DialogTitle><DialogDescription>{t('{title} is still working. Stopping keeps its conversation and any completed document updates.', { title: closing?.title ?? '' })}</DialogDescription></DialogHeader><DialogFooter><Button variant="outline" disabled={pending} onClick={() => setClosing(undefined)}>{t('Keep working')}</Button><Button disabled={pending} onClick={() => closing && void close(closing, true)}>{pending && <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />}{t('Stop and close')}</Button></DialogFooter></DialogContent></Dialog>
     <Dialog open={Boolean(renaming)} onOpenChange={value => { if (!value && !pending) setRenaming(undefined); }}><DialogContent className="sm:max-w-md"><DialogHeader><DialogTitle>{t('Rename chat')}</DialogTitle><DialogDescription>{t('Keep this conversation easy to find.')}</DialogDescription></DialogHeader><form onSubmit={event => { event.preventDefault(); if (!renaming || !title.trim() || busy.current) return; busy.current = true; setPending(true); void patch(renaming, { title: title.trim() }).then(() => setRenaming(undefined)).catch(cause => setError(errorText(cause))).finally(() => { busy.current = false; setPending(false); }); }}><Input aria-label={t('Chat name')} value={title} onChange={event => setTitle(event.target.value)} maxLength={200} autoFocus /><DialogFooter className="mt-4"><Button type="submit" disabled={pending || !title.trim()}>{t('Save name')}</Button></DialogFooter></form></DialogContent></Dialog>
   </aside>;
@@ -1005,6 +1059,7 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
   };
   return <section
     ref={root}
+    data-command-scope="planning"
     role="tabpanel"
     id={`planning-chat-${conversation.id}`}
     aria-labelledby={`planning-tab-${conversation.id}`}

@@ -41,6 +41,8 @@ async function run() {
     };
     await page.route(origin + '/planning-preview', route => route.fulfill({ contentType: 'text/html', body:
       '<!doctype html><html><head><link rel="stylesheet" href="/src/styles/globals.css"></head><body><main class="h-screen bg-muted p-2" id="fixture"></main></body></html>' }));
+    let deleted=false;
+    let deleteAttempts=0;
     let liveTurn=false;
     const thread = {id:'default',title:'Release plan',runtimeType:'codex',catalogId:'test-model',accountProfileId:'tester',
       codexPermissionMode:'ask-for-approval',model:'GPT-5.2 Codex',reasoning:'medium',closedAt:null};
@@ -55,7 +57,12 @@ async function run() {
       const url = new URL(request.url());
       if(url.pathname.includes('/plans/native/chat/conversations')){
         const tail=url.pathname.split('/conversations')[1];
-        if (!tail) return route.fulfill({ json:[thread] });
+        if (!tail) return route.fulfill({ json:deleted?[thread]:[thread,{...thread,id:'old',title:'Old draft',closedAt:new Date().toISOString()}] });
+        if (tail==='/old' && request.method()==='DELETE') {
+          if (++deleteAttempts===1) return route.fulfill({status:409,json:{error:'Conversation reopened'}});
+          deleted=true;
+          return route.fulfill({json:{deleted:true}});
+        }
         if (tail==='/default' && request.method()==='PATCH') {
           assert.deepEqual(request.postDataJSON(),{permissionMode:'auto_safe'});
           Object.assign(thread,{policyRevision:2,codexPermissionMode:'approve-for-me'});
@@ -132,8 +139,14 @@ async function run() {
     assert.equal(await page.getByRole('tab').count(), 1);
     await page.evaluate(() => window.mount('alpha'));
     await button('Reopen closed chat').click();
-    await page.getByRole('menuitem', { name: 'Review' }).click();
+    await page.getByRole('menuitem', { name: 'Review', exact:true }).click();
     await selected(/Review/);
+    await button('Close Review').click();
+    await button('Reopen closed chat').click();
+    await page.getByRole('menuitem',{name:/Remove from list.*Review/}).click();
+    await button('Remove').click();
+    await button('Reopen closed chat').waitFor({state:'detached'});
+    await selected(/Research/);
     await page.evaluate(() => document.documentElement.classList.add('dark'));
     await page.setViewportSize({ width: 780, height: 1024 });
     await button('New planning chat').click();
@@ -173,6 +186,41 @@ async function run() {
       window.mount('native');
     },thread);
     await page.getByRole('button',{name:/Swarm.*3 workers/}).waitFor({timeout:7000}).catch(async e=>{console.log(errors,await page.locator('body').innerText());throw e;});
+    const slashInput=page.locator('form textarea').first();
+    await slashInput.fill('/');
+    await page.getByRole('listbox',{name:'Commands'}).waitFor();
+    await page.waitForTimeout(150);
+    await page.screenshot({path:path.join(output,'slash-planning.png')});
+    await slashInput.press('Escape');
+    await slashInput.fill('/compact');
+    await slashInput.press('Enter');
+    await page.getByText(/needs an interactive CLI/).waitFor();
+    assert.equal(await slashInput.inputValue(),'/compact');
+    await slashInput.fill('/review risks');
+    await slashInput.press('Enter');
+    assert.equal(await slashInput.inputValue(),'Review this plan. risks');
+    await slashInput.fill('');
+    await button('Reopen closed chat').click();
+    const trash=page.getByRole('menuitem',{name:/Delete chat.*Old draft/});
+    await trash.waitFor();
+    await page.waitForTimeout(200);
+    await page.screenshot({path:path.join(output,'planning-closed.png')});
+    await trash.click();
+    await button('Cancel').waitFor();
+    await page.waitForTimeout(220);
+    await page.screenshot({path:path.join(output,'planning-delete-confirm.png')});
+    await button('Cancel').click();
+    assert.equal(deleted,false);
+    await button('Reopen closed chat').click();
+    await trash.click();
+    await button('Delete').click();
+    await page.getByRole('dialog').getByRole('alert').waitFor();
+    // Chromium reports our deliberate stale-delete conflict as a resource error.
+    assert.deepEqual(errors.splice(0),['Failed to load resource: the server responded with a status of 409 (Conflict)']);
+    assert.equal(deleted,false);
+    await button('Delete').click();
+    await button('Reopen closed chat').waitFor({state:'detached'});
+    assert.equal(deleted,true);
     for(const width of [320,360,420,520,640,1024]) {
       await page.setViewportSize({width,height:width===320?600:760});
       await page.evaluate(async width=>{
@@ -182,17 +230,28 @@ async function run() {
         useLanguageStore.getState().setLanguage(width<=360?'tr':'en');
       },width);
       await page.waitForTimeout(150);
+      if(width===320){
+        await slashInput.fill('/');
+        const palette=page.getByRole('listbox',{name:'Komutlar'});
+        await palette.waitFor();
+        assert(await palette.evaluate(node=>node.getBoundingClientRect().right<=innerWidth && node.getBoundingClientRect().top>=0));
+        await page.screenshot({path:path.join(output,'slash-tr-planning.png')});
+        await slashInput.press('Escape');
+        await slashInput.fill('');
+      }
       await shot(width);
       await fits();
       assert.equal(await page.locator('form button[aria-label^="Reasoning level:"]').count(),0);
       assert(await page.locator('form button[type=submit]').evaluate(e=>e.getBoundingClientRect().right<=innerWidth));
     }
     await page.setViewportSize({width:360,height:740});
-    await page.getByRole('button',{name:/Choose CLI and model/}).click();
+    await slashInput.fill('/effort');
+    await slashInput.press('Enter');
     await page.getByText('Reasoning level',{exact:true}).waitFor();
     await shot('model');
     await page.keyboard.press('Escape');
-    await page.getByRole('button',{name:/Permission mode:|Live runtime mode:/}).click();
+    await slashInput.fill('/permissions');
+    await slashInput.press('Enter');
     await page.getByRole('radiogroup',{name:'Permission mode'}).waitFor();
     assert.equal(await page.getByRole('radio').count(),4);
     await shot('permissions');

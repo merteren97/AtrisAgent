@@ -5,7 +5,8 @@ import { Button } from '@/components/ui/button';
 import { useI18n } from '@/stores/language-store';
 import { chatCheckpoint, recoveryDraft, type ContextEntry } from './chat-context';
 
-export function ChatContextControl({entries,error,prepare,disabled}:{
+export function ChatContextControl({entries,error,prepare,disabled,scopeId}:{
+  scopeId?:string;
   entries:readonly ContextEntry[];
   error?:string;
   prepare:(draft:string)=>void;
@@ -21,7 +22,7 @@ export function ChatContextControl({entries,error,prepare,disabled}:{
   const size=Intl.NumberFormat(locale,{notation:'compact',maximumFractionDigits:1}).format(chars);
   return <Popover.Root open={open} onOpenChange={value=>{setOpen(value);setCopy(undefined);}}>
     <Popover.Trigger asChild>
-      <button type="button" title={label} aria-label={label}
+      <button data-command-context={scopeId || ''} type="button" title={label} aria-label={label}
         className={`inline-flex h-7 max-w-24 items-center gap-1 rounded-lg px-2 text-[11px] tabular-nums hover:bg-muted focus-visible:ring-2 focus-visible:ring-primary ${invalidArgument||large?'text-warning':'text-muted-foreground'}`}>
         {invalidArgument?<RotateCcw className="size-3.5 shrink-0"/>:<Gauge className="size-3.5 shrink-0"/>}
         <span className="truncate">{invalidArgument?t('Recover'):size}</span>

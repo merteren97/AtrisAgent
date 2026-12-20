@@ -22,6 +22,7 @@ import { markManualLaunch, markManualClosed, forgetManualActivity, useManualActi
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Trash2 } from 'lucide-react';
 import { WebAgentButton } from '@/components/orchestrator/web-agent-button';
+import { nativeInput, parseSlash } from '@/lib/slash-commands';
 import { ManualComposer, addManualFiles } from './manual-composer';
 import { ManualQueuePanel } from './manual-queue-panel';
 import { sendManualDraft, sendManualPayload } from './manual-attachment-send';
@@ -217,7 +218,7 @@ function PlanSuggestion({ conversationId, agentId, workspaceId }: {
 }
 
 export function ManualWorkspace() {
-  const { t } = useI18n();
+  const { t, isTurkish } = useI18n();
   const workspaceId = useWorkspaceStore(s => s.activeWorkspaceId);
   const conversations = useManualStore(s => s.conversations);
   const activeByWorkspace = useManualStore(s => s.activeByWorkspace);
@@ -572,6 +573,49 @@ export function ManualWorkspace() {
     if (!currentDraft.trim() && !currentFiles.length) return;
     setError(null);
 
+    if (parseSlash(currentDraft)) {
+      const payload = nativeInput(agent.runtimeType, currentDraft);
+      if (!payload || currentFiles.length) {
+        setError(isTurkish ? 'Ek olmadan desteklenen tek bir CLI komutu girin.' : 'Use a single supported CLI command without attachments.');
+        return;
+      }
+      if (sendCheckInFlight.current.has(agent.id)) return;
+      const unavailable = isTurkish ? 'CLI hazır olana kadar bekleyin veya Kod sekmesini açın. Taslağınız korundu.' : 'Wait for the CLI to be ready or open Code. Your draft is kept.';
+      if (pending || attention || queuedForAgent.length || observation?.state === 'working'
+          || (optimisticBusyUntil.current[agent.id] || 0) > Date.now()) {
+        setError(unavailable);
+        return;
+      }
+      sendCheckInFlight.current.add(agent.id);
+      void serializeDelivery(agent.id, async () => {
+        try {
+          const fresh = await apiRequest<{state:string}>(`/manual/agents/${agent.id}/activity`);
+          const latest = useManualStore.getState();
+          const selected = latest.agentByConversation[agent.conversationId];
+          if (!workspaceId || useWorkspaceStore.getState().activeWorkspaceId !== workspaceId ||
+              latest.activeByWorkspace[workspaceId] !== agent.conversationId ||
+              latest.surfaceByConversation[agent.conversationId] === 'code' ||
+              !latest.conversations[workspaceId]?.some(c=>c.id===agent.conversationId && c.agents.some(a=>a.id===agent.id)) ||
+              (selected && selected !== agent.id) || latest.drafts[agent.id] !== currentDraft) return;
+          if (latest.attachments[agent.id]?.length || latest.queuedPrompts[agent.id]?.length ||
+              !['ready','completed', 'unknown'].includes(fresh.state)) {
+            setError(unavailable);
+            return;
+          }
+          // A new CLI may not have reported a turn yet. In that case only
+          // populate its interactive input, leaving confirmation to the user.
+          await invoke('manual_terminal_write', { id:agent.id, data:payload.data, paste:payload.paste && fresh.state!=='unknown' });
+          if (useManualStore.getState().drafts[agent.id] === currentDraft) setDraft(agent.id,'');
+          setSurface(agent.conversationId,'code');
+        } catch (cause) {
+          setError(cause instanceof Error ? cause.message : String(cause));
+        } finally {
+          sendCheckInFlight.current.delete(agent.id);
+        }
+      });
+      return;
+    }
+
     if (steerMode === 'opencode_v2_inbox') {
       void serializeDelivery(agent.id, async () => {
         try {
@@ -904,7 +948,7 @@ export function ManualWorkspace() {
          </div>
        ) : <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6"><Bot className="h-8 w-8 text-muted-foreground" /><h2 className="text-base font-medium">{t('All terminal panes closed')}</h2><p className="text-sm text-muted-foreground">{t('No terminals are running. Open an offline agent in Chat or add a new one.')}</p><Button variant="outline" onClick={() => setSurface(conversation.id, 'chat')}>{t('View agents')}</Button></div> : <p className="p-6 text-sm text-muted-foreground">{t('Interactive Code is available in the desktop app.')}</p> : (
         <div className="flex min-h-0 min-w-0 flex-1 flex-col p-2 sm:p-2.5">
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border bg-background shadow-sm">
+          <div data-command-scope="manual" className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border bg-background shadow-sm">
             <div className="mx-auto flex w-full max-w-3xl shrink-0 items-center justify-between gap-3 px-6 py-1.5 border-b border-border/40">
                <span className="flex items-center gap-2 text-xs text-muted-foreground"><span className={`h-1.5 w-1.5 rounded-full ${observations[agent.id]?.state === 'attention' && live ? 'bg-warning' : live ? 'bg-success' : 'bg-muted-foreground/50'}`} />{pending === 'model' ? t('Applying model…') : live && observations[agent.id]?.state === 'attention' ? t('Needs your response') : live && observations[agent.id]?.state === 'completed' ? t('Turn finished') : live ? t('CLI connected') : t('CLI closed')}<span className="hidden sm:inline">· {t('Independent session')}</span></span>
               {!live ? <Button size="sm" variant="ghost" disabled={!native || Boolean(pending)} onClick={() => void action('open', () => launch(agent))}><RotateCcw className="mr-1 h-3 w-3" />{t('Open agent')}</Button> : <Button size="sm" variant="ghost" className={observations[agent.id]?.state === 'completed' || observations[agent.id]?.state === 'ready' ? 'text-muted-foreground opacity-50 hover:opacity-100' : undefined} disabled={Boolean(pending) && pending !== 'send'} onClick={() => interrupt(agent)}><Square className="mr-1 h-3 w-3" />{t('Interrupt')}</Button>}

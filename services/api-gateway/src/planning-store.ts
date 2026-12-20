@@ -1118,6 +1118,49 @@ export class PlanningStore {
     const { root } = this.plan(workspaceId, planId);
     atomic(root, 'chat/conversations.json', `${serialized}\n`);
   }
+  deleteConversationMessages(workspaceId: string, planId: string, conversationId: string): { deletedMessages: number; turnIds: string[] } {
+    const normalizedId = typeof conversationId === 'string' ? conversationId.toLowerCase() : '';
+    if (normalizedId !== 'default' && !CHAT_REQUEST_ID.test(normalizedId)) fail('Invalid conversation ID.');
+    const { root } = this.plan(workspaceId, planId);
+    const filename = contained(root, 'chat/messages.jsonl');
+    if (!fs.existsSync(filename)) return { deletedMessages: 0, turnIds: [] };
+    const stat = fs.lstatSync(filename);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) fail('Unsafe planning file.', 409);
+    const messages = this.readMessages(workspaceId, planId);
+    const kept: PlanningMessage[] = [];
+    const removedTurnIds = new Set<string>();
+    const keptTurnIds = new Set<string>();
+    let deletedMessages = 0;
+    for (const message of messages) {
+      const msgConvId = String(message.planningChat?.conversationId || 'default').toLowerCase();
+      const turnId = typeof message.planningChat?.turnId === 'string' ? message.planningChat.turnId.toLowerCase() : undefined;
+      if (msgConvId === normalizedId) {
+        deletedMessages += 1;
+        if (turnId && CHAT_REQUEST_ID.test(turnId)) removedTurnIds.add(turnId);
+      } else {
+        kept.push(message);
+        if (turnId && CHAT_REQUEST_ID.test(turnId)) keptTurnIds.add(turnId);
+      }
+    }
+    if (deletedMessages > 0) {
+      const serialized = kept.length ? `${kept.map(entry => JSON.stringify(entry)).join('\n')}\n` : '';
+      atomic(root, 'chat/messages.jsonl', serialized);
+      this.messageCache.delete(filename);
+    }
+    const turnIds = [...removedTurnIds].filter(turnId => !keptTurnIds.has(turnId));
+    for (const turnId of turnIds) {
+      try {
+        const requestFile = contained(root, `chat/requests/${turnId}.md`);
+        if (activeChatRequests.has(requestFile)) continue;
+        if (fs.existsSync(requestFile) && fs.lstatSync(requestFile).isFile()) {
+          fs.unlinkSync(requestFile);
+        }
+      } catch {
+        // Request prompt cleanup is best effort and must not fail conversation deletion.
+      }
+    }
+    return { deletedMessages, turnIds };
+  }
   /** Publish the entire bounded task atomically and exclusively, outside public file APIs. */
   prepareChatPrompt(workspaceId: string, planId: string, turnId: string, prompt: string): string {
     if (typeof turnId !== 'string' || !CHAT_REQUEST_ID.test(turnId)) fail('Expected a unique chat turn UUID.');

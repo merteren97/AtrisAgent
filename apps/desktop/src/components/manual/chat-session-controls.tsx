@@ -77,7 +77,7 @@ export function ChatSessionControls({ agent, agents, pending, onApply, compact=f
       }
     }}>
       <Popover.Trigger asChild>
-        <Button type="button" variant={expanded ? 'secondary' : 'ghost'} size="sm" className="min-w-0 max-w-56 gap-2 text-xs text-muted-foreground" aria-label={t('Choose CLI and model: {model}', { model: current?.name || agent.model })}><RuntimeBrandIcon runtimeId={agent.runtimeType} className="h-4 w-4 shrink-0" /><span className="truncate">{current?.name || agent.model}</span>{!current?.supportedReasoning?.length && agent.reasoning && <span className="text-[10px] capitalize opacity-70">· {agent.reasoning}</span>}<ChevronDown className="h-3 w-3 shrink-0" /></Button>
+        <Button type="button" data-command-model variant={expanded ? 'secondary' : 'ghost'} size="sm" className="min-w-0 max-w-56 gap-2 text-xs text-muted-foreground" aria-label={t('Choose CLI and model: {model}', { model: current?.name || agent.model })}><RuntimeBrandIcon runtimeId={agent.runtimeType} className="h-4 w-4 shrink-0" /><span className="truncate">{current?.name || agent.model}</span>{!current?.supportedReasoning?.length && agent.reasoning && <span className="text-[10px] capitalize opacity-70">· {agent.reasoning}</span>}<ChevronDown className="h-3 w-3 shrink-0" /></Button>
       </Popover.Trigger>
       <Popover.Portal>
         <Popover.Content side="top" align="start" sideOffset={12} collisionPadding={16} aria-label={t('CLI and model settings')} className="z-[120] flex max-h-[min(540px,var(--radix-popover-content-available-height))] w-[min(580px,calc(100vw-32px))] flex-col overflow-hidden rounded-2xl border border-border bg-popover p-4 text-popover-foreground shadow-xl outline-none">

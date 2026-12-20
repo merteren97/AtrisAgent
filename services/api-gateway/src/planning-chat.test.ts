@@ -25,6 +25,26 @@ class Storage implements PlanningChatStorage {
   conversations = new Map<string, PlanningConversation[]>();
   readConversations(w: string, p: string) { this.get(w, p); return structuredClone(this.conversations.get(JSON.stringify([w, p])) || []); }
   writeConversations(w: string, p: string, entries: PlanningConversation[]) { this.get(w, p); this.conversations.set(JSON.stringify([w, p]), structuredClone(entries)); }
+  deleteConversationMessages(w: string, p: string, conversationId: string) {
+    this.get(w, p);
+    const key = this.key(w, p);
+    const normalizedId = conversationId.toLowerCase();
+    const records = this.journals.get(key) || [];
+    const kept: PlanningChatRecord[] = [];
+    const turnIds = new Set<string>();
+    let deletedMessages = 0;
+    for (const record of records) {
+      const msgConvId = String(record.planningChat?.conversationId || 'default').toLowerCase();
+      if (msgConvId === normalizedId) {
+        deletedMessages += 1;
+        if (typeof record.planningChat?.turnId === 'string') turnIds.add(record.planningChat.turnId);
+      } else {
+        kept.push(record);
+      }
+    }
+    this.journals.set(key, kept);
+    return { deletedMessages, turnIds: [...turnIds] };
+  }
   journals = new Map<string, PlanningChatRecord[]>();
   documents = new Map<string, { content: string; revision: string }>();
   writes = 0;
@@ -1845,6 +1865,136 @@ for (const autoApprove of [false, true]) {
     fcp.adapters[1].emit('task_completed', { result: 'Verified and resumed.' });
   } finally {
     await fcp.controller.close();
+  }
+}
+
+// Permanent delete of a single CLOSED planning conversation over HTTP, using real disk PlanningStore.
+{
+  const temporary = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'atris-planning-delete-')));
+  const store = new PlanningStore(id => id === 'w' ? { id, path: temporary } : undefined);
+  store.create('w', { id: 'p', title: 'Delete target plan' });
+  store.create('w', { id: 'other-plan', title: 'Other plan' });
+  const f = fixture();
+  const app = express();
+  app.use(express.json());
+  const controller = installPlanningChatRoutes(app, { ...f.options, store });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const reqJson = async (route: string, method = 'GET', body?: unknown) => {
+    const res = await fetch(`${origin}/api${route}`, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    return { status: res.status, body: await res.json() as any };
+  };
+  const convA = '90000000-0000-4000-8000-000000000001';
+  const convB = '90000000-0000-4000-8000-000000000002';
+  const base = '/planning/w/plans/p/chat/conversations';
+  try {
+    // Seed plan content to verify it is never touched by conversation delete.
+    const planBefore = store.readDocument('w', 'p', 'plan.md');
+    const boardBefore = store.readBoard('w', 'p');
+
+    // Create two conversations in plan 'p' and send turns.
+    await reqJson(base, 'POST', { id: convA, title: 'To delete', catalogId: 'catalog-route', reasoning: 'high' });
+    await reqJson(base, 'POST', { id: convB, title: 'Keep alive', catalogId: 'catalog-route', reasoning: 'high' });
+    // Also seed a legacy 'default' conversation.
+    await controller.send('w', 'p', { ...input('def-1'), text: 'Default thread message' });
+    await until(() => Boolean(f.adapters[0]?.options));
+    f.adapters[0].emit('task_completed', { result: 'Default reply' });
+    await controller.listConversations('w', 'p');
+
+    // Start convA and verify running delete is rejected (409).
+    const startA = await reqJson(`${base}/${convA}/messages`, 'POST', { ...input('a-1'), text: 'Conv A turn' });
+    assert.equal(startA.status, 202);
+    await until(() => f.adapters.length >= 2 && Boolean(f.adapters[1]?.options));
+    const deleteRunning = await reqJson(`${base}/${convA}`, 'DELETE');
+    assert.equal(deleteRunning.status, 409, 'Running conversation must be rejected');
+
+    // Finish convA turn, verify open delete is rejected (409).
+    f.adapters[1].emit('task_completed', { result: 'Conv A reply' });
+    const turnAId = startA.body.turnId as string;
+    const deleteOpen = await reqJson(`${base}/${convA}`, 'DELETE');
+    assert.equal(deleteOpen.status, 409, 'Open conversation must be rejected');
+
+    // Send a turn in convB to ensure sibling data survives.
+    const startB = await reqJson(`${base}/${convB}/messages`, 'POST', { ...input('b-1'), text: 'Conv B turn' });
+    assert.equal(startB.status, 202);
+    await until(() => f.adapters.length >= 3 && Boolean(f.adapters[2]?.options));
+    f.adapters[2].emit('task_completed', { result: 'Conv B reply' });
+
+    // Invalid ID -> 400.
+    assert.equal((await reqJson(`${base}/not-a-uuid`, 'DELETE')).status, 400);
+    // Cross-plan target -> 404.
+    assert.equal((await reqJson(`/planning/w/plans/other-plan/chat/conversations/${convA}`, 'DELETE')).status, 404);
+    // Missing conversation -> 404.
+    assert.equal((await reqJson(`${base}/90000000-0000-4000-8000-000000000099`, 'DELETE')).status, 404);
+
+    // Close convA and verify the prepared prompt file exists before delete.
+    const planDir = path.join(temporary, '.atris-plans', fs.readdirSync(path.join(temporary, '.atris-plans')).find(name => name.endsWith('--p'))!);
+    const promptA = path.join(planDir, 'chat', 'requests', `${turnAId.toLowerCase()}.md`);
+    assert(fs.existsSync(promptA), 'Prompt file should exist before deleting conversation');
+    const closeA = await reqJson(`${base}/${convA}`, 'PATCH', { closed: true });
+    assert.equal(closeA.status, 200);
+    assert(closeA.body.closedAt);
+
+    // Delete closed convA -> 200 with exact response shape.
+    const deletedA = await reqJson(`${base}/${convA}`, 'DELETE');
+    assert.equal(deletedA.status, 200);
+    assert.equal(deletedA.body.deleted, true);
+    assert.equal(deletedA.body.workspaceId, 'w');
+    assert.equal(deletedA.body.planId, 'p');
+    assert.equal(deletedA.body.conversationId, convA);
+    assert(typeof deletedA.body.deletedMessages === 'number' && deletedA.body.deletedMessages > 0);
+
+    // Prompt file removed; sibling conversation, default, plan.md, board untouched.
+    assert(!fs.existsSync(promptA), 'Deleted conversation prompt file should be removed');
+    const listedAfterA = await reqJson(base, 'GET');
+    assert.equal(listedAfterA.status, 200);
+    assert(!listedAfterA.body.some((item: any) => item.conversationId === convA || item.id === convA));
+    assert(listedAfterA.body.some((item: any) => item.id === convB));
+    assert(listedAfterA.body.some((item: any) => item.id === 'default'));
+    const convBState = await reqJson(`${base}/${convB}`, 'GET');
+    assert.equal(convBState.status, 200);
+    assert(convBState.body.messages.some((m: any) => m.content === 'Conv B turn'));
+    assert.equal(store.readDocument('w', 'p', 'plan.md').revision, planBefore.revision);
+    assert.equal(store.readBoard('w', 'p')?.revision, boardBefore?.revision);
+
+    // Second delete returns 404.
+    assert.equal((await reqJson(`${base}/${convA}`, 'DELETE')).status, 404);
+
+    // Close and delete 'default'; verify listConversations does not resurrect it.
+    await reqJson(`${base}/default`, 'PATCH', { closed: true });
+    const deletedDefault = await reqJson(`${base}/default`, 'DELETE');
+    assert.equal(deletedDefault.status, 200);
+    assert.deepEqual(
+      { deleted: deletedDefault.body.deleted, workspaceId: deletedDefault.body.workspaceId, planId: deletedDefault.body.planId, conversationId: deletedDefault.body.conversationId },
+      { deleted: true, workspaceId: 'w', planId: 'p', conversationId: 'default' },
+    );
+    assert(deletedDefault.body.deletedMessages > 0);
+    const listedAfterDefault = await reqJson(base, 'GET');
+    assert.deepEqual(listedAfterDefault.body.map((item: any) => item.id), [convB]);
+
+    // Close convB, reopen gateway (cold in-memory controller), and delete convB directly from disk.
+    await reqJson(`${base}/${convB}`, 'PATCH', { closed: true });
+    await controller.close();
+    const reopened = new PlanningChatController({ ...f.options, store: new PlanningStore(id => id === 'w' ? { id, path: temporary } : undefined) });
+    try {
+      const deletedB = await reopened.deleteConversation('w', 'p', convB);
+      assert.equal(deletedB.deleted, true);
+      assert.equal(deletedB.conversationId, convB);
+      assert(deletedB.deletedMessages > 0);
+      assert.deepEqual(await reopened.listConversations('w', 'p'), []);
+      assert.deepEqual(store.readMessages('w', 'p'), []);
+    } finally {
+      await reopened.close();
+    }
+  } finally {
+    await controller.close();
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    fs.rmSync(temporary, { recursive: true, force: true });
   }
 }
 

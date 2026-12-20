@@ -5,6 +5,7 @@ import { ChatSessionControls, type ChatControlAgent } from './chat-session-contr
 import type { DiscoveredModel } from '@/stores/account-store';
 import type { ReactNode } from 'react';
 import { IntegrationMentionOptions, matchingIntegrationMentions, useConnectedIntegrationMentions } from '@/components/integrations/integration-mentions';
+import { useSlashCommands } from '../shared/SlashCommands';
 import { MentionTextarea } from '@/components/integrations/mention-textarea';
 import { extractClipboardFiles } from '@/lib/clipboard-files';
 import { ComposerResizeHandle } from '@/components/shared/ComposerResizeHandle';
@@ -67,7 +68,11 @@ export function ManualComposer({ agent, agents, live, native, pending, draft, fi
   const [integrationNotice, setIntegrationNotice] = useState(false);
   const mentionQuery = draft.match(/(?:^|\s)@([\w-]*)$/)?.[1] || '';
   const chooseIntegration = (mention:string) => { onDraft(draft.replace(/@[\w-]*$/, `@${mention} `)); setMentionOpen(false); setIntegrationNotice(mention !== 'github'); textarea.current?.focus(); };
-  const canSend = native && live && !pending && !sendDisabled && !setupPending && (draft.trim().length > 0 || files.length > 0);
+  const slash = useSlashCommands({
+    surface, runtime: agent.runtimeType, scope: agent.id, model: agent.model, input: textarea,
+    value: draft, setValue: onDraft, attach: () => input.current?.click(), memory: onMemory, code: onOpenCode,
+  });
+  const canSendMessage = native && live && !pending && !sendDisabled && !setupPending && (draft.trim().length > 0 || files.length > 0);
   useEffect(() => {
     if (requestedMode === null) return;
     if (autoApprove?.enabled === requestedMode) setRequestedMode(null);
@@ -98,14 +103,17 @@ export function ManualComposer({ agent, agents, live, native, pending, draft, fi
       {requestedMode !== null ? <Loader2 className="h-4 w-4 animate-spin" /> : autoApprove?.enabled ? <ShieldCheck className="h-4 w-4 text-primary" /> : <Shield className="h-4 w-4" />}
     </Button>
   );
-  return <form title={surface==='planning' ? t('Shift+Enter for a new line')+' · '+t('Drag the handle to resize') : undefined} aria-label={surface === 'manual' ? t('Manual message composer') : t('Planning message composer')} className={`shrink-0 pb-3 pt-2 ${surface === 'planning' ? '@container flex min-h-0 max-h-[60%] flex-col px-2' : 'px-4'}`} onSubmit={event => { event.preventDefault(); if (canSend) onSend(); }}>
+  const canSend = canSendMessage || (slash.local && !pending);
+  const submit = () => { if (!slash.intercept() && canSendMessage) onSend(); };
+  return <form title={surface==='planning' ? t('Shift+Enter for a new line')+' · '+t('Drag the handle to resize') : undefined} aria-label={surface === 'manual' ? t('Manual message composer') : t('Planning message composer')} className={`shrink-0 pb-3 pt-2 ${surface === 'planning' ? '@container flex min-h-0 max-h-[60%] flex-col px-2' : 'px-4'}`} onSubmit={event => { event.preventDefault(); if (canSend) submit(); }}>
+    {slash.popup}
     <div className={`relative mx-auto w-full max-w-3xl rounded-2xl border border-input bg-card p-3 shadow-sm transition-colors focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-ring/15 ${surface === 'planning' ? 'flex min-h-0 flex-1 flex-col !p-2 @[440px]:!p-3' : ''}`}>
       {mentionOpen && <div className="absolute bottom-full left-0 z-20 mb-2 w-[min(300px,calc(100vw-2rem))] rounded-lg border border-border bg-popover p-1 shadow-lg"><IntegrationMentionOptions {...integrations} query={mentionQuery} onSelect={chooseIntegration} /></div>}
       <div className={surface === 'planning' ? 'min-h-0 flex-1 overflow-y-auto' : 'contents'}>
       {files.length > 0 && <div aria-label={t('Attached files')} className="mb-2 flex gap-2 overflow-x-auto border-b border-border/60 pb-3">
         {files.map(file => <FilePreview key={`${file.name}-${file.size}-${file.lastModified}`} file={file} onOpen={() => setPreview(file)} onRemove={() => { if (preview === file) setPreview(null); onRemoveFile(file); }} />)}
       </div>}
-      <MentionTextarea ref={textarea} aria-label={t('Message {name}', { name: agent.name })} onPaste={event => { const pastedFiles = extractClipboardFiles(event.clipboardData); if (pastedFiles.length) { event.preventDefault(); onAddFiles(pastedFiles); } }} value={draft} onChange={event => { const value = event.target.value; onDraft(value); setMentionOpen(/(?:^|\s)@([\w-]*)$/.test(value)); if (!value) setIntegrationNotice(false); }} onKeyDown={event => { if (event.key === 'Escape' && mentionOpen) { event.preventDefault(); event.stopPropagation(); setMentionOpen(false); return; } if (event.nativeEvent.isComposing) return; if (event.key === 'Tab' && !event.shiftKey && mentionOpen) { const match = matchingIntegrationMentions(integrations.items, mentionQuery)[0]; if (match) { event.preventDefault(); chooseIntegration(match.mention); } return; } if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); if (mentionOpen) { const match = matchingIntegrationMentions(integrations.items, mentionQuery)[0]; if (match) { chooseIntegration(match.mention); return; } setMentionOpen(false); } if (canSend) onSend(); } }} placeholder={live ? t('Message this agent…') : t('Open the agent to continue…')} maxLength={32000} style={{ height }} className="block w-full resize-none bg-transparent px-2 py-1 text-sm outline-none placeholder:text-muted-foreground" />
+      <MentionTextarea ref={textarea} {...slash.aria} aria-label={t('Message {name}', { name: agent.name })} onPaste={event => { const pastedFiles = extractClipboardFiles(event.clipboardData); if (pastedFiles.length) { event.preventDefault(); onAddFiles(pastedFiles); } }} value={draft} onChange={event => { const value = event.target.value; onDraft(value); slash.edit(value); setMentionOpen(/(?:^|\s)@([\w-]*)$/.test(value)); if (!value) setIntegrationNotice(false); }} onKeyDown={event => { if (slash.handleKey(event)) return; if (event.key === 'Escape' && mentionOpen) { event.preventDefault(); event.stopPropagation(); setMentionOpen(false); return; } if (event.nativeEvent.isComposing) return; if (event.key === 'Tab' && !event.shiftKey && mentionOpen) { const match = matchingIntegrationMentions(integrations.items, mentionQuery)[0]; if (match) { event.preventDefault(); chooseIntegration(match.mention); } return; } if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); if (mentionOpen) { const match = matchingIntegrationMentions(integrations.items, mentionQuery)[0]; if (match) { chooseIntegration(match.mention); return; } setMentionOpen(false); } if (canSend) submit(); } }} placeholder={live ? t('Message this agent…') : t('Open the agent to continue…')} maxLength={32000} style={{ height }} className="block w-full resize-none bg-transparent px-2 py-1 text-sm outline-none placeholder:text-muted-foreground" />
       </div>
       <ComposerResizeHandle height={height} onHeightChange={setHeight} />
       {surface === 'manual' ? (
@@ -142,10 +150,10 @@ export function ManualComposer({ agent, agents, live, native, pending, draft, fi
       ) : (
         <div className="flex min-w-0 shrink-0 items-center gap-1 [&>button]:size-8 [&>button]:shrink-0">
           <input ref={input} type="file" multiple className="sr-only" aria-label={t('Choose files to attach')} onChange={(event: ChangeEvent<HTMLInputElement>) => { onAddFiles(Array.from(event.target.files || [])); event.target.value = ''; }} />
-          <Button type="button" variant="ghost" size="icon" aria-label={t('Attach files or images')} title={t('Attach files or images')} onClick={() => input.current?.click()}><ImagePlus className="size-4" /></Button>
           {openCodePermissionControl}
           {permissionControl}
           <div className="min-w-0 flex-1"><ChatSessionControls compact key={agent.id} agent={agent} agents={agents} pending={pending || !native} onApply={onApply}/></div>
+          <Button type="button" variant="ghost" size="icon" aria-label={t('Attach files or images')} title={t('Attach files or images')} onClick={() => input.current?.click()}><ImagePlus className="size-4" /></Button>
           <Button type="submit" size="icon" disabled={!canSend} aria-label={t('Send')} title={t('Send')}>{pending ? <Loader2 className="size-4 animate-spin" /> : <Send className="size-4" />}<span className="sr-only">{t('Send')}</span></Button>
         </div>
       )}
