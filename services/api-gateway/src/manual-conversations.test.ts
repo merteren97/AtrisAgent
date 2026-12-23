@@ -792,6 +792,8 @@ try {
     assert.equal(siblingMdRes.status, 403);
     const outsideMdRes = await post('/markdown-preview', { cwd: wsDir, path: path.join(outsideDir, 'secret.md') });
     assert.equal(outsideMdRes.status, 403);
+    const untrustedCwdMdRes = await post('/markdown-preview', { cwd: outsideDir, path: 'secret.md' });
+    assert.equal(untrustedCwdMdRes.status, 404);
     const traversalMdRes = await post('/markdown-preview', { cwd: wsDir, path: '../outside/secret.md' });
     assert.equal(traversalMdRes.status, 403);
     const nonMdRes = await post('/markdown-preview', { cwd: wsDir, path: 'notes.txt' });

@@ -965,40 +965,39 @@ export class ManualConversationStore {
   }
   readAllowedMarkdownPreview(cwd: string | undefined, rawPath: string): { title: string; path: string; content: string } {
     const stripped = normalizeAllowedMarkdownInput(rawPath);
-    const realCwd = resolveExistingDirectory(cwd);
-    let candidateInput: string;
-    if (path.isAbsolute(stripped)) {
-      candidateInput = path.resolve(stripped);
-    } else {
-      if (!realCwd) return fail('Project is unavailable.', 404);
-      candidateInput = path.resolve(realCwd, stripped);
-    }
-    let candidate: string;
-    try {
-      candidate = fs.realpathSync(candidateInput);
-    } catch {
-      return fail('Markdown file is unavailable.', 404);
-    }
+    const normalizeCmp = (value: string) => (process.platform === 'win32' ? value.toLowerCase() : value);
 
     const allowedRoots = new Set<string>();
     const gitParentRoots = new Set<string>();
-    if (realCwd) allowedRoots.add(realCwd);
+    const cwdLookup = new Map<string, string>();
+    const registerTrustedRoot = (rawDir: string | undefined) => {
+      const resolved = resolveExistingDirectory(rawDir);
+      if (!resolved) return;
+      allowedRoots.add(resolved);
+      cwdLookup.set(normalizeCmp(resolved), resolved);
+      if (rawDir && rawDir.trim()) {
+        cwdLookup.set(normalizeCmp(path.resolve(rawDir.trim())), resolved);
+      }
+      const parent = path.dirname(resolved);
+      if (parent !== resolved && fs.existsSync(path.join(parent, '.git'))) {
+        const parentReal = resolveExistingDirectory(parent);
+        // Only allow files directly at the parent git root so a shared parent .git does not expose sibling directories.
+        if (parentReal) gitParentRoots.add(parentReal);
+      }
+    };
 
     try {
       const workspaceRows = this.sqlite.prepare('SELECT path FROM workspaces').all() as Array<{ path: string }>;
-      for (const row of workspaceRows) {
-        const wsReal = resolveExistingDirectory(row.path);
-        if (!wsReal) continue;
-        allowedRoots.add(wsReal);
-        const parent = path.dirname(wsReal);
-        if (parent !== wsReal && fs.existsSync(path.join(parent, '.git'))) {
-          const parentReal = resolveExistingDirectory(parent);
-          // Only allow files directly at the parent git root so a shared parent .git does not expose sibling directories.
-          if (parentReal) gitParentRoots.add(parentReal);
-        }
-      }
+      for (const row of workspaceRows) registerTrustedRoot(row.path);
     } catch {
       // Ignore if workspaces table is unavailable in an isolated harness
+    }
+
+    try {
+      const agentRows = this.sqlite.prepare('SELECT DISTINCT cwd FROM manual_agents').all() as Array<{ cwd: string }>;
+      for (const row of agentRows) registerTrustedRoot(row.cwd);
+    } catch {
+      // Ignore if manual_agents table is unavailable in an isolated harness
     }
 
     const attachmentsRoot = resolveExistingDirectory(path.join(os.tmpdir(), 'atris-agent-attachments'));
@@ -1012,39 +1011,118 @@ export class ManualConversationStore {
       if (realBrainDir) allowedRoots.add(realBrainDir);
     }
 
-    const candidateDir = path.dirname(candidate);
-    const matchesDir = (a: string, b: string) => process.platform === 'win32'
-      ? a.toLowerCase() === b.toLowerCase()
-      : a === b;
-    const allowed = Array.from(allowedRoots).some(root => isInsideAllowedRoot(root, candidate))
-      || Array.from(gitParentRoots).some(root => matchesDir(candidateDir, root));
-    if (!allowed) return fail('Markdown file is outside allowed project directories.', 403);
+    const requestedCwdKey = cwd && cwd.trim() ? normalizeCmp(path.resolve(cwd.trim())) : undefined;
+    let trustedBaseDir = requestedCwdKey ? cwdLookup.get(requestedCwdKey) : undefined;
+    if (!trustedBaseDir && requestedCwdKey) {
+      for (const root of allowedRoots) {
+        const rootPrefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
+        if (requestedCwdKey.startsWith(normalizeCmp(rootPrefix))) {
+          const relSubdir = path.relative(root, path.resolve(cwd!.trim()));
+          if (relSubdir && !relSubdir.startsWith('..') && !path.isAbsolute(relSubdir)) {
+            const candidateDir = path.resolve(root, relSubdir);
+            if (normalizeCmp(candidateDir).startsWith(normalizeCmp(rootPrefix))) {
+              trustedBaseDir = candidateDir;
+              break;
+            }
+          }
+        }
+      }
+    }
 
-    const extension = path.extname(candidate).toLowerCase();
+    let candidateInput: string;
+    if (path.isAbsolute(stripped)) {
+      candidateInput = path.resolve(stripped);
+    } else {
+      if (!trustedBaseDir) return fail('Project is unavailable.', 404);
+      candidateInput = path.resolve(trustedBaseDir, stripped);
+    }
+
+    let candidate: string;
+    try {
+      candidate = fs.realpathSync(candidateInput);
+    } catch {
+      return fail('Markdown file is unavailable.', 404);
+    }
+
+    let safePath: string | undefined;
+    let matchedRootPrefix: string | undefined;
+    for (const root of allowedRoots) {
+      const rootPrefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
+      const matchesPrefix = candidate.startsWith(rootPrefix)
+        || (process.platform === 'win32' && candidate.toLowerCase().startsWith(rootPrefix.toLowerCase()));
+      if (!matchesPrefix) continue;
+      const rel = path.relative(root, candidate);
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue;
+      const resolvedUnderRoot = path.resolve(root, rel);
+      if (
+        resolvedUnderRoot.startsWith(rootPrefix)
+        || (process.platform === 'win32' && resolvedUnderRoot.toLowerCase().startsWith(rootPrefix.toLowerCase()))
+      ) {
+        safePath = resolvedUnderRoot;
+        matchedRootPrefix = rootPrefix;
+        break;
+      }
+    }
+    if (!safePath) {
+      for (const root of gitParentRoots) {
+        const rootPrefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
+        const baseName = path.basename(candidate);
+        if (!baseName || baseName === '.' || baseName === '..') continue;
+        const resolvedDirect = path.resolve(root, baseName);
+        const matchesDirect = resolvedDirect === candidate
+          || (process.platform === 'win32' && resolvedDirect.toLowerCase() === candidate.toLowerCase());
+        if (
+          matchesDirect
+          && (resolvedDirect.startsWith(rootPrefix)
+            || (process.platform === 'win32' && resolvedDirect.toLowerCase().startsWith(rootPrefix.toLowerCase())))
+        ) {
+          safePath = resolvedDirect;
+          matchedRootPrefix = rootPrefix;
+          break;
+        }
+      }
+    }
+    if (!safePath || !matchedRootPrefix) {
+      return fail('Markdown file is outside allowed project directories.', 403);
+    }
+    if (
+      !safePath.startsWith(matchedRootPrefix)
+      && !(process.platform === 'win32' && safePath.toLowerCase().startsWith(matchedRootPrefix.toLowerCase()))
+    ) {
+      return fail('Markdown file is outside allowed project directories.', 403);
+    }
+
+    const extension = path.extname(safePath).toLowerCase();
     if (!SUPPORTED_MARKDOWN_EXTENSIONS.has(extension)) {
       return fail('Not a supported markdown file.');
     }
 
-    let stat: fs.Stats;
+    const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+    let fd: number;
     try {
-      stat = fs.statSync(candidate);
+      fd = fs.openSync(safePath, openFlags);
     } catch {
       return fail('Markdown file is unavailable.', 404);
-    }
-    if (!stat.isFile() || stat.size > MARKDOWN_PREVIEW_MAX_BYTES) {
-      return fail('Markdown file is unavailable or exceeds 1 MB.');
     }
 
     let buffer: Buffer;
     try {
-      buffer = fs.readFileSync(candidate);
-    } catch {
-      return fail('Markdown file is unavailable.', 404);
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.size > MARKDOWN_PREVIEW_MAX_BYTES) {
+        return fail('Markdown file is unavailable or exceeds 1 MB.');
+      }
+      buffer = fs.readFileSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    if (buffer.length > MARKDOWN_PREVIEW_MAX_BYTES) {
+      return fail('Markdown file is unavailable or exceeds 1 MB.');
     }
     if (buffer.includes(0)) {
       return fail('Binary files cannot be previewed as markdown.');
     }
-    return { title: path.basename(candidate), path: candidate, content: buffer.toString('utf8') };
+    return { title: path.basename(safePath), path: safePath, content: buffer.toString('utf8') };
   }
 }
 

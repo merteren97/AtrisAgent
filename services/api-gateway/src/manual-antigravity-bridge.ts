@@ -2351,7 +2351,8 @@ export class ManualAntigravityBridge {
     };
   }
 
-  private isAuthorizedSubagent(parentSessionId: string, targetId: string): boolean {
+  private collectAuthorizedSubagents(parentSessionId: string): Map<string, string> {
+    const authorized = new Map<string, string>();
     const queue = [parentSessionId.toLowerCase()];
     const visited = new Set<string>();
     const MAX_DEPTH_NODES = 64;
@@ -2375,12 +2376,12 @@ export class ManualAntigravityBridge {
       for (const item of this.readSubagentRecords(current)) children.add(item.conversationId);
       for (const item of this.readTranscriptSubagents(current)) children.add(item.conversationId);
 
-      if (children.has(targetId)) return true;
       for (const child of children) {
+        if (!authorized.has(child)) authorized.set(child, child);
         if (!visited.has(child)) queue.push(child);
       }
     }
-    return false;
+    return authorized;
   }
 
   readSubagentTranscript(agent: ManualAgent, childConversationId: string): {
@@ -2389,23 +2390,30 @@ export class ManualAntigravityBridge {
     truncated: boolean;
     bound: boolean;
   } {
+    const parentSessionId = this.session(agent);
+    if (!parentSessionId) {
+      throw Object.assign(new Error('Parent Antigravity session is not bound yet.'), { status: 404 });
+    }
+    const normalizedParentId = parentSessionId.toLowerCase();
+    const authorizedChildren = this.collectAuthorizedSubagents(parentSessionId);
+
     const extMatch = EXT_CLI_ID_RE.exec(childConversationId);
     if (extMatch) {
-      const sourceSessionId = extMatch[1].toLowerCase();
-      const stepIndex = Number(extMatch[2]);
-      const callIndex = Number(extMatch[3]);
-      const parentSessionId = this.session(agent);
-      if (!parentSessionId) {
-        throw Object.assign(new Error('Parent Antigravity session is not bound yet.'), { status: 404 });
+      const allowedExternalSessions = new Map<string, string>([[normalizedParentId, normalizedParentId]]);
+      for (const [key, value] of authorizedChildren) {
+        allowedExternalSessions.set(key, value);
       }
-      if (sourceSessionId !== parentSessionId.toLowerCase() && !this.isAuthorizedSubagent(parentSessionId, sourceSessionId)) {
+      const trustedSourceSessionId = allowedExternalSessions.get(extMatch[1].toLowerCase());
+      if (!trustedSourceSessionId) {
         throw Object.assign(new Error('External CLI subagent was not found in this agent.'), { status: 404 });
       }
-      const filename = this.resolveTranscriptFile(sourceSessionId);
+      const stepIndex = Number(extMatch[2]);
+      const callIndex = Number(extMatch[3]);
+      const filename = this.resolveTranscriptFile(trustedSourceSessionId);
       if (!filename) {
         return { messages: [], questions: [], truncated: false, bound: false };
       }
-      const { parsed } = readParsedTranscript(filename, sourceSessionId);
+      const { parsed } = readParsedTranscript(filename, trustedSourceSessionId);
       const step = parsed.steps.get(stepIndex);
       const call = Array.isArray(step?.tool_calls) ? step.tool_calls[callIndex] : undefined;
       if (!step || !call || String(call?.name || '').trim() !== 'run_command') {
@@ -2457,21 +2465,18 @@ export class ManualAntigravityBridge {
     if (!UUID.test(targetId)) {
       throw Object.assign(new Error('Invalid subagent conversation ID.'), { status: 400 });
     }
-    const parentSessionId = this.session(agent);
-    if (!parentSessionId) {
-      throw Object.assign(new Error('Parent Antigravity session is not bound yet.'), { status: 404 });
-    }
-    if (targetId === parentSessionId.toLowerCase()) {
+    if (targetId === normalizedParentId) {
       throw Object.assign(new Error('Cannot inspect the parent conversation as a subagent.'), { status: 400 });
     }
-    if (!this.isAuthorizedSubagent(parentSessionId, targetId)) {
+    const trustedTargetId = authorizedChildren.get(targetId);
+    if (!trustedTargetId) {
       throw Object.assign(new Error('Subagent conversation was not found in this agent.'), { status: 404 });
     }
-    const filename = this.resolveTranscriptFile(targetId);
+    const filename = this.resolveTranscriptFile(trustedTargetId);
     if (!filename) {
       return { messages: [], questions: [], truncated: false, bound: false };
     }
-    const { parsed, truncated } = readParsedTranscript(filename, targetId);
+    const { parsed, truncated } = readParsedTranscript(filename, trustedTargetId);
     return { messages: parsed.messages, questions: parsed.questions, truncated, bound: true };
   }
 }
