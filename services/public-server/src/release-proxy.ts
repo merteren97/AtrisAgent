@@ -10,6 +10,8 @@ type FetchLike = typeof fetch;
 type ReleaseAsset = {
   id: number;
   name: string;
+  size?: number;
+  browser_download_url?: string;
 };
 
 type GitHubRelease = {
@@ -217,7 +219,7 @@ export function createAgentReleaseRouter(options: ReleaseRouterOptions = {}) {
   const cacheTtlMs = options.cacheTtlMs ?? 300_000;
   const supportedPlatforms = configuredReleasePlatforms();
   let cachedRelease: CachedRelease | null = null;
-  let cachedMobileRelease: CachedRelease | null = null;
+  let cachedMobileReleases: { data: GitHubRelease[]; expiresAt: number } | null = null;
 
   const repoOwner = () => process.env.AGENT_RELEASE_REPO_OWNER || "merteren97";
   const repoName = () => process.env.AGENT_RELEASE_REPO_NAME || "AtrisAgent";
@@ -240,8 +242,10 @@ export function createAgentReleaseRouter(options: ReleaseRouterOptions = {}) {
     return { ok: true as const, data };
   }
 
-  async function getMobileRelease() {
-    if (cachedMobileRelease && cachedMobileRelease.expiresAt > Date.now()) return { ok: true as const, data: cachedMobileRelease.data };
+  async function getMobileReleases() {
+    if (cachedMobileReleases && cachedMobileReleases.expiresAt > Date.now()) {
+      return { ok: true as const, data: cachedMobileReleases.data };
+    }
     const response = await fetchImpl(`https://api.github.com/repos/${repoOwner()}/${repoName()}/releases?per_page=100`, {
       headers: githubHeaders("application/vnd.github+json"),
       signal: AbortSignal.timeout(GITHUB_API_TIMEOUT_MS),
@@ -249,11 +253,18 @@ export function createAgentReleaseRouter(options: ReleaseRouterOptions = {}) {
     if (!response.ok) return { ok: false as const, status: response.status };
     const releases = await response.json() as GitHubRelease[];
     if (!Array.isArray(releases)) return { ok: false as const, status: 502 };
-    const release = releases.filter(item => !item.draft && /^mobile-v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(item.tag_name || ""))
-      .sort((a, b) => semverCompare((b.tag_name || '').slice(7), (a.tag_name || '').slice(7)))[0];
-    if (!release) return { ok: false as const, status: 404 };
-    cachedMobileRelease = { data: release, expiresAt: Date.now() + cacheTtlMs };
-    return { ok: true as const, data: release };
+    const mobileReleases = releases
+      .filter(item => !item.draft && /^mobile-v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(item.tag_name || ""))
+      .sort((a, b) => semverCompare((b.tag_name || '').slice(7), (a.tag_name || '').slice(7)));
+    if (mobileReleases.length === 0) return { ok: false as const, status: 404 };
+    cachedMobileReleases = { data: mobileReleases, expiresAt: Date.now() + cacheTtlMs };
+    return { ok: true as const, data: mobileReleases };
+  }
+
+  async function getMobileRelease() {
+    const releases = await getMobileReleases();
+    if (!releases.ok) return releases;
+    return { ok: true as const, data: releases.data[0] };
   }
 
   function mobileAsset(release: GitHubRelease, platform: 'android' | 'ios') {
@@ -268,6 +279,108 @@ export function createAgentReleaseRouter(options: ReleaseRouterOptions = {}) {
       if (!release.ok) return response.status(release.status === 404 ? 200 : 502).json({ available: false });
       return response.json({ version: release.data.tag_name?.slice('mobile-v'.length), android: Boolean(mobileAsset(release.data, 'android')), ios: Boolean(mobileAsset(release.data, 'ios')) });
     } catch { return response.status(502).json({ available: false }); }
+  });
+
+  router.get('/mobile/latest', async (request, response) => {
+    response.setHeader("Access-Control-Allow-Origin", "*");
+    try {
+      const release = await getMobileRelease();
+      if (!release.ok) return response.status(release.status === 404 ? 200 : 502).json({ available: false });
+      const version = release.data.tag_name?.slice('mobile-v'.length) || '';
+      const apk = mobileAsset(release.data, 'android');
+      const ipa = mobileAsset(release.data, 'ios');
+      const base = publicBaseUrl(request, options.publicBaseUrl);
+      const repoPath = `${repoOwner()}/${repoName()}`;
+      return response.json({
+        available: true,
+        version,
+        publishedAt: release.data.published_at || null,
+        notes: release.data.body || '',
+        android: apk ? {
+          available: true,
+          filename: apk.name,
+          size: typeof apk.size === 'number' ? apk.size : null,
+          url: `${base}/api/agent-github/download/mobile-android`,
+          directUrl: `https://github.com/${repoPath}/releases/download/mobile-v${version}/${apk.name}`,
+        } : { available: false },
+        ios: ipa ? {
+          available: true,
+          filename: ipa.name,
+          size: typeof ipa.size === 'number' ? ipa.size : null,
+          url: `${base}/api/agent-github/download/mobile-ios`,
+          directUrl: `https://github.com/${repoPath}/releases/download/mobile-v${version}/${ipa.name}`,
+        } : { available: false },
+        altstoreSourceUrl: `${base}/altstore-source.json`,
+      });
+    } catch {
+      return response.status(502).json({ available: false });
+    }
+  });
+
+  router.get('/mobile/altstore-source.json', async (request, response) => {
+    response.setHeader("Access-Control-Allow-Origin", "*");
+    response.setHeader("Cache-Control", "public, max-age=300");
+    try {
+      const releases = await getMobileReleases();
+      if (!releases.ok) {
+        return response.status(releases.status === 404 ? 404 : 502).json({ error: "No mobile releases available" });
+      }
+      const base = publicBaseUrl(request, options.publicBaseUrl);
+      const repoPath = `${repoOwner()}/${repoName()}`;
+      const versions = releases.data
+        .map((rel) => {
+          const version = rel.tag_name?.slice('mobile-v'.length) || '';
+          const ipa = mobileAsset(rel, 'ios');
+          if (!version || !ipa) return null;
+          return {
+            version,
+            date: rel.published_at || new Date().toISOString(),
+            localizedDescription: rel.body || `AtrisAgent Mobile ${version}`,
+            downloadURL: `https://github.com/${repoPath}/releases/download/mobile-v${version}/${ipa.name}`,
+            size: typeof ipa.size === 'number' && ipa.size > 0 ? ipa.size : 0,
+            minOSVersion: "14.0",
+          };
+        })
+        .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+        .slice(0, 10);
+
+      if (versions.length === 0) {
+        return response.status(404).json({ error: "No iOS IPA releases available" });
+      }
+
+      return response.json({
+        name: "AtrisAgent Mobile",
+        identifier: "com.atrishub.agent.mobile.source",
+        subtitle: "Official AtrisAgent Mobile Companion releases (AltStore, SideStore & LiveContainer)",
+        description: "Control your desktop AI coding agents, inspect Cross-CLI swarms, review diffs, and manage plans from iPhone and iPad.",
+        iconURL: `https://raw.githubusercontent.com/${repoPath}/main/apps/mobile/src-tauri/icons/128x128@2x.png`,
+        website: "https://agent.atrishub.com",
+        tintColor: "#5E5CE6",
+        sourceURL: `${base}/altstore-source.json`,
+        apps: [
+          {
+            name: "AtrisAgent Mobile",
+            bundleIdentifier: "com.atrishub.agent.mobile",
+            developerName: "AtrisHub",
+            subtitle: "Remote control for AtrisAgent desktop workspaces",
+            localizedDescription: "Connect securely to your desktop AtrisAgent instance over E2E-encrypted relay to monitor agents, inspect Native and Cross-CLI swarms, preview Markdown docs, review diffs, and steer sessions.",
+            iconURL: `https://raw.githubusercontent.com/${repoPath}/main/apps/mobile/src-tauri/icons/128x128@2x.png`,
+            tintColor: "#5E5CE6",
+            category: "developer",
+            versions,
+            appPermissions: {
+              entitlements: [],
+              privacy: {
+                NSCameraUsageDescription: "Scan the desktop pairing QR code to connect your phone.",
+              },
+            },
+          },
+        ],
+        news: [],
+      });
+    } catch {
+      return response.status(502).json({ error: "GitHub release service is temporarily unavailable" });
+    }
   });
 
   router.get("/download/:assetOrPlatform", async (request, response) => {

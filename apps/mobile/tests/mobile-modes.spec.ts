@@ -514,3 +514,63 @@ test('new conversation flow creates Manual, Orchestrator, and Planning sessions 
   await page.getByRole('button', { name: 'Create Plan' }).click();
   await expect(page.locator('.chat-header')).toContainText('Q3 Mobile Roadmap');
 });
+
+test('mobile auto-update banner, direct APK/IPA links, and iOS AltStore/LiveContainer source URL copy', async ({
+  page,
+  request,
+}) => {
+  await page.route('https://api.github.com/repos/merteren97/AtrisAgent/releases*', async (route) => {
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify([
+        {
+          tag_name: 'mobile-v9.9.9',
+          draft: false,
+          published_at: '2026-12-23T19:00:00Z',
+          body: 'Mobile 9.9.9 release',
+          assets: [
+            {
+              name: 'AtrisAgent-Mobile_9.9.9_android_arm64.apk',
+              size: 7200000,
+              browser_download_url:
+                'https://github.com/merteren97/AtrisAgent/releases/download/mobile-v9.9.9/AtrisAgent-Mobile_9.9.9_android_arm64.apk',
+            },
+            {
+              name: 'AtrisAgent-Mobile_9.9.9_ios_unsigned.ipa',
+              size: 1650000,
+              browser_download_url:
+                'https://github.com/merteren97/AtrisAgent/releases/download/mobile-v9.9.9/AtrisAgent-Mobile_9.9.9_ios_unsigned.ipa',
+            },
+          ],
+        },
+      ]),
+    });
+  });
+
+  await loginAndPairFull(page, request);
+
+  const banner = page.locator('.update-banner');
+  await expect(banner).toBeVisible();
+  await expect(banner).toContainText('v9.9.9');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
+
+  await page.getByRole('button', { name: 'AtrisHub account' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Your account' });
+  const updateCard = dialog.locator('.update-card');
+  await expect(updateCard).toBeVisible();
+  await expect(updateCard).toContainText('v9.9.9');
+  await expect(updateCard.getByRole('link', { name: /Download Android APK/ })).toHaveAttribute(
+    'href',
+    'https://github.com/merteren97/AtrisAgent/releases/download/mobile-v9.9.9/AtrisAgent-Mobile_9.9.9_android_arm64.apk',
+  );
+  await expect(updateCard.getByRole('link', { name: /Download iOS IPA/ })).toHaveAttribute(
+    'href',
+    'https://github.com/merteren97/AtrisAgent/releases/download/mobile-v9.9.9/AtrisAgent-Mobile_9.9.9_ios_unsigned.ipa',
+  );
+  await expect(updateCard.locator('.update-source-url')).toContainText(
+    'https://github.com/merteren97/AtrisAgent/releases/download/mobile-altstore/altstore-source.json',
+  );
+  await expect(updateCard.getByRole('button', { name: 'Copy source URL' })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
+});

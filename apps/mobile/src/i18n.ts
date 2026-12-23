@@ -112,6 +112,22 @@ const EN = {
   'settings.pairDesktop': 'Pair desktop',
   'settings.closePanel': 'Close panel',
 
+  // App updates & sideloading
+  'updates.title': 'App updates',
+  'updates.available': 'Update available',
+  'updates.newBadge': 'available',
+  'updates.upToDate': 'Up to date',
+  'updates.checkNow': 'Check',
+  'updates.checking': 'Checking…',
+  'updates.checkError': 'Could not check for updates right now.',
+  'updates.downloadApk': 'Download Android APK',
+  'updates.downloadIpa': 'Download iOS IPA',
+  'updates.iosAndSource': 'iOS & Source',
+  'updates.altstoreTitle': 'iOS AltStore / LiveContainer Source',
+  'updates.copy': 'Copy',
+  'updates.copySource': 'Copy source URL',
+  'updates.altstoreHint': 'Paste this URL into LiveContainer, AltStore, or SideStore Sources once to receive every new iOS release automatically.',
+
   // Activity
   'activity.all': 'All',
   'activity.working': 'Working',
@@ -316,6 +332,22 @@ const TR: Record<TranslationKey, string> = {
   'settings.unpair': 'Eşleşmeyi kaldır',
   'settings.pairDesktop': 'Masaüstünü eşle',
   'settings.closePanel': 'Paneli kapat',
+
+  // App updates & sideloading
+  'updates.title': 'Uygulama güncellemeleri',
+  'updates.available': 'Güncelleme mevcut',
+  'updates.newBadge': 'mevcut',
+  'updates.upToDate': 'Güncel',
+  'updates.checkNow': 'Kontrol et',
+  'updates.checking': 'Kontrol ediliyor…',
+  'updates.checkError': 'Güncellemeler şu an kontrol edilemedi.',
+  'updates.downloadApk': 'Android APK İndir',
+  'updates.downloadIpa': 'iOS IPA İndir',
+  'updates.iosAndSource': 'iOS ve Kaynak',
+  'updates.altstoreTitle': 'iOS AltStore / LiveContainer Kaynağı',
+  'updates.copy': 'Kopyala',
+  'updates.copySource': 'Kaynak URL kopyala',
+  'updates.altstoreHint': 'Bu URL\'yi LiveContainer, AltStore veya SideStore kaynaklarına bir kez ekleyin; her yeni iOS sürümü otomatik görünsün.',
 
   // Activity
   'activity.all': 'Tümü',

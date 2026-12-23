@@ -63,7 +63,16 @@ async function main() {
     if (url.endsWith("/releases/latest")) return Response.json(release);
     if (url.endsWith('/releases?per_page=100')) return Response.json([
       { tag_name: 'mobile-v0.2.0', draft: true, assets: [] },
-      { tag_name: 'mobile-v0.1.0', assets: [{ id: 301, name: 'AtrisAgent-Mobile_0.1.0_android_arm64.apk' }, { id: 302, name: 'AtrisAgent-Mobile_0.1.0_ios_unsigned.ipa' }, { id: 303, name: 'untrusted.apk' }] },
+      {
+        tag_name: 'mobile-v0.1.0',
+        published_at: '2026-12-16T23:02:20Z',
+        body: 'Mobile release notes',
+        assets: [
+          { id: 301, name: 'AtrisAgent-Mobile_0.1.0_android_arm64.apk', size: 7021088 },
+          { id: 302, name: 'AtrisAgent-Mobile_0.1.0_ios_unsigned.ipa', size: 1526545 },
+          { id: 303, name: 'untrusted.apk', size: 100 },
+        ],
+      },
       release,
     ]);
     if (url.includes("/releases/assets/")) assetFetchCount += 1;
@@ -112,6 +121,24 @@ async function main() {
   try {
     const mobileMetadata = await fetch(`http://127.0.0.1:${port}/api/agent-github/mobile`);
     assertStrict.deepEqual(await mobileMetadata.json(), { version: '0.1.0', android: true, ios: true }, 'Mobile lookup uses the newest published mobile tag, not a draft or desktop release.');
+    const mobileLatestMeta = await fetch(`http://127.0.0.1:${port}/api/agent-github/mobile/latest`);
+    const mobileLatestJson = await mobileLatestMeta.json();
+    assertStrict.equal(mobileLatestJson.available, true);
+    assertStrict.equal(mobileLatestJson.version, '0.1.0');
+    assertStrict.equal(mobileLatestJson.android.size, 7021088);
+    assertStrict.equal(mobileLatestJson.ios.size, 1526545);
+    assertStrict.equal(mobileLatestJson.altstoreSourceUrl, 'https://agent.atrishub.com/altstore-source.json');
+
+    const altstoreRes = await fetch(`http://127.0.0.1:${port}/api/agent-github/mobile/altstore-source.json`);
+    assertStrict.equal(altstoreRes.status, 200);
+    const altstoreJson = await altstoreRes.json();
+    assertStrict.equal(altstoreJson.apps[0].bundleIdentifier, 'com.atrishub.agent.mobile');
+    assertStrict.equal(altstoreJson.apps[0].versions[0].version, '0.1.0');
+    assertStrict.equal(altstoreJson.apps[0].versions[0].size, 1526545);
+    assertStrict.equal(
+      altstoreJson.apps[0].versions[0].downloadURL,
+      'https://github.com/merteren97/AtrisAgent/releases/download/mobile-v0.1.0/AtrisAgent-Mobile_0.1.0_ios_unsigned.ipa',
+    );
     const noMobileMetadata = await fetch(`http://127.0.0.1:${port}/no-mobile/api/agent-github/mobile`);
     assertStrict.deepEqual(await noMobileMetadata.json(), { available: false }, 'Missing mobile release is a controlled unavailable state');
     const mobileLatest = await fetch(`http://127.0.0.1:${port}/mobile-latest/api/agent-github/update/windows-x86_64/0.1.0`);
