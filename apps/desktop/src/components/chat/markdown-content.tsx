@@ -554,7 +554,7 @@ function LocalMarkdownImage({
 }
 
 function inlineNodes(text: string, keyPrefix: string, options: InlineOptions): ReactNode[] {
-  const pattern = /(`[^`]+`|\*\*[^*]+\*\*|(?<![\p{L}\p{N}_])__(?!\s)[^_]+(?<!\s)__(?![\p{L}\p{N}_])|\*[^*]+\*|!\[[^\]\n]*\]\((?:https?:\/\/(?:[^\s()]|\([^\s()]*\))+|(?:file:\/\/\/?)?(?:[^()\n]|\([^()\n]*\))+\.(?:png|jpe?g|webp|gif))\)|\[[^\]\n]+\]\((?:https?:\/\/(?:[^\s()]|\([^\s()]*\))+|file:\/\/\/?(?:[^\s()]|\([^\s()]*\))+|[^()\s]+\.(?:png|jpe?g|webp|gif))\)|(?<![\p{L}\p{N}_])_(?!\s)[^_]+(?<!\s)_(?![\p{L}\p{N}_])|https?:\/\/[^\s<>]+)/giu;
+  const pattern = /(`[^`]+`|\*\*[^*]+\*\*|(?<![\p{L}\p{N}_])__(?!\s)[^_]+(?<!\s)__(?![\p{L}\p{N}_])|\*[^*]+\*|!\[[^\]\n]*\]\((?:https?:\/\/(?:[^\s()]|\([^\s()]*\))+|(?:file:\/\/\/?)?(?:[^()\n]|\([^()\n]*\))+\.(?:png|jpe?g|webp|gif))\)|\[[^\]\n]+\]\((?:https?:\/\/(?:[^\s()]|\([^\s()]*\))+|file:\/\/\/?(?:[^\s()]|\([^\s()]*\))+|[^()\s]+\.(?:png|jpe?g|webp|gif)|[^()\s]+\.(?:md|markdown|mdx)(?:[?#][^\s()]*)?)\)|(?<![\p{L}\p{N}_])_(?!\s)[^_]+(?<!\s)_(?![\p{L}\p{N}_])|https?:\/\/[^\s<>]+)/giu;
   const parts = text.split(pattern).filter(part => part.length > 0);
 
   return parts.map((part, index) => {
@@ -621,8 +621,10 @@ function inlineNodes(text: string, keyPrefix: string, options: InlineOptions): R
         }
         return <span key={key} className="inline-flex items-center gap-1 font-medium text-primary underline decoration-primary/40 underline-offset-2">{label}</span>;
       }
-      if (/^file:\/\/\/?/i.test(rawTarget)) {
-        const normalizedFile = normalizeFileUri(rawTarget);
+      const isFileUri = /^file:\/\/\/?/i.test(rawTarget);
+      const isLocalMarkdownLink = !isFileUri && !/^(?![a-zA-Z]:[\\/])[a-z][a-z0-9+.-]*:/i.test(rawTarget) && /\.(?:md|markdown|mdx)(?:[?#].*)?$/i.test(rawTarget);
+      if (isFileUri || isLocalMarkdownLink) {
+        const normalizedFile = isFileUri ? normalizeFileUri(rawTarget) : rawTarget.trim();
         const pillClass = 'inline-flex items-center gap-1 rounded-md border border-border/80 bg-muted/60 px-1.5 py-0.5 font-mono text-[0.86em] text-foreground transition-colors';
         if (options.onLocalFileLink) {
           return (

@@ -38,9 +38,11 @@ import { ActivityView } from './components/ActivityView';
 import { ChatView } from './components/ChatView';
 import { ConnectionBanner } from './components/ConnectionBanner';
 import { MissionView } from './components/MissionView';
+import { MobileUpdateBanner, MobileUpdatesCard } from './components/MobileUpdateSection';
 import { NewConversationScreen, type NewConversationMode } from './components/NewConversationScreen';
 import { PlanningView } from './components/PlanningView';
 import { Sheet } from './components/Sheet';
+import { checkMobileUpdate, type MobileUpdateInfo } from './mobile-updater';
 
 type AppScreen = 'home' | 'workspace' | 'activity' | 'chat' | 'plan' | 'mission' | 'new';
 
@@ -147,6 +149,10 @@ export function App() {
   const [code, setCode] = useState('');
   const [connectBusy, setConnectBusy] = useState(false);
   const [connectError, setConnectError] = useState('');
+  const [updateInfo, setUpdateInfo] = useState<MobileUpdateInfo | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateError, setUpdateError] = useState('');
+  const [updateDismissed, setUpdateDismissed] = useState(false);
 
   const connectionEpoch = useRef(0);
   const refreshing = useRef<number | undefined>(undefined);
@@ -225,6 +231,32 @@ export function App() {
       stopManager();
     };
   }, [refresh]);
+
+  const runUpdateCheck = useCallback(async (manual = false) => {
+    setUpdateChecking(true);
+    if (manual) setUpdateError('');
+    try {
+      const result = await checkMobileUpdate();
+      setUpdateInfo(result);
+      if (manual) setUpdateError('');
+    } catch {
+      if (manual) setUpdateError(t('updates.checkError'));
+    } finally {
+      setUpdateChecking(false);
+    }
+  }, [t]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void checkMobileUpdate(controller.signal)
+      .then((result) => {
+        if (!controller.signal.aborted) setUpdateInfo(result);
+      })
+      .catch(() => {
+        // Silent background check on launch.
+      });
+    return () => controller.abort();
+  }, []);
 
   useEffect(() => {
     if (account) void refresh();
@@ -900,6 +932,13 @@ export function App() {
                       </p>
                     </div>
                   </div>
+                  {updateInfo?.updateAvailable && !updateDismissed && (
+                    <MobileUpdateBanner
+                      info={updateInfo}
+                      onDismiss={() => setUpdateDismissed(true)}
+                      onOpenUpdates={() => setPanel('account')}
+                    />
+                  )}
                   {workspaces.length > 0 && (
                     <button
                       type="button"
@@ -1060,6 +1099,12 @@ export function App() {
                 </p>
               )}
               {appearanceSection}
+              <MobileUpdatesCard
+                info={updateInfo}
+                checking={updateChecking}
+                error={updateError}
+                onCheckNow={() => void runUpdateCheck(true)}
+              />
               <div style={{ display: 'grid', gap: 10, marginTop: 16 }}>
                 <button className="primary-button" onClick={() => setPanel('connect')}>
                   Connect desktop
@@ -1130,6 +1175,12 @@ export function App() {
               </form>
               <p className="account-note">Credentials are sent only to AtrisHub over HTTPS.</p>
               {appearanceSection}
+              <MobileUpdatesCard
+                info={updateInfo}
+                checking={updateChecking}
+                error={updateError}
+                onCheckNow={() => void runUpdateCheck(true)}
+              />
             </>
           )}
         </Sheet>

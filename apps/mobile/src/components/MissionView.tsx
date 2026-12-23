@@ -27,6 +27,7 @@ import { api, type MissionDetail } from '../api';
 import type { ConnectionState } from '../connection-manager';
 import { useI18n } from '../i18n';
 import { ConnectionBanner } from './ConnectionBanner';
+import { MarkdownPreviewSheet } from './MarkdownPreviewSheet';
 import { MarkdownView } from './MarkdownView';
 import { Sheet } from './Sheet';
 
@@ -155,6 +156,8 @@ export function MissionView({
   const [directiveText, setDirectiveText] = useState('');
   const [selectedAgentId, setSelectedAgentId] = useState<string>('');
   const [sendingDirective, setSendingDirective] = useState(false);
+  const [previewMdPath, setPreviewMdPath] = useState<string | null>(null);
+  const [teamBarOpen, setTeamBarOpen] = useState(false);
 
   const mountedRef = useRef(true);
   const supportsMissionGraph = capabilities.includes('missionGraph');
@@ -491,7 +494,7 @@ export function MissionView({
               { id: 'overview', label: t('mission.overview') },
               { id: 'tasks', label: t('mission.tasks') },
               { id: 'agents', label: t('mission.agents') },
-              { id: 'actions', label: 'Actions', badge: pendingActionCount },
+              { id: 'actions', label: t('mission.actionsTab'), badge: pendingActionCount },
             ] as const
           ).map((tab) => {
             const active = activeTab === tab.id;
@@ -701,7 +704,10 @@ export function MissionView({
             <section className="agent-card" style={{ display: 'grid', gap: 8 }}>
               <span className="eyebrow">MISSION BRIEF</span>
               {missionDescription ? (
-                <MarkdownView content={missionDescription} />
+                <MarkdownView
+                  content={missionDescription}
+                  onLocalFileLink={(p) => setPreviewMdPath(p)}
+                />
               ) : (
                 <p style={{ margin: 0, fontSize: 12, color: 'var(--muted-fg)' }}>
                   No mission description provided.
@@ -1090,7 +1096,7 @@ export function MissionView({
                           onChange={(e) =>
                             setQuestionInputs((prev) => ({ ...prev, [question.id]: e.target.value }))
                           }
-                          placeholder="Type an answer…"
+                          placeholder={t('mission.answerPlaceholder')}
                           aria-label={`Answer for ${question.prompt}`}
                           style={{
                             flex: 1,
@@ -1120,7 +1126,7 @@ export function MissionView({
                             opacity: canSubmit ? 1 : 0.5,
                           }}
                         >
-                          {busy ? 'Sending…' : 'Submit'}
+                          {busy ? 'Sending…' : t('mission.submit')}
                         </button>
                       </div>
                     </div>
@@ -1129,10 +1135,69 @@ export function MissionView({
               )}
             </section>
 
+            {/* In-flow responsive Team / Swarm bar above directive composer */}
+            {agents.length > 0 && (
+              <div className="swarm-inline-dock" style={{ marginTop: 'auto' }}>
+                {teamBarOpen && (
+                  <div className="swarm-inline-panel" role="region" aria-label={t('mission.agents')}>
+                    <div className="swarm-chip-row">
+                      {agents.map((agent) => {
+                        const label = agent.displayName || agent.name;
+                        const statusColor = getStatusColorVar(agent.status);
+                        return (
+                          <button
+                            key={agent.id}
+                            type="button"
+                            className="swarm-chip"
+                            onClick={() => {
+                              setSelectedAgentId(agent.id);
+                              setTeamBarOpen(false);
+                              setActiveTab('agents');
+                            }}
+                          >
+                            <span
+                              aria-hidden="true"
+                              className="swarm-status-dot"
+                              style={{ background: statusColor }}
+                            />
+                            <span className="swarm-chip-name">{label}</span>
+                            <span className="swarm-chip-status">{formatStatusLabel(agent.status)}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  className="swarm-inline-trigger"
+                  aria-expanded={teamBarOpen}
+                  onClick={() => setTeamBarOpen((open) => !open)}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                    <Bot size={15} />
+                    <strong>{t('mission.agents')}</strong>
+                    <span className="swarm-inline-meta">
+                      {activeWorkers.length} / {agents.length} {t('manual.active')}
+                    </span>
+                  </span>
+                  <ChevronRight
+                    size={16}
+                    aria-hidden="true"
+                    style={{
+                      flexShrink: 0,
+                      transform: teamBarOpen ? 'rotate(-90deg)' : 'rotate(90deg)',
+                      transition: 'transform 150ms ease',
+                    }}
+                  />
+                </button>
+              </div>
+            )}
+
             {/* Directive Composer */}
             <section
               className="composer"
-              style={{ marginTop: 'auto', display: 'grid', gap: 8 }}
+              style={{ marginTop: agents.length > 0 ? 0 : 'auto', display: 'grid', gap: 8 }}
               aria-label={t('mission.sendDirective')}
             >
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
@@ -1154,7 +1219,7 @@ export function MissionView({
                       fontWeight: 600,
                     }}
                   >
-                    <option value="">All / Mission</option>
+                    <option value="">{t('mission.allTargets')}</option>
                     {agents.map((agent) => (
                       <option key={agent.id} value={agent.id}>
                         {agent.displayName || agent.name}
@@ -1168,7 +1233,7 @@ export function MissionView({
                 aria-label="Directive message"
                 value={directiveText}
                 onChange={(e) => setDirectiveText(e.target.value)}
-                placeholder="Steer the mission or a worker…"
+                placeholder={t('mission.directivePlaceholder')}
                 style={{ fontSize: 16 }}
               />
 
@@ -1263,6 +1328,7 @@ export function MissionView({
                 <span className="eyebrow">DETAILS</span>
                 <MarkdownView
                   content={selectedTask.description || descriptionMap.get(selectedTask.id) || ''}
+                  onLocalFileLink={(p) => setPreviewMdPath(p)}
                 />
               </div>
             ) : (
@@ -1294,6 +1360,14 @@ export function MissionView({
             </button>
           </div>
         </Sheet>
+      )}
+
+      {previewMdPath && (
+        <MarkdownPreviewSheet
+          path={previewMdPath}
+          workspaceId={workspaceId}
+          onClose={() => setPreviewMdPath(null)}
+        />
       )}
     </div>
   );

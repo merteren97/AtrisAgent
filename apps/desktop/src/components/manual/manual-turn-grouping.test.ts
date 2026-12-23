@@ -59,13 +59,13 @@ test('coalesces multi-step Antigravity thought+tool loops into one assistant tur
   assert.equal(turn.key, 'a1');
   assert.equal(turn.firstMessageId, 'a1');
   assert.equal(turn.model, 'gemini-4-neon');
-  assert.equal(turn.text, 'All checks passed and changes are ready.');
+  assert.equal(turn.text, 'Found the components, running tests next.\n\nAll checks passed and changes are ready.');
   assert.equal(turn.allTools.length, 4);
   assert.equal(turn.processSteps.length, 3);
   assert.deepEqual(turn.processSteps.map((s) => s.id), ['a1', 'a2', 'a3']);
   assert.equal(turn.processSteps[0].thinking, 'Reading files first');
   assert.equal(turn.processSteps[0].thinkingTokens, 420);
-  assert.equal(turn.processSteps[1].interimText, 'Found the components, running tests next.');
+  assert.equal(turn.processSteps[1].interimText, undefined);
   assert.equal(turn.processSteps[2].interimText, undefined);
 
   assert.equal(turns[2].kind, 'message');
@@ -143,7 +143,26 @@ test('breaks group cleanly when model switches mid-turn and ignores missing inte
   }
 });
 
-test('preserves deterministic key and chronological interimText across streaming tail updates', () => {
+test('keeps visible assistant text outside Worked rail even when tools follow the text', () => {
+  const messages: ManualMessage[] = [
+    { id: 'u1', role: 'user', text: 'Coordinate the workers' },
+    { id: 'a1', role: 'assistant', thinking: 'Checking board first', thinkingTokens: 200, tools: [tool('t1', 'read_board')], text: '' },
+    { id: 'a2', role: 'assistant', text: 'Workers are active; waiting for completion.' },
+    { id: 'a3', role: 'assistant', thinking: 'Parking until mention', tools: [tool('t2', 'swarm_wait')], text: '' },
+  ];
+
+  const turns = groupManualMessagesIntoTurns(messages);
+  assert.equal(turns.length, 2);
+  const turn = turns[1];
+  assert.equal(turn.kind, 'assistant_turn');
+  if (turn.kind !== 'assistant_turn') return;
+  assert.equal(turn.text, 'Workers are active; waiting for completion.');
+  assert.equal(turn.processSteps.length, 2);
+  assert.deepEqual(turn.processSteps.map((s) => s.id), ['a1', 'a3']);
+  assert.ok(turn.processSteps.every((s) => s.interimText === undefined));
+});
+
+test('preserves deterministic key and visible text across streaming tail updates', () => {
   const poll1: ManualMessage[] = [
     { id: 'u1', role: 'user', text: 'Run checks' },
     { id: 'a1', role: 'assistant', thinking: 'Starting', tools: [tool('t1', 'read_file', 'completed')], text: 'Reading package.json...' },
@@ -168,13 +187,13 @@ test('preserves deterministic key and chronological interimText across streaming
   assert.equal(t3.key, 'a1');
 
   if (t2.kind === 'assistant_turn') {
-    assert.equal(t2.text, '');
-    assert.equal(t2.processSteps[0].interimText, 'Reading package.json...');
+    assert.equal(t2.text, 'Reading package.json...');
+    assert.equal(t2.processSteps[0].interimText, undefined);
     assert.equal(t2.processSteps[1].tools?.[0].status, 'running');
   }
   if (t3.kind === 'assistant_turn') {
-    assert.equal(t3.text, 'All tests passed.');
-    assert.equal(t3.processSteps[0].interimText, 'Reading package.json...');
+    assert.equal(t3.text, 'Reading package.json...\n\nAll tests passed.');
+    assert.equal(t3.processSteps[0].interimText, undefined);
   }
 });
 

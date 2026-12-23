@@ -10,13 +10,25 @@ type FileChange = { path: string; status: string; state?: string; taskId?: strin
 type Snapshot = { files: FileChange[]; mode?: string; quality?: 'pending' | 'failed' | 'verified' };
 const statusText: Record<string, string> = { added: 'Added', deleted: 'Deleted', modified: 'Modified', renamed: 'Renamed' };
 
-export function ChatChangeSummary({ endpoint }: { endpoint: string }) {
+export function ChatChangeSummary({
+  endpoint,
+  maxWidthClass = 'max-w-3xl',
+}: {
+  endpoint: string;
+  maxWidthClass?: 'max-w-3xl' | 'max-w-4xl';
+}) {
   const dockOpen = useRightDockStore(state => state.open);
   if (dockOpen) return null;
-  return <Summary key={endpoint} endpoint={endpoint} />;
+  return <Summary key={endpoint} endpoint={endpoint} maxWidthClass={maxWidthClass} />;
 }
 
-function Summary({ endpoint }: { endpoint: string }) {
+function Summary({
+  endpoint,
+  maxWidthClass,
+}: {
+  endpoint: string;
+  maxWidthClass: 'max-w-3xl' | 'max-w-4xl';
+}) {
   useLanguageStore(state => state.language);
   const [snapshot, setSnapshot] = useState<Snapshot>();
   useEffect(() => {
@@ -43,8 +55,9 @@ function Summary({ endpoint }: { endpoint: string }) {
   const count = (status: string) => files.filter(file => file.status === status && file.state !== 'reverted').length;
   const changeCounts = ([['added', 'Added'], ['modified', 'Modified'], ['deleted', 'Deleted'], ['renamed', 'Renamed']] as const)
     .flatMap(([status, label]) => count(status) ? [`${count(status)} ${t(label)}`] : []);
-  return <div className="w-full shrink-0 px-4 pt-1">
-    <section aria-label={t('Changed files')} className="mx-auto flex w-full max-w-3xl items-start gap-2 rounded-xl border border-border/70 bg-card/70 px-2.5 py-1.5">
+  const isWide = maxWidthClass === 'max-w-4xl';
+  return <div className={isWide ? 'mx-auto w-full max-w-4xl shrink-0 px-4 pt-1' : 'w-full shrink-0 px-4 pt-1'}>
+    <section aria-label={t('Changed files')} className={isWide ? 'flex w-full items-start gap-2 rounded-xl border border-border/70 bg-card/70 px-2.5 py-1.5' : 'mx-auto flex w-full max-w-3xl items-start gap-2 rounded-xl border border-border/70 bg-card/70 px-2.5 py-1.5'}>
       <FileDiff aria-hidden="true" className="mt-1.5 size-4 shrink-0 text-primary" />
       <details className="group min-w-0 flex-1">
         <summary className="flex min-h-7 cursor-pointer flex-wrap items-center gap-x-2 gap-y-0.5 rounded-sm text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">

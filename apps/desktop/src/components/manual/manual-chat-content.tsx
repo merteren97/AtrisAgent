@@ -7,8 +7,9 @@ import { extractChatImages, loadLocalImagePreviewBlob, normalizeImagePath } from
 import { useWorkspaceStore } from '@/stores/workspace-store';
 import { useI18n } from '@/stores/language-store';
 import type { ManualSwarmSummary, ManualToolArtifact, ManualToolItem } from '@/stores/manual-store';
-import { ArtifactPreviewDialog, findMatchingArtifact } from '@/components/shared/ArtifactPreviewDialog';
+import { ArtifactPreviewDialog, findMatchingArtifact, type SharedToolArtifact } from '@/components/shared/ArtifactPreviewDialog';
 import { TurnProcessView, type TurnProcessStep } from '@/components/shared/TurnProcessView';
+import { isMarkdownFilePath, loadLocalMarkdownPreview, markdownPreviewTitle } from '@/lib/markdown-file-preview';
 
 export { ArtifactPreviewDialog, findMatchingArtifact };
 
@@ -148,8 +149,11 @@ export const ManualChatContent = memo(function ManualChatContent({
   onOpenSubagent?: (conversationId: string, label?: string) => void;
 }) {
   const { t } = useI18n();
+  const activeWorkspace = useWorkspaceStore(s => s.workspaces.find(w => w.id === s.activeWorkspaceId));
+  const effectiveCwd = cwd || activeWorkspace?.path || '';
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
-  const [openArtifact, setOpenArtifact] = useState<ManualToolArtifact | null>(null);
+  const [openArtifact, setOpenArtifact] = useState<SharedToolArtifact | null>(null);
+  const [artifactHistory, setArtifactHistory] = useState<SharedToolArtifact[]>([]);
   const artifactLookup = useRef(0);
   const content = user ? displayManualPrompt(text) : { text, attachments: [] };
   const images = user ? [] : assistantProjectImages(text);
@@ -158,13 +162,60 @@ export const ManualChatContent = memo(function ManualChatContent({
     const target = images.find(image => image.path === path || image.path === clean || normalizeImagePath(image.path) === clean);
     if (target) setSelectedPath(target.path);
   };
-  const handleFileLink = (path: string) => {
+  const openPreviewArtifact = (next: SharedToolArtifact, fromDialog: boolean) => {
+    if (fromDialog && openArtifact && !openArtifact.loading) {
+      setArtifactHistory(prev => [...prev, openArtifact]);
+    } else if (!fromDialog) {
+      setArtifactHistory([]);
+    }
+    setOpenArtifact(next);
+  };
+  const fetchMarkdownPreview = (path: string, lookup: number, fromDialog: boolean) => {
+    const title = markdownPreviewTitle(path);
+    openPreviewArtifact({ title, path, loading: true }, fromDialog);
+    void loadLocalMarkdownPreview({ cwd: effectiveCwd, path })
+      .then(doc => {
+        if (artifactLookup.current === lookup) {
+          setOpenArtifact({ title: doc.title, path: doc.path, content: doc.content });
+        }
+      })
+      .catch((error: unknown) => {
+        if (artifactLookup.current === lookup) {
+          setOpenArtifact({
+            title,
+            path,
+            error: error instanceof Error ? error.message : t('Unable to load document.'),
+          });
+        }
+      });
+  };
+  const handleFileLink = (path: string, fromDialog = false) => {
     const lookup = ++artifactLookup.current;
     const matched = findMatchingArtifact(allTools ?? tools, path) ?? findMatchingArtifact(conversationTools, path);
-    if (matched) setOpenArtifact(matched);
-    else if (!readOnly) void findOlderArtifact?.(path).then(found => {
-      if (found && artifactLookup.current === lookup) setOpenArtifact(found);
-    }).catch(() => {});
+    if (matched) {
+      openPreviewArtifact(matched, fromDialog);
+      return;
+    }
+    if (!readOnly && findOlderArtifact) {
+      void findOlderArtifact(path)
+        .then(found => {
+          if (artifactLookup.current !== lookup) return;
+          if (found) {
+            openPreviewArtifact(found, fromDialog);
+          } else if (isMarkdownFilePath(path)) {
+            fetchMarkdownPreview(path, lookup, fromDialog);
+          }
+        })
+        .catch(() => {
+          if (artifactLookup.current === lookup && isMarkdownFilePath(path)) {
+            fetchMarkdownPreview(path, lookup, fromDialog);
+          }
+        });
+      return;
+    }
+    if (isMarkdownFilePath(path)) {
+      fetchMarkdownPreview(path, lookup, fromDialog);
+    }
   };
   const process = !user && (
     <AssistantTurnProcess
@@ -176,8 +227,12 @@ export const ManualChatContent = memo(function ManualChatContent({
       cwd={cwd}
       swarm={swarm}
       onOpenSubagent={onOpenSubagent}
-      openArtifact={openArtifact}
-      onOpenArtifact={setOpenArtifact}
+      openArtifact={openArtifact?.content && openArtifact.path ? (openArtifact as ManualToolArtifact) : null}
+      onOpenArtifact={artifact => {
+        artifactLookup.current++;
+        setArtifactHistory([]);
+        setOpenArtifact(artifact);
+      }}
     />
   );
   return (
@@ -187,7 +242,7 @@ export const ManualChatContent = memo(function ManualChatContent({
           content={content.text}
           cwd={cwd}
           onLocalImageLink={images.length ? openImage : undefined}
-          onLocalFileLink={!user ? handleFileLink : undefined}
+          onLocalFileLink={!user ? (path) => handleFileLink(path, false) : undefined}
         />
       )}
       {process}
@@ -195,9 +250,18 @@ export const ManualChatContent = memo(function ManualChatContent({
       {images.length > 0 && <div aria-label={t('Generated image previews')} className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">{images.map(image => <ProjectImagePreview key={image.path} image={image} cwd={cwd} open={selectedPath === image.path} onOpenChange={open => setSelectedPath(open ? image.path : null)} />)}</div>}
       <ArtifactPreviewDialog
         artifact={openArtifact}
-        cwd={cwd}
-        onClose={() => { artifactLookup.current++; setOpenArtifact(null); }}
-        onLocalFileLink={handleFileLink}
+        cwd={effectiveCwd}
+        canGoBack={artifactHistory.length > 0}
+        onBack={() => {
+          artifactLookup.current++;
+          setArtifactHistory(prev => {
+            if (!prev.length) return prev;
+            setOpenArtifact(prev[prev.length - 1]);
+            return prev.slice(0, -1);
+          });
+        }}
+        onClose={() => { artifactLookup.current++; setArtifactHistory([]); setOpenArtifact(null); }}
+        onLocalFileLink={(path) => handleFileLink(path, true)}
       />
     </>
   );

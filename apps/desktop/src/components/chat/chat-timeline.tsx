@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type UIEvent } from 'react';
+import type { RuntimeType, WorkerOutcome } from '@atris-agent-code/domain';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Button } from '@/components/ui/button';
 import { MessageCard } from './message-card';
@@ -11,6 +12,10 @@ import { useMissionStore, type TimelineItem } from '@/stores/mission-store';
 import { useWorkspaceStore } from '@/stores/workspace-store';
 import { useAgentStore } from '@/stores/agent-store';
 import { useSettingsStore } from '@/stores/settings-store';
+import { useOrchestrationGraphStore } from '@/stores/orchestration-graph-store';
+import { ManualSwarmPanel } from '@/components/manual/manual-swarm-panel';
+import type { ManualSwarmMember, ManualSwarmSummary } from '@/stores/manual-store';
+import { isMarkdownFilePath, loadLocalMarkdownPreview, markdownPreviewTitle } from '@/lib/markdown-file-preview';
 import { DEFAULT_TIMELINE_WINDOW, growTimelineWindow, tailWindow } from '@/lib/timeline-window';
 import { ArrowDown, Sparkles, Loader2, Check, AlertCircle, Search, Wrench, Ban, MessageSquarePlus, FolderGit2 } from 'lucide-react';
 import { OrchestratorQuestions } from '@/components/orchestrator/orchestrator-questions';
@@ -42,6 +47,18 @@ const COMPACT_EVENT_TYPES = new Set([
 const TOOL_CALL_EVENT_TYPES = new Set(['agent_tool_call', 'tool_call_started', 'tool_call_completed', 'tool_call_failed']);
 const BOTTOM_THRESHOLD = 32;
 const TIMELINE_ROW_STYLE: CSSProperties = { contentVisibility: 'auto', containIntrinsicSize: 'auto 120px' };
+
+const KNOWN_RUNTIMES = new Set<string>([
+  'codex',
+  'claude_code',
+  'antigravity',
+  'opencode',
+  'openai_compatible',
+]);
+
+function asRuntimeType(value?: string | null): RuntimeType | undefined {
+  return value && KNOWN_RUNTIMES.has(value) ? (value as RuntimeType) : undefined;
+}
 
 function isNearBottom(viewport: HTMLElement): boolean {
   return viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= BOTTOM_THRESHOLD;
@@ -282,6 +299,9 @@ export function ChatTimeline() {
   const [isDetached, setIsDetached] = useState(false);
   const [visibleEntryCount, setVisibleEntryCount] = useState(DEFAULT_TIMELINE_WINDOW);
   const [openArtifact, setOpenArtifact] = useState<SharedToolArtifact | null>(null);
+  const [artifactHistory, setArtifactHistory] = useState<SharedToolArtifact[]>([]);
+  const artifactLookup = useRef(0);
+  const snapshot = useOrchestrationGraphStore((state) => (activeMissionId ? state.snapshotsByMission[activeMissionId] : undefined));
 
   const activeMission = missions.find((mission) => mission.id === activeMissionId);
   const activeWorkspace = workspaces.find((workspace) => workspace.id === activeWorkspaceId);
@@ -290,6 +310,96 @@ export function ChatTimeline() {
     () => activeMissionId ? agents.filter((agent) => agent.missionId === activeMissionId) : [],
     [activeMissionId, agents],
   );
+  const orchestratorSwarm = useMemo<ManualSwarmSummary | null>(() => {
+    if (!activeMissionId) return null;
+    const workerAgents = missionAgents.filter((agent) => agent.role.toLowerCase() !== 'orchestrator');
+    if (workerAgents.length === 0) return null;
+    const members: ManualSwarmMember[] = workerAgents.map((agent) => {
+      const graphAgent = snapshot?.agents.find((item) => item.id === agent.id);
+      const task = snapshot?.tasks.find((item) => item.id === (graphAgent?.taskId || agent.taskId) || item.assignedAgentId === agent.id)
+        || activeTasks.find((item) => item.id === agent.taskId);
+      const latestAttempt = snapshot?.attempts
+        .filter((att) => att.agentInstanceId === agent.id || (task && att.taskId === task.id))
+        .sort((a, b) => b.attemptNumber - a.attemptNumber)[0];
+      const status = graphAgent?.status || agent.status;
+      const isWorking = status === 'running' && !missionCancelled;
+      const isFailed = status === 'failed';
+      const isCompleted = status === 'completed' || status === 'done';
+      const outcome: WorkerOutcome = isWorking
+        ? 'running'
+        : isFailed
+          ? 'failed'
+          : isCompleted
+            ? 'completed'
+            : status === 'cancelled'
+              ? 'ended'
+              : 'stopped';
+      const modelValue = latestAttempt?.routeRuntimeModelId
+        || latestAttempt?.routeModelCatalogId
+        || graphAgent?.modelCatalogId
+        || graphAgent?.modelProfileId
+        || agent.model;
+      const accessMode = graphAgent?.accessMode === 'read-only' || graphAgent?.accessMode === 'workspace-write'
+        ? graphAgent.accessMode
+        : undefined;
+      return {
+        name: graphAgent?.displayName || agent.displayName || agent.role || agent.id,
+        conversationId: agent.id,
+        role: 'worker',
+        runtimeType: asRuntimeType(latestAttempt?.routeAdapterId || graphAgent?.runtimeAdapterId),
+        modelDisplayName: modelValue || undefined,
+        model: modelValue || undefined,
+        reasoningLevel: latestAttempt?.routeReasoningLevel || graphAgent?.reasoningLevel || undefined,
+        origin: 'managed',
+        authority: 'observed',
+        state: isWorking ? 'working' : isCompleted ? 'waiting' : 'stopped',
+        ...(isFailed ? { failed: true } : {}),
+        ...(isCompleted ? { completedSignaled: true } : {}),
+        outcome,
+        accessMode,
+        statusMessage: graphAgent?.statusMessage || agent.statusMessage || undefined,
+        task: task?.title || undefined,
+      };
+    });
+    return {
+      title: activeMission?.title,
+      members,
+      subagents: [],
+      totalBoardCount: 0,
+      latestBoardSeq: 0,
+    };
+  }, [activeMission?.title, activeMissionId, activeTasks, missionAgents, missionCancelled, snapshot]);
+
+  const handleOpenArtifact = (artifact: SharedToolArtifact | null) => {
+    artifactLookup.current += 1;
+    setArtifactHistory([]);
+    setOpenArtifact(artifact);
+  };
+
+  const handleArtifactFileLink = (path: string) => {
+    if (!isMarkdownFilePath(path)) return;
+    const lookup = ++artifactLookup.current;
+    const title = markdownPreviewTitle(path);
+    if (openArtifact && !openArtifact.loading) {
+      setArtifactHistory((prev) => [...prev, openArtifact]);
+    }
+    setOpenArtifact({ title, path, loading: true });
+    void loadLocalMarkdownPreview({ cwd: activeWorkspace?.path, path })
+      .then((doc) => {
+        if (artifactLookup.current === lookup) {
+          setOpenArtifact({ title: doc.title, path: doc.path, content: doc.content });
+        }
+      })
+      .catch((error: unknown) => {
+        if (artifactLookup.current === lookup) {
+          setOpenArtifact({
+            title,
+            path,
+            error: error instanceof Error ? error.message : t('Unable to load document.'),
+          });
+        }
+      });
+  };
   const runningAgents = missionCancelled ? 0 : missionAgents.filter((agent) => agent.status === 'running').length;
   const completedTasks = activeTasks.filter((task) => task.status === 'completed' || task.status === 'done').length;
   const liveMission = Boolean(activeMission && !['completed', 'failed', 'cancelled'].includes(activeMission.status));
@@ -526,7 +636,7 @@ export function ChatTimeline() {
                         tools={processProps.tools}
                         cwd={activeWorkspace?.path}
                         openArtifact={openArtifact}
-                        onOpenArtifact={setOpenArtifact}
+                        onOpenArtifact={handleOpenArtifact}
                       />
                     </div>
                   )}
@@ -550,7 +660,7 @@ export function ChatTimeline() {
                     tools={[{ id: item.id, name: 'artifact', summary: artifact.title, status: 'completed', artifact }]}
                     cwd={activeWorkspace?.path}
                     openArtifact={openArtifact}
-                    onOpenArtifact={setOpenArtifact}
+                    onOpenArtifact={handleOpenArtifact}
                   />
                 </div>
               );
@@ -572,16 +682,23 @@ export function ChatTimeline() {
       <ArtifactPreviewDialog
         artifact={openArtifact}
         cwd={activeWorkspace?.path}
-        onClose={() => setOpenArtifact(null)}
+        onClose={() => {
+          artifactLookup.current += 1;
+          setArtifactHistory([]);
+          setOpenArtifact(null);
+        }}
+        onLocalFileLink={handleArtifactFileLink}
+        canGoBack={artifactHistory.length > 0}
+        onBack={() => {
+          artifactLookup.current += 1;
+          setArtifactHistory((prev) => {
+            const next = [...prev];
+            const previous = next.pop() ?? null;
+            setOpenArtifact(previous);
+            return next;
+          });
+        }}
       />
-      <TurnProcessView pinned="orchestrator"
-        contextControl={activeMissionId && contextEntries.length ? <ChatContextControl scopeId={activeMissionId} entries={contextEntries}
-          prepare={text=>setDraft(draft?draft+'\n\n'+text:text)}/> : undefined}
-        key={activeMissionId + ':' + activity.key} steps={activity.steps} settled={!liveMission}
-        renderAction={id => {
-          const item = activity.actions.get(id);
-          return item && <ToolCallRow key={id} item={item} />;
-        }} />
       {isDetached && (
         <Button
           type="button"
@@ -594,6 +711,36 @@ export function ChatTimeline() {
           <ArrowDown className="h-3.5 w-3.5" />
           <span>{t('New activity')}</span>
         </Button>
+      )}
+      <TurnProcessView pinned="orchestrator"
+        contextControl={activeMissionId && contextEntries.length ? <ChatContextControl scopeId={activeMissionId} entries={contextEntries}
+          prepare={text=>setDraft(draft?draft+'\n\n'+text:text)}/> : undefined}
+        key={activeMissionId + ':' + activity.key} steps={activity.steps} settled={!liveMission}
+        renderAction={id => {
+          const item = activity.actions.get(id);
+          return item && <ToolCallRow key={id} item={item} />;
+        }} />
+      {orchestratorSwarm && (
+        <div className="mx-auto w-full max-w-4xl shrink-0 px-4 py-1">
+          <ManualSwarmPanel
+            triggerLabel={t('Swarm')}
+            dropdownPlacement="top"
+            swarm={orchestratorSwarm}
+            onOpenOverview={() => useSettingsStore.getState().openInspector('agents')}
+            onOpenBoard={() => useSettingsStore.getState().openInspector('board')}
+            onInspectWorker={(conversationId) => {
+              const matchedAgent = snapshot?.agents.find((a) => a.id === conversationId);
+              const matchedStoreAgent = missionAgents.find((a) => a.id === conversationId);
+              const matchedTask = snapshot?.tasks.find((item) => item.assignedAgentId === conversationId)
+                || (matchedAgent?.taskId ? snapshot?.tasks.find((item) => item.id === matchedAgent.taskId) : undefined)
+                || (matchedStoreAgent?.taskId ? activeTasks.find((item) => item.id === matchedStoreAgent.taskId) : undefined);
+              useOrchestrationGraphStore.getState().selectNode(
+                matchedTask?.id ?? matchedAgent?.taskId ?? matchedStoreAgent?.taskId ?? null,
+                conversationId,
+              );
+            }}
+          />
+        </div>
       )}
     </div>
   );

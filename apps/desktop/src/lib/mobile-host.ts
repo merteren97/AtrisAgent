@@ -24,6 +24,7 @@ export const MOBILE_CAPABILITIES: MobileCapability[] = [
   'planChat',
   'planHandoff',
   'createConversation',
+  'markdownPreview',
   'thread.activity.v1',
   'workers.summary.v1',
   'permissions.effective.v1',

@@ -56,7 +56,8 @@ function asRuntimeType(value?: string): RuntimeType | null {
 }
 
 function isManagedWorker(member?: ManualSwarmMember): boolean {
-  return Boolean(member && member.role !== 'coordinator' && (member.accessMode || member.runtimeType || member.origin === 'managed'));
+  if (!member || member.role === 'coordinator' || member.authority === 'observed') return false;
+  return Boolean(member.accessMode || member.origin === 'managed');
 }
 
 function isComplete(member: ManualSwarmMember) {
@@ -446,9 +447,24 @@ export function ManualSwarmInspector({
     void handleSendFollowUp();
   };
 
-  const memberByName = new Map(swarm.members.map((m) => [m.name, m]));
-  const threadedMembers = new Set((swarm.threads || []).flatMap((t) => t.tasks));
-  const ungroupedMembers = swarm.members.filter((m) => !threadedMembers.has(m.name));
+  const resolveThreadMember = (memberName: string, threadOrigin?: 'native' | 'managed') => {
+    const candidates = swarm.members.filter((m) => m.name === memberName);
+    if (candidates.length <= 1) return candidates[0];
+    if (threadOrigin === 'managed') {
+      return candidates.find((m) => m.origin === 'managed') || candidates[0];
+    }
+    return candidates.find((m) => m.origin !== 'managed') || candidates[0];
+  };
+  const threadedMemberKeys = new Set<string>();
+  for (const thread of swarm.threads || []) {
+    for (const memberName of thread.tasks) {
+      const resolved = resolveThreadMember(memberName, thread.origin);
+      if (resolved) threadedMemberKeys.add(resolved.conversationId || `${resolved.origin || 'native'}:${resolved.name}`);
+    }
+  }
+  const ungroupedMembers = swarm.members.filter(
+    (m) => !threadedMemberKeys.has(m.conversationId || `${m.origin || 'native'}:${m.name}`),
+  );
   const workers = ungroupedMembers.filter(member => member.role !== 'coordinator');
   const standaloneSubagents = swarm.subagents.filter(
     (s) => !swarm.members.some((m) => m.conversationId === s.conversationId),
@@ -497,15 +513,28 @@ export function ManualSwarmInspector({
                       {t('Workstreams')}
                     </h3>
                     <div className="grid gap-3 md:grid-cols-2">
-                      {swarm.threads.map((thread) => (
+                      {swarm.threads.map((thread) => {
+                        const isManagedThread = thread.origin === 'managed';
+                        return (
                         <div key={thread.id} className="rounded-xl border border-border/80 bg-card/70 p-3.5">
-                          <div className="truncate text-sm font-medium text-foreground">{thread.title}</div>
+                          <div className="flex min-w-0 items-center justify-between gap-2">
+                            <div className="truncate text-sm font-medium text-foreground">
+                              {isManagedThread ? t(thread.title) : thread.title}
+                            </div>
+                            {isManagedThread && (
+                              <Badge variant="outline" className="shrink-0 border-primary/30 bg-primary/10 text-[10px] text-primary">
+                                {t('Cross-CLI')}
+                              </Badge>
+                            )}
+                          </div>
                           {thread.goal && (
-                            <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{thread.goal}</p>
+                            <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                              {isManagedThread ? t(thread.goal) : thread.goal}
+                            </p>
                           )}
                           <div className="mt-3 space-y-2">
                             {thread.tasks.map((memberName) => {
-                              const member = memberByName.get(memberName);
+                              const member = resolveThreadMember(memberName, thread.origin);
                               if (!member) return null;
                               const memberRuntime = asRuntimeType(member.runtimeType);
                               const memberCli = memberRuntime ? formatRuntimeCliLabel(memberRuntime) : undefined;
@@ -513,10 +542,11 @@ export function ManualSwarmInspector({
                                 member.modelDisplayName || member.model,
                                 member.reasoningLevel,
                               );
+                              const isManagedMember = isManagedThread || member.origin === 'managed';
                               return (
                                 <div
-                                  key={member.name}
-                                  className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-muted/25 px-2.5 py-2 text-xs"
+                                  key={member.conversationId || member.name}
+                                  className="flex items-start justify-between gap-2 rounded-lg border border-border/60 bg-muted/25 px-2.5 py-2 text-xs"
                                 >
                                   <div className="min-w-0 flex-1">
                                     <div className="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -528,6 +558,11 @@ export function ManualSwarmInspector({
                                         />
                                       )}
                                       <span className="truncate font-medium text-foreground">{member.name}</span>
+                                      {isManagedMember && (
+                                        <Badge variant="outline" className="border-primary/25 bg-primary/10 px-1 py-0 text-[9px] text-primary">
+                                          {t('Cross-CLI')}
+                                        </Badge>
+                                      )}
                                       {memberCli && (
                                         <span className="shrink-0 text-[10px] text-foreground/80">{memberCli}</span>
                                       )}
@@ -536,9 +571,19 @@ export function ManualSwarmInspector({
                                           {memberModel}
                                         </span>
                                       )}
+                                      {isManagedMember && member.accessMode && (
+                                        <Badge variant="outline" className="px-1 py-0 text-[9px] text-muted-foreground">
+                                          {member.accessMode}
+                                        </Badge>
+                                      )}
                                     </div>
                                     {member.task && (
-                                      <div className="mt-0.5 truncate text-[11px] text-muted-foreground">
+                                      <div
+                                        title={member.task}
+                                        className={isManagedMember
+                                          ? 'mt-1 line-clamp-2 break-words text-[11px] leading-snug text-muted-foreground'
+                                          : 'mt-0.5 truncate text-[11px] text-muted-foreground'}
+                                      >
                                         {member.task}
                                       </div>
                                     )}
@@ -563,7 +608,8 @@ export function ManualSwarmInspector({
                             })}
                           </div>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 )}
@@ -636,31 +682,38 @@ export function ManualSwarmInspector({
                         return (
                         <div
                           key={sub.conversationId}
-                          className="flex items-center justify-between gap-3 rounded-xl border border-border/70 bg-card/70 px-3.5 py-2.5 text-xs"
+                          className="flex items-start justify-between gap-3 rounded-xl border border-border/70 bg-card/70 px-3.5 py-2.5 text-xs"
                         >
-                          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-                            {subRuntime ? (
-                              <RuntimeBrandIcon
-                                runtimeId={subRuntime}
-                                title={subCli}
-                                className="h-3.5 w-3.5 shrink-0 text-primary"
-                              />
-                            ) : (
-                              <Bot className="h-3.5 w-3.5 shrink-0 text-primary" />
-                            )}
-                            <span className="min-w-0 truncate font-medium text-foreground">{sub.role}</span>
-                            {sub.origin==='managed' && sub.authority==='observed' && <Badge variant="outline">{t('Archived')}</Badge>}
-                            {subCli && (
-                              <Badge variant="outline" className="text-[10px]">{subCli}</Badge>
-                            )}
-                            {sub.typeName && (!subCli || sub.typeName.toLowerCase() !== subCli.toLowerCase()) && (
-                              <Badge variant="outline" className="text-[10px]">{sub.typeName}</Badge>
-                            )}
-                            {subModel && (
-                              <span className="max-w-[200px] truncate text-[11px] text-muted-foreground">{subModel}</span>
-                            )}
-                            {originLabel && (
-                              <Badge variant="outline" className="text-[10px] text-muted-foreground">{originLabel}</Badge>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex min-w-0 flex-wrap items-center gap-2">
+                              {subRuntime ? (
+                                <RuntimeBrandIcon
+                                  runtimeId={subRuntime}
+                                  title={subCli}
+                                  className="h-3.5 w-3.5 shrink-0 text-primary"
+                                />
+                              ) : (
+                                <Bot className="h-3.5 w-3.5 shrink-0 text-primary" />
+                              )}
+                              <span className="min-w-0 truncate font-medium text-foreground">{sub.role}</span>
+                              {sub.origin==='managed' && sub.authority==='observed' && <Badge variant="outline">{t('Archived')}</Badge>}
+                              {subCli && (
+                                <Badge variant="outline" className="text-[10px]">{subCli}</Badge>
+                              )}
+                              {sub.typeName && (!subCli || sub.typeName.toLowerCase() !== subCli.toLowerCase()) && (
+                                <Badge variant="outline" className="text-[10px]">{sub.typeName}</Badge>
+                              )}
+                              {subModel && (
+                                <span className="max-w-[200px] truncate text-[11px] text-muted-foreground">{subModel}</span>
+                              )}
+                              {originLabel && (
+                                <Badge variant="outline" className="text-[10px] text-muted-foreground">{originLabel}</Badge>
+                              )}
+                            </div>
+                            {sub.task && (
+                              <div title={sub.task} className="mt-1 line-clamp-2 break-words text-[11px] leading-snug text-muted-foreground">
+                                {sub.task}
+                              </div>
                             )}
                           </div>
                           <div className="flex shrink-0 items-center gap-2">

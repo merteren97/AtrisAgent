@@ -11,6 +11,7 @@ import {
   type MobileCreateOptionsResult,
   type MobileCreatePlanResult,
   type MobileEffectivePermissionV1,
+  type MobileMarkdownPreviewResponse,
   type MobileStartMissionResult,
   type MobileThreadActivityV1,
   type MobileTrustProfile,
@@ -356,6 +357,8 @@ export const api = {
   // Phase 4 typed remote RPC methods
   chatSnapshot: (agentId: string, options?: { anchor?: string; older?: boolean; limit?: number }) =>
     client.request<MobileChatSnapshot>('chatSnapshot', { agentId, ...(options ?? {}) }),
+  markdownPreview: (params: { path: string; agentId?: string; workspaceId?: string }) =>
+    client.request<MobileMarkdownPreviewResponse>('markdownPreview', params),
   steerInbox: (agentId: string, inboxId: string) =>
     client.request<{ ok: boolean }>('steerInbox', { agentId, inboxId }),
   cancelInbox: (agentId: string, inboxId: string) =>

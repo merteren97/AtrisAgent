@@ -362,7 +362,7 @@ export function ChatComposer() {
 
   return (
     <div className="shrink-0 border-t border-border bg-background">
-      <div className="mx-auto max-w-4xl px-4 py-3">
+      <div className="mx-auto w-full max-w-4xl px-4 py-3">
         {busy && (
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
             <div className="flex min-w-0 items-center gap-2">

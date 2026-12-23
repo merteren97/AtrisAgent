@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from 'react';
+import { memo, useMemo, useRef, useState } from 'react';
 import {
   formatCleanModelDisplayName,
   formatRuntimeCliLabel,
@@ -30,6 +30,8 @@ import {
   Users,
   Wrench,
 } from 'lucide-react';
+import { MarkdownContent } from '@/components/chat/markdown-content';
+import { isMarkdownFilePath, loadLocalMarkdownPreview, markdownPreviewTitle } from '@/lib/markdown-file-preview';
 import { RuntimeBrandIcon } from '@/components/runtime/runtime-brand-icon';
 import { Button } from '@/components/ui/button';
 import { chatEn } from '@/i18n/chat';
@@ -762,6 +764,7 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
 }) {
   const { t } = useI18n();
   const [internalArtifact, setInternalArtifact] = useState<TArtifact | null>(null);
+  const internalLookupRef = useRef(0);
   const isControlled = onOpenArtifact !== undefined;
   const activeArtifact = isControlled ? (controlledArtifact ?? null) : internalArtifact;
   const setActiveArtifact = isControlled ? onOpenArtifact : setInternalArtifact;
@@ -928,7 +931,7 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
 
   return (
     <div data-turn-activity={pinned ? 'pinned' : 'inline'} className={pinned
-      ? `mx-auto w-full min-w-0 shrink-0 py-1 ${pinned === 'orchestrator' ? 'max-w-4xl px-4' : pinned === 'manual' ? 'px-4' : 'px-3'}`
+      ? `mx-auto w-full min-w-0 shrink-0 py-1 ${pinned === 'orchestrator' ? 'max-w-4xl px-4' : 'px-4'}`
       : settled ? 'mt-2.5 space-y-2' : 'mb-2.5 space-y-2'}>
       {contextControl && <div className={`relative mx-auto flex w-full justify-end ${pinned==='orchestrator'?'':'max-w-3xl'}`}>
         <div className={stats.hasRailContent ? 'absolute right-1 top-1 z-10' : ''}>{contextControl}</div>
@@ -959,8 +962,8 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
           <div className={`border-t border-border/50 px-3 py-2.5 ${pinned ? 'max-h-[clamp(5rem,calc(60vh-18rem),18rem)] overflow-y-auto overscroll-contain [overflow-wrap:anywhere]' : ''}`} aria-label={t('Activity details')}>
             <div className="ml-1.5 space-y-2 border-l border-border/60 pl-3">
               {normalizedSteps.map(step => step.interimText?.trim() && (
-                <div key={step.id} className="rounded-lg bg-muted/25 px-2.5 py-1.5 text-xs leading-relaxed text-foreground/85 whitespace-pre-wrap break-words">
-                  {step.interimText.trim()}
+                <div key={step.id} className="rounded-lg bg-muted/25 px-2.5 py-1.5 text-xs leading-relaxed text-foreground/85 break-words">
+                  <MarkdownContent content={step.interimText.trim()} cwd={cwd} />
                 </div>
               ))}
               {stats.thoughtCount > 0 && (
@@ -1043,10 +1046,32 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
         <ArtifactPreviewDialog
           artifact={activeArtifact}
           cwd={cwd}
-          onClose={() => setActiveArtifact(null)}
+          onClose={() => { internalLookupRef.current += 1; setActiveArtifact(null); }}
           onLocalFileLink={(path) => {
+            const lookup = ++internalLookupRef.current;
             const match = findMatchingArtifact(stats.allTools, path);
-            if (match) setActiveArtifact(match);
+            if (match) {
+              setActiveArtifact(match);
+              return;
+            }
+            if (!isMarkdownFilePath(path)) return;
+            const title = markdownPreviewTitle(path);
+            setActiveArtifact({ title, path, loading: true } as TArtifact);
+            void loadLocalMarkdownPreview({ cwd, path })
+              .then((doc) => {
+                if (internalLookupRef.current === lookup) {
+                  setActiveArtifact({ title: doc.title, path: doc.path, content: doc.content } as TArtifact);
+                }
+              })
+              .catch((error: unknown) => {
+                if (internalLookupRef.current === lookup) {
+                  setActiveArtifact({
+                    title,
+                    path,
+                    error: error instanceof Error ? error.message : t('Unable to load document.'),
+                  } as TArtifact);
+                }
+              });
           }}
         />
       )}

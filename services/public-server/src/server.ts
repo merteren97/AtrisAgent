@@ -28,7 +28,12 @@ export function createPublicApp(options: PublicAppOptions = {}): Express {
     response.setHeader("Cache-Control", "no-store");
     response.json({ status: "ok", service: "atris-agent-public" });
   });
-  app.use("/api/agent-github", options.releaseRouter || createAgentReleaseRouter());
+  const releaseRouter = options.releaseRouter || createAgentReleaseRouter();
+  app.use("/api/agent-github", releaseRouter);
+  app.get("/altstore-source.json", (request, response, next) => {
+    request.url = "/mobile/altstore-source.json";
+    releaseRouter(request, response, next);
+  });
   app.use("/api", (_request, response) => {
     response.setHeader("Cache-Control", "no-store");
     response.status(404).json({

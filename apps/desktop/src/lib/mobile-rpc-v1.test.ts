@@ -8,6 +8,7 @@ import {
   createPairing,
   utf8ByteLength,
   type MobileEffectivePermissionV1,
+  type MobileMarkdownPreviewResponse,
   type MobileThreadActivityV1,
   type MobileWorkerApprovalDecisionResultV1,
   type MobileWorkerApprovalsV1,
@@ -15,7 +16,12 @@ import {
   type SocketLike,
 } from '@atris-agent-code/remote';
 import type { ManualAgent } from '@/stores/manual-store';
-import { handleManualMobileRpc, MANUAL_MUTATING_METHODS, type ManualRpcDeps } from './mobile-rpc-manual';
+import {
+  handleManualMobileRpc,
+  MANUAL_MUTATING_METHODS,
+  mapSwarmWorkers,
+  type ManualRpcDeps,
+} from './mobile-rpc-manual';
 import { handleOrchestratorMobileRpc, type OrchestratorRpcDeps } from './mobile-rpc-orchestrator';
 
 const required = (value: unknown): string => {
@@ -1096,4 +1102,230 @@ test('mobile RPCs validate labelKey/toolName identifiers and redact PEM/JSON/bou
   const orchPayload = (orchAct as { result: MobileThreadActivityV1 }).result;
   assert.equal(orchPayload.items[0].labelKey, 'tool.unknown');
   assert.equal(orchPayload.items[0].publicDetail?.includes('json-orch-secret'), false);
+});
+
+test('markdownPreview resolves cwd server-side from agent or workspace, ignores client cwd, and truncates >150KB content', async () => {
+  const calls: Array<{ path: string; body: any }> = [];
+  const largeContent = 'x'.repeat(160_000);
+  const deps: ManualRpcDeps = {
+    required,
+    findAgent: async id => {
+      if (id !== 'agent-1') throw new Error('Agent no longer exists.');
+      return { agent: sampleAgent, workspaceId: 'ws-1' };
+    },
+    apiRequest: async <T>(path: string, init?: RequestInit): Promise<T> => {
+      if (path === '/workspaces') {
+        return [
+          { id: 'ws-1', path: 'D:/server-ws-1' },
+          { id: 'ws-2', path: 'D:/server-ws-2' },
+        ] as T;
+      }
+      if (path === '/manual/markdown-preview') {
+        const body = JSON.parse(String(init?.body));
+        calls.push({ path, body });
+        return {
+          title: 'Plan',
+          path: body.path,
+          content: body.path === 'large.md' ? largeContent : '# Hello',
+        } as T;
+      }
+      throw new Error(`Unexpected path: ${path}`);
+    },
+  };
+
+  // Rejects when neither agentId nor workspaceId is provided
+  await assert.rejects(
+    () => handleManualMobileRpc('markdownPreview', { path: 'docs/plan.md', cwd: 'D:/evil' }, deps),
+    /agentId or workspaceId/i,
+  );
+
+  // Resolves cwd from agentId and ignores client-supplied cwd
+  const agentRes = await handleManualMobileRpc('markdownPreview', {
+    agentId: 'agent-1',
+    cwd: 'D:/evil-override',
+    path: 'docs/plan.md',
+  }, deps);
+  assert.equal(agentRes.handled, true);
+  assert.deepEqual(
+    (agentRes as { result: MobileMarkdownPreviewResponse }).result,
+    { title: 'Plan', path: 'docs/plan.md', content: '# Hello' },
+  );
+  assert.equal(calls[0].body.cwd, 'D:/repo');
+
+  // Resolves cwd from workspaceId and truncates >150KB content
+  const wsRes = await handleManualMobileRpc('markdownPreview', {
+    workspaceId: 'ws-2',
+    cwd: 'D:/evil-override',
+    path: 'large.md',
+  }, deps);
+  assert.equal(wsRes.handled, true);
+  const wsPayload = (wsRes as { result: MobileMarkdownPreviewResponse }).result;
+  assert.equal(calls[1].body.cwd, 'D:/server-ws-2');
+  assert.equal(wsPayload.truncated, true);
+  assert.equal(utf8ByteLength(wsPayload.content), 150_000);
+
+  // Rejects unknown workspaceId
+  await assert.rejects(
+    () => handleManualMobileRpc('markdownPreview', { workspaceId: 'ws-missing', path: 'README.md' }, deps),
+    /Workspace no longer exists/i,
+  );
+});
+
+test('mapSwarmWorkers preserves origin/authority/runtimeType/accessMode/task/model/cleanedUp/failed/error across members and subagents', () => {
+  const workers = mapSwarmWorkers({
+    title: 'Hybrid Swarm',
+    members: [
+      {
+        name: 'native-worker',
+        conversationId: 'nat-1',
+        role: 'worker',
+        origin: 'native',
+        authority: 'observed',
+        runtimeType: 'antigravity',
+        modelDisplayName: 'Antigravity · Gemini 4 Hydrogen (Medium)',
+        task: 'Investigate parser',
+        state: 'working',
+      },
+      {
+        name: 'ext-cli-worker',
+        conversationId: 'ext-cli:codex-1',
+        role: 'worker',
+        origin: 'managed',
+        authority: 'observed',
+        runtimeType: 'codex',
+        accessMode: 'read-only',
+        modelId: 'gpt-5',
+        reasoningLevel: 'high',
+        task: 'Audit diffs',
+        state: 'stopped',
+        outcome: 'failed',
+        failed: true,
+        cleanedUp: true,
+        error: 'Timed out with Bearer secret_err_123',
+      },
+    ],
+    subagents: [
+      {
+        conversationId: 'sub-1',
+        role: 'worker',
+        typeName: 'researcher',
+        origin: 'managed',
+        authority: 'observed',
+        runtimeType: 'claude_code',
+        modelId: 'claude-sonnet-4-5-high',
+        task: 'Read architecture notes',
+        state: 'alive',
+        cleanedUp: false,
+      },
+    ],
+    totalBoardCount: 2,
+    latestBoardSeq: 2,
+  });
+
+  assert.equal(workers.length, 3);
+  assert.deepEqual(workers[0], {
+    id: 'nat-1',
+    name: 'native-worker',
+    role: 'worker',
+    status: 'working',
+    model: 'Gemini 4 Hydrogen (Medium)',
+    task: 'Investigate parser',
+    summary: 'Investigate parser',
+    origin: 'native',
+    authority: 'observed',
+    runtimeType: 'antigravity',
+  });
+  assert.equal(workers[1].origin, 'managed');
+  assert.equal(workers[1].authority, 'observed');
+  assert.equal(workers[1].runtimeType, 'codex');
+  assert.equal(workers[1].accessMode, 'read-only');
+  assert.equal(workers[1].task, 'Audit diffs');
+  assert.equal(workers[1].status, 'error');
+  assert.equal(workers[1].failed, true);
+  assert.equal(workers[1].cleanedUp, true);
+  assert.equal(workers[1].model, 'GPT-5 (High)');
+  assert.equal(workers[1].error?.includes('secret_err_123'), false);
+  assert.ok(workers[1].error?.includes('Bearer [REDACTED]'));
+
+  assert.deepEqual(workers[2], {
+    id: 'sub-1',
+    name: 'researcher',
+    role: 'worker',
+    status: 'working',
+    model: 'Claude Sonnet 4.5 (High)',
+    task: 'Read architecture notes',
+    summary: 'Read architecture notes',
+    origin: 'managed',
+    authority: 'observed',
+    runtimeType: 'claude_code',
+    cleanedUp: false,
+  });
+});
+
+test('workersSummaryV1 preserves authority=observed for observed external Cross-CLI managed workers and chatSnapshot normalizes swarm', async () => {
+  const deps: ManualRpcDeps = {
+    required,
+    findAgent: async () => ({ agent: sampleAgent, workspaceId: 'ws-1' }),
+    apiRequest: async <T>(): Promise<T> => ({
+      messages: [{ id: 'm1', role: 'assistant', text: 'Working' }],
+      swarm: {
+        title: 'Mixed Swarm',
+        goal: { title: 'Ship 0.2.0', line: 'Parity check' },
+        threads: [{ id: 't1', title: 'RPC', origin: 'managed', tasks: ['Audit'] }],
+        totalBoardCount: 4,
+        latestBoardSeq: 4,
+        members: [
+          {
+            name: 'observed-cli',
+            conversationId: 'ext-cli:claude-99',
+            role: 'worker',
+            runtimeType: 'claude_code',
+            modelId: 'claude-sonnet-4-5',
+            origin: 'managed',
+            authority: 'observed',
+            task: 'External review',
+            state: 'working',
+          },
+        ],
+        subagents: [
+          {
+            conversationId: 'ext-cli:sub-7',
+            role: 'worker',
+            typeName: 'ext-sub',
+            runtimeType: 'codex',
+            origin: 'managed',
+            authority: 'observed',
+            task: 'Run tests',
+            state: 'alive',
+          },
+        ],
+      },
+    }) as T,
+  };
+
+  const summaryRes = await handleManualMobileRpc('workersSummaryV1', {
+    scope: 'manual',
+    workspaceId: 'ws-1',
+    agentId: 'agent-1',
+  }, deps);
+  const summary = (summaryRes as { result: MobileWorkersSummaryV1 }).result;
+  assert.equal(summary.workers.length, 2);
+  assert.equal(summary.workers[0].origin, 'managed');
+  assert.equal(summary.workers[0].authority, 'observed');
+  assert.equal(summary.workers[1].origin, 'managed');
+  assert.equal(summary.workers[1].authority, 'observed');
+
+  const snapRes = await handleManualMobileRpc('chatSnapshot', { agentId: 'agent-1' }, deps);
+  const snap = (snapRes as { result: { swarm?: Record<string, any> } }).result;
+  assert.ok(snap.swarm);
+  assert.equal(snap.swarm.title, 'Mixed Swarm');
+  assert.deepEqual(snap.swarm.goal, { title: 'Ship 0.2.0', line: 'Parity check' });
+  assert.equal(snap.swarm.threads.length, 1);
+  assert.equal(snap.swarm.totalBoardCount, 4);
+  assert.equal(snap.swarm.active, true);
+  assert.equal(snap.swarm.workers.length, 2);
+  assert.equal(snap.swarm.workers[0].authority, 'observed');
+  assert.equal(snap.swarm.workers[1].task, 'Run tests');
+  assert.equal(snap.swarm.members.length, 1);
+  assert.equal(snap.swarm.subagents.length, 1);
 });

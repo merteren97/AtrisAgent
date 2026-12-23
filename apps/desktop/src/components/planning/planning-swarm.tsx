@@ -51,9 +51,20 @@ export function PlanningSwarm({base,running,external=false,tools,target}:{base:s
       if(!id || !ref || managed?.members.some(m=>m.conversationId===id)) continue;
       let entry=entries.get(id);
       if(!entry){
-        members.push({conversationId:id,name:ref.role || ref.typeName || tool.summary,role:'worker',
-          origin:'native',authority:'observed',model:ref.model,state:running && tool.status==='running'?'working':'stopped',
-          statusMessage:tr?'Sağlayıcının kaydettiği etkinlik':'Recorded provider activity'});
+        members.push({
+          conversationId: id,
+          name: ref.role || ref.typeName || tool.summary,
+          role: 'worker',
+          origin: ref.origin || 'native',
+          authority: 'observed',
+          runtimeType: ref.runtimeType,
+          model: ref.model,
+          modelDisplayName: ref.modelDisplayName,
+          reasoningLevel: (ref as { reasoningLevel?: string }).reasoningLevel,
+          task: tool.detail,
+          state: running && tool.status === 'running' ? 'working' : 'stopped',
+          statusMessage: tr ? 'Sağlayıcının kaydettiği etkinlik' : 'Recorded provider activity',
+        });
         entry={revision:tool.id,hasOlder:false,truncated:true,bound:false,recentTools:[],messages:[]};
         entries.set(id,entry);
       }
@@ -95,7 +106,7 @@ export function PlanningSwarm({base,running,external=false,tools,target}:{base:s
         <ManualSwarmPanel
           swarm={swarm}
           triggerLabel="Swarm"
-          summaryText={summary}
+          summaryText={offline ? (tr ? 'Bağlantı kesildi' : 'Disconnected') : undefined}
           dropdownPlacement="top"
           onOpenOverview={() => {
             setTab('overview');

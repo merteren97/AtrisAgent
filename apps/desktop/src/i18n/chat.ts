@@ -629,6 +629,8 @@ export const chatTr: TranslationDictionary = {
 
   // Shared: ArtifactPreviewDialog, ChatQueuePanel, ComposerResizeHandle, TurnProcessView
   'No inline document content available.': 'Satır içi belge içeriği bulunmuyor.',
+  'Loading document…': 'Belge yükleniyor…',
+  'Unable to load document.': 'Belge yüklenemedi.',
   'Queued messages': 'Kuyruktaki mesajlar',
   'Steering…': 'Yönlendiriliyor…',
   'Sending…': 'Gönderiliyor…',
@@ -666,6 +668,7 @@ export const chatTr: TranslationDictionary = {
   'Swarm coordination ({count})': 'Swarm koordinasyonu ({count})',
   'Thought · {count} tokens': 'Düşünce · {count} token',
   'Thought': 'Düşünce',
+  'Thoughts': 'Düşünceler',
   'Tool calls': 'Araç çağrıları',
   '{count} tool calls': '{count} araç çağrısı',
   'Artifacts': 'Çıktılar',

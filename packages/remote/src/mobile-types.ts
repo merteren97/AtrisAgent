@@ -8,6 +8,7 @@ export type MobileCapability =
   | 'planChat'
   | 'planHandoff'
   | 'createConversation'
+  | 'markdownPreview'
   | 'thread.activity.v1'
   | 'workers.summary.v1'
   | 'permissions.effective.v1'
@@ -190,12 +191,38 @@ export interface MobileSwarmWorker {
   status: 'idle' | 'working' | 'waiting' | 'error' | 'stopped';
   model?: string;
   summary?: string;
+  origin?: 'native' | 'managed';
+  authority?: 'observed' | 'controlled';
+  runtimeType?: string;
+  accessMode?: string;
+  task?: string;
+  cleanedUp?: boolean;
+  failed?: boolean;
+  error?: string;
+}
+
+export interface MobileSwarmThread {
+  id: string;
+  title: string;
+  goal?: string;
+  origin?: 'native' | 'managed';
+  tasks: string[];
 }
 
 export interface MobileSwarmSummary {
   title?: string;
   active: boolean;
   workers: MobileSwarmWorker[];
+  goal?: { title: string; line: string };
+  threads?: MobileSwarmThread[];
+  totalBoardCount?: number;
+}
+
+export interface MobileMarkdownPreviewResponse {
+  title: string;
+  path: string;
+  content: string;
+  truncated?: boolean;
 }
 
 export interface MobileMessage {

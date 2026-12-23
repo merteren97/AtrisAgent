@@ -30,13 +30,15 @@ const oneLine = (text: string, limit: number) => text.replace(/\s+/g, ' ').trim(
 // Rebuild from this chat's own transcript. Never persist a second copy of chat data or credentials.
 export function chatCheckpoint(entries: readonly ContextEntry[], error?: string) {
   let chars = 0;
+  let thinkingChars = 0;
   let request = '';
   let answer = '';
   let failed = false;
   const operations = new Map<string,ContextTool>();
   for (const entry of entries) {
     const body = entry.content ?? entry.text ?? '';
-    chars += body.length + (entry.thinking?.length ?? 0);
+    chars += body.length;
+    thinkingChars += entry.thinking?.length ?? 0;
     if (entry.role === 'user' || entry.role === 'user_message') {
       request = body;
       answer = '';
@@ -73,7 +75,7 @@ export function chatCheckpoint(entries: readonly ContextEntry[], error?: string)
     if (done.test(state)) completed.push(name);
     else if (state!=='denied' && state!=='rejected') uncertain.push(name);
   }
-  return {chars, request:oneLine(request,900),answer:oneLine(answer,500),completed,uncertain,duplicates,readBytes,
+  return {chars, thinkingChars, request:oneLine(request,900),answer:oneLine(answer,500),completed,uncertain,duplicates,readBytes,
     calls:operations.size, invalidArgument:failed || invalidRequest(error ?? ''),
     large: chars >= 56000 || readBytes >= 128*1024 || operations.size >= 20};
 }

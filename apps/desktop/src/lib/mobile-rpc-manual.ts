@@ -12,6 +12,7 @@ import {
   type MobileChangeFile,
   type MobileChangesSummary,
   type MobileEffectivePermissionV1,
+  type MobileMarkdownPreviewResponse,
   type MobileMessage,
   type MobilePublicActivityItemV1,
   type MobilePublicActivityKindV1,
@@ -47,6 +48,7 @@ export const MANUAL_MUTATING_METHODS = [
 
 const MANUAL_METHODS = new Set([
   'chatSnapshot',
+  'markdownPreview',
   'steerInbox',
   'cancelInbox',
   'swarmBoard',
@@ -66,6 +68,7 @@ const SWARM_BOARD_MAX_BYTES = 250_000;
 const SUBAGENT_MESSAGES_MAX_BYTES = 300_000;
 const CHANGES_SUMMARY_MAX_BYTES = 150_000;
 const CHANGE_DIFF_MAX_BYTES = 120_000;
+const MARKDOWN_PREVIEW_MAX_BYTES = 150_000;
 const THREAD_ACTIVITY_MAX_BYTES = 200_000;
 const WORKERS_SUMMARY_MAX_BYTES = 120_000;
 const THINKING_MAX_BYTES = 4_096;
@@ -217,6 +220,14 @@ function clipPublicText(value: unknown, max: number): string | undefined {
   return redactPublicText(value, max) || undefined;
 }
 
+function optionalCleanModelDisplayName(rawModel: unknown, reasoning?: unknown): string | undefined {
+  const raw = typeof rawModel === 'string' && rawModel.trim() ? rawModel.trim() : undefined;
+  if (!raw) return undefined;
+  const hint = typeof reasoning === 'string' && reasoning.trim() ? reasoning.trim() : undefined;
+  const formatted = formatCleanModelDisplayName(raw, hint);
+  return redactPublicText(formatted || raw, 120) || undefined;
+}
+
 export function mapSwarmWorkers(swarm: ManualSwarmSummary | undefined | null): MobileSwarmWorker[] {
   if (!swarm) return [];
   const workers = new Map<string, MobileSwarmWorker>();
@@ -224,34 +235,79 @@ export function mapSwarmWorkers(swarm: ManualSwarmSummary | undefined | null): M
     if (!member || typeof member !== 'object') continue;
     const id = clip(member.conversationId, 200) ?? clip(member.name, 200);
     if (!id || workers.has(id)) continue;
-    const status: MobileSwarmWorker['status'] = member.state === 'working' ? 'working'
-      : member.state === 'waiting' ? 'waiting'
-        : member.state === 'stopped' || member.state === 'killed' ? 'stopped' : 'idle';
+    const failed = member.failed === true || member.outcome === 'failed';
+    const status: MobileSwarmWorker['status'] = failed ? 'error'
+      : member.state === 'working' ? 'working'
+        : member.state === 'waiting' ? 'waiting'
+          : member.state === 'stopped' || member.state === 'killed' ? 'stopped' : 'idle';
     const role = clipPublicText(member.role, 60);
-    const model = clipPublicText(member.model, 120);
+    const model = optionalCleanModelDisplayName(
+      member.modelDisplayName || member.model || member.modelId,
+      member.reasoningLevel,
+    );
+    const task = clipPublicText(member.task, 300);
     const summary = clipPublicText(member.task ?? member.threadTitle, 300);
+    const origin = member.origin === 'native' || member.origin === 'managed' ? member.origin : undefined;
+    const authority = member.authority === 'observed' || member.authority === 'controlled' ? member.authority : undefined;
+    const runtimeType = sanitizePublicToolName(member.runtimeType);
+    const accessMode = clip(member.accessMode, 60);
+    const cleanedUp = typeof member.cleanedUp === 'boolean'
+      ? member.cleanedUp
+      : member.termination === 'coordinator-cleanup'
+        ? true
+        : undefined;
+    const error = clipPublicText(member.error, 200);
     workers.set(id, {
       id,
       name: clipPublicText(member.name, 120) ?? id,
       status,
       ...(role ? { role } : {}),
       ...(model ? { model } : {}),
+      ...(task ? { task } : {}),
       ...(summary ? { summary } : {}),
+      ...(origin ? { origin } : {}),
+      ...(authority ? { authority } : {}),
+      ...(runtimeType ? { runtimeType } : {}),
+      ...(accessMode ? { accessMode } : {}),
+      ...(cleanedUp !== undefined ? { cleanedUp } : {}),
+      ...(failed ? { failed: true } : {}),
+      ...(error ? { error } : {}),
     });
   }
   for (const sub of Array.isArray(swarm.subagents) ? swarm.subagents : []) {
     if (!sub || typeof sub !== 'object') continue;
     const id = clip(sub.conversationId, 200);
     if (!id || workers.has(id)) continue;
-    const status: MobileSwarmWorker['status'] = sub.state === 'alive' ? 'working' : sub.state === 'stopped' ? 'stopped' : 'idle';
+    const failed = sub.outcome === 'failed';
+    const status: MobileSwarmWorker['status'] = failed ? 'error'
+      : sub.state === 'alive' ? 'working'
+        : sub.state === 'stopped' ? 'stopped' : 'idle';
     const role = clipPublicText(sub.role, 60);
-    const model = clipPublicText(sub.model, 120);
+    const model = optionalCleanModelDisplayName(
+      sub.modelDisplayName || sub.model || sub.modelId,
+      sub.reasoningLevel,
+    );
+    const task = clipPublicText(sub.task, 300);
+    const origin = sub.origin === 'native' || sub.origin === 'managed' ? sub.origin : undefined;
+    const authority = sub.authority === 'observed' || sub.authority === 'controlled' ? sub.authority : undefined;
+    const runtimeType = sanitizePublicToolName(sub.runtimeType);
+    const cleanedUp = typeof sub.cleanedUp === 'boolean'
+      ? sub.cleanedUp
+      : sub.termination === 'coordinator-cleanup'
+        ? true
+        : undefined;
     workers.set(id, {
       id,
       name: clipPublicText(sub.typeName, 120) ?? role ?? id,
       status,
       ...(role ? { role } : {}),
       ...(model ? { model } : {}),
+      ...(task ? { task, summary: task } : {}),
+      ...(origin ? { origin } : {}),
+      ...(authority ? { authority } : {}),
+      ...(runtimeType ? { runtimeType } : {}),
+      ...(cleanedUp !== undefined ? { cleanedUp } : {}),
+      ...(failed ? { failed: true } : {}),
     });
   }
   return [...workers.values()];
@@ -587,7 +643,9 @@ export async function handleManualMobileRpc(
       if (!id) continue;
       const origin: MobileWorkerSummaryV1['origin'] = member.origin === 'managed' ? 'managed' : 'native';
       const authority: MobileWorkerSummaryV1['authority'] =
-        member.authority === 'controlled' || origin === 'managed' ? 'controlled' : 'observed';
+        member.authority === 'observed' || member.authority === 'controlled'
+          ? member.authority
+          : origin === 'managed' ? 'controlled' : 'observed';
       const status = mapWorkerStatus(member.state, member.failed);
       const isolation = mapWorkerIsolation(undefined, member.workspaceMode);
       const error = member.error ? redactPublicText(member.error, 200) : '';
@@ -623,7 +681,9 @@ export async function handleManualMobileRpc(
       const existing = byId.get(id);
       const origin: MobileWorkerSummaryV1['origin'] = sub.origin === 'managed' ? 'managed' : (existing?.origin ?? 'native');
       const authority: MobileWorkerSummaryV1['authority'] =
-        sub.authority === 'controlled' || origin === 'managed' ? 'controlled' : (existing?.authority ?? 'observed');
+        sub.authority === 'observed' || sub.authority === 'controlled'
+          ? sub.authority
+          : origin === 'managed' ? 'controlled' : (existing?.authority ?? 'observed');
       const cleanedUp = typeof sub.cleanedUp === 'boolean'
         ? sub.cleanedUp
         : sub.termination === 'coordinator-cleanup'
@@ -661,7 +721,9 @@ export async function handleManualMobileRpc(
         if (!id || byId.has(id)) continue;
         const origin: MobileWorkerSummaryV1['origin'] = sub.origin === 'managed' ? 'managed' : 'native';
         const authority: MobileWorkerSummaryV1['authority'] =
-          sub.authority === 'controlled' || origin === 'managed' ? 'controlled' : 'observed';
+          sub.authority === 'observed' || sub.authority === 'controlled'
+            ? sub.authority
+            : origin === 'managed' ? 'controlled' : 'observed';
         const subWithExtra = sub as typeof sub & { outcome?: string; reasoningLevel?: string };
         const subOutcome = clipPublicText(subWithExtra.outcome, 60);
         byId.set(id, {
@@ -884,6 +946,41 @@ export async function handleManualMobileRpc(
     return { handled: true, result };
   }
 
+  if (method === 'markdownPreview') {
+    const filePath = requiredPath(params.path);
+    let cwd = '';
+    if (typeof params.agentId === 'string' && params.agentId.trim()) {
+      const { agent } = await deps.findAgent(deps.required(params.agentId));
+      cwd = agent.cwd;
+    } else if (typeof params.workspaceId === 'string' && params.workspaceId.trim()) {
+      const workspaceId = deps.required(params.workspaceId);
+      const workspaces = await deps.apiRequest<Array<{ id: string; path?: string }>>('/workspaces');
+      const ws = Array.isArray(workspaces) ? workspaces.find(item => item.id === workspaceId) : undefined;
+      if (!ws) {
+        throw new Error('Workspace no longer exists.');
+      }
+      cwd = ws.path || '';
+    } else {
+      throw new Error('Either agentId or workspaceId is required.');
+    }
+
+    const raw = await deps.apiRequest<{ title: string; path: string; content: string }>(
+      '/manual/markdown-preview',
+      {
+        method: 'POST',
+        body: JSON.stringify({ cwd, path: filePath }),
+      },
+    );
+    const bounded = truncateUtf8(raw.content || '', MARKDOWN_PREVIEW_MAX_BYTES);
+    const result: MobileMarkdownPreviewResponse = {
+      title: raw.title,
+      path: raw.path,
+      content: bounded.text,
+      ...(bounded.truncated ? { truncated: true } : {}),
+    };
+    return { handled: true, result };
+  }
+
   const { agent, workspaceId } = await deps.findAgent(deps.required(params.agentId));
 
   if (method === 'chatSnapshot') {
@@ -909,6 +1006,25 @@ export async function handleManualMobileRpc(
       revision?: string;
     }>(`/manual/agents/${encodeURIComponent(agent.id)}/messages?${query.toString()}`);
 
+    const rawSwarm = raw.swarm && typeof raw.swarm === 'object'
+      ? raw.swarm as ManualSwarmSummary
+      : undefined;
+    const normalizedSwarm = rawSwarm
+      ? (() => {
+          const workers = mapSwarmWorkers(rawSwarm);
+          return {
+            ...(rawSwarm.title !== undefined ? { title: rawSwarm.title } : {}),
+            ...(rawSwarm.goal !== undefined ? { goal: rawSwarm.goal } : {}),
+            ...(rawSwarm.threads !== undefined ? { threads: rawSwarm.threads } : {}),
+            active: workers.some(worker => worker.status === 'working' || worker.status === 'waiting'),
+            workers,
+            ...(Array.isArray(rawSwarm.members) ? { members: rawSwarm.members } : {}),
+            ...(Array.isArray(rawSwarm.subagents) ? { subagents: rawSwarm.subagents } : {}),
+            ...(typeof rawSwarm.totalBoardCount === 'number' ? { totalBoardCount: rawSwarm.totalBoardCount } : {}),
+          };
+        })()
+      : undefined;
+
     const mapped = (Array.isArray(raw.messages) ? raw.messages : []).map(mapMessage);
     const envelope: Record<string, unknown> = {
       conversationId: agent.conversationId,
@@ -918,7 +1034,7 @@ export async function handleManualMobileRpc(
       questions: raw.questions ?? [],
       inbox: raw.inbox ?? [],
       ...(raw.steerCapabilities !== undefined ? { steerCapabilities: raw.steerCapabilities } : {}),
-      ...(raw.swarm !== undefined ? { swarm: raw.swarm } : {}),
+      ...(normalizedSwarm !== undefined ? { swarm: normalizedSwarm } : {}),
       hasOlder: Boolean(raw.hasOlder),
       ...(raw.routeStatus !== undefined ? { routeStatus: raw.routeStatus } : {}),
       ...(raw.model !== undefined ? { model: raw.model } : { model: agent.model }),

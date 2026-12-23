@@ -10,6 +10,8 @@ const FULL_CAPABILITIES = [
   'planChat',
   'planHandoff',
   'createConversation',
+  'markdownPreview',
+  'workers.approval.v1',
 ];
 
 async function loginAndPairFull(page: Page, request: APIRequestContext) {
@@ -81,15 +83,39 @@ test('manual mode rich parsing, inline question, inbox steer, swarm sheet, and c
   await expect(page.getByText(/Attached files \(2\):/)).toHaveCount(0);
 
   await expect(page.getByTestId('manual-assistant-turn')).toHaveCount(1);
+  // Desktop-parity: non-thinking assistant text is visible directly in the chat bubble, not hidden in process-rail
+  await expect(page.getByTestId('manual-assistant-turn')).toContainText('Checking the mobile layout.');
   await expect(page.getByTestId('process-rail')).toHaveAttribute('data-state', 'closed');
   await page.getByTestId('process-rail-toggle').click();
-  await expect(page.getByTestId('process-step-interim')).toContainText('Checking the mobile layout.');
-  await expect(page.getByTestId('tool-card')).toHaveCount(2);
+  await expect(page.getByTestId('process-step-interim')).toHaveCount(0);
+  await expect(page.getByTestId('tool-card')).toHaveCount(3);
   // Collapsible Thinking strip
   const thinkingBtn = page.getByRole('button', { name: /Thinking/ });
   await expect(thinkingBtn).toContainText('342 tokens');
   await thinkingBtn.click();
   await expect(page.getByText(/for mobile parity\./)).toBeVisible();
+
+  // Clickable .md file pill opens MarkdownPreviewSheet with nested link navigation + Back
+  await page.locator('.md-file-pill', { hasText: 'docs/ROADMAP.md' }).click();
+  const mdDialog = page.getByRole('dialog');
+  await expect(mdDialog).toContainText('Product Roadmap');
+  await mdDialog.locator('.md-file-pill', { hasText: 'docs/PROJECT_MEMORY.md' }).click();
+  await expect(mdDialog).toContainText('Project Memory');
+  await mdDialog.getByRole('button', { name: /Back/i }).click();
+  await expect(mdDialog).toContainText('Product Roadmap');
+  await mdDialog.getByRole('button', { name: 'Close panel' }).click();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+
+  // Context pill excludes large hidden thinking from warning threshold and shows Thoughts separately
+  const contextPill = page.locator('.context-pill');
+  await expect(contextPill).toBeVisible();
+  await expect(contextPill).not.toHaveClass(/context-pill--warn/);
+  await contextPill.click();
+  const contextDialog = page.getByRole('dialog');
+  await expect(contextDialog).toContainText('Loaded characters');
+  await expect(contextDialog).toContainText('Thoughts');
+  await contextDialog.getByRole('button', { name: 'Close panel' }).click();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
 
   // Collapsible Tool call row with ANSI codes stripped
   const toolBtn = page.getByRole('button', { name: /Run mobile unit checks/ });
@@ -113,15 +139,38 @@ test('manual mode rich parsing, inline question, inbox steer, swarm sheet, and c
   await queueBar.getByRole('button', { name: 'Steer now' }).click();
   await expect(queueBar).toHaveCount(0);
 
-  // Swarm Sheet: worker roster + subagent messages + All workers back navigation
-  await page.getByRole('button', { name: 'Swarm', exact: true }).click();
+  // In-flow Swarm strip expands inline above its trigger (pushing chat up without fixed overlap)
+  const swarmTrigger = page.locator('.swarm-inline-trigger');
+  await expect(swarmTrigger).toBeVisible();
+  const chatScrollBefore = await page.locator('.chat-scroll').boundingBox();
+  await swarmTrigger.click();
+  const inlinePanel = page.locator('.swarm-inline-panel');
+  await expect(inlinePanel).toBeVisible();
+  await expect(inlinePanel).toContainText('Cross-CLI');
+  await expect(inlinePanel).toContainText('Native');
+  const panelBox = await inlinePanel.boundingBox();
+  const triggerBox = await swarmTrigger.boundingBox();
+  const chatScrollAfter = await page.locator('.chat-scroll').boundingBox();
+  expect(panelBox && triggerBox && panelBox.y + panelBox.height <= triggerBox.y + 2).toBeTruthy();
+  expect(chatScrollBefore && chatScrollAfter && chatScrollAfter.height < chatScrollBefore.height).toBeTruthy();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
+
+  // Swarm Sheet: Workstreams + Cross-CLI worker task + transcript + All workers back navigation
+  await inlinePanel.getByRole('button', { name: 'Roster' }).click();
   const swarmDialog = page.getByRole('dialog');
+  await expect(swarmDialog).toContainText('Workstreams');
+  await expect(swarmDialog).toContainText('codex-auditor');
+  await expect(swarmDialog).toContainText('Audit Sprint 7 voice & UI for P0/P1 issues');
   await expect(swarmDialog).toContainText('ui-auditor');
   await expect(swarmDialog).toContainText('e2e-runner');
+  await swarmDialog.getByRole('button', { name: /codex-auditor/ }).click();
+  await expect(swarmDialog).toContainText('Codex audit complete: no P0 regressions found');
+  await swarmDialog.getByRole('button', { name: 'All workers' }).click();
   await swarmDialog.getByRole('button', { name: /ui-auditor/ }).click();
   await expect(swarmDialog).toContainText('Zero horizontal overflow detected.');
   await swarmDialog.getByRole('button', { name: 'All workers' }).click();
   await expect(swarmDialog).toContainText('e2e-runner');
+  await swarmDialog.getByRole('tab', { name: /Board feed/ }).click();
   await expect(swarmDialog).toContainText('Touch targets look good.');
   await swarmDialog.getByRole('button', { name: 'Close panel' }).click();
   await expect(page.getByRole('dialog')).toHaveCount(0);
@@ -403,8 +452,10 @@ test('running manual turn shows one live summary and expands in chronological or
   await page.getByRole('button', {name:/Reviewer/}).click();
   await expect(page.getByTestId('process-rail')).toHaveAttribute('data-status','working');
   await expect(page.getByTestId('process-rail-preview')).toBeVisible();
+  // Desktop-parity: non-thinking assistant text is visible directly in the chat bubble
+  await expect(page.getByTestId('manual-assistant-turn')).toContainText('Checking the mobile layout.');
   await page.getByTestId('process-rail-toggle').click();
-  await expect(page.getByTestId('process-step-interim')).toContainText('Checking the mobile layout.');
+  await expect(page.getByTestId('process-step-interim')).toHaveCount(0);
   await expect(page.getByTestId('tool-card')).toHaveAttribute('data-tool-status','running');
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
   await page.screenshot({path:'../../../artifacts/mobile-manual-'+testInfo.project.name+'.png'});
@@ -462,4 +513,64 @@ test('new conversation flow creates Manual, Orchestrator, and Planning sessions 
   await page.getByLabel('Initial idea').fill('Focus on quick session creation.');
   await page.getByRole('button', { name: 'Create Plan' }).click();
   await expect(page.locator('.chat-header')).toContainText('Q3 Mobile Roadmap');
+});
+
+test('mobile auto-update banner, direct APK/IPA links, and iOS AltStore/LiveContainer source URL copy', async ({
+  page,
+  request,
+}) => {
+  await page.route('https://api.github.com/repos/merteren97/AtrisAgent/releases*', async (route) => {
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify([
+        {
+          tag_name: 'mobile-v9.9.9',
+          draft: false,
+          published_at: '2026-12-23T19:00:00Z',
+          body: 'Mobile 9.9.9 release',
+          assets: [
+            {
+              name: 'AtrisAgent-Mobile_9.9.9_android_arm64.apk',
+              size: 7200000,
+              browser_download_url:
+                'https://github.com/merteren97/AtrisAgent/releases/download/mobile-v9.9.9/AtrisAgent-Mobile_9.9.9_android_arm64.apk',
+            },
+            {
+              name: 'AtrisAgent-Mobile_9.9.9_ios_unsigned.ipa',
+              size: 1650000,
+              browser_download_url:
+                'https://github.com/merteren97/AtrisAgent/releases/download/mobile-v9.9.9/AtrisAgent-Mobile_9.9.9_ios_unsigned.ipa',
+            },
+          ],
+        },
+      ]),
+    });
+  });
+
+  await loginAndPairFull(page, request);
+
+  const banner = page.locator('.update-banner');
+  await expect(banner).toBeVisible();
+  await expect(banner).toContainText('v9.9.9');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
+
+  await page.getByRole('button', { name: 'AtrisHub account' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Your account' });
+  const updateCard = dialog.locator('.update-card');
+  await expect(updateCard).toBeVisible();
+  await expect(updateCard).toContainText('v9.9.9');
+  await expect(updateCard.getByRole('link', { name: /Download Android APK/ })).toHaveAttribute(
+    'href',
+    'https://github.com/merteren97/AtrisAgent/releases/download/mobile-v9.9.9/AtrisAgent-Mobile_9.9.9_android_arm64.apk',
+  );
+  await expect(updateCard.getByRole('link', { name: /Download iOS IPA/ })).toHaveAttribute(
+    'href',
+    'https://github.com/merteren97/AtrisAgent/releases/download/mobile-v9.9.9/AtrisAgent-Mobile_9.9.9_ios_unsigned.ipa',
+  );
+  await expect(updateCard.locator('.update-source-url')).toContainText(
+    'https://github.com/merteren97/AtrisAgent/releases/download/mobile-altstore/altstore-source.json',
+  );
+  await expect(updateCard.getByRole('button', { name: 'Copy source URL' })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
 });

@@ -38,3 +38,20 @@ test('large duplicate reads, compact draft, no tool content',()=>{
   assert.ok(draft.length < 2000);
   assert.doesNotMatch(draft,/secret/);
 });
+
+test('hidden thinking chars do not trigger large warning while visible text still does',()=>{
+  const heavyThinking=chatCheckpoint([
+    {role:'user',text:'Short prompt'},
+    {role:'assistant',thinking:'t'.repeat(80000),text:'Short reply'},
+  ]);
+  assert.equal(heavyThinking.thinkingChars,80000);
+  assert.equal(heavyThinking.chars,'Short prompt'.length + 'Short reply'.length);
+  assert.equal(heavyThinking.large,false);
+
+  const heavyVisible=chatCheckpoint([
+    {role:'user',text:'a'.repeat(56000)},
+  ]);
+  assert.equal(heavyVisible.thinkingChars,0);
+  assert.equal(heavyVisible.chars,56000);
+  assert.equal(heavyVisible.large,true);
+});

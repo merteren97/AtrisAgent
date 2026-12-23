@@ -114,6 +114,7 @@ export interface ManualSwarmSubagent {
   role: string;
   typeName?: string;
   model?: string;
+  task?: string;
   runtimeType?: RuntimeType;
   modelId?: string;
   modelDisplayName?: string;
@@ -130,6 +131,7 @@ export interface ManualSwarmThread {
   id: string;
   title: string;
   goal?: string;
+  origin?: WorkerOrigin;
   tasks: string[];
 }
 export interface ManualSwarmSummary {

@@ -11,6 +11,7 @@ import {
 } from './mermaid-renderer';
 import { detectImageMime, loadLocalImagePreviewBlob, normalizeImagePath } from './chat-image-preview';
 import { configureApiRuntime } from '@/lib/api-client';
+import { isMarkdownFilePath, normalizeMarkdownLinkPath } from '@/lib/markdown-file-preview';
 import { browserUrl, useBrowserStore } from '@/stores/browser-store';
 
 const render = (content: string) => renderToStaticMarkup(<MarkdownContent content={content} />);
@@ -245,5 +246,30 @@ assert.match(streamingMermaidHtml, /Streaming diagram source/);
 const regularCodeHtml = render('```ts\nconst x = 1;\n```');
 assert.doesNotMatch(regularCodeHtml, /data-mermaid-block="true"/);
 assert.match(regularCodeHtml, />ts<\/span>/);
+
+// 7. Relative and file:// markdown links render as clickable FileText buttons when onLocalFileLink is set
+assert.equal(isMarkdownFilePath('docs/ROADMAP.md'), true);
+assert.equal(isMarkdownFilePath('./README.md#sec'), true);
+assert.equal(isMarkdownFilePath('file:///D:/proj/plan.mdx#L10-L20'), true);
+assert.equal(isMarkdownFilePath('guide.markdown'), true);
+assert.equal(isMarkdownFilePath('https://example.com/README.md'), false);
+assert.equal(isMarkdownFilePath('docs/notes.txt'), false);
+assert.equal(normalizeMarkdownLinkPath('file:///D:/proj/My%20Plan.md#L10-L20'), 'D:/proj/My Plan.md');
+assert.equal(normalizeMarkdownLinkPath('./README.md#intro'), './README.md');
+
+const relMdLinksHtml = renderToStaticMarkup(
+  <MarkdownContent
+    content="See [ROADMAP](docs/ROADMAP.md), [README](./README.md#sec), [plan](file:///D:/proj/plan.md#L1-L5), and [win](D:/proj/AGENTS.md)."
+    onLocalFileLink={() => {}}
+  />,
+);
+assert.match(relMdLinksHtml, /title="docs\/ROADMAP\.md"[^>]*><svg[^>]*>[\s\S]*?<\/svg><span>ROADMAP<\/span><\/button>/);
+assert.match(relMdLinksHtml, /title="\.\/README\.md#sec"[^>]*><svg[^>]*>[\s\S]*?<\/svg><span>README<\/span><\/button>/);
+assert.match(relMdLinksHtml, /title="D:\/proj\/plan\.md#L1-L5"[^>]*><svg[^>]*>[\s\S]*?<\/svg><span>plan<\/span><\/button>/);
+assert.match(relMdLinksHtml, /title="D:\/proj\/AGENTS\.md"[^>]*><svg[^>]*>[\s\S]*?<\/svg><span>win<\/span><\/button>/);
+
+const relMdLinksNoHandlerHtml = render('See [ROADMAP](docs/ROADMAP.md).');
+assert.doesNotMatch(relMdLinksNoHandlerHtml, /<button[^>]*title="docs\/ROADMAP\.md"/);
+assert.match(relMdLinksNoHandlerHtml, /<span[^>]*title="docs\/ROADMAP\.md"/);
 
 console.log('Markdown table, carousel, file link, alert, nested list, image preview, and mermaid tests passed');

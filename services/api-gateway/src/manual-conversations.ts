@@ -963,10 +963,169 @@ export class ManualConversationStore {
     }
     return { mimeType, dataBase64: buffer.toString('base64') };
   }
+  readAllowedMarkdownPreview(cwd: string | undefined, rawPath: string): { title: string; path: string; content: string } {
+    const stripped = normalizeAllowedMarkdownInput(rawPath);
+    const normalizeCmp = (value: string) => (process.platform === 'win32' ? value.toLowerCase() : value);
+
+    const allowedRoots = new Set<string>();
+    const gitParentRoots = new Set<string>();
+    const cwdLookup = new Map<string, string>();
+    const registerTrustedRoot = (rawDir: string | undefined) => {
+      const resolved = resolveExistingDirectory(rawDir);
+      if (!resolved) return;
+      allowedRoots.add(resolved);
+      cwdLookup.set(normalizeCmp(resolved), resolved);
+      if (rawDir && rawDir.trim()) {
+        cwdLookup.set(normalizeCmp(path.resolve(rawDir.trim())), resolved);
+      }
+      const parent = path.dirname(resolved);
+      if (parent !== resolved && fs.existsSync(path.join(parent, '.git'))) {
+        const parentReal = resolveExistingDirectory(parent);
+        // Only allow files directly at the parent git root so a shared parent .git does not expose sibling directories.
+        if (parentReal) gitParentRoots.add(parentReal);
+      }
+    };
+
+    try {
+      const workspaceRows = this.sqlite.prepare('SELECT path FROM workspaces').all() as Array<{ path: string }>;
+      for (const row of workspaceRows) registerTrustedRoot(row.path);
+    } catch {
+      // Ignore if workspaces table is unavailable in an isolated harness
+    }
+
+    try {
+      const agentRows = this.sqlite.prepare('SELECT DISTINCT cwd FROM manual_agents').all() as Array<{ cwd: string }>;
+      for (const row of agentRows) registerTrustedRoot(row.cwd);
+    } catch {
+      // Ignore if manual_agents table is unavailable in an isolated harness
+    }
+
+    for (const brainDir of [
+      path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain'),
+      path.join(os.homedir(), '.gemini', 'antigravity', 'brain'),
+    ]) {
+      const realBrainDir = resolveExistingDirectory(brainDir);
+      if (realBrainDir) allowedRoots.add(realBrainDir);
+    }
+
+    const requestedCwdKey = cwd && cwd.trim() ? normalizeCmp(path.resolve(cwd.trim())) : undefined;
+    let trustedBaseDir = requestedCwdKey ? cwdLookup.get(requestedCwdKey) : undefined;
+    if (!trustedBaseDir && requestedCwdKey) {
+      for (const root of allowedRoots) {
+        const rootPrefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
+        if (requestedCwdKey.startsWith(normalizeCmp(rootPrefix))) {
+          const relSubdir = path.relative(root, path.resolve(cwd!.trim()));
+          if (relSubdir && !relSubdir.startsWith('..') && !path.isAbsolute(relSubdir)) {
+            const candidateDir = path.resolve(root, relSubdir);
+            if (normalizeCmp(candidateDir).startsWith(normalizeCmp(rootPrefix))) {
+              trustedBaseDir = candidateDir;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    let candidateInput: string;
+    if (path.isAbsolute(stripped)) {
+      candidateInput = path.resolve(stripped);
+    } else {
+      if (!trustedBaseDir) return fail('Project is unavailable.', 404);
+      candidateInput = path.resolve(trustedBaseDir, stripped);
+    }
+
+    let candidate: string;
+    try {
+      candidate = fs.realpathSync(candidateInput);
+    } catch {
+      return fail('Markdown file is unavailable.', 404);
+    }
+
+    let safePath: string | undefined;
+    let matchedRootPrefix: string | undefined;
+    for (const root of allowedRoots) {
+      const rootPrefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
+      const matchesPrefix = candidate.startsWith(rootPrefix)
+        || (process.platform === 'win32' && candidate.toLowerCase().startsWith(rootPrefix.toLowerCase()));
+      if (!matchesPrefix) continue;
+      const rel = path.relative(root, candidate);
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue;
+      const resolvedUnderRoot = path.resolve(root, rel);
+      if (
+        resolvedUnderRoot.startsWith(rootPrefix)
+        || (process.platform === 'win32' && resolvedUnderRoot.toLowerCase().startsWith(rootPrefix.toLowerCase()))
+      ) {
+        safePath = resolvedUnderRoot;
+        matchedRootPrefix = rootPrefix;
+        break;
+      }
+    }
+    if (!safePath) {
+      for (const root of gitParentRoots) {
+        const rootPrefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
+        const baseName = path.basename(candidate);
+        if (!baseName || baseName === '.' || baseName === '..') continue;
+        const resolvedDirect = path.resolve(root, baseName);
+        const matchesDirect = resolvedDirect === candidate
+          || (process.platform === 'win32' && resolvedDirect.toLowerCase() === candidate.toLowerCase());
+        if (
+          matchesDirect
+          && (resolvedDirect.startsWith(rootPrefix)
+            || (process.platform === 'win32' && resolvedDirect.toLowerCase().startsWith(rootPrefix.toLowerCase())))
+        ) {
+          safePath = resolvedDirect;
+          matchedRootPrefix = rootPrefix;
+          break;
+        }
+      }
+    }
+    if (!safePath || !matchedRootPrefix) {
+      return fail('Markdown file is outside allowed project directories.', 403);
+    }
+    if (
+      !safePath.startsWith(matchedRootPrefix)
+      && !(process.platform === 'win32' && safePath.toLowerCase().startsWith(matchedRootPrefix.toLowerCase()))
+    ) {
+      return fail('Markdown file is outside allowed project directories.', 403);
+    }
+
+    const extension = path.extname(safePath).toLowerCase();
+    if (!SUPPORTED_MARKDOWN_EXTENSIONS.has(extension)) {
+      return fail('Not a supported markdown file.');
+    }
+
+    let fd: number;
+    try {
+      fd = fs.openSync(safePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+    } catch {
+      return fail('Markdown file is unavailable.', 404);
+    }
+
+    let buffer: Buffer;
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.size > MARKDOWN_PREVIEW_MAX_BYTES) {
+        return fail('Markdown file is unavailable or exceeds 1 MB.');
+      }
+      buffer = fs.readFileSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    if (buffer.length > MARKDOWN_PREVIEW_MAX_BYTES) {
+      return fail('Markdown file is unavailable or exceeds 1 MB.');
+    }
+    if (buffer.includes(0)) {
+      return fail('Binary files cannot be previewed as markdown.');
+    }
+    return { title: path.basename(safePath), path: safePath, content: buffer.toString('utf8') };
+  }
 }
 
 const IMAGE_PREVIEW_MAX_BYTES = 8 * 1024 * 1024;
 const SUPPORTED_IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
+const MARKDOWN_PREVIEW_MAX_BYTES = 1024 * 1024;
+const SUPPORTED_MARKDOWN_EXTENSIONS = new Set(['.md', '.markdown', '.mdx']);
 
 function resolveExistingDirectory(dirPath?: string): string | undefined {
   if (!dirPath || !dirPath.trim()) return undefined;
@@ -1001,6 +1160,31 @@ function normalizeAllowedImageInput(rawPath: string): string {
   stripped = stripped.replace(/(\.(?:png|jpe?g|webp|gif))[?#].*$/i, '$1').trim();
   if (!stripped || /[\u0000-\u001f\u007f]/.test(stripped)) {
     return fail('Invalid image path.');
+  }
+  return stripped;
+}
+
+function normalizeAllowedMarkdownInput(rawPath: string): string {
+  if (!rawPath || rawPath.length > 2048 || /[\u0000-\u001f\u007f]/.test(rawPath)) {
+    return fail('Invalid markdown path.');
+  }
+  let stripped = rawPath.trim();
+  if (/^file:\/\//i.test(stripped)) {
+    let afterScheme = stripped.slice(7);
+    if (/^localhost\//i.test(afterScheme)) afterScheme = afterScheme.slice(9);
+    const withoutLeadingSlashOnDrive = /^\/[a-zA-Z]:/.test(afterScheme) ? afterScheme.slice(1) : afterScheme;
+    try {
+      stripped = decodeURIComponent(withoutLeadingSlashOnDrive);
+    } catch {
+      return fail('Invalid markdown path.');
+    }
+  }
+  stripped = stripped
+    .replace(/(\.(?:md|markdown|mdx))[?#].*$/i, '$1')
+    .replace(/#L\d+(?:-L?\d+)?$/i, '')
+    .trim();
+  if (!stripped || /[\u0000-\u001f\u007f]/.test(stripped)) {
+    return fail('Invalid markdown path.');
   }
   return stripped;
 }
@@ -1171,12 +1355,21 @@ export function sanitizeSnapshotSwarm(swarm: ManualSwarmSummary): ManualSwarmSum
       ...(threadTitle !== undefined ? { threadTitle } : {}),
     };
   });
+  const subagents = (swarm.subagents || []).map((sub) => {
+    const task = sub.task !== undefined ? sanitizePublicText(sub.task, 400) : undefined;
+    return {
+      ...sub,
+      role: sanitizePublicText(sub.role, 120) ?? sub.role,
+      ...(task !== undefined ? { task } : {}),
+    };
+  });
   return {
     ...swarm,
     ...(title !== undefined ? { title } : {}),
     ...(goal ? { goal } : {}),
     ...(threads ? { threads } : {}),
     members,
+    subagents,
   };
 }
 
@@ -1550,6 +1743,7 @@ export function installManualConversations(app: Application, sqlite: Database.Da
     res.status(204).end();
   }));
   app.post('/api/manual/image-preview', route((req, res) => res.json(store.readAllowedImagePreview(typeof req.body?.cwd === 'string' ? req.body.cwd : undefined, required(req.body?.path, 'image path', 2048)))));
+  app.post('/api/manual/markdown-preview', route((req, res) => res.json(store.readAllowedMarkdownPreview(typeof req.body?.cwd === 'string' ? req.body.cwd : undefined, required(req.body?.path, 'markdown path', 2048)))));
   app.patch('/api/manual/conversations/:conversationId', route((req, res) => {
     res.json(store.rename(idParam(req, 'conversationId'), required(req.body?.title, 'title')));
   }));

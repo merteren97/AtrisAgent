@@ -3,6 +3,9 @@ import { extractChatImages, ChatImageGallery } from './chat-image-preview';
 import { Check, Copy, FileText, Loader2, Sparkles, User } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { MarkdownContent } from './markdown-content';
+import { ArtifactPreviewDialog, type SharedToolArtifact } from '@/components/shared/ArtifactPreviewDialog';
+import { isMarkdownFilePath, loadLocalMarkdownPreview, markdownPreviewTitle } from '@/lib/markdown-file-preview';
+import { useWorkspaceStore } from '@/stores/workspace-store';
 import type { AttachmentRef } from '@atris-agent-code/domain';
 import { apiRequest } from '@/lib/api-client';
 import { AttachmentLightbox } from '@/components/orchestrator/orchestrator-attachments';
@@ -93,9 +96,43 @@ export const MessageCard = memo(function MessageCard({ role, content, timestamp,
   const { t } = useI18n();
   const isUser = role === 'user';
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'error'>('idle');
+  const [openArtifact, setOpenArtifact] = useState<SharedToolArtifact | null>(null);
+  const [artifactHistory, setArtifactHistory] = useState<SharedToolArtifact[]>([]);
+  const artifactLookup = useRef(0);
   const resetCopyStateTimer = useRef<number | null>(null);
+  const workspacePath = useWorkspaceStore(s => {
+    const targetId = workspaceId || s.activeWorkspaceId;
+    return s.workspaces.find(w => w.id === targetId)?.path || '';
+  });
   const attachments = messageAttachments(metadata, workspaceId);
   const chatImages = useMemo(() => isUser ? [] : extractChatImages(content), [isUser, content]);
+
+  const handleLocalFileLink = (path: string, fromDialog = false) => {
+    if (!isMarkdownFilePath(path)) return;
+    const lookup = ++artifactLookup.current;
+    const title = markdownPreviewTitle(path);
+    if (fromDialog && openArtifact && !openArtifact.loading) {
+      setArtifactHistory(prev => [...prev, openArtifact]);
+    } else if (!fromDialog) {
+      setArtifactHistory([]);
+    }
+    setOpenArtifact({ title, path, loading: true });
+    void loadLocalMarkdownPreview({ cwd: workspacePath, path })
+      .then(doc => {
+        if (artifactLookup.current === lookup) {
+          setOpenArtifact({ title: doc.title, path: doc.path, content: doc.content });
+        }
+      })
+      .catch((error: unknown) => {
+        if (artifactLookup.current === lookup) {
+          setOpenArtifact({
+            title,
+            path,
+            error: error instanceof Error ? error.message : t('Unable to load document.'),
+          });
+        }
+      });
+  };
 
   useEffect(() => () => {
     if (resetCopyStateTimer.current !== null) window.clearTimeout(resetCopyStateTimer.current);
@@ -158,7 +195,7 @@ export const MessageCard = memo(function MessageCard({ role, content, timestamp,
               {isUser
                 ? <div className="whitespace-pre-wrap break-words">{content}</div>
                 : <>
-                    <MarkdownContent content={content} />
+                    <MarkdownContent content={content} cwd={workspacePath} onLocalFileLink={(path) => handleLocalFileLink(path, false)} />
                     {chatImages.length > 0 && <ChatImageGallery images={chatImages} />}
                   </>}
               {attachments.length > 0 && <div aria-label={t('Sent attachments')} className="mt-2 flex flex-wrap gap-2">
@@ -182,6 +219,21 @@ export const MessageCard = memo(function MessageCard({ role, content, timestamp,
           <span>{copyState === 'copied' ? t('Copied') : copyState === 'error' ? t('Try copy again') : t('Copy message')}</span>
         </ContextMenuItem>
       </ContextMenuContent>
+      <ArtifactPreviewDialog
+        artifact={openArtifact}
+        cwd={workspacePath}
+        canGoBack={artifactHistory.length > 0}
+        onBack={() => {
+          artifactLookup.current++;
+          setArtifactHistory(prev => {
+            if (!prev.length) return prev;
+            setOpenArtifact(prev[prev.length - 1]);
+            return prev.slice(0, -1);
+          });
+        }}
+        onClose={() => { artifactLookup.current++; setArtifactHistory([]); setOpenArtifact(null); }}
+        onLocalFileLink={(path) => handleLocalFileLink(path, true)}
+      />
     </ContextMenu>
   );
 });

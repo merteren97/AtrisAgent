@@ -56,6 +56,7 @@ export interface MessageBubbleProps {
   message: RichMessage;
   agentName?: string;
   onInspectSubagent?: (subagentId: string) => void;
+  onLocalFileLink?: (path: string) => void;
 }
 
 export function getSubagentId(subagent?: string | RichToolSubagent): string | undefined {
@@ -223,9 +224,11 @@ export function ToolCallRow({
 export function ThinkingStrip({
   thinking,
   thinkingTokens,
+  onLocalFileLink,
 }: {
   thinking?: string;
   thinkingTokens?: number;
+  onLocalFileLink?: (path: string) => void;
 }) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
@@ -258,7 +261,7 @@ export function ThinkingStrip({
       </button>
       {expanded && thinking && (
         <div className="tool-card-body" style={{ borderRadius: 10, border: '1px solid var(--border-hairline)' }}>
-          <MarkdownView content={thinking} />
+          <MarkdownView content={thinking} onLocalFileLink={onLocalFileLink} />
         </div>
       )}
     </div>
@@ -269,6 +272,7 @@ export function MessageBubble({
   message,
   agentName = 'Assistant',
   onInspectSubagent,
+  onLocalFileLink,
 }: MessageBubbleProps) {
   const { t } = useI18n();
   const [legacyToolExpanded, setLegacyToolExpanded] = useState(false);
@@ -389,14 +393,18 @@ export function MessageBubble({
           {formattedTime && <time>{formattedTime}</time>}
         </div>
         {(message.thinking || typeof message.thinkingTokens === 'number') && (
-          <ThinkingStrip thinking={message.thinking} thinkingTokens={message.thinkingTokens} />
+          <ThinkingStrip
+            thinking={message.thinking}
+            thinkingTokens={message.thinkingTokens}
+            onLocalFileLink={onLocalFileLink}
+          />
         )}
         {message.text.trim() && (
           <div
             className={message.failed ? 'message-text message-text--error' : 'message-text'}
             style={{ whiteSpace: 'normal' }}
           >
-            <MarkdownView content={message.text} />
+            <MarkdownView content={message.text} onLocalFileLink={onLocalFileLink} />
           </div>
         )}
         {message.tools && message.tools.length > 0 && (

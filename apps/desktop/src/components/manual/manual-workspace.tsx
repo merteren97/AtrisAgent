@@ -949,13 +949,16 @@ export function ManualWorkspace() {
        ) : <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6"><Bot className="h-8 w-8 text-muted-foreground" /><h2 className="text-base font-medium">{t('All terminal panes closed')}</h2><p className="text-sm text-muted-foreground">{t('No terminals are running. Open an offline agent in Chat or add a new one.')}</p><Button variant="outline" onClick={() => setSurface(conversation.id, 'chat')}>{t('View agents')}</Button></div> : <p className="p-6 text-sm text-muted-foreground">{t('Interactive Code is available in the desktop app.')}</p> : (
         <div className="flex min-h-0 min-w-0 flex-1 flex-col p-2 sm:p-2.5">
           <div data-command-scope="manual" className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border bg-background shadow-sm">
-            <div className="mx-auto flex w-full max-w-3xl shrink-0 items-center justify-between gap-3 px-6 py-1.5 border-b border-border/40">
+            <div className="shrink-0 border-b border-border/40 px-4 py-1.5">
+              <div className="mx-auto flex w-full max-w-3xl items-center justify-between gap-3">
                <span className="flex items-center gap-2 text-xs text-muted-foreground"><span className={`h-1.5 w-1.5 rounded-full ${observations[agent.id]?.state === 'attention' && live ? 'bg-warning' : live ? 'bg-success' : 'bg-muted-foreground/50'}`} />{pending === 'model' ? t('Applying model…') : live && observations[agent.id]?.state === 'attention' ? t('Needs your response') : live && observations[agent.id]?.state === 'completed' ? t('Turn finished') : live ? t('CLI connected') : t('CLI closed')}<span className="hidden sm:inline">· {t('Independent session')}</span></span>
               {!live ? <Button size="sm" variant="ghost" disabled={!native || Boolean(pending)} onClick={() => void action('open', () => launch(agent))}><RotateCcw className="mr-1 h-3 w-3" />{t('Open agent')}</Button> : <Button size="sm" variant="ghost" className={observations[agent.id]?.state === 'completed' || observations[agent.id]?.state === 'ready' ? 'text-muted-foreground opacity-50 hover:opacity-100' : undefined} disabled={Boolean(pending) && pending !== 'send'} onClick={() => interrupt(agent)}><Square className="mr-1 h-3 w-3" />{t('Interrupt')}</Button>}
+              </div>
             </div>
             <div className="relative flex min-h-0 flex-1 flex-col">
             <div data-chat-viewport="manual" ref={scroll.viewport} onScroll={scroll.onScroll} style={{ overflowAnchor: scroll.detached ? 'auto' : 'none' }} className="min-h-0 flex-1 overflow-y-auto select-text">
-              <div ref={scroll.content} className="mx-auto w-full max-w-3xl space-y-5 px-6 py-6">
+              <div className="px-4 py-6">
+              <div ref={scroll.content} className="mx-auto w-full max-w-3xl space-y-5">
                 {!supportsChat(agent.runtimeType) ? <div className="rounded-lg border border-border p-5"><h3 className="text-sm font-medium">{t('Continue in Code')}</h3><p className="mt-2 text-sm leading-6 text-muted-foreground">{t('This provider’s structured Chat history is not connected yet. Use its interactive terminal to continue this agent.')}</p><Button className="mt-3" variant="outline" onClick={() => setSurface(conversation.id, 'code')}>{t('Open Code')}</Button></div> : <>
                   {!bound && <div role="status" className="flex items-start gap-3 rounded-xl bg-muted/40 px-4 py-3"><Code2 className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" /><p className="text-xs leading-5 text-muted-foreground">{t('Connect this CLI’s history to see its replies here.')}{' '}{agent.runtimeType === 'codex' ? t('Waiting for Codex startup. If an older CLI is waiting for hook review, reopen the agent to load the managed bridge.') : agent.runtimeType === 'antigravity' ? t('Reopen older agents once to enable their dedicated session link, then send a message.') : t('Complete CLI setup in Code and send your first message.')}<button className="ml-2 font-medium text-foreground underline underline-offset-4" onClick={() => setSurface(conversation.id, 'code')}>{t('Open terminal')}</button></p></div>}
                   {hasOlder ? <LoadOlderMessages onLoad={loadOlder} loading={status?.loading} error={status?.pageError} />
@@ -1048,6 +1051,7 @@ export function ManualWorkspace() {
                    {live && observations[agent.id]?.state !== 'completed' && !questions.length && !unresolvedQuestion && !pinnedTurn?.allTools.some(tool => !tool.artifact && tool.status === 'running') && (activity || lastVisible?.role === 'user') && <div role="status" className="flex items-center gap-2 text-xs text-muted-foreground"><Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-primary" /><span className="truncate">{activity ? (activity.failed ? t('{tool} failed', { tool: activity.toolName || t('Tool') }) : t('{tool} · working…', { tool: activity.toolName || t('Tool') })) : t('Thinking…')}</span></div>}
                 </>}
               </div>
+              </div>
             </div>
             </div>
             {scroll.detached && <div className="flex shrink-0 justify-center pb-1"><LatestMessagesButton onClick={scroll.jumpToLatest} /></div>}
@@ -1061,7 +1065,7 @@ export function ManualWorkspace() {
               settled={pinnedTurn?.failed || !live || observation?.state === 'completed' || observation?.state === 'ready'} />}
             {snapshot?.swarm && (snapshot.swarm.members.length > 0 || snapshot.swarm.subagents.length > 0) && (
               <div className="shrink-0 px-4 py-1">
-                <div className="mx-auto max-w-3xl">
+                <div className="mx-auto w-full max-w-3xl">
                   <ManualSwarmPanel
                     key={agent.id}
                     triggerLabel="Swarm"

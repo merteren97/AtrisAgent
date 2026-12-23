@@ -54,23 +54,7 @@ export interface ManualTimelineProps {
   agentName: string;
   working: boolean;
   onInspectSubagent: (id: string) => void;
-}
-
-function findPrimaryTextIndex(group: RichMessage[]): number {
-  let lastTextIndex = -1;
-  for (let i = group.length - 1; i >= 0; i -= 1) {
-    if (group[i].role === 'assistant' && group[i].text.trim().length > 0) {
-      lastTextIndex = i;
-      break;
-    }
-  }
-  if (lastTextIndex < 0 || lastTextIndex === group.length - 1) {
-    return lastTextIndex;
-  }
-  const hasToolsAfterText = group
-    .slice(lastTextIndex + 1)
-    .some((msg) => msg.role === 'tool' || Boolean(msg.tools?.length));
-  return hasToolsAfterText ? -1 : lastTextIndex;
+  onLocalFileLink?: (path: string) => void;
 }
 
 function buildToolFromLegacyMessage(msg: RichMessage): RichToolItem | null {
@@ -92,8 +76,7 @@ function buildToolFromLegacyMessage(msg: RichMessage): RichToolItem | null {
 function buildAssistantTurnGroup(group: RichMessage[]): GroupedManualTurn {
   const firstMessage = group[0];
   const lastMessage = group[group.length - 1];
-  const primaryTextIndex = findPrimaryTextIndex(group);
-  const text = primaryTextIndex >= 0 ? group[primaryTextIndex].text : '';
+  const textParts: string[] = [];
 
   const processSteps: ManualTurnProcessStep[] = [];
   const allTools: RichToolItem[] = [];
@@ -114,25 +97,30 @@ function buildAssistantTurnGroup(group: RichMessage[]): GroupedManualTurn {
       continue;
     }
 
+    const trimmedText = msg.text.trim();
+    if (trimmedText) {
+      textParts.push(trimmedText);
+    }
+
     const thinking = msg.thinking?.trim() ? msg.thinking : undefined;
     const thinkingTokens = thinking ? msg.thinkingTokens : undefined;
     const tools = msg.tools?.length ? msg.tools : undefined;
-    const interimText = i !== primaryTextIndex && msg.text.trim() ? msg.text : undefined;
 
     if (tools) {
       allTools.push(...tools);
     }
 
-    if (thinking || tools || interimText) {
+    if (thinking || tools) {
       processSteps.push({
         id: msg.id,
         ...(thinking ? { thinking } : {}),
         ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
         ...(tools ? { tools } : {}),
-        ...(interimText ? { interimText } : {}),
       });
     }
   }
+
+  const text = textParts.join('\n\n');
 
   let model: string | undefined;
   for (let i = group.length - 1; i >= 0; i -= 1) {
@@ -253,12 +241,14 @@ function ProcessRail({
   working,
   failed,
   onInspectSubagent,
+  onLocalFileLink,
 }: {
   steps: ManualTurnProcessStep[];
   allTools: RichToolItem[];
   working: boolean;
   failed: boolean;
   onInspectSubagent: (id: string) => void;
+  onLocalFileLink?: (path: string) => void;
 }) {
   const { t: mt } = useI18n();
   const [expanded, setExpanded] = useState(false);
@@ -348,11 +338,15 @@ function ProcessRail({
           {steps.map((step) => (
             <div className="process-step" key={step.id} data-testid="process-step">
               {(step.thinking || typeof step.thinkingTokens === 'number') && (
-                <ThinkingStrip thinking={step.thinking} thinkingTokens={step.thinkingTokens} />
+                <ThinkingStrip
+                  thinking={step.thinking}
+                  thinkingTokens={step.thinkingTokens}
+                  onLocalFileLink={onLocalFileLink}
+                />
               )}
               {step.interimText && (
                 <div className="process-step-interim" data-testid="process-step-interim">
-                  <MarkdownView content={step.interimText} />
+                  <MarkdownView content={step.interimText} onLocalFileLink={onLocalFileLink} />
                 </div>
               )}
               {step.tools && step.tools.length > 0 && (
@@ -379,11 +373,13 @@ function AssistantTurnView({
   agentName,
   working,
   onInspectSubagent,
+  onLocalFileLink,
 }: {
   turn: Extract<GroupedManualTurn, { kind: 'assistant_turn' }>;
   agentName: string;
   working: boolean;
   onInspectSubagent: (id: string) => void;
+  onLocalFileLink?: (path: string) => void;
 }) {
   const { t: mt } = useI18n();
   const formattedTime = formatTime(
@@ -425,6 +421,7 @@ function AssistantTurnView({
             working={working}
             failed={Boolean(turn.failed)}
             onInspectSubagent={onInspectSubagent}
+            onLocalFileLink={onLocalFileLink}
           />
         )}
 
@@ -434,7 +431,7 @@ function AssistantTurnView({
             style={{ whiteSpace: 'normal' }}
             data-testid="turn-final-text"
           >
-            <MarkdownView content={turn.text} />
+            <MarkdownView content={turn.text} onLocalFileLink={onLocalFileLink} />
           </div>
         ) : (
           working &&
@@ -455,6 +452,7 @@ export function ManualTimeline({
   agentName,
   working,
   onInspectSubagent,
+  onLocalFileLink,
 }: ManualTimelineProps) {
   const { t: mt } = useI18n();
   const turns = useMemo(() => groupManualMessagesIntoTurns(messages), [messages]);
@@ -482,6 +480,7 @@ export function ManualTimeline({
               message={turn.message}
               agentName={agentName}
               onInspectSubagent={onInspectSubagent}
+              onLocalFileLink={onLocalFileLink}
             />
           );
         }
@@ -494,6 +493,7 @@ export function ManualTimeline({
             agentName={agentName}
             working={working && isLastTurn && !turn.failed}
             onInspectSubagent={onInspectSubagent}
+            onLocalFileLink={onLocalFileLink}
           />
         );
       })}
