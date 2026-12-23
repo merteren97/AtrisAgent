@@ -1000,9 +1000,6 @@ export class ManualConversationStore {
       // Ignore if manual_agents table is unavailable in an isolated harness
     }
 
-    const attachmentsRoot = resolveExistingDirectory(path.join(os.tmpdir(), 'atris-agent-attachments'));
-    if (attachmentsRoot) allowedRoots.add(attachmentsRoot);
-
     for (const brainDir of [
       path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain'),
       path.join(os.homedir(), '.gemini', 'antigravity', 'brain'),
@@ -1097,10 +1094,9 @@ export class ManualConversationStore {
       return fail('Not a supported markdown file.');
     }
 
-    const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
     let fd: number;
     try {
-      fd = fs.openSync(safePath, openFlags);
+      fd = fs.openSync(safePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
     } catch {
       return fail('Markdown file is unavailable.', 404);
     }
