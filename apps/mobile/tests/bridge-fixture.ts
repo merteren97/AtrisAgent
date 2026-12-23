@@ -29,6 +29,8 @@ export const FULL_CAPABILITIES = [
   'planChat',
   'planHandoff',
   'createConversation',
+  'markdownPreview',
+  'workers.approval.v1',
 ] as const;
 
 interface HostState {
@@ -109,6 +111,9 @@ function createFullCapabilityData() {
       name: 'ui-auditor',
       role: 'Visual QA',
       status: 'working' as const,
+      origin: 'native' as const,
+      authority: 'observed' as const,
+      runtimeType: 'antigravity',
       model: 'Claude Sonnet',
       summary: 'Checking contrast and touch targets',
     },
@@ -117,8 +122,41 @@ function createFullCapabilityData() {
       name: 'e2e-runner',
       role: 'Test Engineer',
       status: 'idle' as const,
+      origin: 'native' as const,
+      authority: 'observed' as const,
+      runtimeType: 'antigravity',
       model: 'GPT Terra',
       summary: 'Verified mobile specs',
+    },
+    {
+      id: 'worker-codex',
+      name: 'codex-auditor',
+      role: 'External Auditor',
+      status: 'working' as const,
+      origin: 'managed' as const,
+      authority: 'observed' as const,
+      runtimeType: 'codex',
+      model: 'GPT-6.3-Astra (Medium)',
+      accessMode: 'read-only',
+      task: 'Audit Sprint 7 voice & UI for P0/P1 issues',
+      summary: 'Audit Sprint 7 voice & UI for P0/P1 issues',
+    },
+  ];
+
+  const swarmThreads = [
+    {
+      id: 'native-qa',
+      title: 'Mobile QA & Verification',
+      goal: 'Verify visual polish and automated specs.',
+      origin: 'native' as const,
+      tasks: ['ui-auditor', 'e2e-runner'],
+    },
+    {
+      id: 'cross-cli-workers',
+      title: 'Cross-CLI Subagents',
+      goal: 'Managed external CLI workers with task briefs and live transcripts.',
+      origin: 'managed' as const,
+      tasks: ['codex-auditor'],
     },
   ];
 
@@ -145,6 +183,43 @@ function createFullCapabilityData() {
         createdAt: '2026-12-01T15:12:00Z',
       },
     ],
+    'worker-codex': [
+      {
+        id: 'sw-c1',
+        role: 'user',
+        text: 'Audit Sprint 7 voice & UI for P0/P1 issues',
+        createdAt: '2026-12-01T15:13:00Z',
+      },
+      {
+        id: 'sw-c2',
+        role: 'assistant',
+        text: 'Codex audit complete: no P0 regressions found in mobile voice or chat.',
+        createdAt: '2026-12-01T15:14:00Z',
+      },
+    ],
+  };
+
+  const markdownPreviews: Record<string, { title: string; path: string; content: string }> = {
+    'docs/ROADMAP.md': {
+      title: 'ROADMAP.md',
+      path: 'docs/ROADMAP.md',
+      content: [
+        '# Product Roadmap',
+        '',
+        'Track upcoming milestones and cross-platform parity.',
+        '',
+        'See [docs/PROJECT_MEMORY.md](docs/PROJECT_MEMORY.md) for architecture notes.',
+      ].join('\n'),
+    },
+    'docs/PROJECT_MEMORY.md': {
+      title: 'PROJECT_MEMORY.md',
+      path: 'docs/PROJECT_MEMORY.md',
+      content: [
+        '# Project Memory',
+        '',
+        'Durable decisions and ecosystem invariants for AtrisAgent.',
+      ].join('\n'),
+    },
   };
 
   let changedFiles = [
@@ -204,12 +279,14 @@ function createFullCapabilityData() {
       role: 'assistant',
       model: 'GPT Terra',
       createdAt: '2026-12-01T15:01:00Z',
-      thinking: 'Inspecting **ChatView**, **MissionView**, and **PlanningBoardView** for mobile parity.',
+      thinking:
+        'Inspecting **ChatView**, **MissionView**, and **PlanningBoardView** for mobile parity.\n\n' +
+        'Analyzing hidden reasoning trace details. '.repeat(1500),
       thinkingTokens: 342,
       text: [
         '## Mobile Architecture Summary',
         '',
-        'All core surfaces are wired to typed RPCs:',
+        'All core surfaces are wired to typed RPCs. Review [docs/ROADMAP.md](docs/ROADMAP.md) for release scope:',
         '',
         '```ts',
         'const snapshot = await api.chatSnapshot(agentId);',
@@ -234,6 +311,13 @@ function createFullCapabilityData() {
           status: 'completed',
           output: '\x1b[32mPASS\x1b[0m src/components/MarkdownView.test.ts\r\n\x1b[36m4 tests passed\x1b[0m',
           subagent: 'worker-ui',
+        },
+        {
+          id: 'tool-2',
+          name: 'swarm_wait',
+          title: 'Wait for worker updates',
+          status: 'completed',
+          output: 'All workers reported back.',
         },
       ],
     },
@@ -674,7 +758,14 @@ function createFullCapabilityData() {
           capabilities: [...FULL_CAPABILITIES],
           steer: { canQueue: true, canSteer: true, canInterrupt: true, supportsDeliveryMode: true },
           inbox: inboxItems,
-          swarm: { active: true, title: 'Mobile QA Swarm', workers: swarmWorkers },
+          swarm: {
+            active: true,
+            title: 'Mobile QA Swarm',
+            goal: { title: 'Mobile Parity', line: 'Keep native and Cross-CLI workers visible.' },
+            threads: swarmThreads,
+            workers: swarmWorkers,
+            members: swarmWorkers,
+          },
           messages: allMsgs,
         };
       }
@@ -697,10 +788,23 @@ function createFullCapabilityData() {
         inboxItems = inboxItems.filter((i) => i.id !== inboxId);
         return { ok: true };
       }
+      if (method === 'markdownPreview') {
+        const rawPath = String(params.path || '').replace(/^\.\//, '');
+        const entry = markdownPreviews[rawPath];
+        if (!entry) {
+          throw new Error(`Markdown file not found: ${rawPath}`);
+        }
+        return entry;
+      }
+      if (method === 'workerApprovalsV1') {
+        return { approvals: [] };
+      }
       if (method === 'swarmBoard') {
         return {
           agentId: String(params.agentId || 'a1'),
           title: 'Mobile QA Swarm',
+          goal: { title: 'Mobile Parity', line: 'Keep native and Cross-CLI workers visible.' },
+          threads: swarmThreads,
           members: swarmWorkers,
           subagents: [],
           messages: [

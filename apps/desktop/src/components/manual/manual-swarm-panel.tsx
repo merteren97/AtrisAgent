@@ -1,5 +1,4 @@
-import { useState } from 'react';
-import { Popover } from 'radix-ui';
+import { useEffect, useId, useRef, useState } from 'react';
 import {
   formatCleanModelDisplayName,
   formatRuntimeCliLabel,
@@ -29,7 +28,8 @@ function asRuntimeType(value?: string): RuntimeType | null {
 }
 
 function isManagedWorker(member: ManualSwarmMember): boolean {
-  return member.role !== 'coordinator' && Boolean(member.accessMode || member.runtimeType || member.origin === 'managed');
+  if (member.role === 'coordinator' || member.authority === 'observed') return false;
+  return Boolean(member.accessMode || member.origin === 'managed');
 }
 
 function isMemberDone(member: ManualSwarmMember): boolean {
@@ -97,10 +97,36 @@ export function ManualSwarmPanel({
   const { t, isTurkish } = useI18n();
   const [collapsed, setCollapsed] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const panelId = useId();
   const [stoppingId, setStoppingId] = useState<string | null>(null);
   const [stopError, setStopError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (document.querySelector('[role="dialog"][data-state="open"]')) return;
+      event.stopPropagation();
+      setMenuOpen(false);
+      triggerRef.current?.focus();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [menuOpen]);
   const workers = swarm.members.filter((m) => m.role !== 'coordinator');
-  const workingCount = workers.filter((m) => m.state === 'working' || m.outcome === 'running').length;
+  const nativeWorkers = workers.filter((m) => m.origin !== 'managed');
+  const crossCliWorkers = workers.filter((m) => m.origin === 'managed');
+  const coordinatorMembers = swarm.members.filter((m) => m.role === 'coordinator');
+  const standaloneSubagents = swarm.subagents.filter(
+    (s) => !swarm.members.some((m) => m.conversationId === s.conversationId),
+  );
+  const crossCliStandalone = standaloneSubagents.filter((s) => s.origin === 'managed');
+  const totalWorkerCount = workers.length + standaloneSubagents.length;
+  const totalCrossCliCount = crossCliWorkers.length + crossCliStandalone.length;
+  const hasBothNativeAndCrossCli = nativeWorkers.length > 0 && crossCliWorkers.length > 0;
+  const workingCount = workers.filter((m) => m.state === 'working' || m.outcome === 'running').length
+    + standaloneSubagents.filter((s) => s.outcome === 'running' || s.state === 'alive').length;
   const failedCount = workers.filter((m) => Boolean(m.failed) || m.outcome === 'failed').length;
   const doneCount = workers.filter((m) => isMemberDone(m)).length;
   const waitingCount = workers.filter(
@@ -115,6 +141,7 @@ export function ManualSwarmPanel({
   ).length;
 
   const counts = [
+    totalCrossCliCount ? t('{count} Cross-CLI', { count: totalCrossCliCount }) : null,
     workingCount ? t('{count} working', { count: workingCount }) : null,
     waitingCount ? t('{count} waiting', { count: waitingCount }) : null,
     doneCount ? t('{count} done', { count: doneCount }) : null,
@@ -126,9 +153,6 @@ export function ManualSwarmPanel({
 
   const title = swarm.title || swarm.goal?.title || t('Active Swarm');
 
-  const standaloneSubagents = swarm.subagents.filter(
-    (s) => !swarm.members.some((m) => m.conversationId === s.conversationId),
-  );
   const maxVisible = compact ? 2 : 3;
   const totalItems = swarm.members.length + standaloneSubagents.length;
   const visibleMembers = swarm.members.slice(0, maxVisible);
@@ -207,6 +231,11 @@ export function ManualSwarmPanel({
           {isCoordinator && (
             <span className="shrink-0 rounded bg-primary/15 px-1 text-[9px] font-medium text-primary">
               {t('coord')}
+            </span>
+          )}
+          {!isCoordinator && member.origin === 'managed' && (
+            <span className="shrink-0 rounded border border-primary/25 bg-primary/10 px-1 text-[9px] font-medium text-primary">
+              {t('Cross-CLI')}
             </span>
           )}
           {(member.failed || member.outcome === 'failed') && (
@@ -299,96 +328,140 @@ export function ManualSwarmPanel({
       summaryText ??
       (workers.length === 0 && standaloneSubagents.length > 0
         ? isTurkish
-          ? 'Arşiv'
-          : 'Archive'
-        : isTurkish
-          ? `${workers.length} çalışan · ${workingCount} aktif`
-          : `${workers.length} workers · ${workingCount} active`);
+          ? `Arşiv · ${standaloneSubagents.length} çalışan`
+          : `Archive · ${standaloneSubagents.length} workers`
+        : totalCrossCliCount > 0 && nativeWorkers.length > 0
+          ? isTurkish
+            ? `${totalWorkerCount} çalışan · ${totalCrossCliCount} Çapraz CLI · ${workingCount} aktif`
+            : `${totalWorkerCount} workers · ${totalCrossCliCount} Cross-CLI · ${workingCount} active`
+          : isTurkish
+            ? `${totalWorkerCount} çalışan · ${workingCount} aktif`
+            : `${totalWorkerCount} workers · ${workingCount} active`);
 
     const closeMenu = () => setMenuOpen(false);
 
-    return (
-      <Popover.Root open={menuOpen} onOpenChange={setMenuOpen}>
-        <Popover.Trigger type="button" data-swarm-trigger
-          className="flex w-full min-w-0 items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-left text-xs transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          <Network className="size-4 shrink-0 text-primary" aria-hidden="true" />
-          <span className="shrink-0 font-medium text-foreground">{effectiveLabel}</span>
-          <span className="min-w-0 truncate tabular-nums text-muted-foreground">{effectiveSummary}</span>
-          {failedCount > 0 && (
-            <span className="shrink-0 tabular-nums text-destructive">
-              {failedCount} {isTurkish ? 'hata' : 'failed'}
-            </span>
-          )}
-          <ChevronDown
-            aria-hidden="true"
-            className={`ml-auto size-4 shrink-0 text-muted-foreground transition-transform motion-reduce:transition-none ${menuOpen ? 'rotate-180' : ''}`}
-          />
-        </Popover.Trigger>
-        <Popover.Portal>
-          <Popover.Content
-            role="region"
-            aria-label={t('{title} details', { title: effectiveLabel })}
-            side={dropdownPlacement}
-            sideOffset={6}
-            collisionPadding={8}
-            className="z-50 max-h-[min(18rem,var(--radix-popover-content-available-height))] w-[var(--radix-popover-trigger-width)] overflow-y-auto overscroll-contain rounded-xl border border-border bg-popover p-2.5 text-popover-foreground shadow-lg"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-1.5 text-xs">
-                <span className="truncate font-medium text-foreground">{title}</span>
-                {counts && (
-                  <span className="hidden shrink-0 tabular-nums text-[11px] text-muted-foreground sm:inline">
-                    · {counts}
-                  </span>
-                )}
+    const triggerButton = (
+      <button
+        ref={triggerRef}
+        type="button"
+        data-swarm-trigger
+        aria-expanded={menuOpen}
+        aria-controls={panelId}
+        onClick={() => setMenuOpen((v) => !v)}
+        className="flex w-full min-w-0 items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-left text-xs transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <Network className="size-4 shrink-0 text-primary" aria-hidden="true" />
+        <span className="shrink-0 font-medium text-foreground">{effectiveLabel}</span>
+        <span className="min-w-0 truncate tabular-nums text-muted-foreground">{effectiveSummary}</span>
+        {failedCount > 0 && (
+          <span className="shrink-0 tabular-nums text-destructive">
+            {failedCount} {isTurkish ? 'hata' : 'failed'}
+          </span>
+        )}
+        <ChevronDown
+          aria-hidden="true"
+          className={`ml-auto size-4 shrink-0 text-muted-foreground transition-transform motion-reduce:transition-none ${menuOpen ? 'rotate-180' : ''}`}
+        />
+      </button>
+    );
+
+    const panelContent = menuOpen ? (
+      <div
+        id={panelId}
+        role="region"
+        aria-label={t('{title} details', { title: effectiveLabel })}
+        className={`max-h-[min(18rem,40vh)] w-full overflow-y-auto overscroll-contain rounded-xl border border-border bg-card p-2.5 text-foreground shadow-sm ${
+          dropdownPlacement === 'top' ? 'mb-1.5' : 'mt-1.5'
+        }`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-1.5 text-xs">
+            <span className="truncate font-medium text-foreground">{title}</span>
+            {counts && (
+              <span className="hidden shrink-0 tabular-nums text-[11px] text-muted-foreground sm:inline">
+                · {counts}
+              </span>
+            )}
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+              onClick={() => {
+                closeMenu();
+                onOpenOverview();
+              }}
+            >
+              {t('Roster')}
+            </Button>
+            {(swarm.totalBoardCount > 0 || swarm.members.length > 0) && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-6 gap-1 px-2 text-[11px] tabular-nums"
+                onClick={() => {
+                  closeMenu();
+                  onOpenBoard();
+                }}
+              >
+                <MessageSquareText className="h-3 w-3 text-primary" />
+                {t('Board ({count})', { count: swarm.totalBoardCount })}
+              </Button>
+            )}
+          </div>
+        </div>
+
+        {stopError && (
+          <p role="alert" className="mt-1.5 truncate text-[11px] text-destructive">
+            {stopError}
+          </p>
+        )}
+
+        {totalItems > 0 && (
+          hasBothNativeAndCrossCli ? (
+            <div className="mt-2 space-y-2.5">
+              <div className="space-y-1">
+                <div className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                  {t('Cross-CLI')} ({crossCliWorkers.length})
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {crossCliWorkers.map((member) => renderMemberChip(member, closeMenu))}
+                </div>
               </div>
-              <div className="flex shrink-0 items-center gap-1.5">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  className="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
-                  onClick={() => {
-                    closeMenu();
-                    onOpenOverview();
-                  }}
-                >
-                  {t('Roster')}
-                </Button>
-                {(swarm.totalBoardCount > 0 || swarm.members.length > 0) && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    className="h-6 gap-1 px-2 text-[11px] tabular-nums"
-                    onClick={() => {
-                      closeMenu();
-                      onOpenBoard();
-                    }}
-                  >
-                    <MessageSquareText className="h-3 w-3 text-primary" />
-                    {t('Board ({count})', { count: swarm.totalBoardCount })}
-                  </Button>
-                )}
+              <div className="space-y-1">
+                <div className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                  {t('Native')} ({nativeWorkers.length})
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {coordinatorMembers.map((member) => renderMemberChip(member, closeMenu))}
+                  {nativeWorkers.map((member) => renderMemberChip(member, closeMenu))}
+                </div>
               </div>
+              {standaloneSubagents.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {standaloneSubagents.map((sub) => renderSubagentChip(sub, closeMenu))}
+                </div>
+              )}
             </div>
+          ) : (
+            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+              {swarm.members.map((member) => renderMemberChip(member, closeMenu))}
+              {standaloneSubagents.map((sub) => renderSubagentChip(sub, closeMenu))}
+            </div>
+          )
+        )}
+      </div>
+    ) : null;
 
-            {stopError && (
-              <p role="alert" className="mt-1.5 truncate text-[11px] text-destructive">
-                {stopError}
-              </p>
-            )}
-
-            {totalItems > 0 && (
-              <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                {swarm.members.map((member) => renderMemberChip(member, closeMenu))}
-                {standaloneSubagents.map((sub) => renderSubagentChip(sub, closeMenu))}
-              </div>
-            )}
-          </Popover.Content>
-        </Popover.Portal>
-      </Popover.Root>
+    return (
+      <div className="flex w-full min-w-0 flex-col">
+        {dropdownPlacement === 'top' && panelContent}
+        {triggerButton}
+        {dropdownPlacement === 'bottom' && panelContent}
+      </div>
     );
   }
 

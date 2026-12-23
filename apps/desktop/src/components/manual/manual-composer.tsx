@@ -105,7 +105,7 @@ export function ManualComposer({ agent, agents, live, native, pending, draft, fi
   );
   const canSend = canSendMessage || (slash.local && !pending);
   const submit = () => { if (!slash.intercept() && canSendMessage) onSend(); };
-  return <form title={surface==='planning' ? t('Shift+Enter for a new line')+' · '+t('Drag the handle to resize') : undefined} aria-label={surface === 'manual' ? t('Manual message composer') : t('Planning message composer')} className={`shrink-0 pb-3 pt-2 ${surface === 'planning' ? '@container flex min-h-0 max-h-[60%] flex-col px-2' : 'px-4'}`} onSubmit={event => { event.preventDefault(); if (canSend) submit(); }}>
+  return <form title={surface==='planning' ? t('Shift+Enter for a new line')+' · '+t('Drag the handle to resize') : undefined} aria-label={surface === 'manual' ? t('Manual message composer') : t('Planning message composer')} className={`shrink-0 pb-3 pt-2 ${surface === 'planning' ? '@container flex min-h-0 max-h-[60%] flex-col px-4' : 'px-4'}`} onSubmit={event => { event.preventDefault(); if (canSend) submit(); }}>
     {slash.popup}
     <div className={`relative mx-auto w-full max-w-3xl rounded-2xl border border-input bg-card p-3 shadow-sm transition-colors focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-ring/15 ${surface === 'planning' ? 'flex min-h-0 flex-1 flex-col !p-2 @[440px]:!p-3' : ''}`}>
       {mentionOpen && <div className="absolute bottom-full left-0 z-20 mb-2 w-[min(300px,calc(100vw-2rem))] rounded-lg border border-border bg-popover p-1 shadow-lg"><IntegrationMentionOptions {...integrations} query={mentionQuery} onSelect={chooseIntegration} /></div>}

@@ -750,6 +750,61 @@ try {
     assert.equal(attachmentRes.status, 200);
     assert.equal((await attachmentRes.json()).mimeType, 'image/png');
 
+    // Local markdown preview allowlist + POST /api/manual/markdown-preview endpoint tests
+    fs.mkdirSync(path.join(wsDir, 'docs'), { recursive: true });
+    fs.writeFileSync(path.join(wsDir, 'docs', 'ROADMAP.md'), '# Roadmap\n\n- Milestone 1\n', 'utf8');
+    fs.writeFileSync(path.join(wsDir, 'docs', 'guide.markdown'), '# Guide\n', 'utf8');
+    fs.writeFileSync(path.join(wsDir, 'docs', 'page.mdx'), '# MDX\n', 'utf8');
+    fs.writeFileSync(path.join(wsDir, 'docs', 'binary.md'), Buffer.from([0x23, 0x20, 0x00, 0x62]));
+    fs.writeFileSync(path.join(wsDir, 'docs', 'huge.md'), 'a'.repeat(1024 * 1024 + 1), 'utf8');
+    fs.writeFileSync(path.join(outsideDir, 'secret.md'), '# Secret\n', 'utf8');
+    fs.writeFileSync(path.join(monorepoDir, 'ROOT.md'), '# Root\n', 'utf8');
+    fs.writeFileSync(path.join(siblingRepoDir, 'secret.md'), '# Sibling\n', 'utf8');
+    const brainMd = path.join(agyBrainDir, 'plan.md');
+    fs.writeFileSync(brainMd, '# Plan\n', 'utf8');
+
+    const relMdRes = await post('/markdown-preview', { cwd: wsDir, path: 'docs/ROADMAP.md' });
+    assert.equal(relMdRes.status, 200);
+    const relMdPayload = await relMdRes.json();
+    assert.equal(relMdPayload.title, 'ROADMAP.md');
+    assert.equal(relMdPayload.content, '# Roadmap\n\n- Milestone 1\n');
+
+    const mdFileUri = `file:///${path.join(wsDir, 'docs', 'ROADMAP.md').replace(/\\/g, '/')}#L10-L20`;
+    const uriMdRes = await post('/markdown-preview', { cwd: '', path: mdFileUri });
+    assert.equal(uriMdRes.status, 200);
+    assert.equal((await uriMdRes.json()).title, 'ROADMAP.md');
+
+    const mdxRes = await post('/markdown-preview', { cwd: wsDir, path: 'docs/page.mdx#intro' });
+    assert.equal(mdxRes.status, 200);
+    assert.equal((await mdxRes.json()).title, 'page.mdx');
+
+    const markdownExtRes = await post('/markdown-preview', { cwd: wsDir, path: 'docs/guide.markdown' });
+    assert.equal(markdownExtRes.status, 200);
+
+    const parentRepoMdRes = await post('/markdown-preview', { cwd: '', path: path.join(monorepoDir, 'ROOT.md') });
+    assert.equal(parentRepoMdRes.status, 200);
+
+    const brainMdRes = await post('/markdown-preview', { cwd: '', path: brainMd });
+    assert.equal(brainMdRes.status, 200);
+    assert.equal((await brainMdRes.json()).content, '# Plan\n');
+
+    const siblingMdRes = await post('/markdown-preview', { cwd: subprojectDir, path: path.join(siblingRepoDir, 'secret.md') });
+    assert.equal(siblingMdRes.status, 403);
+    const outsideMdRes = await post('/markdown-preview', { cwd: wsDir, path: path.join(outsideDir, 'secret.md') });
+    assert.equal(outsideMdRes.status, 403);
+    const traversalMdRes = await post('/markdown-preview', { cwd: wsDir, path: '../outside/secret.md' });
+    assert.equal(traversalMdRes.status, 403);
+    const nonMdRes = await post('/markdown-preview', { cwd: wsDir, path: 'notes.txt' });
+    assert.equal(nonMdRes.status, 400);
+    const hugeMdRes = await post('/markdown-preview', { cwd: wsDir, path: 'docs/huge.md' });
+    assert.equal(hugeMdRes.status, 400);
+    const binaryMdRes = await post('/markdown-preview', { cwd: wsDir, path: 'docs/binary.md' });
+    assert.equal(binaryMdRes.status, 400);
+    const missingMdRes = await post('/markdown-preview', { cwd: wsDir, path: 'docs/missing.md' });
+    assert.equal(missingMdRes.status, 404);
+    const ctrlMdRes = await post('/markdown-preview', { cwd: wsDir, path: 'bad\u0000.md' });
+    assert.equal(ctrlMdRes.status, 400);
+
     // Antigravity Swarm & Subagent HTTP routes + revision stability
     const swarmSysDir = path.join(fakeHome, '.gemini', 'antigravity-cli', 'brain', rootSession, '.system_generated');
     const swarmDir = path.join(swarmSysDir, 'swarm');

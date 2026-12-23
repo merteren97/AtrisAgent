@@ -286,21 +286,45 @@ async function run() {
     assert.equal(parsedCard.subagent?.origin, 'managed');
     assert.equal(parsedCard.subagent?.authority, 'controlled');
 
-    // Verify mergeSwarmSummaries preserves native + managed workers and sums latestBoardSeq
+    // Verify mergeSwarmSummaries preserves native + managed workers, sums latestBoardSeq,
+    // keeps native threads intact, adds cross-cli-workers thread, and avoids name collisions.
     const merged = mergeSwarmSummaries(
       {
         title: 'Native Swarm',
-        members: [{ name: 'coordinator', conversationId: 'native-coord', role: 'coordinator', state: 'working' }],
+        goal: { title: 'Main Goal', line: 'Ship safely' },
+        threads: [{ id: 'native-t1', title: 'Core', goal: 'Native work', tasks: ['shared-name'] }],
+        members: [
+          { name: 'coordinator', conversationId: 'native-coord', role: 'coordinator', state: 'working' },
+          { name: 'shared-name', conversationId: 'native-w1', role: 'worker', origin: 'native', state: 'waiting' },
+          { name: 'ext-codex', conversationId: 'ext-cli:11111111-1111-1111-1111-111111111111:1:0', role: 'worker', origin: 'managed', authority: 'observed', runtimeType: 'codex', task: 'Audit diff', state: 'waiting', completedSignaled: true },
+        ],
         subagents: [],
         totalBoardCount: 2,
         latestBoardSeq: 10,
       },
-      swarm,
+      {
+        ...swarm,
+        members: [
+          ...swarm.members,
+          { name: 'shared-name', conversationId: 'managed-w1', role: 'worker', origin: 'managed', authority: 'controlled', runtimeType: 'claude_code', task: 'Managed check', state: 'waiting' },
+        ],
+      },
     );
     assert.ok(merged);
-    assert.equal(merged.members.length, 2);
+    assert.equal(merged.goal?.title, 'Main Goal');
+    assert.equal(merged.members.filter((m) => m.name === 'shared-name').length, 2, 'Native and managed workers with same name remain distinct');
     assert.equal(merged.totalBoardCount, 6);
     assert.equal(merged.latestBoardSeq, 14, 'latestBoardSeq sums native + managed so managed updates always surface');
+    assert.equal(merged.threads?.[0].id, 'native-t1', 'Native thread order and contents are preserved');
+    const crossCliThread = merged.threads?.find((t) => t.id === 'cross-cli-workers');
+    assert.ok(crossCliThread, 'Cross-CLI workstream thread is appended');
+    assert.equal(crossCliThread.origin, 'managed');
+    assert.ok(crossCliThread.tasks.includes('codex-worker'));
+    assert.ok(crossCliThread.tasks.includes('ext-codex'));
+    assert.ok(crossCliThread.tasks.includes('shared-name'));
+    assert.ok(swarm.subagents.some((s) => Boolean(s.task)), 'Managed swarm subagents carry task description');
+    assert.equal(swarm.threads?.[0].id, 'cross-cli-workers');
+    assert.equal(swarm.threads?.[0].origin, 'managed');
 
     // Verify enriched fields on readSwarmState (runtimeType, accessMode)
     const workerMember = swarm.members.find((m) => m.name === 'codex-worker');

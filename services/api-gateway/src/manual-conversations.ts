@@ -963,10 +963,95 @@ export class ManualConversationStore {
     }
     return { mimeType, dataBase64: buffer.toString('base64') };
   }
+  readAllowedMarkdownPreview(cwd: string | undefined, rawPath: string): { title: string; path: string; content: string } {
+    const stripped = normalizeAllowedMarkdownInput(rawPath);
+    const realCwd = resolveExistingDirectory(cwd);
+    let candidateInput: string;
+    if (path.isAbsolute(stripped)) {
+      candidateInput = path.resolve(stripped);
+    } else {
+      if (!realCwd) return fail('Project is unavailable.', 404);
+      candidateInput = path.resolve(realCwd, stripped);
+    }
+    let candidate: string;
+    try {
+      candidate = fs.realpathSync(candidateInput);
+    } catch {
+      return fail('Markdown file is unavailable.', 404);
+    }
+
+    const allowedRoots = new Set<string>();
+    const gitParentRoots = new Set<string>();
+    if (realCwd) allowedRoots.add(realCwd);
+
+    try {
+      const workspaceRows = this.sqlite.prepare('SELECT path FROM workspaces').all() as Array<{ path: string }>;
+      for (const row of workspaceRows) {
+        const wsReal = resolveExistingDirectory(row.path);
+        if (!wsReal) continue;
+        allowedRoots.add(wsReal);
+        const parent = path.dirname(wsReal);
+        if (parent !== wsReal && fs.existsSync(path.join(parent, '.git'))) {
+          const parentReal = resolveExistingDirectory(parent);
+          // Only allow files directly at the parent git root so a shared parent .git does not expose sibling directories.
+          if (parentReal) gitParentRoots.add(parentReal);
+        }
+      }
+    } catch {
+      // Ignore if workspaces table is unavailable in an isolated harness
+    }
+
+    const attachmentsRoot = resolveExistingDirectory(path.join(os.tmpdir(), 'atris-agent-attachments'));
+    if (attachmentsRoot) allowedRoots.add(attachmentsRoot);
+
+    for (const brainDir of [
+      path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain'),
+      path.join(os.homedir(), '.gemini', 'antigravity', 'brain'),
+    ]) {
+      const realBrainDir = resolveExistingDirectory(brainDir);
+      if (realBrainDir) allowedRoots.add(realBrainDir);
+    }
+
+    const candidateDir = path.dirname(candidate);
+    const matchesDir = (a: string, b: string) => process.platform === 'win32'
+      ? a.toLowerCase() === b.toLowerCase()
+      : a === b;
+    const allowed = Array.from(allowedRoots).some(root => isInsideAllowedRoot(root, candidate))
+      || Array.from(gitParentRoots).some(root => matchesDir(candidateDir, root));
+    if (!allowed) return fail('Markdown file is outside allowed project directories.', 403);
+
+    const extension = path.extname(candidate).toLowerCase();
+    if (!SUPPORTED_MARKDOWN_EXTENSIONS.has(extension)) {
+      return fail('Not a supported markdown file.');
+    }
+
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(candidate);
+    } catch {
+      return fail('Markdown file is unavailable.', 404);
+    }
+    if (!stat.isFile() || stat.size > MARKDOWN_PREVIEW_MAX_BYTES) {
+      return fail('Markdown file is unavailable or exceeds 1 MB.');
+    }
+
+    let buffer: Buffer;
+    try {
+      buffer = fs.readFileSync(candidate);
+    } catch {
+      return fail('Markdown file is unavailable.', 404);
+    }
+    if (buffer.includes(0)) {
+      return fail('Binary files cannot be previewed as markdown.');
+    }
+    return { title: path.basename(candidate), path: candidate, content: buffer.toString('utf8') };
+  }
 }
 
 const IMAGE_PREVIEW_MAX_BYTES = 8 * 1024 * 1024;
 const SUPPORTED_IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
+const MARKDOWN_PREVIEW_MAX_BYTES = 1024 * 1024;
+const SUPPORTED_MARKDOWN_EXTENSIONS = new Set(['.md', '.markdown', '.mdx']);
 
 function resolveExistingDirectory(dirPath?: string): string | undefined {
   if (!dirPath || !dirPath.trim()) return undefined;
@@ -1001,6 +1086,31 @@ function normalizeAllowedImageInput(rawPath: string): string {
   stripped = stripped.replace(/(\.(?:png|jpe?g|webp|gif))[?#].*$/i, '$1').trim();
   if (!stripped || /[\u0000-\u001f\u007f]/.test(stripped)) {
     return fail('Invalid image path.');
+  }
+  return stripped;
+}
+
+function normalizeAllowedMarkdownInput(rawPath: string): string {
+  if (!rawPath || rawPath.length > 2048 || /[\u0000-\u001f\u007f]/.test(rawPath)) {
+    return fail('Invalid markdown path.');
+  }
+  let stripped = rawPath.trim();
+  if (/^file:\/\//i.test(stripped)) {
+    let afterScheme = stripped.slice(7);
+    if (/^localhost\//i.test(afterScheme)) afterScheme = afterScheme.slice(9);
+    const withoutLeadingSlashOnDrive = /^\/[a-zA-Z]:/.test(afterScheme) ? afterScheme.slice(1) : afterScheme;
+    try {
+      stripped = decodeURIComponent(withoutLeadingSlashOnDrive);
+    } catch {
+      return fail('Invalid markdown path.');
+    }
+  }
+  stripped = stripped
+    .replace(/(\.(?:md|markdown|mdx))[?#].*$/i, '$1')
+    .replace(/#L\d+(?:-L?\d+)?$/i, '')
+    .trim();
+  if (!stripped || /[\u0000-\u001f\u007f]/.test(stripped)) {
+    return fail('Invalid markdown path.');
   }
   return stripped;
 }
@@ -1171,12 +1281,21 @@ export function sanitizeSnapshotSwarm(swarm: ManualSwarmSummary): ManualSwarmSum
       ...(threadTitle !== undefined ? { threadTitle } : {}),
     };
   });
+  const subagents = (swarm.subagents || []).map((sub) => {
+    const task = sub.task !== undefined ? sanitizePublicText(sub.task, 400) : undefined;
+    return {
+      ...sub,
+      role: sanitizePublicText(sub.role, 120) ?? sub.role,
+      ...(task !== undefined ? { task } : {}),
+    };
+  });
   return {
     ...swarm,
     ...(title !== undefined ? { title } : {}),
     ...(goal ? { goal } : {}),
     ...(threads ? { threads } : {}),
     members,
+    subagents,
   };
 }
 
@@ -1550,6 +1669,7 @@ export function installManualConversations(app: Application, sqlite: Database.Da
     res.status(204).end();
   }));
   app.post('/api/manual/image-preview', route((req, res) => res.json(store.readAllowedImagePreview(typeof req.body?.cwd === 'string' ? req.body.cwd : undefined, required(req.body?.path, 'image path', 2048)))));
+  app.post('/api/manual/markdown-preview', route((req, res) => res.json(store.readAllowedMarkdownPreview(typeof req.body?.cwd === 'string' ? req.body.cwd : undefined, required(req.body?.path, 'markdown path', 2048)))));
   app.patch('/api/manual/conversations/:conversationId', route((req, res) => {
     res.json(store.rename(idParam(req, 'conversationId'), required(req.body?.title, 'title')));
   }));

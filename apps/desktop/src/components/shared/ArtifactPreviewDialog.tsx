@@ -6,8 +6,9 @@ import type {
   WorkerModelSource,
   WorkerOrigin,
 } from '@atris-agent-code/domain';
-import { FileText } from 'lucide-react';
+import { ArrowLeft, FileText, Loader2 } from 'lucide-react';
 import { MarkdownContent, normalizeFileUri } from '@/components/chat/markdown-content';
+import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { useI18n } from '@/stores/language-store';
 
@@ -16,6 +17,8 @@ export interface SharedToolArtifact {
   summary?: string;
   path?: string;
   content?: string;
+  loading?: boolean;
+  error?: string;
 }
 
 export interface SharedToolItem {
@@ -83,24 +86,56 @@ export function ArtifactPreviewDialog({
   cwd,
   onClose,
   onLocalFileLink,
+  canGoBack,
+  onBack,
 }: {
   artifact: SharedToolArtifact | null;
   cwd?: string;
   onClose: () => void;
   onLocalFileLink?: (path: string) => void;
+  canGoBack?: boolean;
+  onBack?: () => void;
 }) {
   const { t } = useI18n();
   return (
     <Dialog open={Boolean(artifact)} onOpenChange={(open) => { if (!open) onClose(); }}>
       <DialogContent className="flex max-h-[85vh] w-[min(900px,calc(100vw-2rem))] max-w-none flex-col overflow-hidden sm:max-w-none">
         <DialogHeader>
-          <DialogTitle className="pr-8 text-base">{artifact?.title}</DialogTitle>
+          <div className="flex items-center gap-2 pr-8">
+            {canGoBack && onBack && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="h-7 w-7 shrink-0"
+                aria-label={t('Back')}
+                title={t('Back')}
+                onClick={onBack}
+              >
+                <ArrowLeft className="h-4 w-4" />
+              </Button>
+            )}
+            <DialogTitle className="min-w-0 truncate text-base">{artifact?.title}</DialogTitle>
+          </div>
           {artifact?.path && (
             <DialogDescription className="truncate text-xs">{artifact.path}</DialogDescription>
           )}
         </DialogHeader>
         <div className="min-h-0 flex-1 overflow-y-auto pr-1 text-sm leading-relaxed">
-          {artifact?.content ? (
+          {artifact?.loading ? (
+            <div role="status" className="flex flex-col items-center justify-center gap-2 py-10 text-muted-foreground">
+              <Loader2 className="h-5 w-5 animate-spin text-primary" />
+              <p className="text-xs">{t('Loading document…')}</p>
+            </div>
+          ) : artifact?.error ? (
+            <div role="alert" className="flex flex-col items-center justify-center gap-2 py-10 text-center text-muted-foreground">
+              <FileText className="h-8 w-8 opacity-40" />
+              <p className="text-xs text-destructive">{artifact.error}</p>
+              {artifact.path && (
+                <p className="max-w-full truncate font-mono text-[11px] opacity-80">{artifact.path}</p>
+              )}
+            </div>
+          ) : artifact?.content ? (
             <MarkdownContent
               content={artifact.content}
               cwd={cwd}

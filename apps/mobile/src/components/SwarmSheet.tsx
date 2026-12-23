@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, ChevronRight, RefreshCw, Users } from 'lucide-react';
 import type { MobileMessage, MobileSwarmWorker } from '@atris-agent-code/remote';
 import { api } from '../api';
@@ -10,6 +10,7 @@ export interface SwarmSheetProps {
   agentId: string;
   initialWorkerId?: string;
   onClose: () => void;
+  onLocalFileLink?: (path: string) => void;
 }
 
 interface BoardMessage {
@@ -19,10 +20,35 @@ interface BoardMessage {
   time?: string;
 }
 
+export interface SwarmWorkerItem extends MobileSwarmWorker {
+  origin?: 'native' | 'managed';
+  authority?: 'observed' | 'controlled';
+  runtimeType?: string;
+  accessMode?: string;
+  task?: string;
+  failed?: boolean;
+  error?: string;
+}
+
+export interface SwarmThread {
+  id: string;
+  title: string;
+  goal?: string;
+  origin?: 'native' | 'managed';
+  tasks: string[];
+}
+
+export interface SwarmGoal {
+  title: string;
+  line: string;
+}
+
 interface SwarmBoardWithMessages {
   title?: string;
   active: boolean;
-  workers: MobileSwarmWorker[];
+  goal?: SwarmGoal;
+  threads: SwarmThread[];
+  workers: SwarmWorkerItem[];
   messages: BoardMessage[];
 }
 
@@ -31,20 +57,52 @@ const rec = (v: unknown): Record<string, unknown> =>
   v && typeof v === 'object' ? (v as Record<string, unknown>) : {};
 const STATUSES = ['idle', 'working', 'waiting', 'error', 'stopped'] as const;
 
-function toWorker(raw: unknown, idx: number): MobileSwarmWorker | null {
+function toWorker(raw: unknown): SwarmWorkerItem | null {
   const r = rec(raw);
   const name = str(r.name) ?? str(r.id) ?? str(r.conversationId);
   if (!name) return null;
   const id = str(r.id) ?? str(r.conversationId) ?? name;
   const status = STATUSES.find((s) => s === r.status) ?? 'idle';
-  void idx;
+  const summary = str(r.summary);
+  const task = str(r.task) ?? summary;
+  const originRaw = str(r.origin);
+  const origin: 'native' | 'managed' | undefined =
+    originRaw === 'managed' || originRaw === 'native' ? originRaw : undefined;
+  const authorityRaw = str(r.authority);
+  const authority: 'observed' | 'controlled' | undefined =
+    authorityRaw === 'observed' || authorityRaw === 'controlled' ? authorityRaw : undefined;
   return {
     id,
     name,
     role: str(r.role),
     model: str(r.model),
     status,
-    summary: str(r.summary),
+    summary,
+    ...(origin ? { origin } : {}),
+    ...(authority ? { authority } : {}),
+    ...(str(r.runtimeType) ? { runtimeType: str(r.runtimeType) } : {}),
+    ...(str(r.accessMode) ? { accessMode: str(r.accessMode) } : {}),
+    ...(task ? { task } : {}),
+    ...(r.failed === true ? { failed: true } : {}),
+    ...(str(r.error) ? { error: str(r.error) } : {}),
+  };
+}
+
+function toThread(raw: unknown, idx: number): SwarmThread | null {
+  const r = rec(raw);
+  const id = str(r.id) ?? str(r.title) ?? `thread-${idx}`;
+  const title = str(r.title) ?? id;
+  const originRaw = str(r.origin);
+  const origin = originRaw === 'managed' || originRaw === 'native' ? originRaw : undefined;
+  const tasks = Array.isArray(r.tasks)
+    ? r.tasks.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+    : [];
+  return {
+    id,
+    title,
+    ...(str(r.goal) ? { goal: str(r.goal) } : {}),
+    ...(origin ? { origin } : {}),
+    tasks,
   };
 }
 
@@ -57,9 +115,9 @@ export function normalizeSwarmBoardResponse(raw: unknown): SwarmBoardWithMessage
     if (Array.isArray(r.subagents)) source = source.concat(r.subagents);
   }
   const seen = new Set<string>();
-  const workers: MobileSwarmWorker[] = [];
-  source.forEach((item, i) => {
-    const w = toWorker(item, i);
+  const workers: SwarmWorkerItem[] = [];
+  source.forEach((item) => {
+    const w = toWorker(item);
     if (!w || seen.has(w.id)) return;
     seen.add(w.id);
     workers.push(w);
@@ -68,6 +126,21 @@ export function normalizeSwarmBoardResponse(raw: unknown): SwarmBoardWithMessage
     typeof r.active === 'boolean'
       ? r.active
       : workers.some((w) => w.status === 'working' || w.status === 'waiting');
+
+  const rawGoal = rec(r.goal);
+  const goalTitle = str(rawGoal.title);
+  const goalLine = str(rawGoal.line);
+  const goal: SwarmGoal | undefined =
+    goalTitle || goalLine ? { title: goalTitle ?? '', line: goalLine ?? '' } : undefined;
+
+  const threads: SwarmThread[] = [];
+  if (Array.isArray(r.threads)) {
+    r.threads.forEach((item, i) => {
+      const thread = toThread(item, i);
+      if (thread) threads.push(thread);
+    });
+  }
+
   const messages: BoardMessage[] = [];
   if (Array.isArray(r.messages)) {
     r.messages.forEach((item, i) => {
@@ -84,15 +157,35 @@ export function normalizeSwarmBoardResponse(raw: unknown): SwarmBoardWithMessage
       });
     });
   }
-  return { title: str(r.title), active, workers, messages };
+  return {
+    title: str(r.title),
+    active,
+    ...(goal ? { goal } : {}),
+    threads,
+    workers,
+    messages,
+  };
 }
 
-export function SwarmSheet({ agentId, initialWorkerId, onClose }: SwarmSheetProps) {
+function workerStatusClass(status: SwarmWorkerItem['status']): string {
+  if (status === 'working') return 'status-working';
+  if (status === 'waiting') return 'status-waiting';
+  if (status === 'error') return 'status-error';
+  return 'status-idle';
+}
+
+export function SwarmSheet({
+  agentId,
+  initialWorkerId,
+  onClose,
+  onLocalFileLink,
+}: SwarmSheetProps) {
   const { t } = useI18n();
   const [board, setBoard] = useState<SwarmBoardWithMessages | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [selectedWorker, setSelectedWorker] = useState<MobileSwarmWorker | null>(null);
+  const [tab, setTab] = useState<'overview' | 'board'>('overview');
+  const [selectedWorker, setSelectedWorker] = useState<SwarmWorkerItem | null>(null);
   const [workerMessages, setWorkerMessages] = useState<MobileMessage[]>([]);
   const [workerLoading, setWorkerLoading] = useState(false);
   const [workerError, setWorkerError] = useState('');
@@ -145,16 +238,90 @@ export function SwarmSheet({ agentId, initialWorkerId, onClose }: SwarmSheetProp
   }, [agentId, selectedWorker]);
 
   const workers = board?.workers ?? [];
+  const threads = board?.threads ?? [];
   const feed = board?.messages ?? [];
+
+  const { threadGroups, ungroupedManaged, ungroupedNative, ungroupedAll } = useMemo(() => {
+    const claimedIds = new Set<string>();
+    const groups = threads.map((thread) => {
+      const taskSet = new Set(thread.tasks);
+      const matched = workers.filter((w) => taskSet.has(w.id) || taskSet.has(w.name));
+      matched.forEach((w) => claimedIds.add(w.id));
+      return { thread, workers: matched };
+    });
+    const remaining = workers.filter((w) => !claimedIds.has(w.id));
+    const managed = remaining.filter((w) => w.origin === 'managed');
+    const native = remaining.filter((w) => w.origin !== 'managed');
+    return {
+      threadGroups: groups,
+      ungroupedManaged: managed,
+      ungroupedNative: native,
+      ungroupedAll: remaining,
+    };
+  }, [threads, workers]);
+
+  const renderWorkerRow = (worker: SwarmWorkerItem) => {
+    const metaParts = [worker.runtimeType, worker.model, worker.role].filter(
+      Boolean,
+    );
+    const taskLine = worker.task || worker.summary;
+
+    return (
+      <button
+        type="button"
+        key={worker.id}
+        className="swarm-worker-row"
+        style={{ width: '100%', textAlign: 'left', padding: '12px 14px', minHeight: 44 }}
+        onClick={() => setSelectedWorker(worker)}
+      >
+        <div style={{ minWidth: 0, flex: 1, display: 'grid', gap: 3 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <Users size={14} aria-hidden="true" />
+            <strong>{worker.name}</strong>
+            {worker.origin === 'managed' && (
+              <span className="badge-cross-cli">
+                {t('manual.crossCli')}
+              </span>
+            )}
+            {worker.accessMode && (
+              <span className="badge-access">{worker.accessMode}</span>
+            )}
+          </div>
+          {metaParts.length > 0 && (
+            <span className="swarm-worker-meta" style={{ fontSize: 11, color: 'var(--muted-fg)' }}>
+              {metaParts.join(' · ')}
+            </span>
+          )}
+          {taskLine && (
+            <span className="swarm-worker-task">{taskLine}</span>
+          )}
+          {(worker.failed || worker.error) && (
+            <span className="swarm-worker-error" style={{ fontSize: 11, color: 'hsl(var(--destructive))' }}>
+              {worker.error || t('manual.failed')}
+            </span>
+          )}
+        </div>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+          <span className={`status ${workerStatusClass(worker.status)}`}>
+            <i />
+            {worker.status}
+          </span>
+          <ChevronRight size={16} aria-hidden="true" />
+        </div>
+      </button>
+    );
+  };
 
   return (
     <Sheet
       title={selectedWorker ? selectedWorker.name : board?.title || t('manual.swarm')}
       subtitle={
         selectedWorker
-          ? [selectedWorker.role, selectedWorker.model].filter(Boolean).join(' · ')
+          ? [selectedWorker.runtimeType, selectedWorker.role, selectedWorker.model]
+              .filter(Boolean)
+              .join(' · ')
           : board
-            ? `${workers.length} workers · ${board.active ? 'Active' : 'Idle'}`
+            ? `${workers.length} ${t('manual.workers')} · ${board.active ? t('manual.active') : 'Idle'}`
             : undefined
       }
       onClose={onClose}
@@ -165,6 +332,7 @@ export function SwarmSheet({ agentId, initialWorkerId, onClose }: SwarmSheetProp
           <button
             type="button"
             className="back-link"
+            style={{ minHeight: 44 }}
             onClick={() => {
               setSelectedWorker(null);
               setWorkerMessages([]);
@@ -172,8 +340,18 @@ export function SwarmSheet({ agentId, initialWorkerId, onClose }: SwarmSheetProp
             }}
           >
             <ArrowLeft size={16} aria-hidden="true" />
-            <span>All workers</span>
+            <span>{t('manual.allWorkers')}</span>
           </button>
+          <div className="swarm-transcript-meta" style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            <span className={`status ${workerStatusClass(selectedWorker.status)}`}>
+              <i />
+              {selectedWorker.status}
+            </span>
+            {selectedWorker.model && <span className="chat-context-pill">{selectedWorker.model}</span>}
+            {selectedWorker.origin === 'managed' && (
+              <span className="badge-cross-cli">{t('manual.crossCli')}</span>
+            )}
+          </div>
           {workerError && (
             <p role="alert" className="sheet-error">
               {workerError}
@@ -184,7 +362,12 @@ export function SwarmSheet({ agentId, initialWorkerId, onClose }: SwarmSheetProp
             <p className="empty-state">No messages recorded for this worker yet.</p>
           )}
           {workerMessages.map((msg, idx) => (
-            <MessageBubble key={msg.id ?? idx} message={msg} agentName={selectedWorker.name} />
+            <MessageBubble
+              key={msg.id ?? idx}
+              message={msg}
+              agentName={selectedWorker.name}
+              onLocalFileLink={onLocalFileLink}
+            />
           ))}
         </div>
       ) : (
@@ -192,7 +375,7 @@ export function SwarmSheet({ agentId, initialWorkerId, onClose }: SwarmSheetProp
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <span className={`status ${board?.active ? 'status-working' : 'status-idle'}`}>
               <i />
-              {board?.active ? 'Swarm active' : 'Swarm idle'}
+              {board?.active ? t('manual.swarmActive') : t('manual.swarmIdle')}
             </span>
             <button
               type="button"
@@ -204,6 +387,27 @@ export function SwarmSheet({ agentId, initialWorkerId, onClose }: SwarmSheetProp
             </button>
           </div>
 
+          <div className="segmented" role="tablist" aria-label={t('manual.swarm')}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'overview'}
+              className={`segment ${tab === 'overview' ? 'is-active' : ''}`}
+              onClick={() => setTab('overview')}
+            >
+              {t('manual.overview')}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'board'}
+              className={`segment ${tab === 'board' ? 'is-active' : ''}`}
+              onClick={() => setTab('board')}
+            >
+              {t('manual.boardFeed')} ({feed.length})
+            </button>
+          </div>
+
           {error && (
             <p role="alert" className="sheet-error">
               {error}
@@ -212,66 +416,113 @@ export function SwarmSheet({ agentId, initialWorkerId, onClose }: SwarmSheetProp
 
           {loading && !board && <p className="empty-state">Loading swarm board…</p>}
 
-          {board && (
-            <>
-              <section>
-                <div className="section-heading" style={{ marginTop: 4 }}>
-                  <h2>
-                    Workers <span>{workers.length}</span>
-                  </h2>
+          {board && tab === 'overview' && (
+            <div style={{ display: 'grid', gap: 14 }}>
+              {board.goal && (board.goal.title || board.goal.line) && (
+                <div className="memory-note" style={{ marginTop: 0 }}>
+                  {board.goal.title && <strong>{board.goal.title}</strong>}
+                  {board.goal.line && (
+                    <p style={{ margin: '4px 0 0', fontSize: 12, color: 'var(--muted-fg)' }}>
+                      {board.goal.line}
+                    </p>
+                  )}
                 </div>
-                {workers.length === 0 ? (
-                  <p className="empty-state">No workers in this swarm.</p>
-                ) : (
-                  <div className="workspace-items">
-                    {workers.map((worker) => (
-                      <button
-                        type="button"
-                        key={worker.id}
-                        className="workspace-item"
-                        style={{ width: '100%', textAlign: 'left', padding: '12px 14px' }}
-                        onClick={() => setSelectedWorker(worker)}
-                      >
-                        <div style={{ minWidth: 0, flex: 1 }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                            <Users size={14} aria-hidden="true" />
-                            <strong>{worker.name}</strong>
-                          </div>
-                          <span style={{ display: 'block', marginTop: 3 }}>
-                            {[worker.model, worker.role, worker.summary].filter(Boolean).join(' · ') || worker.status}
-                          </span>
-                        </div>
-                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
-                          <span className={`status status-${worker.status === 'working' ? 'working' : worker.status === 'waiting' ? 'waiting' : worker.status === 'error' ? 'error' : 'idle'}`}>
-                            <i />
-                            {worker.status}
-                          </span>
-                          <ChevronRight size={16} aria-hidden="true" />
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </section>
+              )}
 
-              {feed.length > 0 && (
-                <section>
-                  <div className="section-heading" style={{ marginTop: 8 }}>
+              {threadGroups.length > 0 && (
+                <section style={{ display: 'grid', gap: 10 }}>
+                  <div className="section-heading" style={{ marginTop: 2 }}>
                     <h2>
-                      Board feed <span>{feed.length}</span>
+                      {t('manual.workstreams')} <span>{threadGroups.length}</span>
                     </h2>
                   </div>
-                  <div style={{ display: 'grid', gap: 8 }}>
-                    {feed.map((item, idx) => (
-                      <article className="memory-note" key={`${item.id}-${idx}`} style={{ marginTop: 0 }}>
-                        {item.sender && <strong>{item.sender}</strong>}
-                        {item.text && <p style={{ margin: '4px 0 0', fontSize: 12 }}>{item.text}</p>}
-                      </article>
-                    ))}
-                  </div>
+                  {threadGroups.map(({ thread, workers: threadWorkers }) => (
+                    <div
+                      key={thread.id}
+                      className={`swarm-workstream-card ${thread.origin === 'managed' ? 'swarm-workstream-card--cross-cli' : ''}`}
+                    >
+                      <div className="swarm-workstream-header">
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <strong>{thread.title}</strong>
+                          {thread.origin === 'managed' && (
+                            <span className="badge-cross-cli">
+                              {t('manual.crossCli')}
+                            </span>
+                          )}
+                        </div>
+                        {thread.goal && (
+                          <p style={{ margin: '4px 0 0', fontSize: 12, color: 'var(--muted-fg)' }}>
+                            {thread.goal}
+                          </p>
+                        )}
+                      </div>
+                      {threadWorkers.length > 0 && (
+                        <div className="workspace-items">
+                          {threadWorkers.map(renderWorkerRow)}
+                        </div>
+                      )}
+                    </div>
+                  ))}
                 </section>
               )}
-            </>
+
+              {ungroupedManaged.length > 0 && ungroupedNative.length > 0 ? (
+                <>
+                  <section>
+                    <div className="section-heading" style={{ marginTop: 4 }}>
+                      <h2>
+                        {t('manual.crossCli')} <span>{ungroupedManaged.length}</span>
+                      </h2>
+                    </div>
+                    <div className="workspace-items">{ungroupedManaged.map(renderWorkerRow)}</div>
+                  </section>
+                  <section>
+                    <div className="section-heading" style={{ marginTop: 4 }}>
+                      <h2>
+                        {t('manual.native')} <span>{ungroupedNative.length}</span>
+                      </h2>
+                    </div>
+                    <div className="workspace-items">{ungroupedNative.map(renderWorkerRow)}</div>
+                  </section>
+                </>
+              ) : (
+                (ungroupedAll.length > 0 || threadGroups.length === 0) && (
+                  <section>
+                    <div className="section-heading" style={{ marginTop: 4 }}>
+                      <h2>
+                        {t('manual.workers')} <span>{ungroupedAll.length}</span>
+                      </h2>
+                    </div>
+                    {ungroupedAll.length === 0 ? (
+                      <p className="empty-state">No workers in this swarm.</p>
+                    ) : (
+                      <div className="workspace-items">{ungroupedAll.map(renderWorkerRow)}</div>
+                    )}
+                  </section>
+                )
+              )}
+            </div>
+          )}
+
+          {board && tab === 'board' && (
+            <section>
+              {feed.length === 0 ? (
+                <p className="empty-state">No board messages yet.</p>
+              ) : (
+                <div style={{ display: 'grid', gap: 8 }}>
+                  {feed.map((item, idx) => (
+                    <article className="memory-note" key={`${item.id}-${idx}`} style={{ marginTop: 0 }}>
+                      {item.sender && <strong>{item.sender}</strong>}
+                      {item.text && (
+                        <p style={{ margin: '4px 0 0', fontSize: 12, whiteSpace: 'pre-wrap' }}>
+                          {item.text}
+                        </p>
+                      )}
+                    </article>
+                  ))}
+                </div>
+              )}
+            </section>
           )}
         </div>
       )}

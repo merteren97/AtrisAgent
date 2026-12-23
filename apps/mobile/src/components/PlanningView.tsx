@@ -19,6 +19,7 @@ import { api } from '../api';
 import type { ConnectionState } from '../connection-manager';
 import { useI18n } from '../i18n';
 import { ConnectionBanner } from './ConnectionBanner';
+import { MarkdownPreviewSheet } from './MarkdownPreviewSheet';
 import { extractHeadings, MarkdownView } from './MarkdownView';
 import { PlanningBoardView } from './PlanningBoardView';
 import { Sheet } from './Sheet';
@@ -149,6 +150,7 @@ export function PlanningView({
   const [handoffTarget, setHandoffTarget] = useState<'manual' | 'orchestrator'>('manual');
   const [handoffBusy, setHandoffBusy] = useState(false);
   const [handoffError, setHandoffError] = useState<string | null>(null);
+  const [previewMdPath, setPreviewMdPath] = useState<string | null>(null);
 
   const loadBoard = useCallback(async () => {
     if (!supportsBoard) return;
@@ -562,7 +564,10 @@ export function PlanningView({
               </div>
             ) : docContent ? (
               <div className="board-card">
-                <MarkdownView content={docContent} />
+                <MarkdownView
+                  content={docContent}
+                  onLocalFileLink={(p) => setPreviewMdPath(p)}
+                />
               </div>
             ) : (
               <div className="empty-state">
@@ -667,7 +672,10 @@ export function PlanningView({
                           </span>
                         )}
                       </div>
-                      <MarkdownView content={body} />
+                      <MarkdownView
+                        content={body}
+                        onLocalFileLink={(p) => setPreviewMdPath(p)}
+                      />
                     </div>
                   );
                 })}
@@ -992,6 +1000,14 @@ export function PlanningView({
             </button>
           </div>
         </Sheet>
+      )}
+
+      {previewMdPath && (
+        <MarkdownPreviewSheet
+          path={previewMdPath}
+          workspaceId={workspaceId}
+          onClose={() => setPreviewMdPath(null)}
+        />
       )}
     </div>
   );

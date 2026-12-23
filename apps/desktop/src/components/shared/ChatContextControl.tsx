@@ -16,7 +16,7 @@ export function ChatContextControl({entries,error,prepare,disabled,scopeId}:{
   const [open,setOpen]=useState(false);
   const [copy,setCopy]=useState<'ok'|'error'>();
   const checkpoint=useMemo(()=>chatCheckpoint(entries,error),[entries,error]);
-  const {chars,calls,completed,uncertain,duplicates,readBytes,invalidArgument,large}=checkpoint;
+  const {chars,thinkingChars,calls,completed,uncertain,duplicates,readBytes,invalidArgument,large}=checkpoint;
   const draft=recoveryDraft(checkpoint,locale.startsWith('tr'));
   const label=t('Chat context and recovery');
   const size=Intl.NumberFormat(locale,{notation:'compact',maximumFractionDigits:1}).format(chars);
@@ -37,6 +37,7 @@ export function ChatContextControl({entries,error,prepare,disabled,scopeId}:{
             <div key={key}><dt className="text-muted-foreground">{key}</dt><dd className="font-medium tabular-nums">{value}</dd></div>)}
         </dl>
         <p className="leading-5 text-muted-foreground">{t('Based on loaded messages and tool previews. Provider token usage may differ.')}</p>
+        {thinkingChars>0 && <p className="text-muted-foreground tabular-nums">{t('Thoughts')} · {thinkingChars.toLocaleString(locale)}</p>}
         {readBytes>0 && <p>{t('Reported reads')} · {Math.ceil(readBytes/1024)} KiB</p>}
         {duplicates>0 && <p>{t('Repeated read targets')} · {duplicates}</p>}
         {(large||invalidArgument||duplicates>0) && <p className="rounded-lg bg-muted p-2 leading-5">

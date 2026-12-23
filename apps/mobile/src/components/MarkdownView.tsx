@@ -5,6 +5,7 @@ import {
   Check,
   Code2,
   Copy,
+  FileText,
   GitBranch,
   Info,
   Lightbulb,
@@ -23,6 +24,7 @@ export interface MarkdownViewProps {
   content: string;
   sanitizeAnsi?: boolean;
   className?: string;
+  onLocalFileLink?: (path: string) => void;
 }
 
 type AlertKind = 'note' | 'tip' | 'important' | 'warning' | 'caution';
@@ -251,10 +253,50 @@ function isSafeHttpUrl(url: string): boolean {
   }
 }
 
+export function normalizeLocalFilePath(raw: string): string {
+  let cleaned = raw.trim();
+  if (/^file:\/\//i.test(cleaned)) {
+    cleaned = cleaned.replace(/^file:\/\//i, '');
+  }
+  const hashIdx = cleaned.indexOf('#');
+  if (hashIdx !== -1) cleaned = cleaned.slice(0, hashIdx);
+  const queryIdx = cleaned.indexOf('?');
+  if (queryIdx !== -1) cleaned = cleaned.slice(0, queryIdx);
+  try {
+    cleaned = decodeURIComponent(cleaned);
+  } catch {
+    // Keep raw path when percent-encoding is malformed.
+  }
+  if (/^\/[A-Za-z]:[\\/]/.test(cleaned)) {
+    cleaned = cleaned.slice(1);
+  }
+  return cleaned;
+}
+
+export function isLocalMarkdownPath(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith('#')) return false;
+  if (/^(https?|mailto|javascript|data|tel|blob):/i.test(trimmed)) return false;
+  const normalized = normalizeLocalFilePath(trimmed);
+  return /\.(md|markdown|mdx)$/i.test(normalized);
+}
+
+function isLocalFileHref(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith('#')) return false;
+  if (/^(https?|mailto|javascript|data|tel|blob):/i.test(trimmed)) return false;
+  if (/^file:\/\//i.test(trimmed)) return true;
+  return isLocalMarkdownPath(trimmed);
+}
+
 const INLINE_TOKEN_RE =
   /(`[^`\n]+`)|(\[([^\]\n]+)\]\(([^)\s]+)\))|(\*\*[^*\n]+\*\*|__[^_\n]+__)|(~~[^~\n]+~~)|(\*[^*\n]+\*|_[^_\n]+_)/g;
 
-function renderInline(text: string, keyPrefix: string): ReactNode[] {
+function renderInline(
+  text: string,
+  keyPrefix: string,
+  onLocalFileLink?: (path: string) => void,
+): ReactNode[] {
   const nodes: ReactNode[] = [];
   let lastIndex = 0;
   let tokenIndex = 0;
@@ -282,6 +324,29 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
             {label}
           </a>,
         );
+      } else if (isLocalFileHref(href)) {
+        const normalized = normalizeLocalFilePath(href);
+        if (onLocalFileLink && isLocalMarkdownPath(href)) {
+          nodes.push(
+            <button
+              key={key}
+              type="button"
+              className="md-file-pill"
+              title={normalized}
+              onClick={() => onLocalFileLink(normalized)}
+            >
+              <FileText size={12} aria-hidden="true" />
+              <span>{label}</span>
+            </button>,
+          );
+        } else {
+          nodes.push(
+            <span key={key} className="md-file-pill md-file-pill--static" title={normalized}>
+              <FileText size={12} aria-hidden="true" />
+              <span>{label}</span>
+            </span>,
+          );
+        }
       } else {
         nodes.push(label);
       }
@@ -441,7 +506,15 @@ function MermaidCard({ code }: { code: string }) {
   );
 }
 
-function AlertBlock({ kind, lines }: { kind: AlertKind; lines: string[] }) {
+function AlertBlock({
+  kind,
+  lines,
+  onLocalFileLink,
+}: {
+  kind: AlertKind;
+  lines: string[];
+  onLocalFileLink?: (path: string) => void;
+}) {
   const icon =
     kind === 'tip' ? (
       <Lightbulb size={15} aria-hidden="true" />
@@ -463,7 +536,7 @@ function AlertBlock({ kind, lines }: { kind: AlertKind; lines: string[] }) {
       </div>
       {lines.map((line, idx) => (
         <p key={idx} className="md-p">
-          {renderInline(line, `alert-${idx}`)}
+          {renderInline(line, `alert-${idx}`, onLocalFileLink)}
         </p>
       ))}
     </aside>
@@ -474,6 +547,7 @@ export function MarkdownView({
   content,
   sanitizeAnsi = true,
   className = '',
+  onLocalFileLink,
 }: MarkdownViewProps) {
   const blocks = useMemo(() => {
     const clean = sanitizeAnsi ? stripAnsi(content) : content;
@@ -487,7 +561,7 @@ export function MarkdownView({
         switch (block.type) {
           case 'heading': {
             const cls = `md-h${block.level}`;
-            const inner = renderInline(block.text, key);
+            const inner = renderInline(block.text, key, onLocalFileLink);
             if (block.level === 1) return <h1 key={key} id={block.id} className={cls}>{inner}</h1>;
             if (block.level === 2) return <h2 key={key} id={block.id} className={cls}>{inner}</h2>;
             if (block.level === 3) return <h3 key={key} id={block.id} className={cls}>{inner}</h3>;
@@ -496,20 +570,27 @@ export function MarkdownView({
           case 'paragraph':
             return (
               <p key={key} className="md-p">
-                {renderInline(block.text, key)}
+                {renderInline(block.text, key, onLocalFileLink)}
               </p>
             );
           case 'hr':
             return <hr key={key} className="md-hr" />;
           case 'blockquote':
             if (block.alert) {
-              return <AlertBlock key={key} kind={block.alert} lines={block.lines} />;
+              return (
+                <AlertBlock
+                  key={key}
+                  kind={block.alert}
+                  lines={block.lines}
+                  onLocalFileLink={onLocalFileLink}
+                />
+              );
             }
             return (
               <blockquote key={key} className="md-blockquote">
                 {block.lines.map((line, lIdx) => (
                   <p key={`${key}-${lIdx}`} className="md-p">
-                    {renderInline(line, `${key}-${lIdx}`)}
+                    {renderInline(line, `${key}-${lIdx}`, onLocalFileLink)}
                   </p>
                 ))}
               </blockquote>
@@ -535,7 +616,7 @@ export function MarkdownView({
                         {item.checked ? '✓' : ''}
                       </span>
                     )}
-                    <span>{renderInline(item.text, `${key}-${itemIdx}`)}</span>
+                    <span>{renderInline(item.text, `${key}-${itemIdx}`, onLocalFileLink)}</span>
                   </li>
                 ))}
               </Tag>
@@ -548,7 +629,9 @@ export function MarkdownView({
                   <thead>
                     <tr>
                       {block.headers.map((header, hIdx) => (
-                        <th key={`${key}-h-${hIdx}`}>{renderInline(header, `${key}-h-${hIdx}`)}</th>
+                        <th key={`${key}-h-${hIdx}`}>
+                          {renderInline(header, `${key}-h-${hIdx}`, onLocalFileLink)}
+                        </th>
                       ))}
                     </tr>
                   </thead>
@@ -557,7 +640,7 @@ export function MarkdownView({
                       <tr key={`${key}-r-${rIdx}`}>
                         {block.headers.map((_, cIdx) => (
                           <td key={`${key}-r-${rIdx}-c-${cIdx}`}>
-                            {renderInline(row[cIdx] ?? '', `${key}-r-${rIdx}-c-${cIdx}`)}
+                            {renderInline(row[cIdx] ?? '', `${key}-r-${rIdx}-c-${cIdx}`, onLocalFileLink)}
                           </td>
                         ))}
                       </tr>

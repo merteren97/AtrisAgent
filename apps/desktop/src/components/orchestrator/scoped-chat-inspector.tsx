@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type KeyboardEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import type { RuntimeType } from '@atris-agent-code/domain';
 import {
   AlertCircle,
@@ -36,6 +36,8 @@ import { ChecksTab } from '@/components/inspector/checks-tab';
 import { LiveProcesses } from '@/components/processes/live-processes';
 import { RuntimeBrandIcon } from '@/components/runtime/runtime-brand-icon';
 import { TurnProcessView } from '@/components/shared/TurnProcessView';
+import { ArtifactPreviewDialog, type SharedToolArtifact } from '@/components/shared/ArtifactPreviewDialog';
+import { isMarkdownFilePath, loadLocalMarkdownPreview, markdownPreviewTitle } from '@/lib/markdown-file-preview';
 import { apiRequest } from '@/lib/api-client';
 import { cn } from '@/lib/utils';
 import { useAccountStore } from '@/stores/account-store';
@@ -258,12 +260,42 @@ function WorkerScopedChat({
   const [approvalBusy, setApprovalBusy] = useState<string | null>(null);
   const [approvalError, setApprovalError] = useState<string | null>(null);
   const [selectedAttemptId, setSelectedAttemptId] = useState<string | null>(null);
+  const [openArtifact, setOpenArtifact] = useState<SharedToolArtifact | null>(null);
+  const [artifactHistory, setArtifactHistory] = useState<SharedToolArtifact[]>([]);
+  const artifactLookup = useRef(0);
 
   useEffect(() => {
     setSelectedAttemptId(null);
   }, [taskId, agentId]);
 
   const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId);
+
+  const handleLocalFileLink = (path: string, fromDialog = false) => {
+    if (!isMarkdownFilePath(path)) return;
+    const lookup = ++artifactLookup.current;
+    const title = markdownPreviewTitle(path);
+    if (fromDialog && openArtifact && !openArtifact.loading) {
+      setArtifactHistory((prev) => [...prev, openArtifact]);
+    } else if (!fromDialog) {
+      setArtifactHistory([]);
+    }
+    setOpenArtifact({ title, path, loading: true });
+    void loadLocalMarkdownPreview({ cwd: activeWorkspace?.path, path })
+      .then((doc) => {
+        if (artifactLookup.current === lookup) {
+          setOpenArtifact({ title: doc.title, path: doc.path, content: doc.content });
+        }
+      })
+      .catch((error: unknown) => {
+        if (artifactLookup.current === lookup) {
+          setOpenArtifact({
+            title,
+            path,
+            error: error instanceof Error ? error.message : t('Unable to load document.'),
+          });
+        }
+      });
+  };
   const requestedTask = taskId ? snapshot?.tasks.find((t) => t.id === taskId) : undefined;
   const graphAgent = snapshot
     ? (requestedTask
@@ -612,7 +644,7 @@ function WorkerScopedChat({
                 if (!entry.content.trim()) return null;
                 return (
                   <div key={entry.id} className="rounded-xl border border-border/60 bg-card/70 px-3.5 py-2.5 text-sm">
-                    <MarkdownContent content={entry.content} cwd={activeWorkspace?.path} />
+                    <MarkdownContent content={entry.content} cwd={activeWorkspace?.path} onLocalFileLink={handleLocalFileLink} />
                   </div>
                 );
               }
@@ -634,7 +666,7 @@ function WorkerScopedChat({
               if (item.type === 'orchestrator_message') {
                 return (
                   <div key={item.id} className="rounded-xl border border-border/60 bg-card/70 px-3.5 py-2.5 text-sm">
-                    <MarkdownContent content={item.content} cwd={activeWorkspace?.path} />
+                    <MarkdownContent content={item.content} cwd={activeWorkspace?.path} onLocalFileLink={handleLocalFileLink} />
                   </div>
                 );
               }
@@ -656,7 +688,7 @@ function WorkerScopedChat({
               <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-emerald-400">
                 {t('Attempt #{number} Summary', { number: displayedAttempt.attemptNumber })}
               </div>
-              <MarkdownContent content={displayedAttempt.resultSummary} cwd={activeWorkspace?.path} />
+              <MarkdownContent content={displayedAttempt.resultSummary} cwd={activeWorkspace?.path} onLocalFileLink={handleLocalFileLink} />
             </div>
           )}
 
@@ -674,6 +706,27 @@ function WorkerScopedChat({
           )}
         </div>
       </ScrollArea>
+
+      <ArtifactPreviewDialog
+        artifact={openArtifact}
+        cwd={activeWorkspace?.path}
+        onClose={() => {
+          artifactLookup.current += 1;
+          setArtifactHistory([]);
+          setOpenArtifact(null);
+        }}
+        onLocalFileLink={(path) => handleLocalFileLink(path, true)}
+        canGoBack={artifactHistory.length > 0}
+        onBack={() => {
+          artifactLookup.current += 1;
+          setArtifactHistory((prev) => {
+            const next = [...prev];
+            const previous = next.pop() ?? null;
+            setOpenArtifact(previous);
+            return next;
+          });
+        }}
+      />
 
       {/* Direct Worker Steering Composer */}
       <div className="shrink-0 border-t border-border bg-background p-3">
@@ -906,7 +959,7 @@ export function ScopedChatInspector({
               <SupervisorDecisionFeed decisions={snapshot.decisions} />
             )}
             <ChatTimeline />
-            {missionId && <ChatChangeSummary endpoint={`/missions/${encodeURIComponent(missionId)}/changes`} />}
+            {missionId && <ChatChangeSummary endpoint={`/missions/${encodeURIComponent(missionId)}/changes`} maxWidthClass="max-w-4xl" />}
             <ChatComposer />
             </CoordinatorChat>
           </div>

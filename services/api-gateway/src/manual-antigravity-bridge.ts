@@ -73,6 +73,7 @@ export interface ManualSwarmSubagent {
   role: string;
   typeName?: string;
   model?: string;
+  task?: string;
   state: 'alive' | 'stopped' | 'unknown';
   runtimeType?: RuntimeType | string;
   modelId?: string;
@@ -88,6 +89,7 @@ export interface ManualSwarmThread {
   id: string;
   title: string;
   goal?: string;
+  origin?: WorkerOrigin;
   tasks: string[];
 }
 
@@ -141,8 +143,95 @@ export interface ManualToolItem {
 
 const UUID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 const UUID_FINDER = /\b([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})\b/i;
+const EXT_CLI_ID_RE = /^ext-cli:([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}):(\d+):(\d+)$/i;
+const SAFE_MODEL_SLUG_RE = /^[a-zA-Z0-9._:/-]{1,80}$/;
+const SAFE_REASONING_RE = /^[a-zA-Z0-9_-]{1,24}$/;
 const BACKGROUND_TASK_RE = /Tool is running as a background task with task id:\s*([^\s\r\n]+)/i;
 const GLOG_TS_RE = /^[IWEF](\d{2})(\d{2})\s+(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?/;
+
+interface ExternalCrossCliMeta {
+  runtimeType: 'codex' | 'claude_code' | 'opencode';
+  cliLabel: string;
+  modelSlug?: string;
+  reasoningLevel?: string;
+  modelDisplayName?: string;
+  displayName: string;
+  task?: string;
+}
+
+function formatExternalCliLabel(runtimeType: ExternalCrossCliMeta['runtimeType']): string {
+  if (runtimeType === 'codex') return 'Codex';
+  if (runtimeType === 'claude_code') return 'Claude Code';
+  return 'OpenCode';
+}
+
+function extractSafeModelFromCommand(cmd: string): string | undefined {
+  const match = /(?:^|\s)(?:-m|--model)(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s"';&|]+))/i.exec(cmd);
+  const raw = (match?.[1] || match?.[2] || match?.[3] || '').trim();
+  if (!raw || raw.startsWith('-') || !SAFE_MODEL_SLUG_RE.test(raw)) return undefined;
+  return raw;
+}
+
+function extractSafeReasoningFromCommand(cmd: string): string | undefined {
+  const configMatch = /(?:^|\s)-c\s+(?:"([^"]*)"|'([^']*)'|([^\s"';&|]+))/gi;
+  for (const m of cmd.matchAll(configMatch)) {
+    const val = (m[1] || m[2] || m[3] || '').trim();
+    const effort = /^model_reasoning_effort\s*=\s*["']?([a-zA-Z0-9_-]{1,24})["']?$/i.exec(val);
+    if (effort?.[1] && SAFE_REASONING_RE.test(effort[1])) return effort[1].toLowerCase();
+  }
+  const flagMatch = /(?:^|\s)(?:--reasoning-effort|--effort)(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s"';&|]+))/i.exec(cmd);
+  const raw = (flagMatch?.[1] || flagMatch?.[2] || flagMatch?.[3] || '').trim().toLowerCase();
+  if (!raw || !SAFE_REASONING_RE.test(raw)) return undefined;
+  return raw;
+}
+
+/**
+ * Detects external Cross-CLI subagent invocations inside a `run_command` string.
+ * SECURITY: Never returns or echoes raw `CommandLine`, env vars, or shell args.
+ */
+function detectExternalCrossCliCommand(
+  rawCommand: unknown,
+  rawToolSummary: unknown,
+): ExternalCrossCliMeta | undefined {
+  if (typeof rawCommand !== 'string' || !rawCommand.trim()) return undefined;
+  const cmd = rawCommand.trim();
+  const cmdPrefix = '(?:^|[;&|\\n]\\s*)(?:(?:\\$env:[A-Za-z0-9_]+\\s*=\\s*[^;\\n]+;\\s*)*)(?:(?:[A-Za-z_][A-Za-z0-9_]*=\\S+\\s+)*)(?:&\\s*)?(?:["\']?(?:[A-Za-z]:\\\\|\\/)?[^\\s"\';&|]*[\\\\/])?';
+  let runtimeType: ExternalCrossCliMeta['runtimeType'] | undefined;
+  if (new RegExp(`${cmdPrefix}codex(?:\\.(?:exe|cmd|bat))?["']?\\s+(?:exec|review|apply|e)\\b`, 'i').test(cmd)
+    || (new RegExp(`${cmdPrefix}codex(?:\\.(?:exe|cmd|bat))?["']?\\s+(?:-m|--model)\\b`, 'i').test(cmd)
+      && !/\b(?:--help|-h|--version|-V|login|logout|auth|mcp|completion)\b/i.test(cmd))) {
+    runtimeType = 'codex';
+  } else if (new RegExp(`${cmdPrefix}claude(?:\\.(?:exe|cmd|bat))?["']?\\s+(?:[^;&|\\n]*\\s)?(?:-p|--print)(?:\\s|$)`, 'i').test(cmd)) {
+    runtimeType = 'claude_code';
+  } else if (new RegExp(`${cmdPrefix}opencode(?:\\.(?:exe|cmd|bat))?["']?\\s+run(?:\\s|$)`, 'i').test(cmd)) {
+    runtimeType = 'opencode';
+  }
+  if (!runtimeType) return undefined;
+
+  const cliLabel = formatExternalCliLabel(runtimeType);
+  const modelSlug = extractSafeModelFromCommand(cmd);
+  const reasoningLevel = extractSafeReasoningFromCommand(cmd)
+    || (modelSlug ? extractReasoningFromModelSlug(modelSlug) : undefined);
+  const modelDisplayName = modelSlug
+    ? (formatCleanModelDisplayName(modelSlug, reasoningLevel) || modelSlug)
+    : undefined;
+  const safeSummary = typeof rawToolSummary === 'string' && rawToolSummary.trim()
+    ? sanitizePublicText(rawToolSummary.trim(), 240)
+    : undefined;
+  const displayName = safeSummary
+    ? (sanitizePublicText(safeSummary, 80) || `${cliLabel} CLI`)
+    : `${cliLabel} CLI`;
+
+  return {
+    runtimeType,
+    cliLabel,
+    ...(modelSlug ? { modelSlug } : {}),
+    ...(reasoningLevel ? { reasoningLevel } : {}),
+    ...(modelDisplayName ? { modelDisplayName } : {}),
+    displayName,
+    ...(safeSummary ? { task: safeSummary } : {}),
+  };
+}
 
 function extractBackgroundTaskId(step: any): string | undefined {
   if (!step || step.type !== 'GENERIC' || typeof step.content !== 'string') return undefined;
@@ -624,12 +713,66 @@ export function buildAntigravityToolItem(
   let mcpTool: string | undefined;
   let toolCategory: ManualToolCategory = 'standard';
   let forceArtifactKind = false;
+  let forceSubagentKind = false;
   const resultJson = options.output ? parseGenericResultJson(options.output) : undefined;
   const subagentOutcome: WorkerOutcome = options.status === 'running'
     ? 'running'
     : options.status === 'failed'
       ? 'failed'
       : 'completed';
+
+  const buildMcpAgentSpawnFields = (mcpArgs: Record<string, any> | undefined, parsedResult: Record<string, any> | undefined) => {
+    mcpServer = 'atris_workspace';
+    mcpTool = 'agent_spawn';
+    toolCategory = 'subagent';
+    const workerName = sanitizePublicText(String(
+      parsedResult?.name || mcpArgs?.displayName || mcpArgs?.name || mcpArgs?.role || 'Subagent',
+    ).trim(), 80) || 'Subagent';
+    const cliLabel = sanitizePublicText(String(
+      parsedResult?.cliLabel || parsedResult?.runtimeType || mcpArgs?.cli || mcpArgs?.runtimeType || '',
+    ).trim(), 80) || '';
+    const rawModelIdRaw = (typeof parsedResult?.runtimeModelId === 'string' && parsedResult.runtimeModelId.trim())
+      || (typeof mcpArgs?.model === 'string' && mcpArgs.model.trim())
+      || (typeof mcpArgs?.modelCatalogId === 'string' && mcpArgs.modelCatalogId.trim())
+      || undefined;
+    const rawModelId = rawModelIdRaw ? sanitizePublicText(rawModelIdRaw, 80) : undefined;
+    const rawModelDisplay = String(
+      parsedResult?.modelDisplayName || parsedResult?.model || mcpArgs?.model || mcpArgs?.modelCatalogId || 'default',
+    ).trim();
+    const modelDisplay = sanitizePublicText(
+      formatCleanModelDisplayName(rawModelDisplay)
+        || stripCliPrefixFromModelLabel(rawModelDisplay)
+        || rawModelDisplay,
+      80,
+    ) || 'default';
+    const reasoningLevel = (typeof parsedResult?.reasoningLevel === 'string' && parsedResult.reasoningLevel.trim())
+      || extractReasoningFromModelSlug(rawModelDisplay)
+      || extractReasoningFromModelSlug(rawModelId);
+    const inferredRuntime = inferRuntimeTypeFromHint(
+      String(parsedResult?.runtimeType || mcpArgs?.runtimeType || mcpArgs?.cli || cliLabel || ''),
+    );
+    const conversationId = options.subagentId
+      || extractMcpSubagentConversationId(parsedResult, options.output);
+    customSummary = `${workerName} (${modelDisplay})`;
+    const instruction = mcpArgs?.instruction ?? mcpArgs?.prompt ?? mcpArgs?.task;
+    if (typeof instruction === 'string' && instruction.trim()) {
+      detail = instruction.trim();
+    }
+    subagent = {
+      ...(conversationId ? { conversationId } : {}),
+      role: workerName,
+      typeName: cliLabel || 'subagent',
+      model: modelDisplay,
+      ...(inferredRuntime ? { runtimeType: inferredRuntime } : {}),
+      ...(rawModelId ? { modelId: rawModelId } : {}),
+      ...(modelDisplay ? { modelDisplayName: modelDisplay } : {}),
+      ...(reasoningLevel ? { reasoningLevel } : {}),
+      modelSource: 'requested',
+      origin: 'managed',
+      authority: 'controlled',
+      outcome: subagentOutcome,
+    };
+  };
 
   if (toolName === 'invoke_subagent') {
     toolCategory = 'subagent';
@@ -678,6 +821,35 @@ export function buildAntigravityToolItem(
     };
   } else if (toolName === 'run_command') {
     // Never echo raw CommandLine flags/arguments into public tool detail.
+    const extCli = detectExternalCrossCliCommand(
+      args.CommandLine ?? args.command,
+      args.toolSummary ?? args.ToolSummary,
+    );
+    if (extCli) {
+      toolCategory = 'subagent';
+      forceSubagentKind = true;
+      customSummary = extCli.modelDisplayName
+        ? `${extCli.displayName} (${extCli.modelDisplayName})`
+        : extCli.displayName;
+      detail = extCli.task;
+      const conversationId = options.subagentId || undefined;
+      subagent = {
+        ...(conversationId ? { conversationId } : {}),
+        role: extCli.displayName,
+        typeName: extCli.cliLabel,
+        ...(extCli.modelDisplayName ? { model: extCli.modelDisplayName, modelDisplayName: extCli.modelDisplayName } : {}),
+        runtimeType: extCli.runtimeType,
+        ...(extCli.modelSlug ? { modelId: extCli.modelSlug } : {}),
+        ...(extCli.reasoningLevel ? { reasoningLevel: extCli.reasoningLevel } : {}),
+        modelSource: extCli.modelSlug ? 'requested' : 'unknown',
+        origin: 'managed',
+        authority: 'observed',
+        outcome: subagentOutcome,
+      };
+    }
+  } else if (toolName === 'agent_spawn' || toolName === 'mcp_atris_workspace_agent_spawn') {
+    const parsedResult = parseMcpToolResultJson(resultJson, options.output);
+    buildMcpAgentSpawnFields(args, parsedResult);
   } else if (toolName === 'read_file' || toolName === 'view_file' || toolName === 'edit_file' || toolName === 'replace_file_content' || toolName === 'multi_replace_file_content') {
     detail = filePath || undefined;
   } else if (toolName === 'write_file' || toolName === 'write_to_file') {
@@ -812,53 +984,7 @@ export function buildAntigravityToolItem(
         }
       } else if (tool === 'agent_spawn') {
         const parsedResult = parseMcpToolResultJson(resultJson, options.output);
-        const workerName = sanitizePublicText(String(
-          parsedResult?.name || mcpArgs?.displayName || mcpArgs?.name || mcpArgs?.role || 'Subagent',
-        ).trim(), 80) || 'Subagent';
-        const cliLabel = sanitizePublicText(String(
-          parsedResult?.cliLabel || parsedResult?.runtimeType || mcpArgs?.cli || mcpArgs?.runtimeType || '',
-        ).trim(), 80) || '';
-        const rawModelIdRaw = (typeof parsedResult?.runtimeModelId === 'string' && parsedResult.runtimeModelId.trim())
-          || (typeof mcpArgs?.model === 'string' && mcpArgs.model.trim())
-          || (typeof mcpArgs?.modelCatalogId === 'string' && mcpArgs.modelCatalogId.trim())
-          || undefined;
-        const rawModelId = rawModelIdRaw ? sanitizePublicText(rawModelIdRaw, 80) : undefined;
-        const rawModelDisplay = String(
-          parsedResult?.modelDisplayName || parsedResult?.model || mcpArgs?.model || mcpArgs?.modelCatalogId || 'default',
-        ).trim();
-        const modelDisplay = sanitizePublicText(
-          formatCleanModelDisplayName(rawModelDisplay)
-            || stripCliPrefixFromModelLabel(rawModelDisplay)
-            || rawModelDisplay,
-          80,
-        ) || 'default';
-        const reasoningLevel = (typeof parsedResult?.reasoningLevel === 'string' && parsedResult.reasoningLevel.trim())
-          || extractReasoningFromModelSlug(rawModelDisplay)
-          || extractReasoningFromModelSlug(rawModelId);
-        const inferredRuntime = inferRuntimeTypeFromHint(
-          String(parsedResult?.runtimeType || mcpArgs?.runtimeType || mcpArgs?.cli || cliLabel || ''),
-        );
-        const conversationId = options.subagentId
-          || extractMcpSubagentConversationId(parsedResult, options.output);
-        customSummary = `${workerName} (${modelDisplay})`;
-        const instruction = mcpArgs?.instruction ?? mcpArgs?.prompt ?? mcpArgs?.task;
-        if (typeof instruction === 'string' && instruction.trim()) {
-          detail = instruction.trim();
-        }
-        subagent = {
-          ...(conversationId ? { conversationId } : {}),
-          role: workerName,
-          typeName: cliLabel || 'subagent',
-          model: modelDisplay,
-          ...(inferredRuntime ? { runtimeType: inferredRuntime } : {}),
-          ...(rawModelId ? { modelId: rawModelId } : {}),
-          ...(modelDisplay ? { modelDisplayName: modelDisplay } : {}),
-          ...(reasoningLevel ? { reasoningLevel } : {}),
-          modelSource: 'requested',
-          origin: 'managed',
-          authority: 'controlled',
-          outcome: subagentOutcome,
-        };
+        buildMcpAgentSpawnFields(mcpArgs, parsedResult);
       } else if (tool === 'agent_send_message' && mcpArgs) {
         const target = String(mcpArgs.toAgentId || mcpArgs.agentId || mcpArgs.name || '').trim();
         customSummary = target ? `Message @${target}` : 'Message subagent';
@@ -937,8 +1063,16 @@ export function buildAntigravityToolItem(
   }
 
   const normalized = normalizeManualTool(toolName, args, customSummary);
-  const toolKind: ActivityToolKind = forceArtifactKind ? 'artifact' : normalized.toolKind;
-  const labelKey = forceArtifactKind ? 'tool.artifact' : normalized.labelKey;
+  const toolKind: ActivityToolKind = forceArtifactKind
+    ? 'artifact'
+    : forceSubagentKind
+      ? 'subagent'
+      : normalized.toolKind;
+  const labelKey = forceArtifactKind
+    ? 'tool.artifact'
+    : forceSubagentKind
+      ? 'tool.subagent'
+      : normalized.labelKey;
   const safeDetail = toolKind === 'command' ? undefined : sanitizePublicText(detail, 240);
   const safeOutput = sanitizePublicText(options.output, 4000);
 
@@ -956,8 +1090,8 @@ export function buildAntigravityToolItem(
     toolCategory,
     toolKind,
     labelKey,
-    ...(normalized.labelParams && !forceArtifactKind ? { labelParams: normalized.labelParams } : {}),
-    ...(normalized.target ? { target: normalized.target } : {}),
+    ...(normalized.labelParams && !forceArtifactKind && !forceSubagentKind ? { labelParams: normalized.labelParams } : {}),
+    ...(normalized.target && !forceSubagentKind ? { target: normalized.target } : {}),
   };
 }
 
@@ -1091,9 +1225,18 @@ function parseTranscriptInternal(source: string, sessionId: string): ParsedTrans
         const cleanedResultContent = stripAntigravityResultHeaders(resultContent);
         const resultJson = cleanedResultContent ? parseGenericResultJson(cleanedResultContent) : undefined;
         const isSwarmAdd = toolName === 'swarm' && typeof args.action === 'string' && args.action.trim().toLowerCase() === 'add';
-        const isMcpAgentSpawn = toolName === 'call_mcp_tool'
-          && String(args.ServerName ?? args.serverName ?? args.server_name ?? '').trim() === 'atris_workspace'
-          && String(args.ToolName ?? args.toolName ?? args.tool_name ?? '').trim() === 'agent_spawn';
+        const isMcpAgentSpawn = (
+          toolName === 'agent_spawn'
+          || toolName === 'mcp_atris_workspace_agent_spawn'
+          || (toolName === 'call_mcp_tool'
+            && String(args.ServerName ?? args.serverName ?? args.server_name ?? '').trim() === 'atris_workspace'
+            && String(args.ToolName ?? args.toolName ?? args.tool_name ?? '').trim() === 'agent_spawn')
+        );
+        const isExtCliCommand = toolName === 'run_command'
+          && Boolean(detectExternalCrossCliCommand(
+            args.CommandLine ?? args.command,
+            args.toolSummary ?? args.ToolSummary,
+          ));
         const jsonConversationId = typeof resultJson?.conversation_id === 'string'
           ? resultJson.conversation_id
           : typeof resultJson?.conversationId === 'string'
@@ -1107,7 +1250,9 @@ function parseTranscriptInternal(source: string, sessionId: string): ParsedTrans
             : (jsonConversationId && UUID.test(jsonConversationId) ? jsonConversationId : UUID_FINDER.exec(cleanedResultContent)?.[1]))
           : isMcpAgentSpawn
             ? extractMcpSubagentConversationId(parseMcpToolResultJson(resultJson, cleanedResultContent), cleanedResultContent)
-            : undefined;
+            : isExtCliCommand
+              ? `ext-cli:${sessionId}:${stepIndex}:${callIndex}`
+              : undefined;
 
         let status: ManualToolItem['status'];
         if (resultStep?.status === 'ERROR') {
@@ -1419,10 +1564,13 @@ export class ManualAntigravityBridge {
   }
 
   private enrichSwarmSubagent(sub: ManualSwarmSubagent): ManualSwarmSubagent {
-    const reported = sub.origin !== 'managed' ? this.resolveChildTranscriptModel(sub.conversationId) : undefined;
+    const isManaged = sub.origin === 'managed';
+    const reported = !isManaged ? this.resolveChildTranscriptModel(sub.conversationId) : undefined;
     const rawModel = reported || (sub.model && sub.model !== 'inherit' ? sub.model : undefined);
-    const modelDisplayName = formatCleanModelDisplayName(rawModel || sub.model);
-    const reasoningLevel = extractReasoningFromModelSlug(rawModel || sub.model);
+    const modelDisplayName = isManaged && sub.modelDisplayName
+      ? sub.modelDisplayName
+      : formatCleanModelDisplayName(rawModel || sub.model, sub.reasoningLevel);
+    const reasoningLevel = sub.reasoningLevel || extractReasoningFromModelSlug(rawModel || sub.model);
     const modelSource: WorkerModelSource = reported
       ? 'reported'
       : sub.modelSource || (sub.model ? 'requested' : 'unknown');
@@ -1433,7 +1581,7 @@ export class ManualAntigravityBridge {
       runtimeType: sub.runtimeType || 'antigravity',
       origin: sub.origin || 'native',
       authority: sub.authority || 'observed',
-      ...(rawModel ? { modelId: rawModel } : {}),
+      ...(sub.modelId ? { modelId: sub.modelId } : rawModel ? { modelId: rawModel } : {}),
       ...(modelDisplayName ? { modelDisplayName, model: modelDisplayName } : {}),
       ...(reasoningLevel ? { reasoningLevel } : {}),
       modelSource,
@@ -1839,7 +1987,10 @@ export class ManualAntigravityBridge {
     for (const message of parsed.messages) {
       for (const tool of message.tools || []) {
         const convId = tool.subagent?.conversationId?.toLowerCase();
-        if (!convId || !UUID.test(convId)) continue;
+        if (!convId) continue;
+        const isManaged = tool.subagent?.origin === 'managed';
+        const isExtCli = EXT_CLI_ID_RE.test(convId);
+        if (!UUID.test(convId) && !isManaged && !isExtCli) continue;
         const explicitOutcome: WorkerOutcome = tool.status === 'failed'
           ? 'failed'
           : tool.status === 'completed'
@@ -1847,11 +1998,13 @@ export class ManualAntigravityBridge {
             : tool.status === 'running'
               ? 'running'
               : (tool.subagent?.outcome || 'unknown');
+        const safeTask = tool.detail ? sanitizePublicText(tool.detail, 240) : undefined;
         result.push(this.enrichSwarmSubagent({
           conversationId: convId,
           role: tool.subagent?.role || 'Subagent',
           ...(tool.subagent?.typeName ? { typeName: tool.subagent.typeName } : {}),
           ...(tool.subagent?.model ? { model: tool.subagent.model } : {}),
+          ...(safeTask ? { task: safeTask } : {}),
           ...(tool.subagent?.runtimeType ? { runtimeType: tool.subagent.runtimeType } : {}),
           ...(tool.subagent?.modelId ? { modelId: tool.subagent.modelId } : {}),
           ...(tool.subagent?.modelDisplayName ? { modelDisplayName: tool.subagent.modelDisplayName } : {}),
@@ -2051,6 +2204,16 @@ export class ManualAntigravityBridge {
     for (const item of this.readTranscriptSubagents(sessionId)) {
       subagentMap.set(item.conversationId, item);
     }
+    // Also scan direct native swarm worker transcripts for any Cross-CLI invocations they ran.
+    for (const member of members) {
+      if (member.role === 'coordinator' || !UUID.test(member.conversationId)) continue;
+      for (const item of this.readTranscriptSubagents(member.conversationId)) {
+        if (item.origin !== 'managed' && !EXT_CLI_ID_RE.test(item.conversationId)) continue;
+        if (!subagentMap.has(item.conversationId)) {
+          subagentMap.set(item.conversationId, item);
+        }
+      }
+    }
     for (const item of this.readSubagentRecords(sessionId)) {
       const existing = subagentMap.get(item.conversationId);
       if (existing) {
@@ -2063,6 +2226,8 @@ export class ManualAntigravityBridge {
         const merged = {
           ...existing,
           ...item,
+          ...(existing.origin === 'managed' ? { origin: 'managed' as const } : {}),
+          ...(existing.runtimeType && existing.runtimeType !== 'antigravity' ? { runtimeType: existing.runtimeType } : {}),
           ...(mergedOutcome ? { outcome: mergedOutcome } : {}),
           ...(existing.modelSource === 'reported' && item.modelSource !== 'reported'
             ? {
@@ -2080,6 +2245,70 @@ export class ManualAntigravityBridge {
       }
     }
     const subagents = [...subagentMap.values()];
+
+    // Surface detected Cross-CLI subagents (agent_spawn + ext-cli:...) directly in members
+    const existingMemberConvIds = new Set(
+      members.map((m) => m.conversationId.toLowerCase()).filter(Boolean),
+    );
+    const usedManagedNames = new Set(
+      members
+        .filter((m) => m.role !== 'coordinator' && m.origin === 'managed')
+        .map((m) => m.name.toLowerCase()),
+    );
+    const managedMemberNames: string[] = [];
+    for (const sub of subagents) {
+      if (sub.origin !== 'managed') continue;
+      const key = sub.conversationId.toLowerCase();
+      if (existingMemberConvIds.has(key)) continue;
+      existingMemberConvIds.add(key);
+      const baseName = sub.role || 'Cross-CLI worker';
+      let uniqueName = baseName;
+      if (usedManagedNames.has(uniqueName.toLowerCase())) {
+        let suffix = 2;
+        while (usedManagedNames.has(`${baseName} (${suffix})`.toLowerCase())) suffix += 1;
+        uniqueName = `${baseName} (${suffix})`;
+      }
+      usedManagedNames.add(uniqueName.toLowerCase());
+      const outcome: WorkerOutcome = sub.outcome
+        || (sub.state === 'alive' ? 'running' : sub.state === 'stopped' ? 'stopped' : 'unknown');
+      const state: ManualSwarmMember['state'] =
+        outcome === 'running'
+          ? 'working'
+          : outcome === 'killed'
+            ? 'killed'
+            : outcome === 'failed' || outcome === 'stopped'
+              ? 'stopped'
+              : 'waiting';
+      members.push({
+        name: uniqueName,
+        conversationId: sub.conversationId,
+        role: 'worker',
+        origin: 'managed',
+        authority: sub.authority || 'observed',
+        ...(sub.runtimeType ? { runtimeType: String(sub.runtimeType) } : {}),
+        ...(sub.model ? { model: sub.model } : {}),
+        ...(sub.modelId ? { modelId: sub.modelId } : {}),
+        ...(sub.modelDisplayName ? { modelDisplayName: sub.modelDisplayName } : {}),
+        ...(sub.reasoningLevel ? { reasoningLevel: sub.reasoningLevel } : {}),
+        ...(sub.modelSource ? { modelSource: sub.modelSource } : {}),
+        ...(sub.task ? { task: sub.task } : {}),
+        state,
+        outcome,
+        ...(outcome === 'completed' ? { completedSignaled: true } : {}),
+        ...(outcome === 'failed' ? { failed: true } : {}),
+      });
+      managedMemberNames.push(uniqueName);
+    }
+
+    if (managedMemberNames.length > 0 && !threads.some((t) => t.id === 'cross-cli-workers')) {
+      threads.push({
+        id: 'cross-cli-workers',
+        title: 'Cross-CLI Subagents',
+        goal: 'Managed external CLI workers with task briefs and live transcripts.',
+        origin: 'managed',
+        tasks: managedMemberNames,
+      });
+    }
 
     if (!members.length && !boardMessages.length && !subagents.length) {
       return undefined;
@@ -2160,6 +2389,70 @@ export class ManualAntigravityBridge {
     truncated: boolean;
     bound: boolean;
   } {
+    const extMatch = EXT_CLI_ID_RE.exec(childConversationId);
+    if (extMatch) {
+      const sourceSessionId = extMatch[1].toLowerCase();
+      const stepIndex = Number(extMatch[2]);
+      const callIndex = Number(extMatch[3]);
+      const parentSessionId = this.session(agent);
+      if (!parentSessionId) {
+        throw Object.assign(new Error('Parent Antigravity session is not bound yet.'), { status: 404 });
+      }
+      if (sourceSessionId !== parentSessionId.toLowerCase() && !this.isAuthorizedSubagent(parentSessionId, sourceSessionId)) {
+        throw Object.assign(new Error('External CLI subagent was not found in this agent.'), { status: 404 });
+      }
+      const filename = this.resolveTranscriptFile(sourceSessionId);
+      if (!filename) {
+        return { messages: [], questions: [], truncated: false, bound: false };
+      }
+      const { parsed } = readParsedTranscript(filename, sourceSessionId);
+      const step = parsed.steps.get(stepIndex);
+      const call = Array.isArray(step?.tool_calls) ? step.tool_calls[callIndex] : undefined;
+      if (!step || !call || String(call?.name || '').trim() !== 'run_command') {
+        throw Object.assign(new Error('External CLI subagent step was not found.'), { status: 404 });
+      }
+      const rawArgs = call.args && typeof call.args === 'object' && !Array.isArray(call.args) ? call.args : {};
+      const args = unwrapAntigravityArgsRecord(rawArgs);
+      const extCli = detectExternalCrossCliCommand(
+        args.CommandLine ?? args.command,
+        args.toolSummary ?? args.ToolSummary,
+      );
+      if (!extCli) {
+        throw Object.assign(new Error('External CLI subagent invocation was not found.'), { status: 404 });
+      }
+      const resultStep = parsed.steps.get(stepIndex + 1 + callIndex);
+      const rawOutput = resultStep?.type === 'GENERIC' && typeof resultStep.content === 'string'
+        ? stripAntigravityResultHeaders(resultStep.content)
+        : '';
+      const safeOutput = sanitizePublicText(rawOutput, 16_000);
+      const userPrompt = extCli.task || `${extCli.cliLabel} worker`;
+      const status = resultStep?.status === 'ERROR'
+        ? 'failed'
+        : resultStep?.status === 'DONE'
+          ? 'completed'
+          : 'running';
+      const assistantText = safeOutput
+        || (status === 'running'
+          ? 'External CLI worker is still running...'
+          : status === 'failed'
+            ? 'External CLI worker failed.'
+            : 'External CLI worker completed.');
+      return {
+        messages: [
+          { id: `${childConversationId}:user`, role: 'user', text: userPrompt },
+          {
+            id: `${childConversationId}:assistant`,
+            role: 'assistant',
+            text: assistantText,
+            ...(extCli.modelDisplayName ? { model: extCli.modelDisplayName } : {}),
+          },
+        ],
+        questions: [],
+        truncated: false,
+        bound: true,
+      };
+    }
+
     const targetId = childConversationId.toLowerCase();
     if (!UUID.test(targetId)) {
       throw Object.assign(new Error('Invalid subagent conversation ID.'), { status: 400 });

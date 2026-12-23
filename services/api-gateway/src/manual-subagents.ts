@@ -2280,11 +2280,13 @@ export class ManualSubagentManager {
 
     const subagents: ManualSwarmSubagent[] = state.subagents.map((sub) => {
       const cleanModel = formatCleanSubagentModel(sub);
+      const task = sanitizePublicText(sub.instruction, 240);
       return {
         conversationId: sub.id,
         role: sub.name,
         typeName: formatRuntimeCliLabel(sub.runtimeType),
         model: cleanModel,
+        ...(task ? { task } : {}),
         runtimeType: sub.runtimeType,
         modelId: sub.runtimeModelId,
         modelDisplayName: cleanModel,
@@ -2298,13 +2300,32 @@ export class ManualSubagentManager {
     });
 
     for (const archived of (state.archived || []).slice().reverse()) {
-      subagents.push({conversationId:archived.id, role:archived.name, state:'stopped',
-        runtimeType:archived.runtimeType,model:formatCleanSubagentModel(archived),
-        origin:'managed',authority:'observed',outcome:managedWorkerOutcome(archived)});
+      const task = sanitizePublicText(archived.instruction, 240);
+      subagents.push({
+        conversationId: archived.id,
+        role: archived.name,
+        state: 'stopped',
+        ...(task ? { task } : {}),
+        runtimeType: archived.runtimeType,
+        model: formatCleanSubagentModel(archived),
+        origin: 'managed',
+        authority: 'observed',
+        outcome: managedWorkerOutcome(archived),
+      });
     }
+    const threads = workerMembers.length > 0
+      ? [{
+          id: 'cross-cli-workers',
+          title: 'Cross-CLI Subagents',
+          goal: 'Managed external CLI workers with task briefs and live transcripts.',
+          origin: 'managed' as const,
+          tasks: workerMembers.map((m) => m.name),
+        }]
+      : undefined;
     const latestBoardSeq = state.board.length ? state.board[state.board.length - 1].seq : 0;
     return {
       title: sanitizePublicText(state.title, 120) || 'Cross-CLI Subagents',
+      ...(threads ? { threads } : {}),
       members: [coordinator, ...workerMembers],
       subagents,
       totalBoardCount: state.board.length,
@@ -2475,12 +2496,18 @@ export function mergeSwarmSummaries(
   if (!managedSwarm) return nativeSwarm;
 
   const memberByKey = new Map<string, ManualSwarmMember>();
+  const memberKey = (member: ManualSwarmMember): string => {
+    if (member.role === 'coordinator') return 'coordinator';
+    const conv = member.conversationId.toLowerCase();
+    if (conv) return conv;
+    return `${member.origin || 'native'}:${member.name.toLowerCase()}`;
+  };
   for (const member of nativeSwarm.members) {
-    memberByKey.set(member.role === 'coordinator' ? 'coordinator' : member.conversationId.toLowerCase() || member.name.toLowerCase(), member);
+    memberByKey.set(memberKey(member), member);
   }
   for (const member of managedSwarm.members) {
     if (member.role === 'coordinator' && memberByKey.has('coordinator')) continue;
-    const key = member.conversationId.toLowerCase() || member.name.toLowerCase();
+    const key = memberKey(member);
     const existing = memberByKey.get(key);
     memberByKey.set(key, existing ? { ...existing, ...member } : member);
   }
@@ -2489,11 +2516,53 @@ export function mergeSwarmSummaries(
   for (const sub of nativeSwarm.subagents) subagentByConv.set(sub.conversationId.toLowerCase(), sub);
   for (const sub of managedSwarm.subagents) subagentByConv.set(sub.conversationId.toLowerCase(), sub);
 
+  const mergedMembers = [...memberByKey.values()];
+  const threads = nativeSwarm.threads ? [...nativeSwarm.threads] : [];
+  const managedThreadedNames = new Set(
+    threads
+      .filter((t) => t.origin === 'managed')
+      .flatMap((t) => t.tasks),
+  );
+  const nativeThreadNames = new Set(
+    threads
+      .filter((t) => t.origin !== 'managed')
+      .flatMap((t) => t.tasks),
+  );
+  const nativeMemberNames = new Set(
+    nativeSwarm.members
+      .filter((m) => m.role !== 'coordinator' && m.origin !== 'managed')
+      .map((m) => m.name),
+  );
+  const unthreadedManagedNames = mergedMembers
+    .filter((m) => m.role !== 'coordinator' && m.origin === 'managed')
+    .filter((m) => !managedThreadedNames.has(m.name) && !(nativeThreadNames.has(m.name) && !nativeMemberNames.has(m.name)))
+    .map((m) => m.name);
+
+  if (unthreadedManagedNames.length > 0) {
+    const existingCrossCliIdx = threads.findIndex((t) => t.id === 'cross-cli-workers');
+    if (existingCrossCliIdx >= 0) {
+      const existing = threads[existingCrossCliIdx];
+      threads[existingCrossCliIdx] = {
+        ...existing,
+        origin: 'managed',
+        tasks: [...new Set([...existing.tasks, ...unthreadedManagedNames])],
+      };
+    } else {
+      threads.push({
+        id: 'cross-cli-workers',
+        title: 'Cross-CLI Subagents',
+        goal: 'Managed external CLI workers with task briefs and live transcripts.',
+        origin: 'managed',
+        tasks: [...new Set(unthreadedManagedNames)],
+      });
+    }
+  }
+
   return {
     ...(nativeSwarm.title || managedSwarm.title ? { title: nativeSwarm.title || managedSwarm.title } : {}),
     ...(nativeSwarm.goal ? { goal: nativeSwarm.goal } : {}),
-    ...(nativeSwarm.threads?.length ? { threads: nativeSwarm.threads } : {}),
-    members: [...memberByKey.values()],
+    ...(threads.length ? { threads } : {}),
+    members: mergedMembers,
     subagents: [...subagentByConv.values()],
     totalBoardCount: nativeSwarm.totalBoardCount + managedSwarm.totalBoardCount,
     latestBoardSeq: nativeSwarm.latestBoardSeq + managedSwarm.latestBoardSeq,

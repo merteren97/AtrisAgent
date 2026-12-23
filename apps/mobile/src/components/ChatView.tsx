@@ -1,12 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
   ArrowUp,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   FileDiff,
   FolderOpen,
+  Layers,
   LoaderCircle,
   RefreshCw,
   Shield,
@@ -16,6 +18,7 @@ import {
 import type {
   MobileChatSnapshot,
   MobileInboxItem,
+  MobileWorkerApprovalV1,
   RemoteMessageDelivery,
 } from '@atris-agent-code/remote';
 import { api, type Agent, type AgentControls, type Question } from '../api';
@@ -24,8 +27,10 @@ import { useI18n } from '../i18n';
 import logo from '../../../desktop/public/logo.svg';
 import { ChangesSheet } from './ChangesSheet';
 import { ConnectionBanner } from './ConnectionBanner';
+import { MarkdownPreviewSheet } from './MarkdownPreviewSheet';
 import type { RichMessage } from './MessageBubble';
 import { ManualTimeline } from './ManualTimeline';
+import { Sheet } from './Sheet';
 import { SwarmSheet } from './SwarmSheet';
 
 export interface ChatViewProps {
@@ -54,6 +59,19 @@ const STATUS_LABEL: Record<Agent['status'], string> = {
 
 const INITIAL_LIMIT = 40;
 const LOAD_MORE_STEP = 40;
+const CONTEXT_LARGE_THRESHOLD = 56000;
+
+function dotState(status: string): string {
+  if (status === 'working') return 'working';
+  if (status === 'waiting') return 'waiting';
+  if (status === 'error') return 'error';
+  return 'idle';
+}
+
+function formatCompactChars(count: number): string {
+  if (count >= 1000) return `${(count / 1000).toFixed(count >= 10000 ? 0 : 1)}k`;
+  return String(count);
+}
 
 function InlineQuestionBar({
   agentId,
@@ -275,7 +293,13 @@ export function ChatView({
 
   const [swarmOpen, setSwarmOpen] = useState(false);
   const [swarmWorkerId, setSwarmWorkerId] = useState<string | undefined>(undefined);
+  const [swarmDockExpanded, setSwarmDockExpanded] = useState(false);
   const [changesOpen, setChangesOpen] = useState(false);
+  const [contextOpen, setContextOpen] = useState(false);
+  const [previewMdPath, setPreviewMdPath] = useState<string | null>(null);
+  const [workerApprovals, setWorkerApprovals] = useState<MobileWorkerApprovalV1[]>([]);
+  const [approvalBusyId, setApprovalBusyId] = useState<string | null>(null);
+  const [approvalError, setApprovalError] = useState('');
 
   const endRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -287,6 +311,7 @@ export function ChatView({
   const draft = drafts[agent.id] ?? unconfirmedPrompt ?? '';
 
   const supportsSnapshot = capabilities.includes('chatSnapshot');
+  const supportsWorkerApprovals = capabilities.includes('workers.approval.v1');
   const [snapshotUnsupported, setSnapshotUnsupported] = useState(false);
 
   const loadConversation = useCallback(async () => {
@@ -317,9 +342,17 @@ export function ChatView({
         }
       }
 
-      const ctrl = await api.controls(targetId).catch(() => null);
+      const [ctrl, approvalsRes] = await Promise.all([
+        api.controls(targetId).catch(() => null),
+        supportsWorkerApprovals
+          ? api.getWorkerApprovalsV1({ workspaceId, agentId: targetId }).catch(() => null)
+          : Promise.resolve(null),
+      ]);
       if (ctrl && activeAgentRef.current === targetId) {
         setControls(ctrl);
+      }
+      if (supportsWorkerApprovals && activeAgentRef.current === targetId) {
+        setWorkerApprovals(approvalsRes?.approvals ?? []);
       }
     } catch {
       if (activeAgentRef.current === targetId) {
@@ -328,12 +361,17 @@ export function ChatView({
         );
       }
     }
-  }, [agent.id, isConnected, limit, snapshotUnsupported, supportsSnapshot]);
+  }, [agent.id, isConnected, limit, snapshotUnsupported, supportsSnapshot, supportsWorkerApprovals, workspaceId]);
 
   useEffect(() => {
     setSnapshot(null);
     setLegacyMessages([]);
     setControls(null);
+    setWorkerApprovals([]);
+    setApprovalError('');
+    setSwarmDockExpanded(false);
+    setContextOpen(false);
+    setPreviewMdPath(null);
     setLimit(INITIAL_LIMIT);
     setDeliveryWarning(null);
     followRef.current = true;
@@ -363,6 +401,63 @@ export function ChatView({
   }, [isConnected, loadConversation]);
 
   const messages: RichMessage[] = snapshot ? snapshot.messages : legacyMessages;
+
+  const contextStats = useMemo(() => {
+    let visibleChars = 0;
+    let thinkingChars = 0;
+    for (const msg of messages) {
+      visibleChars += msg.text?.length ?? 0;
+      if (msg.thinking) {
+        thinkingChars += msg.thinking.length;
+      }
+      if (msg.tools) {
+        for (const tool of msg.tools) {
+          visibleChars += tool.title?.length ?? 0;
+          visibleChars += tool.summary?.length ?? 0;
+          visibleChars += tool.detail?.length ?? 0;
+          visibleChars += tool.output?.length ?? 0;
+        }
+      }
+    }
+    return {
+      visibleChars,
+      thinkingChars,
+      large: visibleChars >= CONTEXT_LARGE_THRESHOLD,
+    };
+  }, [messages]);
+
+  const handleWorkerApproval = async (
+    approval: MobileWorkerApprovalV1,
+    decision: 'approved' | 'rejected',
+  ) => {
+    setApprovalBusyId(approval.approvalId);
+    setApprovalError('');
+    try {
+      await api.decideWorkerApprovalV1({
+        workspaceId,
+        agentId: agent.id,
+        approvalId: approval.approvalId,
+        decision,
+        expectedBinding: {
+          approvalId: approval.approvalId,
+          workspaceId: approval.workspaceId,
+          parentAgentId: approval.parentAgentId,
+          workerId: approval.workerId,
+          attemptId: approval.attemptId,
+          ...(approval.providerSessionId ? { providerSessionId: approval.providerSessionId } : {}),
+          ...(approval.providerApprovalId ? { providerApprovalId: approval.providerApprovalId } : {}),
+          policyRevision: approval.policyRevision,
+          ...(approval.operationFingerprint ? { operationFingerprint: approval.operationFingerprint } : {}),
+          expiresAt: approval.expiresAt,
+        },
+      });
+      await loadConversation();
+    } catch (cause) {
+      setApprovalError(cause instanceof Error ? cause.message : 'Could not submit decision.');
+    } finally {
+      setApprovalBusyId(null);
+    }
+  };
 
   useEffect(() => {
     if (followRef.current) {
@@ -469,7 +564,17 @@ export function ChatView({
   };
 
   const activeQuestion = controls?.questions?.[0];
-  const hasSwarm = Boolean(snapshot?.swarm?.active || (snapshot?.swarm?.workers?.length ?? 0) > 0);
+  const swarmWorkers = snapshot?.swarm?.workers ?? [];
+  const hasSwarm = Boolean(snapshot?.swarm?.active || swarmWorkers.length > 0);
+  const managedWorkers = swarmWorkers.filter(
+    (w) => (w as { origin?: string }).origin === 'managed',
+  );
+  const nativeWorkers = swarmWorkers.filter(
+    (w) => (w as { origin?: string }).origin !== 'managed',
+  );
+  const activeWorkerCount = swarmWorkers.filter(
+    (w) => w.status === 'working' || w.status === 'waiting',
+  ).length;
   const displayStatus: Agent['status'] = isConnected ? agent.status : 'offline';
 
   return (
@@ -545,11 +650,11 @@ export function ChatView({
       )}
 
       <div className="chat-context">
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-          <FolderOpen size={14} aria-hidden="true" />
+        <span className="chat-context-pill">
+          <FolderOpen size={13} aria-hidden="true" />
           <span>{agent.runtime}</span>
         </span>
-        <span>{agent.model}</span>
+        <span className="chat-context-pill">{agent.model}</span>
       </div>
 
       <section
@@ -588,9 +693,54 @@ export function ChatView({
             setSwarmWorkerId(id);
             setSwarmOpen(true);
           }}
+          onLocalFileLink={path => setPreviewMdPath(path)}
         />
         <div ref={endRef} />
       </section>
+
+      {workerApprovals.length > 0 && (
+        <div className="worker-approval-bar" aria-label={t('manual.workerApproval')}>
+          {workerApprovals.map((approval) => {
+            const busy = approvalBusyId === approval.approvalId;
+            return (
+              <div className="worker-approval-item" key={approval.approvalId}>
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <strong style={{ display: 'block', fontSize: 12, color: 'var(--fg)' }}>
+                    {t('manual.workerApproval')} · {approval.workerName}
+                    {approval.runtimeType ? ` (${approval.runtimeType})` : ''}
+                  </strong>
+                  <span style={{ display: 'block', fontSize: 11, color: 'var(--muted-fg)' }}>
+                    {approval.summary}
+                  </span>
+                </div>
+                <div className="worker-approval-actions">
+                  <button
+                    type="button"
+                    className="worker-approval-approve"
+                    disabled={busy}
+                    onClick={() => void handleWorkerApproval(approval, 'approved')}
+                  >
+                    Approve
+                  </button>
+                  <button
+                    type="button"
+                    className="worker-approval-reject"
+                    disabled={busy}
+                    onClick={() => void handleWorkerApproval(approval, 'rejected')}
+                  >
+                    Reject
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+          {approvalError && (
+            <p role="alert" className="inline-error" style={{ margin: 0 }}>
+              {approvalError}
+            </p>
+          )}
+        </div>
+      )}
 
       {activeQuestion && !controlsOpen && (
         <InlineQuestionBar
@@ -607,6 +757,112 @@ export function ChatView({
           onSteer={(id) => void handleSteerInbox(id)}
           onCancel={(id) => void handleCancelInbox(id)}
         />
+      )}
+
+      {(messages.length > 0 || hasSwarm) && (
+        <div className="mobile-dock-bar">
+          {swarmDockExpanded && hasSwarm && (
+            <div className="swarm-inline-panel">
+              <div className="swarm-inline-header">
+                <span className="swarm-inline-title">
+                  {swarmWorkers.length} {t('manual.workers')}
+                  {activeWorkerCount > 0 ? ` · ${activeWorkerCount} ${t('manual.active')}` : ''}
+                </span>
+                <button
+                  type="button"
+                  className="swarm-roster-link"
+                  style={{ minHeight: 36 }}
+                  onClick={() => {
+                    setSwarmWorkerId(undefined);
+                    setSwarmOpen(true);
+                  }}
+                >
+                  <span>{t('manual.roster')}</span>
+                  <ChevronRight size={14} aria-hidden="true" />
+                </button>
+              </div>
+              {managedWorkers.length > 0 && (
+                <div className="swarm-inline-group">
+                  <span className="swarm-section-label">{t('manual.crossCli')}</span>
+                  <div className="swarm-chip-row">
+                    {managedWorkers.map((w) => (
+                      <button
+                        type="button"
+                        key={w.id}
+                        className="swarm-chip badge-cross-cli"
+                        onClick={() => {
+                          setSwarmWorkerId(w.id);
+                          setSwarmOpen(true);
+                        }}
+                      >
+                        <span aria-hidden="true" className={`swarm-status-dot swarm-status-dot--${dotState(w.status)}`} />
+                        <span className="swarm-chip-name">{w.name}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {nativeWorkers.length > 0 && (
+                <div className="swarm-inline-group">
+                  <span className="swarm-section-label">{t('manual.native')}</span>
+                  <div className="swarm-chip-row">
+                    {nativeWorkers.map((w) => (
+                      <button
+                        type="button"
+                        key={w.id}
+                        className="swarm-chip badge-native"
+                        onClick={() => {
+                          setSwarmWorkerId(w.id);
+                          setSwarmOpen(true);
+                        }}
+                      >
+                        <span aria-hidden="true" className={`swarm-status-dot swarm-status-dot--${dotState(w.status)}`} />
+                        <span className="swarm-chip-name">{w.name}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="mobile-dock-row">
+            <button
+              type="button"
+              className={`context-pill ${contextStats.large ? 'context-pill--warn' : ''}`}
+              aria-label={`${t('manual.context')} ${formatCompactChars(contextStats.visibleChars)}`}
+              onClick={() => setContextOpen(true)}
+            >
+              <Layers size={13} aria-hidden="true" />
+              <span>{formatCompactChars(contextStats.visibleChars)}</span>
+            </button>
+
+            {hasSwarm && (
+              <button
+                type="button"
+                className="swarm-inline-trigger"
+                aria-expanded={swarmDockExpanded}
+                onClick={() => setSwarmDockExpanded((prev) => !prev)}
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                  <span
+                    aria-hidden="true"
+                    className={`swarm-status-dot ${activeWorkerCount > 0 ? 'swarm-status-dot--working is-pulse' : 'swarm-status-dot--idle'}`}
+                  />
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {swarmWorkers.length} {t('manual.workers')}
+                    {managedWorkers.length > 0 ? ` · ${managedWorkers.length} ${t('manual.crossCli')}` : ''}
+                  </span>
+                </span>
+                {swarmDockExpanded ? (
+                  <ChevronDown size={13} aria-hidden="true" style={{ flexShrink: 0 }} />
+                ) : (
+                  <ChevronUp size={13} aria-hidden="true" style={{ flexShrink: 0 }} />
+                )}
+              </button>
+            )}
+          </div>
+        </div>
       )}
 
       <div className="composer-wrap">
@@ -637,7 +893,7 @@ export function ChatView({
             value={draft}
             maxLength={32000}
             style={{ fontSize: 16 }}
-            placeholder="Send a message…"
+            placeholder={t('manual.sendPlaceholder')}
             onChange={(event) => {
               const value = event.target.value;
               setDrafts(current => ({ ...current, [agent.id]: value }));
@@ -703,15 +959,53 @@ export function ChatView({
           </div>
         </div>
         <p className="composer-hint">
-          <Shield size={11} /> Encrypted connection · Runs on your desktop
+          <Shield size={11} /> {t('manual.encryptedHint')}
         </p>
       </div>
+
+      {contextOpen && (
+        <Sheet
+          title={t('manual.context')}
+          onClose={() => setContextOpen(false)}
+        >
+          <div style={{ display: 'grid', gap: 12 }}>
+            <div className="memory-note" style={{ marginTop: 0, display: 'grid', gap: 8 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13 }}>
+                <span>{t('manual.loadedChars')}</span>
+                <strong>{contextStats.visibleChars.toLocaleString()}</strong>
+              </div>
+              {contextStats.thinkingChars > 0 && (
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, color: 'var(--muted-fg)' }}>
+                  <span>{t('manual.thoughts')}</span>
+                  <span>{contextStats.thinkingChars.toLocaleString()}</span>
+                </div>
+              )}
+            </div>
+            <button
+              type="button"
+              className="primary-button"
+              style={{ minHeight: 44 }}
+              onClick={() => {
+                setDrafts((current) => ({
+                  ...current,
+                  [agent.id]: 'Please summarize our current progress, open decisions, and the next concrete step in a short bullet list.',
+                }));
+                setContextOpen(false);
+                textareaRef.current?.focus();
+              }}
+            >
+              {t('manual.insertDraft')}
+            </button>
+          </div>
+        </Sheet>
+      )}
 
       {swarmOpen && (
         <SwarmSheet
           agentId={agent.id}
           initialWorkerId={swarmWorkerId}
           onClose={() => setSwarmOpen(false)}
+          onLocalFileLink={(path) => setPreviewMdPath(path)}
         />
       )}
 
@@ -719,6 +1013,15 @@ export function ChatView({
         <ChangesSheet
           agentId={agent.id}
           onClose={() => setChangesOpen(false)}
+        />
+      )}
+
+      {previewMdPath && (
+        <MarkdownPreviewSheet
+          path={previewMdPath}
+          agentId={agent.id}
+          workspaceId={workspaceId}
+          onClose={() => setPreviewMdPath(null)}
         />
       )}
     </>

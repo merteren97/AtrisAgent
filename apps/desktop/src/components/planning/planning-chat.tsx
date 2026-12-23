@@ -11,6 +11,8 @@ import { invalidRequest } from '../shared/chat-context';
 import { ChatContextControl } from '@/components/shared/ChatContextControl';
 import { TurnProcessView } from '@/components/shared/TurnProcessView';
 import { ArtifactPreviewDialog, AssistantTurnProcess, findMatchingArtifact } from '@/components/manual/manual-chat-content';
+import type { SharedToolArtifact } from '@/components/shared/ArtifactPreviewDialog';
+import { isMarkdownFilePath, loadLocalMarkdownPreview, markdownPreviewTitle } from '@/lib/markdown-file-preview';
 import { ManualQuestionCard } from '@/components/manual/manual-question';
 import { PermissionModeSelector } from '@/components/shared/PermissionModeSelector';
 import { ChatQueuePanel } from '@/components/shared/ChatQueuePanel';
@@ -727,7 +729,8 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
   const [busy, setBusy] = useState(false);
   const [review, setReview] = useState<Review>();
   const [attachmentPreview, setAttachmentPreview] = useState<string>();
-  const [openArtifact, setOpenArtifact] = useState<ManualToolArtifact | null>(null);
+  const [openArtifact, setOpenArtifact] = useState<SharedToolArtifact | null>(null);
+  const [artifactHistory, setArtifactHistory] = useState<SharedToolArtifact[]>([]);
 
   const [workerTarget,setWorkerTarget] = useState<{conversationId:string;label:string}>();
   const openWorker = useCallback((conversationId:string,label?:string)=>{
@@ -1032,11 +1035,43 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
     return map;
   }, [chat?.proposals]);
   const EMPTY_PROPOSALS = useRef<PlanningChatProposal[]>([]).current;
-  const resolveArtifact = useCallback((messageTools: ManualToolItem[] | undefined, path: string) => {
+  const resolveArtifact = useCallback((messageTools: ManualToolItem[] | undefined, path: string, fromDialog = false) => {
     const lookup = ++artifactLookup.current;
     const matched = findMatchingArtifact(messageTools, path) ?? findMatchingArtifact(allTools, path);
-    if (matched && artifactLookup.current === lookup) setOpenArtifact(matched);
-  }, [allTools]);
+    if (matched) {
+      if (fromDialog && openArtifact && !openArtifact.loading) {
+        setArtifactHistory(prev => [...prev, openArtifact]);
+      } else if (!fromDialog) {
+        setArtifactHistory([]);
+      }
+      setOpenArtifact(matched);
+      return;
+    }
+    if (isMarkdownFilePath(path)) {
+      const title = markdownPreviewTitle(path);
+      if (fromDialog && openArtifact && !openArtifact.loading) {
+        setArtifactHistory(prev => [...prev, openArtifact]);
+      } else if (!fromDialog) {
+        setArtifactHistory([]);
+      }
+      setOpenArtifact({ title, path, loading: true });
+      void loadLocalMarkdownPreview({ cwd: workspacePath, path })
+        .then(doc => {
+          if (artifactLookup.current === lookup) {
+            setOpenArtifact({ title: doc.title, path: doc.path, content: doc.content });
+          }
+        })
+        .catch((error: unknown) => {
+          if (artifactLookup.current === lookup) {
+            setOpenArtifact({
+              title,
+              path,
+              error: error instanceof Error ? error.message : t('Unable to load document.'),
+            });
+          }
+        });
+    }
+  }, [allTools, openArtifact, workspacePath, t]);
   const handleDocumentChange = useCallback((path: string) => onChange.current(path), []);
   const handleLoadReview = useCallback((proposal: PlanningChatProposal) => { void loadReview(proposal); }, [workspaceId, planId, request]);
   const activity = useMemo(() => {
@@ -1084,7 +1119,8 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
       scroll.onScroll();
       if (!scroll.following.current && !historyAnchor) setHistoryAnchor(chat?.messages[historyStart]?.id);
     }}>
-      <div ref={scroll.content} className="mx-auto w-full max-w-4xl space-y-6 px-4 py-5">
+      <div className="px-4 py-5">
+      <div ref={scroll.content} className="mx-auto w-full max-w-3xl space-y-6">
         {!chat && !loadError && <p role="status" className="flex items-center gap-2 text-xs text-muted-foreground"><Loader2 className="size-3 animate-spin" />{t('Loading conversation…')}</p>}
         {chat?.messages.length === 0 && <div className="py-5">
           <h3 className="text-sm font-medium">{t('Think it through together')}</h3>
@@ -1110,8 +1146,12 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
             planId={planId}
             workspacePath={workspacePath}
             allTools={allTools}
-            openArtifact={openArtifact}
-            onOpenArtifact={setOpenArtifact}
+            openArtifact={openArtifact?.content && openArtifact.path ? (openArtifact as ManualToolArtifact) : null}
+            onOpenArtifact={artifact => {
+              artifactLookup.current++;
+              setArtifactHistory([]);
+              setOpenArtifact(artifact);
+            }}
             onPreviewAttachment={setAttachmentPreview}
             onDocumentChange={handleDocumentChange}
             onLoadReview={handleLoadReview}
@@ -1125,6 +1165,7 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
             <span className="truncate">{chat?.activity || t('Thinking…')}</span>
           </div>
         )}
+      </div>
       </div>
     </div>
     </div>
@@ -1140,13 +1181,13 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
       contextControl={chat?.messages.length ? <ChatContextControl entries={chat.messages} error={chat.error ?? undefined}
         disabled={busy || running} prepare={text=>update(key,{draft:preferences.draft ? preferences.draft+'\n\n'+text : text})}/> : undefined}
       settled={!running} onOpenSubagent={openWorker} />
-    <div className="max-h-[60%] shrink-0 overflow-y-auto px-1">
-      <div className="mx-auto w-full max-w-4xl">
-        <div className="px-2">
-          <div className="mx-auto w-full max-w-3xl space-y-1">
-            <PlanningSwarm key={base} base={base} running={running} tools={allTools} target={workerTarget} />
-          </div>
-        </div>
+    <div className="shrink-0 px-4 py-1">
+      <div className="mx-auto w-full max-w-3xl">
+        <PlanningSwarm key={base} base={base} running={running} tools={allTools} target={workerTarget} />
+      </div>
+    </div>
+    <div className="max-h-[45%] shrink-0 overflow-y-auto">
+      <div className="mx-auto w-full max-w-3xl px-4">
         {retryMessage && !invalidRequest(chat?.error ?? '') && (
           <div className="mb-2 flex flex-wrap items-center gap-2">
             {updateFailure && (
@@ -1191,8 +1232,8 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
             />
           </div>
         ))}
+      </div>
         <ChatQueuePanel
-          className="px-2"
           items={(chat?.queue || []).map(item => ({
             id: item.id,
             text: item.text,
@@ -1207,7 +1248,6 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
           onCancel={itemId => void cancelQueued(itemId)}
         />
         <ManualComposer key={conversation.id} surface="planning" agent={controlAgent} agents={conversations} native live={Boolean(chat) && !loadError} pending={busy} sendDisabled={!model} draft={preferences.draft} files={files} onDraft={value => update(key, { draft: value })} onAddFiles={addIncomingFiles} onRemoveFile={file => usePlanningChatStore.getState().updateFiles(key, current => current.filter(item => item !== file))} onSend={() => void send()} onApply={applyModel} permissionControl={permissions} statusText={planningComposerStatusText({ running, busy, status: dismissed ? undefined : chat?.status, updateFailure })} />
-      </div>
     </div>
     <Dialog open={!!review} onOpenChange={open => { if (!open && !busy) setReview(undefined); }}>
       <DialogContent className="min-w-0 sm:max-w-3xl">
@@ -1221,12 +1261,17 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
     <ArtifactPreviewDialog
       artifact={openArtifact}
       cwd={workspacePath}
-      onClose={() => { artifactLookup.current++; setOpenArtifact(null); }}
-      onLocalFileLink={path => {
-        const lookup = ++artifactLookup.current;
-        const matched = findMatchingArtifact(allTools, path);
-        if (matched && artifactLookup.current === lookup) setOpenArtifact(matched);
+      canGoBack={artifactHistory.length > 0}
+      onBack={() => {
+        artifactLookup.current++;
+        setArtifactHistory(prev => {
+          if (!prev.length) return prev;
+          setOpenArtifact(prev[prev.length - 1]);
+          return prev.slice(0, -1);
+        });
       }}
+      onClose={() => { artifactLookup.current++; setArtifactHistory([]); setOpenArtifact(null); }}
+      onLocalFileLink={path => resolveArtifact(allTools, path, true)}
     />
   </section>;
 }

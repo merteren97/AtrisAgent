@@ -948,5 +948,180 @@ try {
     assert.ok(invToolMsg.every((m) => m.failed === undefined), 'Running invoke_subagent stepToolMessages must leave failed undefined until subagent completes');
   }
 
+  // 11. External Cross-CLI detection (codex exec, claude -p, opencode run), direct MCP agent_spawn,
+  //     secret-free detail/task, native-swarm worker transcript scanning, and synthetic readSubagentTranscript.
+  {
+    const extParent = { id: randomUUID(), runtimeType: 'antigravity' } as ManualAgent;
+    const extLaunch = bridge.prepare(extParent);
+    const extSess = randomUUID();
+    const nativeWorkerSess = randomUUID();
+    fs.writeFileSync(extLaunch[1], `INFO Created conversation ${extSess}\n`);
+
+    const directSpawnId = 'sub-direct-001';
+    const extParentTranscript = path.join(provider, 'brain', extSess, '.system_generated', 'logs', 'transcript_full.jsonl');
+    fs.mkdirSync(path.dirname(extParentTranscript), { recursive: true });
+    fs.writeFileSync(extParentTranscript, [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'Run cross-cli checks' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        tool_calls: [
+          {
+            id: 'ext-1',
+            name: 'run_command',
+            args: {
+              CommandLine: JSON.stringify('codex exec -m gpt-5.2-codex -c model_reasoning_effort=high --token SECRET_TOKEN_XYZ "Audit gateway auth"'),
+              toolSummary: JSON.stringify('Codex Auth Audit'),
+            },
+          },
+          {
+            id: 'ext-2',
+            name: 'run_command',
+            args: {
+              CommandLine: JSON.stringify('claude -p --model claude-sonnet-4 --effort medium "Review diff"'),
+              toolSummary: JSON.stringify('Claude Diff Review'),
+            },
+          },
+          {
+            id: 'ext-3',
+            name: 'run_command',
+            args: {
+              CommandLine: JSON.stringify('opencode run --model gemini-2.5-pro "Check tests"'),
+              toolSummary: JSON.stringify('OpenCode Test Check'),
+            },
+          },
+          {
+            id: 'ext-4',
+            name: 'run_command',
+            args: {
+              CommandLine: JSON.stringify('codex --version'),
+              toolSummary: JSON.stringify('Check codex version'),
+            },
+          },
+          {
+            id: 'mcp-direct-1',
+            name: 'mcp_atris_workspace_agent_spawn',
+            args: {
+              name: JSON.stringify('direct-codex'),
+              cli: JSON.stringify('codex'),
+              model: JSON.stringify('gpt-5.2-codex'),
+              instruction: JSON.stringify('Verify direct MCP spawn'),
+            },
+          },
+        ],
+      }),
+      JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', content: 'Created At: 2026-12-01T10:00:00Z\nCodex found no auth issues.' }),
+      JSON.stringify({ step_index: 3, type: 'GENERIC', status: 'ERROR', content: 'Rate limited' }),
+      JSON.stringify({ step_index: 4, type: 'GENERIC', status: 'RUNNING', content: '' }),
+      JSON.stringify({ step_index: 5, type: 'GENERIC', status: 'DONE', content: 'codex 0.1.0' }),
+      JSON.stringify({ step_index: 6, type: 'GENERIC', status: 'DONE', content: JSON.stringify({ id: directSpawnId, name: 'direct-codex', runtimeType: 'codex', model: 'GPT-5.2 Codex (Medium)' }) }),
+    ].join('\n') + '\n');
+
+    // Direct native swarm worker also invoked an external CLI command
+    const workerTranscript = path.join(provider, 'brain', nativeWorkerSess, '.system_generated', 'logs', 'transcript_full.jsonl');
+    fs.mkdirSync(path.dirname(workerTranscript), { recursive: true });
+    fs.writeFileSync(workerTranscript, [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'Do worker job' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        tool_calls: [
+          {
+            id: 'w-ext-1',
+            name: 'run_command',
+            args: {
+              CommandLine: JSON.stringify('codex exec -m o3 "Deep check"'),
+              toolSummary: JSON.stringify('Worker Codex Check'),
+            },
+          },
+        ],
+      }),
+      JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', content: 'Deep check passed.' }),
+    ].join('\n') + '\n');
+
+    const extSwarmDir = path.join(provider, 'brain', extSess, '.system_generated', 'swarm');
+    fs.mkdirSync(extSwarmDir, { recursive: true });
+    fs.writeFileSync(path.join(extSwarmDir, 'members.json'), JSON.stringify({
+      title: 'Hybrid Swarm',
+      members: {
+        coordinator: { conversation_id: extSess, role: 'coordinator', phase: 'RUNNING', wake_mode: 'mentions' },
+        'native-worker': { conversation_id: nativeWorkerSess, role: 'worker', applied_model: 'gemini-4-hydrogen-medium', phase: 'RUNNING', wake_mode: 'mentions' },
+      },
+    }));
+
+    const extRead = bridge.read(extParent);
+    const extTools = extRead.messages.find((m) => m.id === `${extSess}:1`)?.tools || [];
+    assert.equal(extTools[0].toolCategory, 'subagent');
+    assert.equal(extTools[0].toolKind, 'subagent');
+    assert.equal(extTools[0].subagent?.runtimeType, 'codex');
+    assert.equal(extTools[0].subagent?.origin, 'managed');
+    assert.equal(extTools[0].subagent?.authority, 'observed');
+    assert.equal(extTools[0].subagent?.reasoningLevel, 'high');
+    assert.equal(extTools[0].subagent?.conversationId, `ext-cli:${extSess}:1:0`);
+    assert.ok(!JSON.stringify(extTools[0]).includes('SECRET_TOKEN_XYZ'), 'Raw CommandLine secrets must never leak into tool item');
+    assert.equal(extTools[0].detail, 'Codex Auth Audit');
+
+    assert.equal(extTools[1].subagent?.runtimeType, 'claude_code');
+    assert.equal(extTools[1].subagent?.reasoningLevel, 'medium');
+    assert.equal(extTools[1].subagent?.outcome, 'failed');
+
+    assert.equal(extTools[2].subagent?.runtimeType, 'opencode');
+    assert.equal(extTools[2].subagent?.outcome, 'running');
+
+    // `codex --version` must NOT be classified as a subagent
+    assert.equal(extTools[3].toolCategory, 'standard');
+    assert.equal(extTools[3].subagent, undefined);
+
+    // Direct MCP tool name `mcp_atris_workspace_agent_spawn`
+    assert.equal(extTools[4].toolCategory, 'subagent');
+    assert.equal(extTools[4].mcpServer, 'atris_workspace');
+    assert.equal(extTools[4].mcpTool, 'agent_spawn');
+    assert.equal(extTools[4].subagent?.conversationId, directSpawnId);
+    assert.equal(extTools[4].subagent?.runtimeType, 'codex');
+    assert.equal(extTools[4].subagent?.origin, 'managed');
+
+    // readSwarmState surfaces all Cross-CLI members + dedicated cross-cli-workers thread alongside native worker
+    const hybridSwarm = bridge.readSwarmState(extParent);
+    assert.ok(hybridSwarm);
+    assert.ok(hybridSwarm.members.some((m) => m.name === 'native-worker' && m.origin === 'native'));
+    const codexMember = hybridSwarm.members.find((m) => m.conversationId === `ext-cli:${extSess}:1:0`);
+    assert.ok(codexMember);
+    assert.equal(codexMember.origin, 'managed');
+    assert.equal(codexMember.authority, 'observed');
+    assert.equal(codexMember.runtimeType, 'codex');
+    assert.equal(codexMember.task, 'Codex Auth Audit');
+    assert.equal(codexMember.outcome, 'completed');
+    assert.ok(!JSON.stringify(codexMember).includes('SECRET_TOKEN_XYZ'));
+
+    const workerExtMember = hybridSwarm.members.find((m) => m.conversationId === `ext-cli:${nativeWorkerSess}:1:0`);
+    assert.ok(workerExtMember, 'External Cross-CLI invocation inside native worker transcript must surface in swarm.members');
+    assert.equal(workerExtMember.runtimeType, 'codex');
+
+    const directMcpMember = hybridSwarm.members.find((m) => m.conversationId === directSpawnId);
+    assert.ok(directMcpMember, 'Non-UUID direct MCP agent_spawn must surface in swarm.members');
+    assert.equal(directMcpMember.origin, 'managed');
+
+    const crossCliThread = hybridSwarm.threads?.find((t) => t.id === 'cross-cli-workers');
+    assert.ok(crossCliThread);
+    assert.equal(crossCliThread.origin, 'managed');
+
+    // Synthetic readSubagentTranscript works for both parent and authorized native worker ext-cli IDs
+    const synTranscript = bridge.readSubagentTranscript(extParent, `ext-cli:${extSess}:1:0`);
+    assert.equal(synTranscript.bound, true);
+    assert.equal(synTranscript.messages[0].text, 'Codex Auth Audit');
+    assert.match(synTranscript.messages[1].text, /no auth issues/i);
+    assert.ok(!JSON.stringify(synTranscript).includes('SECRET_TOKEN_XYZ'));
+
+    const workerSynTranscript = bridge.readSubagentTranscript(extParent, `ext-cli:${nativeWorkerSess}:1:0`);
+    assert.equal(workerSynTranscript.bound, true);
+    assert.match(workerSynTranscript.messages[1].text, /Deep check passed/i);
+
+    assert.throws(() => bridge.readSubagentTranscript(extParent, `ext-cli:${randomUUID()}:1:0`), (err: any) => err.status === 404);
+  }
+
   console.log('Antigravity transcript parsing, isolated log binding, resume and ambiguity tests passed.');
 } finally { fs.rmSync(root,{recursive:true,force:true}); }
