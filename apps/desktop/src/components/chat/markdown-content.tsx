@@ -820,7 +820,7 @@ function renderBlocks(blocks: Block[], prefix: string, options: InlineOptions): 
     if (block.type === 'table') {
       return (
         <div key={key} className="my-3 max-w-full overflow-x-auto rounded-lg border border-border">
-          <table className="w-full min-w-max border-collapse text-sm">
+          <table className="w-full min-w-max border-collapse text-[0.95em]">
             <thead className="bg-muted/60"><tr>{(block.headers || []).map((cell, column) => (
               <th key={column} scope="col" style={{ textAlign: block.alignments?.[column] }} className="border-b border-border px-3 py-2 font-semibold"><InlineText text={cell} prefix={`${key}-head-${column}`} options={options} /></th>
             ))}</tr></thead>
@@ -895,7 +895,7 @@ function renderBlocks(blocks: Block[], prefix: string, options: InlineOptions): 
         return (
           <ol key={key} start={block.start} className="list-decimal space-y-1.5 pl-5">
             {(block.items || []).map((item, itemIndex) => (
-              <li key={`${key}-${itemIndex}`} className="pl-0.5 leading-relaxed marker:text-muted-foreground">
+              <li key={`${key}-${itemIndex}`} data-chat-body className="pl-0.5 leading-relaxed marker:text-muted-foreground">
                 <InlineText text={item.text} prefix={`${key}-${itemIndex}`} options={options} />
                 {item.children && item.children.length > 0 && (
                   <div className="mt-1 space-y-1">
@@ -910,7 +910,7 @@ function renderBlocks(blocks: Block[], prefix: string, options: InlineOptions): 
       return (
         <ul key={key} className="list-disc space-y-1 pl-5">
           {(block.items || []).map((item, itemIndex) => (
-            <li key={`${key}-${itemIndex}`} className="pl-0.5 leading-relaxed marker:text-muted-foreground">
+            <li key={`${key}-${itemIndex}`} data-chat-body className="pl-0.5 leading-relaxed marker:text-muted-foreground">
               <InlineText text={item.text} prefix={`${key}-${itemIndex}`} options={options} />
               {item.children && item.children.length > 0 && (
                 <div className="mt-1 space-y-1">
@@ -924,15 +924,15 @@ function renderBlocks(blocks: Block[], prefix: string, options: InlineOptions): 
     }
     if (block.type === 'heading') {
       const level = block.level || 2;
-      const size = level <= 1 ? 'text-base' : level === 2 ? 'text-[15px]' : 'text-sm';
+      const size = level <= 1 ? 'text-[1.15em]' : level === 2 ? 'text-[1.07em]' : 'text-[1em]';
       return (
-        <div key={key} className={cn('pt-1 font-semibold leading-snug text-foreground', size)}>
+        <div key={key} data-chat-heading className={cn('pt-1 font-semibold leading-snug text-foreground', size)}>
           <InlineText text={block.text || ''} prefix={key} options={options} />
         </div>
       );
     }
     return (
-      <p key={key} className="whitespace-normal leading-relaxed text-foreground/90">
+      <p key={key} data-chat-body className="whitespace-normal leading-relaxed text-foreground/90">
         <InlineText text={block.text || ''} prefix={key} options={options} />
       </p>
     );

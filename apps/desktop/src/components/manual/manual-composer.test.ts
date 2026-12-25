@@ -184,7 +184,7 @@ assert.doesNotMatch(manualHtml, />Send</);
 assert.match(manualHtml, /type="submit"[^>]*aria-label="Send"/);
 assert.doesNotMatch(manualHtml, /Shift\+Enter for a new line/);
 assert.doesNotMatch(manualHtml, /Drag the handle to resize/);
-assert.match(manualHtml, /max-w-4xl xl:max-w-5xl 2xl:max-w-6xl/, 'Manual composer uses responsive wide container');
+assert.match(manualHtml, /atris-chat-composer-column/, 'Manual composer uses dynamic chat composer column width');
 assert.doesNotMatch(manualHtml, /CLI open|Independent session/, 'Manual composer removes footer status caption');
 assert.doesNotMatch(manualHtml, /Change reasoning level|Reasoning level:/, 'Standalone reasoning button is removed');
 assert.match(manualHtml, /· high/, 'Model trigger subtly displays active reasoning level');

@@ -580,7 +580,7 @@ export function ChatTimeline() {
         viewportRef={viewportRef}
         onViewportScroll={handleViewportScroll}
       >
-        <div role="log" aria-live="polite" aria-relevant="additions text" aria-label={t('Conversation timeline')} className="mx-auto min-w-0 max-w-4xl space-y-3 px-4 py-6">
+        <div role="log" aria-live="polite" aria-relevant="additions text" aria-label={t('Conversation timeline')} className="atris-chat-column min-w-0 space-y-3 px-5 py-6 sm:px-8">
           <OrchestratorWorkCard />
           <OrchestratorQuestions />
           {timelineWindow.hiddenCount > 0 && (
@@ -721,7 +721,8 @@ export function ChatTimeline() {
           return item && <ToolCallRow key={id} item={item} />;
         }} />
       {orchestratorSwarm && (
-        <div className="mx-auto w-full max-w-4xl shrink-0 px-4 py-1">
+        <div className="shrink-0 px-5 py-1 sm:px-8">
+          <div className="atris-chat-composer-column">
           <ManualSwarmPanel
             triggerLabel={t('Swarm')}
             dropdownPlacement="top"
@@ -740,6 +741,7 @@ export function ChatTimeline() {
               );
             }}
           />
+          </div>
         </div>
       )}
     </div>

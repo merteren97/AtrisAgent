@@ -65,8 +65,8 @@ function Summary({
   const changeCounts = ([['added', 'Added'], ['modified', 'Modified'], ['deleted', 'Deleted'], ['renamed', 'Renamed']] as const)
     .flatMap(([status, label]) => count(status) ? [`${count(status)} ${t(label)}`] : []);
   const isWide = maxWidthClass !== 'max-w-3xl';
-  return <div className={isWide ? cn('mx-auto w-full shrink-0 px-4 pt-1', maxWidthClass) : 'w-full shrink-0 px-4 pt-1'}>
-    <section aria-label={t('Changed files')} className={isWide ? 'flex w-full items-start gap-2 rounded-xl border border-border/70 bg-card/70 px-2.5 py-1.5' : 'mx-auto flex w-full max-w-3xl items-start gap-2 rounded-xl border border-border/70 bg-card/70 px-2.5 py-1.5'}>
+  return <div className="w-full shrink-0 px-5 pt-1 sm:px-8">
+    <section aria-label={t('Changed files')} className={cn('mx-auto flex w-full items-start gap-2 rounded-xl border border-border/70 bg-card/70 px-2.5 py-1.5', isWide ? maxWidthClass : 'atris-chat-composer-column')}>
       <FileDiff aria-hidden="true" className="mt-1.5 size-4 shrink-0 text-primary" />
       <details className="group min-w-0 flex-1">
         <summary className="flex min-h-7 cursor-pointer flex-wrap items-center gap-x-2 gap-y-0.5 rounded-sm text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">

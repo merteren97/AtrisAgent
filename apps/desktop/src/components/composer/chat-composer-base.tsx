@@ -148,8 +148,8 @@ export function ChatComposer() {
     else void submit();
   };
   const visibleError = localError || attachmentState.error || route.error || error;
-  return <div className="shrink-0 border-t border-border bg-background">
-    <div className="mx-auto max-w-4xl px-4 py-3">
+  return <div className="shrink-0 border-t border-border bg-background px-5 py-3 sm:px-8">
+    <div className="atris-chat-composer-column">
       {busy && <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground"><Clock3 className="h-3.5 w-3.5" /><span>{t('Work is in progress. Keep the conversation going.')}</span>{queued > 0 && <span className="ml-auto">{t('{count} queued', { count: queued })}</span>}</div>}
       {(directive.dynamicAgent || directive.teamWideModel) && <div className="mb-2 flex items-start gap-2 rounded-lg border border-primary/20 bg-primary/5 px-3 py-2 text-xs"><Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" /><span>{directive.teamWideModel ? t('Worker override: {model} · coordinator unchanged', { model: directive.modelName || t('selected model') }) : t('Delegate to {role}', { role: directive.targetRole || t('a specialist') })}</span></div>}
       <div className={cn('relative rounded-xl border bg-card px-3 pb-2 pt-3 transition-colors focus-within:border-primary/40 focus-within:ring-2 focus-within:ring-primary/10', dragging ? 'border-primary bg-primary/5' : 'border-border')} onDragOver={event => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); if (!locked) setDragging(true); } }} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setDragging(false); }} onDrop={event => { event.preventDefault(); setDragging(false); if (!locked) attachmentState.addFiles(Array.from(event.dataTransfer.files)); }}>

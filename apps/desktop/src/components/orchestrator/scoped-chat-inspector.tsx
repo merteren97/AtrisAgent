@@ -643,7 +643,7 @@ function WorkerScopedChat({
               if (entry.kind === 'text') {
                 if (!entry.content.trim()) return null;
                 return (
-                  <div key={entry.id} className="rounded-xl border border-border/60 bg-card/70 px-3.5 py-2.5 text-sm">
+                  <div key={entry.id} className="atris-chat-prose rounded-xl border border-border/60 bg-card/70 px-3.5 py-2.5">
                     <MarkdownContent content={entry.content} cwd={activeWorkspace?.path} onLocalFileLink={handleLocalFileLink} />
                   </div>
                 );
@@ -665,7 +665,7 @@ function WorkerScopedChat({
               }
               if (item.type === 'orchestrator_message') {
                 return (
-                  <div key={item.id} className="rounded-xl border border-border/60 bg-card/70 px-3.5 py-2.5 text-sm">
+                  <div key={item.id} className="atris-chat-prose rounded-xl border border-border/60 bg-card/70 px-3.5 py-2.5">
                     <MarkdownContent content={item.content} cwd={activeWorkspace?.path} onLocalFileLink={handleLocalFileLink} />
                   </div>
                 );
@@ -959,7 +959,7 @@ export function ScopedChatInspector({
               <SupervisorDecisionFeed decisions={snapshot.decisions} />
             )}
             <ChatTimeline />
-            {missionId && <ChatChangeSummary endpoint={`/missions/${encodeURIComponent(missionId)}/changes`} maxWidthClass="max-w-4xl" />}
+            {missionId && <ChatChangeSummary endpoint={`/missions/${encodeURIComponent(missionId)}/changes`} maxWidthClass="atris-chat-composer-column" />}
             <ChatComposer />
             </CoordinatorChat>
           </div>

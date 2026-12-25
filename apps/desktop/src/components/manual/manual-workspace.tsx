@@ -1043,8 +1043,8 @@ export function ManualWorkspace() {
           <div data-command-scope="manual" className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border bg-background shadow-sm">
             <div className="relative flex min-h-0 flex-1 flex-col">
             <div data-chat-viewport="manual" ref={scroll.viewport} onScroll={scroll.onScroll} style={{ overflowAnchor: scroll.detached ? 'auto' : 'none' }} className="min-h-0 flex-1 overflow-y-auto select-text">
-              <div className="px-4 py-4">
-              <div ref={scroll.content} className="mx-auto w-full max-w-4xl space-y-5 xl:max-w-5xl 2xl:max-w-6xl">
+              <div className="px-5 py-5 sm:px-8">
+              <div ref={scroll.content} className="atris-chat-column space-y-5">
                 {!supportsChat(agent.runtimeType) ? <div className="rounded-lg border border-border p-5"><h3 className="text-sm font-medium">{t('Continue in Code')}</h3><p className="mt-2 text-sm leading-6 text-muted-foreground">{t('This provider’s structured Chat history is not connected yet. Use its interactive terminal to continue this agent.')}</p><Button className="mt-3" variant="outline" onClick={() => setSurface(conversation.id, 'code')}>{t('Open Code')}</Button></div> : <>
                   {!bound && <div role="status" className="flex items-start gap-3 rounded-xl bg-muted/40 px-4 py-3"><Code2 className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" /><p className="text-xs leading-5 text-muted-foreground">{t('Connect this CLI’s history to see its replies here.')}{' '}{agent.runtimeType === 'codex' ? t('Waiting for Codex startup. If an older CLI is waiting for hook review, reopen the agent to load the managed bridge.') : agent.runtimeType === 'antigravity' ? t('Reopen older agents once to enable their dedicated session link, then send a message.') : t('Complete CLI setup in Code and send your first message.')}<button className="ml-2 font-medium text-foreground underline underline-offset-4" onClick={() => setSurface(conversation.id, 'code')}>{t('Open terminal')}</button></p></div>}
                   {hasOlder ? <LoadOlderMessages onLoad={loadOlder} loading={status?.loading} error={status?.pageError} />
@@ -1187,7 +1187,7 @@ export function ManualWorkspace() {
             />
              {supportsChat(agent.runtimeType) && (
                <ManualQueuePanel
-                 maxWidthClass="max-w-4xl xl:max-w-5xl 2xl:max-w-6xl"
+                 maxWidthClass="atris-chat-composer-column"
                  inbox={snapshot?.inbox}
                  queued={queuedForAgent}
                  canSteer={canUrgentSteer}

@@ -252,10 +252,10 @@ export const PlanningMessageRow = memo(function PlanningMessageRow({
     <article data-chat-message className={message.role === 'user' ? 'ml-auto max-w-[90%] rounded-xl bg-secondary px-4 py-3' : `min-w-0 space-y-2${showAuthor ? '' : ' !mt-3'}`}>
       {showAuthor && <p className={`text-[11px] font-medium text-muted-foreground ${message.role === 'user' ? 'mb-2' : ''}`}>{message.role === 'user' ? t('You') : message.role === 'assistant' ? t('Assistant') : t('Activity')}{message.partial && running && message.turnId === activeTurnId ? ` · ${t('Writing')}` : ''}</p>}
       {hasProcess && <AssistantTurnProcess onOpenSubagent={onOpenSubagent} thinking={message.thinking} thinkingTokens={message.thinkingTokens} tools={message.tools} cwd={workspacePath} openArtifact={openArtifact} onOpenArtifact={onOpenArtifact} />}
-      {text && (message.role === 'assistant' ? <div className="min-w-0 text-sm leading-relaxed [overflow-wrap:anywhere] [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_table]:block [&_table]:max-w-full [&_table]:overflow-x-auto">
+      {text && (message.role === 'assistant' ? <div className="atris-chat-prose min-w-0 [overflow-wrap:anywhere] [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_table]:block [&_table]:max-w-full [&_table]:overflow-x-auto">
         <MarkdownContent content={text} cwd={workspacePath} workspaceId={workspaceId} planId={planId} onLocalImageLink={images.length ? handleImageLink : undefined} onLocalFileLink={handleFileLink} />
         {galleryImages.length > 0 && <ChatImageGallery images={galleryImages} workspaceId={workspaceId} planId={planId} />}
-      </div> : <p className={`whitespace-pre-wrap [overflow-wrap:anywhere] ${message.role === 'user' ? 'text-sm leading-relaxed' : 'text-xs leading-relaxed text-muted-foreground'}`}>{text}</p>)}
+      </div> : <p className={`whitespace-pre-wrap [overflow-wrap:anywhere] ${message.role === 'user' ? 'atris-chat-prose' : 'text-xs leading-relaxed text-muted-foreground'}`}>{text}</p>)}
       {!!message.attachmentPaths?.length && (
         <div aria-label={t('Sent attachments')} className={`flex flex-wrap gap-2 ${message.role === 'user' ? 'mt-2' : ''}`}>
           {message.attachmentPaths.map(path => {
@@ -1119,8 +1119,8 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
       scroll.onScroll();
       if (!scroll.following.current && !historyAnchor) setHistoryAnchor(chat?.messages[historyStart]?.id);
     }}>
-      <div className="px-4 py-5">
-      <div ref={scroll.content} className="mx-auto w-full max-w-3xl space-y-6">
+      <div className="px-4 py-5 sm:px-6">
+      <div ref={scroll.content} className="atris-chat-column space-y-6">
         {!chat && !loadError && <p role="status" className="flex items-center gap-2 text-xs text-muted-foreground"><Loader2 className="size-3 animate-spin" />{t('Loading conversation…')}</p>}
         {chat?.messages.length === 0 && <div className="py-5">
           <h3 className="text-sm font-medium">{t('Think it through together')}</h3>
@@ -1181,13 +1181,14 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
       contextControl={chat?.messages.length ? <ChatContextControl entries={chat.messages} error={chat.error ?? undefined}
         disabled={busy || running} prepare={text=>update(key,{draft:preferences.draft ? preferences.draft+'\n\n'+text : text})}/> : undefined}
       settled={!running} onOpenSubagent={openWorker} />
-    <div className="shrink-0 px-4 py-1">
-      <div className="mx-auto w-full max-w-3xl">
+    <div className="shrink-0 px-4 py-1 sm:px-6">
+      <div className="atris-chat-composer-column">
         <PlanningSwarm key={base} base={base} running={running} tools={allTools} target={workerTarget} />
       </div>
     </div>
     <div className="max-h-[45%] shrink-0 overflow-y-auto">
-      <div className="mx-auto w-full max-w-3xl px-4">
+      <div className="px-4 sm:px-6">
+      <div className="atris-chat-composer-column">
         {retryMessage && !invalidRequest(chat?.error ?? '') && (
           <div className="mb-2 flex flex-wrap items-center gap-2">
             {updateFailure && (
@@ -1232,6 +1233,7 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
             />
           </div>
         ))}
+      </div>
       </div>
         <ChatQueuePanel
           items={(chat?.queue || []).map(item => ({

@@ -30,14 +30,14 @@ export function ChatQueuePanel({
   onCancel,
   busy = false,
   className,
-  maxWidthClass = 'max-w-3xl',
+  maxWidthClass = 'atris-chat-composer-column',
 }: ChatQueuePanelProps) {
   const { t } = useI18n();
   if (!items.length) return null;
 
   return (
     <TooltipProvider delayDuration={450}>
-      <div aria-label={t('Queued messages')} className={cn('shrink-0 px-4 pt-2', className)}>
+      <div aria-label={t('Queued messages')} className={cn('shrink-0 px-5 pt-2 sm:px-8', className)}>
         <div className={cn('mx-auto max-h-36 w-full space-y-1.5 overflow-y-auto overscroll-contain', maxWidthClass)}>
           {items.map((item) => {
             const inProgress = item.status === 'sending' || item.status === 'steering';

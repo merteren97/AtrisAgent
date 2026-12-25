@@ -77,8 +77,8 @@ export function ManualStatusDock({
 
   if (!hasAnySegment && contextControl) {
     return (
-      <div className="shrink-0 px-4 pt-1">
-        <div className="mx-auto flex w-full max-w-4xl justify-end xl:max-w-5xl 2xl:max-w-6xl">
+      <div className="shrink-0 px-5 pt-1 sm:px-8">
+        <div className="atris-chat-composer-column flex justify-end">
           {contextControl}
         </div>
       </div>
@@ -96,8 +96,8 @@ export function ManualStatusDock({
   const toggleActivity = () => setOpenDrawer((current) => (current === 'activity' ? null : 'activity'));
 
   return (
-    <div data-manual-status-dock className="shrink-0 px-4 pt-1">
-      <div className="mx-auto w-full max-w-4xl xl:max-w-5xl 2xl:max-w-6xl">
+    <div data-manual-status-dock className="shrink-0 px-5 pt-1 sm:px-8">
+      <div className="atris-chat-composer-column">
         {hasActivity && (
           <TurnProcessView
             key={`drawer:${turnKey}`}

@@ -3,6 +3,23 @@ import { persist } from 'zustand/middleware';
 import { AGENT_ROLES, type AgentRole } from '@atris-agent-code/domain';
 import { DEFAULT_TEAM_TEMPLATE_ID, normalizeStoredTeamTemplateId } from '@/lib/team-template-utils';
 import { normalizeColorPalette, type ColorPalette } from '@/lib/theme-palettes';
+import {
+  clampChatFontSize,
+  clampChatWidthPx,
+  DEFAULT_CHAT_DISPLAY_PREFERENCES,
+  normalizeChatFontFamily,
+  normalizeChatLineHeight,
+  normalizeChatTextTone,
+  normalizeChatWidthPreset,
+  normalizeHexColor,
+  presetForWidthPx,
+  widthPxForPreset,
+  type ChatDisplayPreferences,
+  type ChatFontFamily,
+  type ChatLineHeight,
+  type ChatTextTone,
+  type ChatWidthPreset,
+} from '@/lib/chat-display';
 
 export type AppView = 'chat' | 'dashboard' | 'settings' | 'agents' | 'accounts' | 'integrations';
 export type TrustMode = 'Review Driven' | 'Balanced' | 'Autonomous' | 'Candidate';
@@ -47,6 +64,15 @@ interface SettingsState {
   };
   sidebarCollapsed: boolean;
   colorPalette: ColorPalette;
+  chatWidthPreset: ChatWidthPreset;
+  chatWidthPx: number;
+  alignComposerWithChat: boolean;
+  chatFontSize: number;
+  chatLineHeight: ChatLineHeight;
+  chatFontFamily: ChatFontFamily;
+  chatTextTone: ChatTextTone;
+  chatCustomTextColorDark: string | null;
+  chatCustomTextColorLight: string | null;
   sidebarWidth: number;
   inspectorCollapsed: boolean;
   inspectorWidth: number;
@@ -69,6 +95,15 @@ interface SettingsState {
   setAutomationSettings: (settings: Partial<SettingsState['automationSettings']>) => void;
   toggleSidebar: () => void;
   setColorPalette: (palette: ColorPalette) => void;
+  setChatWidthPreset: (preset: ChatWidthPreset) => void;
+  setChatWidthPx: (widthPx: number) => void;
+  setAlignComposerWithChat: (align: boolean) => void;
+  setChatFontSize: (sizePx: number) => void;
+  setChatLineHeight: (lineHeight: ChatLineHeight) => void;
+  setChatFontFamily: (family: ChatFontFamily) => void;
+  setChatTextTone: (tone: ChatTextTone) => void;
+  setChatCustomTextColor: (mode: 'light' | 'dark', color: string | null) => void;
+  resetChatDisplay: () => void;
   setSidebarWidth: (width: number) => void;
   toggleInspector: () => void;
   openInspector: (tab?: InspectorTab) => void;
@@ -102,6 +137,7 @@ export const useSettingsStore = create<SettingsState>()(
       },
       sidebarCollapsed: true,
       colorPalette: 'graphite',
+      ...DEFAULT_CHAT_DISPLAY_PREFERENCES,
       sidebarWidth: 272,
       inspectorCollapsed: true,
       inspectorWidth: 320,
@@ -131,6 +167,32 @@ export const useSettingsStore = create<SettingsState>()(
         set((state) => ({ automationSettings: { ...state.automationSettings, ...settings } })),
       toggleSidebar: () => set((state) => ({ sidebarCollapsed: !state.sidebarCollapsed })),
       setColorPalette: (palette) => set({ colorPalette: normalizeColorPalette(palette) }),
+      setChatWidthPreset: (preset) => set((state) => {
+        const normalized = normalizeChatWidthPreset(preset);
+        return {
+          chatWidthPreset: normalized,
+          chatWidthPx: widthPxForPreset(normalized, state.chatWidthPx),
+        };
+      }),
+      setChatWidthPx: (widthPx) => set(() => {
+        const clamped = clampChatWidthPx(widthPx);
+        return {
+          chatWidthPx: clamped,
+          chatWidthPreset: presetForWidthPx(clamped),
+        };
+      }),
+      setAlignComposerWithChat: (align) => set({ alignComposerWithChat: Boolean(align) }),
+      setChatFontSize: (sizePx) => set({ chatFontSize: clampChatFontSize(sizePx) }),
+      setChatLineHeight: (lineHeight) => set({ chatLineHeight: normalizeChatLineHeight(lineHeight) }),
+      setChatFontFamily: (family) => set({ chatFontFamily: normalizeChatFontFamily(family) }),
+      setChatTextTone: (tone) => set({ chatTextTone: normalizeChatTextTone(tone) }),
+      setChatCustomTextColor: (mode, color) => set(() => {
+        const normalized = color === null ? null : normalizeHexColor(color);
+        return mode === 'dark'
+          ? { chatCustomTextColorDark: normalized }
+          : { chatCustomTextColorLight: normalized };
+      }),
+      resetChatDisplay: () => set({ ...DEFAULT_CHAT_DISPLAY_PREFERENCES }),
       setSidebarWidth: (width) => set({ sidebarWidth: width }),
       toggleInspector: () => set((state) => ({
         inspectorCollapsed: !state.inspectorCollapsed,
@@ -148,20 +210,39 @@ export const useSettingsStore = create<SettingsState>()(
     }),
     {
       name: 'atris-settings-storage',
-      version: 14,
+      version: 15,
       merge: (persistedState, currentState) => {
         const merged = { ...currentState, ...(persistedState as Partial<SettingsState>) };
         const validViews: AppView[] = ['chat', 'dashboard', 'settings', 'agents', 'accounts', 'integrations'];
         if (!validViews.includes(merged.activeView)) merged.activeView = 'chat';
+        merged.chatWidthPreset = normalizeChatWidthPreset(merged.chatWidthPreset);
+        merged.chatWidthPx = widthPxForPreset(merged.chatWidthPreset, merged.chatWidthPx);
+        merged.alignComposerWithChat = typeof merged.alignComposerWithChat === 'boolean'
+          ? merged.alignComposerWithChat
+          : DEFAULT_CHAT_DISPLAY_PREFERENCES.alignComposerWithChat;
+        merged.chatFontSize = clampChatFontSize(merged.chatFontSize);
+        merged.chatLineHeight = normalizeChatLineHeight(merged.chatLineHeight);
+        merged.chatFontFamily = normalizeChatFontFamily(merged.chatFontFamily);
+        merged.chatTextTone = normalizeChatTextTone(merged.chatTextTone);
+        merged.chatCustomTextColorDark = normalizeHexColor(merged.chatCustomTextColorDark);
+        merged.chatCustomTextColorLight = normalizeHexColor(merged.chatCustomTextColorLight);
         return merged;
       },
-      migrate: (persistedState) => {
-        const state = (persistedState || {}) as Partial<SettingsState> & { activeView?: string };
+      migrate: (persistedState, version) => {
+        const state = (persistedState || {}) as Partial<SettingsState & ChatDisplayPreferences> & { activeView?: string };
         const validViews: AppView[] = ['chat', 'dashboard', 'settings', 'agents', 'accounts', 'integrations'];
         const activeView: AppView = validViews.includes(state.activeView as AppView)
           ? (state.activeView as AppView)
           : 'chat';
         const validInspectorTabs: InspectorTab[] = ['plan', 'board', 'agents', 'context', 'changes', 'checks', 'memory', 'artifacts', 'activity'];
+        const chatWidthPreset = normalizeChatWidthPreset(state.chatWidthPreset);
+        const preservedAutomation = version >= 14 && state.automationSettings && typeof state.automationSettings === 'object'
+          ? {
+              fileWrite: typeof state.automationSettings.fileWrite === 'boolean' ? state.automationSettings.fileWrite : null,
+              gitCommit: typeof state.automationSettings.gitCommit === 'boolean' ? state.automationSettings.gitCommit : null,
+              packageInstall: typeof state.automationSettings.packageInstall === 'boolean' ? state.automationSettings.packageInstall : null,
+            }
+          : { fileWrite: null, gitCommit: null, packageInstall: null };
         return {
           ...state,
           activeView,
@@ -179,7 +260,18 @@ export const useSettingsStore = create<SettingsState>()(
           inspectorCollapsed: true,
           sidebarCollapsed: state.sidebarCollapsed ?? true,
           colorPalette: normalizeColorPalette(state.colorPalette),
-          automationSettings: { fileWrite: null, gitCommit: null, packageInstall: null },
+          chatWidthPreset,
+          chatWidthPx: widthPxForPreset(chatWidthPreset, state.chatWidthPx ?? DEFAULT_CHAT_DISPLAY_PREFERENCES.chatWidthPx),
+          alignComposerWithChat: typeof state.alignComposerWithChat === 'boolean'
+            ? state.alignComposerWithChat
+            : DEFAULT_CHAT_DISPLAY_PREFERENCES.alignComposerWithChat,
+          chatFontSize: clampChatFontSize(state.chatFontSize),
+          chatLineHeight: normalizeChatLineHeight(state.chatLineHeight),
+          chatFontFamily: normalizeChatFontFamily(state.chatFontFamily),
+          chatTextTone: normalizeChatTextTone(state.chatTextTone),
+          chatCustomTextColorDark: normalizeHexColor(state.chatCustomTextColorDark),
+          chatCustomTextColorLight: normalizeHexColor(state.chatCustomTextColorLight),
+          automationSettings: preservedAutomation,
           // Direct role selection is now an advanced capability; normal missions always
           // enter through the orchestrator and @mentions can still target specialists.
           selectedRole: 'Orchestrator',
