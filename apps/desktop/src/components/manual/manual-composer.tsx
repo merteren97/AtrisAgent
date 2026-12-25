@@ -115,12 +115,12 @@ export function ManualComposer({ agent, agents, live, native, pending, draft, fi
   );
   const canSend = canSendMessage || (slash.local && !pending);
   const submit = () => { if (!slash.intercept() && canSendMessage) onSend(); };
-  const widthClass = surface === 'manual' ? 'max-w-4xl xl:max-w-5xl 2xl:max-w-6xl' : 'max-w-3xl';
+  const widthClass = 'atris-chat-composer-column';
   const hasPrimaryMenuItems = Boolean(manualWorkspace || onMemory || onHandOffToOrchestrator);
   const hasSessionMenuAction = Boolean((!live && onOpenAgent) || (live && onInterrupt));
   const showMoreMenu = hasPrimaryMenuItems || hasSessionMenuAction;
   const moreMenuNeedsAttention = !live || handoffPending;
-  return <form title={surface==='planning' ? t('Shift+Enter for a new line')+' · '+t('Drag the handle to resize') : undefined} aria-label={surface === 'manual' ? t('Manual message composer') : t('Planning message composer')} className={`shrink-0 ${surface === 'planning' ? '@container flex min-h-0 flex-col px-4 pb-3 pt-2' : 'px-4 pb-2.5 pt-1.5'}`} onSubmit={event => { event.preventDefault(); if (canSend) submit(); }}>
+  return <form title={surface==='planning' ? t('Shift+Enter for a new line')+' · '+t('Drag the handle to resize') : undefined} aria-label={surface === 'manual' ? t('Manual message composer') : t('Planning message composer')} className={`shrink-0 ${surface === 'planning' ? '@container flex min-h-0 flex-col px-4 pb-3 pt-2 sm:px-6' : 'px-5 pb-2.5 pt-1.5 sm:px-8'}`} onSubmit={event => { event.preventDefault(); if (canSend) submit(); }}>
     {slash.popup}
     <div className={`relative mx-auto w-full ${widthClass} rounded-2xl border border-input bg-card p-3 shadow-sm transition-colors focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-ring/15 ${surface === 'planning' ? 'flex min-h-0 flex-1 flex-col !p-2 @[440px]:!p-3' : ''}`}>
       {mentionOpen && <div className="absolute bottom-full left-0 z-20 mb-2 w-[min(300px,calc(100vw-2rem))] rounded-lg border border-border bg-popover p-1 shadow-lg"><IntegrationMentionOptions {...integrations} query={mentionQuery} onSelect={chooseIntegration} /></div>}

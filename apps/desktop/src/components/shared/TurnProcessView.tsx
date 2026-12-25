@@ -1078,14 +1078,14 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
 
   return (
     <div data-turn-activity={pinned ? 'pinned' : 'inline'} className={pinned
-      ? `mx-auto w-full min-w-0 shrink-0 py-1 ${pinned === 'orchestrator' ? 'max-w-4xl px-4' : 'px-4'}`
+      ? `w-full min-w-0 shrink-0 py-1 ${pinned === 'planning' ? 'px-4 sm:px-6' : 'px-5 sm:px-8'}`
       : settled ? 'mt-2.5 space-y-2' : 'mb-2.5 space-y-2'}>
-      {contextControl && <div className={`relative mx-auto flex w-full justify-end ${pinned==='orchestrator'?'':pinned==='manual'?'max-w-4xl xl:max-w-5xl 2xl:max-w-6xl':'max-w-3xl'}`}>
+      {contextControl && <div className="atris-chat-composer-column relative flex justify-end">
         <div className={stats.hasRailContent ? 'absolute right-1 top-1 z-10' : ''}>{contextControl}</div>
       </div>}
       {stats.hasRailContent && (
         <details
-          className={`group/rail rounded-xl border border-border/65 bg-card/45 text-xs transition-colors open:border-border/85 open:bg-card/65 ${pinned === 'manual' ? 'mx-auto w-full max-w-4xl xl:max-w-5xl 2xl:max-w-6xl' : pinned === 'planning' ? 'mx-auto w-full max-w-3xl' : ''}`}
+          className={`group/rail rounded-xl border border-border/65 bg-card/45 text-xs transition-colors open:border-border/85 open:bg-card/65 ${pinned ? 'atris-chat-composer-column' : ''}`}
         >
           <summary className={`flex cursor-pointer list-none items-center gap-2 px-3 py-2 select-none text-muted-foreground hover:text-foreground ${contextControl?'pr-24':''}`}>
             <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none group-open/rail:rotate-90" />

@@ -277,6 +277,7 @@ export const ManualChatContent = memo(function ManualChatContent({
       {content.text && (
         <MarkdownContent
           content={content.text}
+          className="atris-chat-prose"
           cwd={cwd}
           onLocalImageLink={images.length ? openImage : undefined}
           onLocalFileLink={!user ? (path) => handleFileLink(path, false) : undefined}

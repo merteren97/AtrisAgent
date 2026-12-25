@@ -187,10 +187,10 @@ export const MessageCard = memo(function MessageCard({ role, content, timestamp,
               </span>}
             </div>
             <div className={cn(
-              'w-full min-w-0 select-text px-4 py-3 text-sm leading-relaxed shadow-sm',
+              'w-full min-w-0 select-text px-4 py-3 shadow-sm',
               isUser
-                ? 'rounded-2xl rounded-tr-sm bg-primary text-primary-foreground'
-                : 'rounded-xl rounded-tl-sm border border-border/55 bg-card/70 text-foreground/90',
+                ? 'atris-chat-prose-inherit rounded-2xl rounded-tr-sm bg-primary text-primary-foreground'
+                : 'atris-chat-prose rounded-xl rounded-tl-sm border border-border/55 bg-card/70',
             )}>
               {isUser
                 ? <div className="whitespace-pre-wrap break-words">{content}</div>
