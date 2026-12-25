@@ -80,24 +80,60 @@ export function displayManualPrompt(text: string): { text: string; attachments: 
   return attachments.length ? { text: text.slice(0, offset).trimEnd(), attachments } : { text, attachments: [] };
 }
 
-function SentAttachment({ attachment, agentId }: { attachment: Attachment; agentId: string }) {
+export function SentAttachment({ attachment, agentId, cwd }: { attachment: Attachment; agentId: string; cwd?: string }) {
   const { t } = useI18n();
   const [url, setUrl] = useState<string>();
+  const [open, setOpen] = useState(false);
   const image = /\.(png|jpe?g|webp|gif)$/i.test(attachment.name);
   useEffect(() => {
     if (!image) return;
-    let active = true; let objectUrl: string | undefined;
-    void invoke<ArrayBuffer>('manual_attachment_preview', { id: agentId, path: attachment.path }).then(bytes => {
+    let active = true;
+    let objectUrl: string | undefined;
+    setUrl(undefined);
+    const applyBlob = (blob: Blob) => {
       if (!active) return;
-      const extension = attachment.name.split('.').pop()?.toLowerCase();
-      const mime = extension === 'jpg' ? 'jpeg' : extension;
-      objectUrl = URL.createObjectURL(new Blob([bytes], { type: `image/${mime}` }));
+      objectUrl = URL.createObjectURL(blob);
       setUrl(objectUrl);
-    }).catch(() => {});
+    };
+    void invoke<ArrayBuffer>('manual_attachment_preview', { id: agentId, path: attachment.path })
+      .then(bytes => {
+        const extension = attachment.name.split('.').pop()?.toLowerCase();
+        const mime = extension === 'jpg' ? 'jpeg' : extension;
+        applyBlob(new Blob([bytes], { type: `image/${mime}` }));
+      })
+      .catch(() =>
+        loadLocalImagePreviewBlob({ cwd: cwd || '', path: attachment.path })
+          .then(applyBlob)
+          .catch(() => {}),
+      );
     return () => { active = false; if (objectUrl) URL.revokeObjectURL(objectUrl); };
-  }, [agentId, attachment.path, attachment.name, image]);
-  return url ? <a href={url} target="_blank" rel="noreferrer" aria-label={t('Open {name}', { name: attachment.name })} className="block w-fit overflow-hidden rounded-lg border border-border focus-visible:ring-2 focus-visible:ring-ring"><img src={url} alt={attachment.name} className="max-h-52 max-w-full object-contain" /></a>
-    : <span title={attachment.name} className="flex max-w-full items-center gap-2 rounded-lg border border-border bg-background/50 px-2 py-1 text-xs text-muted-foreground">{image ? <ImageIcon className="h-4 w-4 shrink-0" /> : <FileText className="h-4 w-4 shrink-0" />}<span className="truncate">{attachment.name}</span></span>;
+  }, [agentId, attachment.path, attachment.name, cwd, image]);
+  if (!url) {
+    return (
+      <span title={attachment.name} className="flex max-w-full items-center gap-2 rounded-lg border border-border bg-background/50 px-2 py-1 text-xs text-muted-foreground">
+        {image ? <ImageIcon className="h-4 w-4 shrink-0" /> : <FileText className="h-4 w-4 shrink-0" />}
+        <span className="truncate">{attachment.name}</span>
+      </span>
+    );
+  }
+  return <>
+    <button
+      type="button"
+      onClick={() => setOpen(true)}
+      aria-label={t('Preview {name}', { name: attachment.name })}
+      title={attachment.path}
+      className="group block w-fit overflow-hidden rounded-lg border border-border bg-muted/40 transition-colors hover:border-primary/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      <img src={url} alt={attachment.name} className="max-h-52 max-w-full object-contain transition-transform group-hover:scale-[1.02]" />
+    </button>
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogContent className="w-[min(1100px,calc(100vw-2rem))] max-w-none gap-3 p-4 sm:max-w-none">
+        <DialogTitle className="pr-8 text-sm">{attachment.name}</DialogTitle>
+        <img src={url} alt={attachment.name} className="mx-auto max-h-[calc(100vh-9rem)] max-w-full object-contain" />
+        <p className="truncate text-xs text-muted-foreground" title={attachment.path}>{attachment.path}</p>
+      </DialogContent>
+    </Dialog>
+  </>;
 }
 
 export function AssistantTurnProcess(props: {
@@ -246,7 +282,7 @@ export const ManualChatContent = memo(function ManualChatContent({
         />
       )}
       {process}
-      {content.attachments.length > 0 && <div aria-label={t('Sent attachments')} className="mt-2 flex flex-wrap gap-2">{content.attachments.map((attachment, index) => <SentAttachment key={`${attachment.path}:${index}`} attachment={attachment} agentId={agentId} />)}</div>}
+      {content.attachments.length > 0 && <div aria-label={t('Sent attachments')} className="mt-2 flex flex-wrap gap-2">{content.attachments.map((attachment, index) => <SentAttachment key={`${attachment.path}:${index}`} attachment={attachment} agentId={agentId} cwd={effectiveCwd} />)}</div>}
       {images.length > 0 && <div aria-label={t('Generated image previews')} className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">{images.map(image => <ProjectImagePreview key={image.path} image={image} cwd={cwd} open={selectedPath === image.path} onOpenChange={open => setSelectedPath(open ? image.path : null)} />)}</div>}
       <ArtifactPreviewDialog
         artifact={openArtifact}

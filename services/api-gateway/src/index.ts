@@ -558,7 +558,13 @@ installGithubConnectionRoutes(app);
 installRuntimeSetupRoutes(app);
 installAutoSetupRoutes(app, sqlite, gatewayDataPath.dataDir);
 export const manualConversationStore = installManualConversations(app, sqlite, runtimeHost, gatewayDataPath.dataDir, liveProjectChanges, planningFence);
-installPlanningRoutes(app, planningStore, { fenced: planningFence, mediaAccess: planningMedia, sqlite });
+let cancelPlanningChat: ((workspaceId: string, planId: string) => void) | undefined;
+installPlanningRoutes(app, planningStore, {
+  fenced: planningFence,
+  mediaAccess: planningMedia,
+  sqlite,
+  onBeforeDelete: (workspaceId, planId) => cancelPlanningChat?.(workspaceId, planId),
+});
 export const planningChat = installPlanningChatRoutes(app, {
   permissions: executionStore,
   store: planningStore,
@@ -577,6 +583,7 @@ export const planningChat = installPlanningChatRoutes(app, {
     recordPlanningTurnTelemetry(sqlite, entry, title);
   },
 });
+cancelPlanningChat = (workspaceId, planId) => planningChat.cancelPlan(workspaceId, planId);
 installActivityRoutes(app, {
   sqlite,
   manualConversationStore,

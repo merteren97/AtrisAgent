@@ -1799,6 +1799,44 @@ export class PlanningChatController {
     return this.read(w, p);
   }
 
+  cancelPlan(workspaceId: string, planId: string): void {
+    const cancelSelf = (engine: PlanningChatController) => {
+      for (const key of [...engine.queues.keys()]) {
+        try {
+          const [w, p] = JSON.parse(key) as [string, string];
+          if (w === workspaceId && p === planId) {
+            engine.queues.delete(key);
+          }
+        } catch {
+          // Ignore malformed internal keys.
+        }
+      }
+      for (const [key, active] of [...engine.active.entries()]) {
+        try {
+          const [w, p] = JSON.parse(key) as [string, string];
+          if (w === workspaceId && p === planId) {
+            engine.finish(w, p, active, 'cancelled', 'Plan was permanently deleted.');
+          }
+        } catch {
+          // Best-effort cancellation during plan deletion.
+        }
+      }
+    };
+    cancelSelf(this);
+    for (const [engineKey, child] of [...this.conversations.entries()]) {
+      try {
+        const [w, p] = JSON.parse(engineKey) as [string, string];
+        if (w === workspaceId && p === planId) {
+          cancelSelf(child);
+          this.conversations.delete(engineKey);
+          void child.close().catch(() => undefined);
+        }
+      } catch {
+        // Ignore malformed internal keys.
+      }
+    }
+  }
+
   async replyApproval(w: string, p: string, approvalId: string, body: { decision?: unknown; turnId?: unknown }): Promise<PlanningChatState> {
     const active = this.active.get(this.key(w, p));
     if (!active || active.closed || body?.turnId !== active.turnId) return fail('This approval belongs to a stale planning turn.', 409);

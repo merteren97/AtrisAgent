@@ -7,6 +7,7 @@ export interface ManualQueuePanelProps {
   canSteer?: boolean;
   attention?: boolean;
   pendingActionId?: string | null;
+  maxWidthClass?: string;
   onSteerInbox?: (inboxId: string) => void;
   onCancelInbox?: (inboxId: string) => void;
   onSteerQueued?: (item: ManualQueuedPrompt) => void;
@@ -20,6 +21,7 @@ export function ManualQueuePanel({
   canSteer = false,
   attention = false,
   pendingActionId = null,
+  maxWidthClass,
   onSteerInbox,
   onCancelInbox,
   onSteerQueued,
@@ -57,6 +59,7 @@ export function ManualQueuePanel({
     <ChatQueuePanel
       items={items}
       busy={attention}
+      maxWidthClass={maxWidthClass}
       onSteer={
         canSteer && (onSteerInbox || onSteerQueued)
           ? (key) => {

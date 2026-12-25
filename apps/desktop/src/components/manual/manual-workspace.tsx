@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { invoke } from '@tauri-apps/api/core';
 import { McpSetup } from './mcp-connections';
 import { ExternalMcpChat } from './external-mcp';
-import { Unplug, Bot, Code2, MessageSquare, Plus, Square, X, Loader2, RotateCcw, ImagePlus } from 'lucide-react';
+import { Unplug, Bot, Code2, MessageSquare, Plus, X, Loader2, RotateCcw, ImagePlus } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { RuntimeBrandIcon, RUNTIME_BRANDS } from '@/components/runtime/runtime-brand-icon';
 import { usePlanningStore } from '@/stores/planning-store';
@@ -21,7 +21,6 @@ import { ContextTransfer } from './context-transfer';
 import { markManualLaunch, markManualClosed, forgetManualActivity, useManualActivity } from './manual-activity';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Trash2 } from 'lucide-react';
-import { WebAgentButton } from '@/components/orchestrator/web-agent-button';
 import { nativeInput, parseSlash } from '@/lib/slash-commands';
 import { ManualComposer, addManualFiles } from './manual-composer';
 import { ManualQueuePanel } from './manual-queue-panel';
@@ -31,8 +30,7 @@ import { ManualMemory } from './manual-memory';
 import { findMatchingArtifact, ManualChatContent } from './manual-chat-content';
 import { LatestMessagesButton, LoadOlderMessages, useChatHistoryScroll } from '@/components/chat/chat-history';
 import { ChatContextControl } from '@/components/shared/ChatContextControl';
-import { TurnProcessView } from '@/components/shared/TurnProcessView';
-import { ChatChangeSummary } from '@/components/chat/chat-change-summary';
+import { ManualStatusDock } from './manual-status-dock';
 import { useManualChatHistory } from './use-manual-chat-history';
 import { ManualQuestionCard, buildAntigravityQuestionKeystrokes } from './manual-question';
 import { type CodexLivePermissions } from './codex-permissions';
@@ -187,7 +185,7 @@ function ConnectedManualComposer(
   return (
     <ManualComposer
       {...props}
-      webAgentControl={<WebAgentButton manualWorkspace={props.manualWorkspace} draft={draft} />}
+      manualWorkspace={props.manualWorkspace}
       draft={draft}
       files={files}
       onDraft={value => setDraft(agentId, value)}
@@ -947,18 +945,12 @@ export function ManualWorkspace() {
            <TerminalCanvas agents={visibleAgents} statuses={statuses} selectedId={agentId} pending={Boolean(pending)} generation={generation} onSelect={item => selectAgent(conversation.id, item.id)} onOpen={item => void action('open', () => launch(item))} onInterrupt={interrupt} onClose={setDeleteTarget} onRestart={restart} onHandoff={setHandoff} onMove={(source, target) => useManualStore.getState().moveAgent(conversation.id, source, target)} />
          </div>
        ) : <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6"><Bot className="h-8 w-8 text-muted-foreground" /><h2 className="text-base font-medium">{t('All terminal panes closed')}</h2><p className="text-sm text-muted-foreground">{t('No terminals are running. Open an offline agent in Chat or add a new one.')}</p><Button variant="outline" onClick={() => setSurface(conversation.id, 'chat')}>{t('View agents')}</Button></div> : <p className="p-6 text-sm text-muted-foreground">{t('Interactive Code is available in the desktop app.')}</p> : (
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col p-2 sm:p-2.5">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col p-1.5 sm:p-2">
           <div data-command-scope="manual" className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border bg-background shadow-sm">
-            <div className="shrink-0 border-b border-border/40 px-4 py-1.5">
-              <div className="mx-auto flex w-full max-w-3xl items-center justify-between gap-3">
-               <span className="flex items-center gap-2 text-xs text-muted-foreground"><span className={`h-1.5 w-1.5 rounded-full ${observations[agent.id]?.state === 'attention' && live ? 'bg-warning' : live ? 'bg-success' : 'bg-muted-foreground/50'}`} />{pending === 'model' ? t('Applying model…') : live && observations[agent.id]?.state === 'attention' ? t('Needs your response') : live && observations[agent.id]?.state === 'completed' ? t('Turn finished') : live ? t('CLI connected') : t('CLI closed')}<span className="hidden sm:inline">· {t('Independent session')}</span></span>
-              {!live ? <Button size="sm" variant="ghost" disabled={!native || Boolean(pending)} onClick={() => void action('open', () => launch(agent))}><RotateCcw className="mr-1 h-3 w-3" />{t('Open agent')}</Button> : <Button size="sm" variant="ghost" className={observations[agent.id]?.state === 'completed' || observations[agent.id]?.state === 'ready' ? 'text-muted-foreground opacity-50 hover:opacity-100' : undefined} disabled={Boolean(pending) && pending !== 'send'} onClick={() => interrupt(agent)}><Square className="mr-1 h-3 w-3" />{t('Interrupt')}</Button>}
-              </div>
-            </div>
             <div className="relative flex min-h-0 flex-1 flex-col">
             <div data-chat-viewport="manual" ref={scroll.viewport} onScroll={scroll.onScroll} style={{ overflowAnchor: scroll.detached ? 'auto' : 'none' }} className="min-h-0 flex-1 overflow-y-auto select-text">
-              <div className="px-4 py-6">
-              <div ref={scroll.content} className="mx-auto w-full max-w-3xl space-y-5">
+              <div className="px-4 py-4">
+              <div ref={scroll.content} className="mx-auto w-full max-w-4xl space-y-5 xl:max-w-5xl 2xl:max-w-6xl">
                 {!supportsChat(agent.runtimeType) ? <div className="rounded-lg border border-border p-5"><h3 className="text-sm font-medium">{t('Continue in Code')}</h3><p className="mt-2 text-sm leading-6 text-muted-foreground">{t('This provider’s structured Chat history is not connected yet. Use its interactive terminal to continue this agent.')}</p><Button className="mt-3" variant="outline" onClick={() => setSurface(conversation.id, 'code')}>{t('Open Code')}</Button></div> : <>
                   {!bound && <div role="status" className="flex items-start gap-3 rounded-xl bg-muted/40 px-4 py-3"><Code2 className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" /><p className="text-xs leading-5 text-muted-foreground">{t('Connect this CLI’s history to see its replies here.')}{' '}{agent.runtimeType === 'codex' ? t('Waiting for Codex startup. If an older CLI is waiting for hook review, reopen the agent to load the managed bridge.') : agent.runtimeType === 'antigravity' ? t('Reopen older agents once to enable their dedicated session link, then send a message.') : t('Complete CLI setup in Code and send your first message.')}<button className="ml-2 font-medium text-foreground underline underline-offset-4" onClick={() => setSurface(conversation.id, 'code')}>{t('Open terminal')}</button></p></div>}
                   {hasOlder ? <LoadOlderMessages onLoad={loadOlder} loading={status?.loading} error={status?.pageError} />
@@ -1055,39 +1047,37 @@ export function ManualWorkspace() {
             </div>
             </div>
             {scroll.detached && <div className="flex shrink-0 justify-center pb-1"><LatestMessagesButton onClick={scroll.jumpToLatest} /></div>}
-            {messages.length > 0 && <TurnProcessView pinned="manual" key={agent.id + ':' + turnRenderKeys[turnRenderKeys.length - 1]}
-              contextControl={<ChatContextControl entries={messages} disabled={Boolean(pending)}
-                prepare={text=>{
-                  const prior=useManualStore.getState().drafts[agent.id];
-                  setDraft(agent.id,prior ? prior+'\n\n'+text : text);
-                }}/>}
-              steps={pinnedTurn?.processSteps} swarm={snapshot?.swarm} onOpenSubagent={handleOpenSubagent}
-              settled={pinnedTurn?.failed || !live || observation?.state === 'completed' || observation?.state === 'ready'} />}
-            {snapshot?.swarm && (snapshot.swarm.members.length > 0 || snapshot.swarm.subagents.length > 0) && (
-              <div className="shrink-0 px-4 py-1">
-                <div className="mx-auto w-full max-w-3xl">
-                  <ManualSwarmPanel
-                    key={agent.id}
-                    triggerLabel="Swarm"
-                    dropdownPlacement="top"
-                    agentId={agent.id}
-                    swarm={snapshot.swarm}
-                    onOpenOverview={() => {
-                      setSwarmInspectorTab('overview');
-                      setSwarmInspectorOpen(true);
-                    }}
-                    onOpenBoard={() => {
-                      setSwarmInspectorTab('board');
-                      setSwarmInspectorOpen(true);
-                    }}
-                    onInspectWorker={handleOpenSubagent}
-                  />
-                </div>
-              </div>
-            )}
-            <ChatChangeSummary endpoint={`/manual/conversations/${encodeURIComponent(conversation.id)}/changes?summary=1`} />
+            <ManualStatusDock
+              agentId={agent.id}
+              turnKey={agent.id + ':' + turnRenderKeys[turnRenderKeys.length - 1]}
+              hasMessages={messages.length > 0}
+              steps={pinnedTurn?.processSteps}
+              settled={Boolean(pinnedTurn?.failed || !live || observation?.state === 'completed' || observation?.state === 'ready')}
+              swarm={snapshot?.swarm}
+              changesEndpoint={`/manual/conversations/${encodeURIComponent(conversation.id)}/changes?summary=1`}
+              contextControl={messages.length > 0 ? (
+                <ChatContextControl
+                  entries={messages}
+                  disabled={Boolean(pending)}
+                  prepare={(text) => {
+                    const prior = useManualStore.getState().drafts[agent.id];
+                    setDraft(agent.id, prior ? prior + '\n\n' + text : text);
+                  }}
+                />
+              ) : undefined}
+              onOpenSwarmOverview={() => {
+                setSwarmInspectorTab('overview');
+                setSwarmInspectorOpen(true);
+              }}
+              onOpenSwarmBoard={() => {
+                setSwarmInspectorTab('board');
+                setSwarmInspectorOpen(true);
+              }}
+              onOpenSubagent={handleOpenSubagent}
+            />
              {supportsChat(agent.runtimeType) && (
                <ManualQueuePanel
+                 maxWidthClass="max-w-4xl xl:max-w-5xl 2xl:max-w-6xl"
                  inbox={snapshot?.inbox}
                  queued={queuedForAgent}
                  canSteer={canUrgentSteer}
@@ -1113,6 +1103,10 @@ export function ManualWorkspace() {
                  routeStatus={routeStatus}
                  setupPending={Boolean(live) && agent.runtimeType === 'codex' && inputReady[agent.id] === false}
                  onOpenCode={() => setSurface(conversation.id, 'code')}
+                 onOpenAgent={() => void action('open', () => launch(agent))}
+                 onInterrupt={() => interrupt(agent)}
+                 openAgentDisabled={!native || Boolean(pending)}
+                 interruptDisabled={Boolean(pending) && pending !== 'send'}
                  permissionControl={
                    <PermissionModeSelector
                      key={`perm:${agent.id}`}
@@ -1230,7 +1224,7 @@ export function ManualWorkspace() {
                  onApply={applyModel}
                />
              )}
-             {Boolean(live) && agent.runtimeType === 'antigravity' && inputReady[agent.id] === false && !questions.length && !unresolvedQuestion && <p role="status" className="mx-auto mb-2 max-w-3xl px-6 text-xs text-muted-foreground">{t('Antigravity is starting or waiting for input in Code. Your draft is kept until the CLI is ready.')}{' '}<button type="button" className="font-medium text-foreground underline underline-offset-4" onClick={() => setSurface(conversation.id, 'code')}>{t('View CLI setup')}</button></p>}
+             {Boolean(live) && agent.runtimeType === 'antigravity' && inputReady[agent.id] === false && !questions.length && !unresolvedQuestion && <p role="status" className="mx-auto mb-2 max-w-4xl px-6 text-xs text-muted-foreground xl:max-w-5xl 2xl:max-w-6xl">{t('Antigravity is starting or waiting for input in Code. Your draft is kept until the CLI is ready.')}{' '}<button type="button" className="font-medium text-foreground underline underline-offset-4" onClick={() => setSurface(conversation.id, 'code')}>{t('View CLI setup')}</button></p>}
           </div>
         </div>
       )}

@@ -408,8 +408,9 @@ test('PermissionModeSelector distinguishes live runtime mode vs saved preference
       supportedLiveModes: ['supervised', 'auto_safe'],
     }),
   );
-  assert.match(openCodeTrigger, /Live: Supervised · Saved: Read-only/);
+  assert.match(openCodeTrigger, />Supervised</);
   assert.match(openCodeTrigger, /Live runtime mode: Supervised · Saved preference: Read-only/);
+  assert.doesNotMatch(openCodeTrigger, /Live: Supervised · Saved: Read-only/);
 
   const openCodePopover = renderToStaticMarkup(
     createElement(PermissionModePopoverBody, {
@@ -440,8 +441,11 @@ test('PermissionModeSelector distinguishes live runtime mode vs saved preference
   assert.match(openCodePopover, /data-testid="live-runtime-mode"[^>]*>Supervised</);
   assert.match(openCodePopover, /data-testid="saved-preference-mode"[^>]*>Read-only</);
   assert.match(openCodePopover, /Not live-enforced by OpenCode manual session/);
+  assert.match(openCodePopover, /<details[^>]*class="[^"]*"[^>]*>/);
+  assert.doesNotMatch(openCodePopover, /<details[^>]*open=/);
   const disabledRadios = openCodePopover.match(/role="radio"[^>]*disabled=""/g) ?? [];
   assert.equal(disabledRadios.length, 2, 'read_only and full_access must be disabled for OpenCode manual');
+  assert.match(openCodePopover, /Unavailable/);
   assert.match(openCodePopover, /Apply now/);
 
   // Claude Code & Antigravity live: no live transition supported; never claims live enforcement on trigger.
@@ -457,7 +461,8 @@ test('PermissionModeSelector distinguishes live runtime mode vs saved preference
         supportedLiveModes: [],
       }),
     );
-    assert.match(terminalTrigger, /Terminal · Saved: Full access/);
+    assert.match(terminalTrigger, />Full access</);
+    assert.doesNotMatch(terminalTrigger, /Terminal · Saved: Full access/);
     assert.match(terminalTrigger, /Live runtime mode: Managed in terminal · Saved preference: Full access/);
     assert.doesNotMatch(terminalTrigger, /text-destructive|text-success/, 'un-enforced manual session must not display destructive/success shield colors');
 
@@ -491,8 +496,8 @@ test('PermissionModeSelector distinguishes live runtime mode vs saved preference
     assert.match(terminalPopover, /data-testid="live-runtime-mode"[^>]*>Managed in terminal</);
     assert.match(terminalPopover, /data-testid="saved-preference-mode"[^>]*>Supervised</);
     assert.match(terminalPopover, /data-testid="pending-transition-mode"[^>]*>Read-only</);
-    assert.match(terminalPopover, /Saved preference only — Claude\/Antigravity manual sessions manage live approvals in terminal/);
-    assert.match(terminalPopover, /Save preference/);
+    assert.match(terminalPopover, /data-testid="saved-preference-only-notice"[^>]*>Live approvals are managed in terminal\.</);
+    assert.match(terminalPopover, />Save</);
     assert.doesNotMatch(terminalPopover, /Apply now/);
     assert.match(terminalPopover, /role="alert"[^>]*>Simulated failure</);
   }

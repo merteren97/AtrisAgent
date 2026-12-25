@@ -55,5 +55,35 @@ try {
   assert.equal(usePlanningStore.getState().navWidths[locationKey], 264, 'navWidths survive hydration');
   assert.equal(usePlanningStore.getState().groups['one:manual'], true, 'collapse preferences survive rehydration');
   assert.equal(usePlanningStore.getState().drafts[documentKey('one', 'p', 'plan.md')].content, 'new draft', 'base revision and draft survive rehydration');
-  console.log('Planning navigation, stale hydration and draft retention tests passed.');
+  // Test permanent removal clears plans, activeByWorkspace, drafts, and locations (both JSON and colon-delimited keys)
+  state.setDraft(documentKey('one', 'p', 'research/note.md'), { content: 'note', baseContent: '', baseRevision: 'r1' });
+  state.setDraft(documentKey('two', 'q', 'plan.md'), { content: 'other', baseContent: '', baseRevision: 'r2' });
+  state.setLocation('one:p', { view: 'document' });
+  state.setLocation('one:p:board', { view: 'board' });
+  state.setLocation('two:q', { view: 'document' });
+  let deleteRequest: { url: string; method?: string } | null = null;
+  let releaseStaleRefresh!: (value: Response) => void;
+  globalThis.fetch = async () => new Promise(resolve => { releaseStaleRefresh = resolve; });
+  const staleRefresh = state.refresh('one');
+  globalThis.fetch = async (input, init) => {
+    deleteRequest = { url: String(input), method: init?.method };
+    return new Response(null, { status: 204 });
+  };
+  await state.remove('one', 'p');
+  releaseStaleRefresh(json([plan]));
+  await staleRefresh;
+  assert.ok(deleteRequest, 'remove sends DELETE request');
+  assert.equal((deleteRequest as { method?: string }).method, 'DELETE', 'remove uses DELETE method');
+  assert.match((deleteRequest as { url: string }).url, /\/workspaces\/one\/plans\/p$/, 'remove targets the workspace plan endpoint');
+  assert.equal(usePlanningStore.getState().plans.one.length, 0, 'remove deletes plan and stale refresh cannot resurrect it');
+  assert.equal(usePlanningStore.getState().activeByWorkspace.one, null, 'remove clears activeByWorkspace for deleted plan');
+  assert.equal(usePlanningStore.getState().activeByWorkspace.two, 'q', 'remove preserves activeByWorkspace for other workspaces');
+  assert.equal(usePlanningStore.getState().drafts[documentKey('one', 'p', 'plan.md')], undefined, 'remove clears plan.md draft');
+  assert.equal(usePlanningStore.getState().drafts[documentKey('one', 'p', 'research/note.md')], undefined, 'remove clears research draft');
+  assert.equal(usePlanningStore.getState().drafts[documentKey('two', 'q', 'plan.md')]?.content, 'other', 'remove preserves other plan drafts');
+  assert.equal(usePlanningStore.getState().locations[locationKey], undefined, 'remove clears JSON location key');
+  assert.equal(usePlanningStore.getState().locations['one:p'], undefined, 'remove clears exact colon location key');
+  assert.equal(usePlanningStore.getState().locations['one:p:board'], undefined, 'remove clears prefixed colon location key');
+  assert.equal(usePlanningStore.getState().locations['two:q']?.view, 'document', 'remove preserves other plan locations');
+  console.log('Planning navigation, stale hydration, draft retention and deletion tests passed.');
 } finally { globalThis.fetch = originalFetch; }

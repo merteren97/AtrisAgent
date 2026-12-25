@@ -80,6 +80,11 @@ export function ManualSwarmPanel({
   triggerLabel,
   summaryText,
   dropdownPlacement,
+  dockMode,
+  dockExpand = false,
+  open: controlledOpen,
+  onOpenChange,
+  panelId: explicitPanelId,
   onOpenOverview,
   onOpenBoard,
   onInspectWorker,
@@ -90,20 +95,32 @@ export function ManualSwarmPanel({
   triggerLabel?: string;
   summaryText?: string;
   dropdownPlacement?: 'top' | 'bottom';
+  dockMode?: 'trigger' | 'drawer';
+  dockExpand?: boolean;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  panelId?: string;
   onOpenOverview: () => void;
   onOpenBoard: () => void;
   onInspectWorker: (conversationId: string, label: string) => void;
 }) {
   const { t, isTurkish } = useI18n();
   const [collapsed, setCollapsed] = useState(false);
-  const [menuOpen, setMenuOpen] = useState(false);
+  const [internalMenuOpen, setInternalMenuOpen] = useState(false);
+  const menuOpen = controlledOpen ?? internalMenuOpen;
+  const setMenuOpen = (next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved = typeof next === 'function' ? next(menuOpen) : next;
+    if (controlledOpen === undefined) setInternalMenuOpen(resolved);
+    onOpenChange?.(resolved);
+  };
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const panelId = useId();
+  const generatedPanelId = useId();
+  const panelId = explicitPanelId ?? generatedPanelId;
   const [stoppingId, setStoppingId] = useState<string | null>(null);
   const [stopError, setStopError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!menuOpen) return;
+    if (!menuOpen || dockMode) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
       if (document.querySelector('[role="dialog"][data-state="open"]')) return;
@@ -322,7 +339,7 @@ export function ManualSwarmPanel({
     );
   };
 
-  if (dropdownPlacement) {
+  if (dropdownPlacement || dockMode) {
     const effectiveLabel = triggerLabel ?? title;
     const effectiveSummary =
       summaryText ??
@@ -339,6 +356,50 @@ export function ManualSwarmPanel({
             : `${totalWorkerCount} workers · ${workingCount} active`);
 
     const closeMenu = () => setMenuOpen(false);
+
+    if (dockMode === 'trigger') {
+      return (
+        <button
+          ref={triggerRef}
+          type="button"
+          data-swarm-trigger
+          aria-expanded={menuOpen}
+          aria-controls={panelId}
+          onClick={() => setMenuOpen((v) => !v)}
+          className={`flex h-7 items-center gap-1.5 rounded-lg px-2 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+            dockExpand ? 'min-w-0 flex-1' : 'shrink-0'
+          } ${
+            menuOpen
+              ? 'bg-accent/80 text-foreground'
+              : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground'
+          }`}
+        >
+          <Network className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
+          <span className="shrink-0 font-medium text-foreground">{effectiveLabel}</span>
+          <span className={`hidden truncate tabular-nums text-muted-foreground sm:inline ${dockExpand ? 'min-w-0' : 'max-w-[180px]'}`}>
+            {effectiveSummary}
+          </span>
+          <span className="tabular-nums text-muted-foreground sm:hidden">{totalWorkerCount}</span>
+          {workingCount > 0 && (
+            <span
+              aria-hidden="true"
+              className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary animate-pulse motion-reduce:animate-none"
+            />
+          )}
+          {failedCount > 0 && (
+            <span className="shrink-0 tabular-nums text-destructive">
+              {failedCount} {isTurkish ? 'hata' : 'failed'}
+            </span>
+          )}
+          <ChevronUp
+            aria-hidden="true"
+            className={`${dockExpand ? 'ml-auto' : ''} h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none ${
+              menuOpen ? 'rotate-180' : ''
+            }`}
+          />
+        </button>
+      );
+    }
 
     const triggerButton = (
       <button
@@ -455,6 +516,10 @@ export function ManualSwarmPanel({
         )}
       </div>
     ) : null;
+
+    if (dockMode === 'drawer') {
+      return panelContent;
+    }
 
     return (
       <div className="flex w-full min-w-0 flex-col">

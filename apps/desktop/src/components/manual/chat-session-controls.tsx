@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ChevronDown, Search, Sparkles } from 'lucide-react';
+import { ChevronDown, Search } from 'lucide-react';
 import { Popover } from 'radix-ui';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -18,12 +18,11 @@ const pickDefaultModel = (items: DiscoveredModel[], preferredCatalogId?: string)
 
 export type ChatControlAgent = Pick<ManualAgent, 'id' | 'catalogId' | 'runtimeType' | 'accountProfileId' | 'model' | 'reasoning'>;
 
-export function ChatSessionControls({ agent, agents, pending, onApply, compact=false }: { compact?: boolean; agent: ChatControlAgent; agents: readonly unknown[]; pending: boolean; onApply: (model: DiscoveredModel, independent: boolean, reasoning?: string) => Promise<boolean> }) {
+export function ChatSessionControls({ agent, agents, pending, onApply, compact: _compact = false }: { compact?: boolean; agent: ChatControlAgent; agents: readonly unknown[]; pending: boolean; onApply: (model: DiscoveredModel, independent: boolean, reasoning?: string) => Promise<boolean> }) {
   const { t } = useI18n();
   const models = useAccountStore(state => state.discoveredModels);
   const current = models.find(model => model.catalogId === agent.catalogId);
   const [expanded, setExpanded] = useState(false);
-  const [effortMenuOpen, setEffortMenuOpen] = useState(false);
   const [runtime, setRuntime] = useState(agent.runtimeType);
   const [chosen, setChosen] = useState(agent.catalogId);
   const [query, setQuery] = useState('');
@@ -41,6 +40,7 @@ export function ChatSessionControls({ agent, agents, pending, onApply, compact=f
   const selected = models.find(model => model.catalogId === chosen && model.runtimeType === runtime);
   const effort = selected?.supportedReasoning?.some(level => level === reasoning) ? reasoning : defaultEffort(selected);
   const currentEffort = current?.supportedReasoning?.some(level => level === agent.reasoning) ? agent.reasoning : defaultEffort(current);
+  const displayEffort = currentEffort || agent.reasoning;
   const options = models.filter(model => model.runtimeType === runtime && `${model.name} ${model.accountName}`.toLowerCase().includes(query.toLowerCase()));
   const busy = pending || applying;
   const independent = Boolean(selected && (selected.runtimeType !== agent.runtimeType || selected.accountProfileId !== agent.accountProfileId));
@@ -58,7 +58,6 @@ export function ChatSessionControls({ agent, agents, pending, onApply, compact=f
       const ok = await onApply(model, isIndependent, appliedLevel);
       if (ok) {
         setExpanded(false);
-        setEffortMenuOpen(false);
       } else {
         setChosen(agent.catalogId);
         setReasoning(agent.reasoning || currentDefaultEffort);
@@ -77,7 +76,7 @@ export function ChatSessionControls({ agent, agents, pending, onApply, compact=f
       }
     }}>
       <Popover.Trigger asChild>
-        <Button type="button" data-command-model variant={expanded ? 'secondary' : 'ghost'} size="sm" className="min-w-0 max-w-56 gap-2 text-xs text-muted-foreground" aria-label={t('Choose CLI and model: {model}', { model: current?.name || agent.model })}><RuntimeBrandIcon runtimeId={agent.runtimeType} className="h-4 w-4 shrink-0" /><span className="truncate">{current?.name || agent.model}</span>{!current?.supportedReasoning?.length && agent.reasoning && <span className="text-[10px] capitalize opacity-70">· {agent.reasoning}</span>}<ChevronDown className="h-3 w-3 shrink-0" /></Button>
+        <Button type="button" data-command-model variant={expanded ? 'secondary' : 'ghost'} size="sm" className="min-w-0 max-w-64 gap-1.5 text-xs text-muted-foreground" aria-label={t('Choose CLI and model: {model}', { model: current?.name || agent.model })}><RuntimeBrandIcon runtimeId={agent.runtimeType} className="h-4 w-4 shrink-0" /><span className="truncate">{current?.name || agent.model}</span>{displayEffort && <span className="shrink-0 text-[10px] capitalize opacity-70">· {displayEffort}</span>}<ChevronDown className="h-3 w-3 shrink-0" /></Button>
       </Popover.Trigger>
       <Popover.Portal>
         <Popover.Content side="top" align="start" sideOffset={12} collisionPadding={16} aria-label={t('CLI and model settings')} className="z-[120] flex max-h-[min(540px,var(--radix-popover-content-available-height))] w-[min(580px,calc(100vw-32px))] flex-col overflow-hidden rounded-2xl border border-border bg-popover p-4 text-popover-foreground shadow-xl outline-none">
@@ -118,23 +117,5 @@ export function ChatSessionControls({ agent, agents, pending, onApply, compact=f
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>
-    {!compact && !!current?.supportedReasoning?.length && (
-      <Popover.Root open={effortMenuOpen} onOpenChange={setEffortMenuOpen}>
-        <Popover.Trigger asChild>
-          <Button type="button" variant={effortMenuOpen ? 'secondary' : 'ghost'} size="sm" disabled={busy} className="h-8 gap-1 px-2 text-xs capitalize text-muted-foreground" aria-label={t('Reasoning level: {level}', { level: currentEffort || t('default') })} title={t('Change reasoning level')}><Sparkles className="h-3 w-3 shrink-0" /><span>{currentEffort || t('Default')}</span><ChevronDown className="h-3 w-3 shrink-0" /></Button>
-        </Popover.Trigger>
-        <Popover.Portal>
-          <Popover.Content side="top" align="start" sideOffset={8} collisionPadding={16} aria-label={t('Choose reasoning level')} className="z-[120] min-w-36 rounded-xl border border-border bg-popover p-1.5 text-popover-foreground shadow-lg outline-none">
-            <p className="px-2 py-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">{t('Reasoning')}</p>
-            {current.supportedReasoning.map(level => (
-              <button key={level} type="button" disabled={busy} aria-pressed={currentEffort === level} onClick={() => void apply(current, level)} className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs capitalize transition-colors ${currentEffort === level ? 'bg-primary/10 font-medium text-foreground' : 'text-muted-foreground hover:bg-accent hover:text-foreground'}`}>
-                <span>{level}</span>
-                {currentEffort === level && <span className="h-1.5 w-1.5 rounded-full bg-primary" />}
-              </button>
-            ))}
-          </Popover.Content>
-        </Popover.Portal>
-      </Popover.Root>
-    )}
   </div>;
 }

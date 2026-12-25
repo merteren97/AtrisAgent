@@ -767,6 +767,60 @@ export class PlanningStore {
     }
     return metadata;
   }
+  delete(workspaceId: string, planId: string): { deleted: true; id: string; workspaceId: string } {
+    const { root: planRoot, metadata } = this.plan(workspaceId, planId);
+    if (!metadata.archivedAt) {
+      fail('Archive this plan before deleting it permanently.', 409, 'PLAN_NOT_ARCHIVED');
+    }
+    const resolvedPlanRoot = path.resolve(planRoot);
+    const planPrefix = `${resolvedPlanRoot}${path.sep}`;
+    for (const requestPath of activeChatRequests) {
+      const resolvedRequest = path.resolve(requestPath);
+      if (resolvedRequest === resolvedPlanRoot || resolvedRequest.startsWith(planPrefix)) {
+        fail('A planning assistant turn is currently running for this plan.', 409, 'PLAN_CHAT_ACTIVE');
+      }
+    }
+    const plansRoot = this.root(workspaceId);
+    if (!plansRoot || !fs.existsSync(plansRoot)) fail('Planning root not found.', 404, 'PLANNING_NOT_FOUND');
+    const plansRootStat = fs.lstatSync(plansRoot);
+    if (plansRootStat.isSymbolicLink() || !plansRootStat.isDirectory() || fs.realpathSync(plansRoot) !== plansRoot) {
+      fail('Unsafe planning root.', 409, 'UNSAFE_PLANNING_PATH');
+    }
+    const planDirName = path.basename(resolvedPlanRoot);
+    safeName(planDirName);
+    const verifiedPlanRoot = contained(plansRoot, planDirName);
+    if (verifiedPlanRoot !== resolvedPlanRoot) {
+      fail('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
+    }
+    const planStat = fs.lstatSync(verifiedPlanRoot);
+    if (planStat.isSymbolicLink() || !planStat.isDirectory() || fs.realpathSync(verifiedPlanRoot) !== verifiedPlanRoot) {
+      fail('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
+    }
+    const trashPath = contained(plansRoot, `.delete-${randomUUID()}`);
+    fs.renameSync(verifiedPlanRoot, trashPath);
+    fs.rmSync(trashPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    for (const [key, value] of this.planDirCache) {
+      if (
+        key === `${workspaceId}\0${planId}`
+        || key === `${workspaceId}\0${metadata.id}`
+        || key === `${workspaceId}\0${planDirName}`
+        || (key.startsWith(`${workspaceId}\0`) && value === planDirName)
+      ) {
+        this.planDirCache.delete(key);
+      }
+    }
+    for (const key of this.boardCache.keys()) {
+      if (key === verifiedPlanRoot || key.startsWith(planPrefix)) {
+        this.boardCache.delete(key);
+      }
+    }
+    for (const key of this.messageCache.keys()) {
+      if (key === verifiedPlanRoot || key.startsWith(planPrefix)) {
+        this.messageCache.delete(key);
+      }
+    }
+    return { deleted: true as const, id: metadata.id, workspaceId };
+  }
   readBoard(workspaceId: string, planId: string): PlanningBoardVersion | null {
     const { root } = this.plan(workspaceId, planId);
     const manifestPath = contained(root, 'board/board.json');

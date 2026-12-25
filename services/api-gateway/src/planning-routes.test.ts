@@ -10,7 +10,7 @@ import express from 'express';
 import { PlanningStore } from './planning-store';
 import { createPlanningMediaAccess, installPlanningRoutes, planningByteRange } from './planning-routes';
 
-async function fixture(t: TestContext, maxAssetBytes = 1024) {
+async function fixture(t: TestContext, maxAssetBytes = 1024, extraOptions: { onBeforeDelete?: (w: string, p: string) => void | Promise<void> } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'atris-planning-routes-'));
   for (const id of ['one', 'two']) fs.mkdirSync(path.join(root, id));
   const store = new PlanningStore((id) => ['one', 'two'].includes(id) ? { id, path: path.join(root, id) } : undefined, { maxAssetBytes });
@@ -22,7 +22,7 @@ async function fixture(t: TestContext, maxAssetBytes = 1024) {
   app.use(media.middleware);
   app.use((req, res, next) => { if (req.headers.authorization !== 'Bearer local-test') res.status(401).json({ error: 'Runtime token required' }); else next(); });
   app.use(express.json({ limit: '5mb' }));
-  installPlanningRoutes(app, store, { mediaAccess: media, fenced: () => fenced });
+  installPlanningRoutes(app, store, { mediaAccess: media, fenced: () => fenced, onBeforeDelete: extraOptions.onBeforeDelete });
   const server = app.listen(0, '127.0.0.1');
   await new Promise<void>((resolve) => server.once('listening', resolve));
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -276,4 +276,56 @@ test('history, repair, and PATCH /board routes isolate corrupt nodes and auto-me
   const repairedBody = await repaired.json() as any;
   assert.equal(repairedBody.repaired, true);
   assert.equal(repairedBody.board.board.boardHealth, undefined);
+});
+
+test('DELETE /plans/:planId requires archivedAt, cancels chat, removes files, and revokes media grants', async (t) => {
+  const beforeDeleteCalls: Array<[string, string]> = [];
+  const { store, origin, base, request } = await fixture(t, 1024, {
+    onBeforeDelete: (w, p) => { beforeDeleteCalls.push([w, p]); },
+  });
+  const planDir = path.dirname(store.resolveFile('one', 'plan-one', 'plan.md').absolutePath);
+  store.writeDocument('one', 'plan-one', { path: 'research/spec.md', content: '# Spec', expectedRevision: null });
+  const asset = await store.importAsset('one', 'plan-one', { filename: 'note.txt', mimeType: 'text/plain', stream: Readable.from(['hello']) });
+  const doc0 = store.readDocument('one', 'plan-one', 'plan.md');
+  store.writeDocument('one', 'plan-one', { path: 'plan.md', content: '# Plan v2', expectedRevision: doc0.revision });
+  const board0 = store.readBoard('one', 'plan-one')!;
+  store.writeBoard('one', 'plan-one', {
+    expectedRevision: board0.revision,
+    board: { schemaVersion: 1, planId: 'plan-one', updatedAt: '', sections: [{ id: 's1', title: 'S1', kind: 'section', body: 'B' }] },
+  });
+  store.appendMessage('one', 'plan-one', { id: 'm1', role: 'user', text: 'Hi', createdAt: new Date().toISOString() });
+  store.createExecution('one', 'plan-one', { id: 'exec-1', target: 'manual' });
+
+  const grantRes = await request(`${base}/media-grant`, jsonBody({ path: asset.path }));
+  assert.equal(grantRes.status, 200);
+  const grant = await grantRes.json() as { url: string };
+  assert.equal((await fetch(`${origin}${grant.url}`)).status, 200);
+
+  // Unarchived delete is rejected with 409 PLAN_NOT_ARCHIVED and leaves grant/files intact
+  const rejected = await request(base, { method: 'DELETE' });
+  assert.equal(rejected.status, 409);
+  assert.equal((await rejected.json() as any).code, 'PLAN_NOT_ARCHIVED');
+  assert.equal(beforeDeleteCalls.length, 0);
+  assert.equal((await fetch(`${origin}${grant.url}`)).status, 200);
+  assert(fs.existsSync(planDir));
+
+  // Path traversal attempt is rejected
+  const traversal = await request('/api/workspaces/one/plans/..%2Fescape', { method: 'DELETE' });
+  assert.equal(traversal.status, 400);
+
+  // Archive and delete permanently
+  const archive = await request(base, { ...jsonBody({ archivedAt: new Date().toISOString() }), method: 'PATCH' });
+  assert.equal(archive.status, 200);
+
+  const deleted = await request(base, { method: 'DELETE' });
+  assert.equal(deleted.status, 200);
+  assert.deepEqual(await deleted.json(), { deleted: true, id: 'plan-one', workspaceId: 'one' });
+  assert.deepEqual(beforeDeleteCalls, [['one', 'plan-one']]);
+  assert(!fs.existsSync(planDir));
+
+  // Excluded from list, 404 on get, and media grant is revoked
+  const plans = await (await request('/api/workspaces/one/plans')).json() as any[];
+  assert(!plans.some((plan) => plan.id === 'plan-one'));
+  assert.equal((await request(base)).status, 404);
+  assert.equal((await fetch(`${origin}${grant.url}`)).status, 401);
 });

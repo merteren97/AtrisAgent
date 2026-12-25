@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { addManualFiles, ManualComposer, MAX_ATTACHMENT_SIZE, MAX_ATTACHMENTS } from './manual-composer';
-import { assistantProjectImages, displayManualPrompt } from './manual-chat-content';
+import { SentAttachment, assistantProjectImages, displayManualPrompt } from './manual-chat-content';
 import { sendManualDraft, sendManualPayload } from './manual-attachment-send';
 import { useManualStore, type ManualAgent, type ManualConversation } from '@/stores/manual-store';
 
@@ -153,7 +153,7 @@ try {
   globalThis.fetch = oldFetch;
 }
 
-const composerAgent = { id: 'comp-1', name: 'Antigravity', runtimeType: 'antigravity' as const, catalogId: 'm', model: 'Gemini', accountProfileId: 'a' };
+const composerAgent = { id: 'comp-1', name: 'Antigravity', runtimeType: 'antigravity' as const, catalogId: 'm', model: 'Gemini', accountProfileId: 'a', reasoning: 'high' };
 const manualHtml = renderToStaticMarkup(
   createElement(ManualComposer, {
     agent: composerAgent,
@@ -163,14 +163,16 @@ const manualHtml = renderToStaticMarkup(
     pending: false,
     draft: 'Urgent correction',
     files: [],
+    manualWorkspace: 'workspace-one',
     permissionControl: createElement('button', { type: 'button', 'data-testid': 'perm-control' }, 'Perm'),
-    webAgentControl: createElement('button', { type: 'button', 'data-testid': 'mcp-control' }, 'MCP'),
     onDraft: () => {},
     onAddFiles: () => {},
     onRemoveFile: () => {},
     onSend: () => {},
     onMemory: () => {},
     onHandOffToOrchestrator: () => {},
+    onOpenAgent: () => {},
+    onInterrupt: () => {},
     onApply: async () => true,
   }),
 );
@@ -180,19 +182,34 @@ assert.doesNotMatch(manualHtml, />Send</);
 assert.match(manualHtml, /type="submit"[^>]*aria-label="Send"/);
 assert.doesNotMatch(manualHtml, /Shift\+Enter for a new line/);
 assert.doesNotMatch(manualHtml, /Drag the handle to resize/);
+assert.match(manualHtml, /max-w-4xl xl:max-w-5xl 2xl:max-w-6xl/, 'Manual composer uses responsive wide container');
+assert.doesNotMatch(manualHtml, /CLI open|Independent session/, 'Manual composer removes footer status caption');
+assert.doesNotMatch(manualHtml, /Change reasoning level|Reasoning level:/, 'Standalone reasoning button is removed');
+assert.match(manualHtml, /· high/, 'Model trigger subtly displays active reasoning level');
 
 const permIdx = manualHtml.indexOf('data-testid="perm-control"');
 const modelIdx = manualHtml.indexOf('Choose CLI and model');
 const attachIdx = manualHtml.indexOf('Attach files or images');
-const mcpIdx = manualHtml.indexOf('data-testid="mcp-control"');
-const memoryIdx = manualHtml.indexOf('Open memory and references');
-const handoffIdx = manualHtml.indexOf('Hand off to Orchestrator');
+const moreIdx = manualHtml.indexOf('aria-label="More actions"');
 const sendIdx = manualHtml.indexOf('aria-label="Send"');
 assert.ok(permIdx !== -1 && modelIdx !== -1 && permIdx < modelIdx, 'Manual places permissions before model/reasoning');
 assert.ok(
-  modelIdx < attachIdx && attachIdx < mcpIdx && mcpIdx < memoryIdx && memoryIdx < handoffIdx && handoffIdx < sendIdx,
-  'Manual places right-side controls in attachment -> MCP -> memory -> handoff -> send order',
+  modelIdx < attachIdx && attachIdx < moreIdx && moreIdx < sendIdx,
+  'Manual places right-side controls in attachment -> more actions menu -> send order',
 );
+assert.equal(manualHtml.indexOf('Open memory and references'), -1, 'Memory button is moved inside More actions menu');
+assert.equal(manualHtml.indexOf('Hand off to Orchestrator'), -1, 'Handoff button is moved inside More actions menu');
+assert.equal(manualHtml.indexOf('aria-label="External MCP"'), -1, 'External MCP trigger is moved inside More actions menu');
+
+const sentAttachmentHtml = renderToStaticMarkup(
+  createElement(SentAttachment, {
+    attachment: { name: 'notes.txt', path: 'C:\\Temp\\notes.txt' },
+    agentId: 'comp-1',
+    cwd: 'C:\\Temp',
+  }),
+);
+assert.doesNotMatch(sentAttachmentHtml, /target="_blank"/, 'SentAttachment never opens external _blank link');
+assert.match(sentAttachmentHtml, /notes\.txt/, 'SentAttachment renders attachment name fallback before image blob resolves');
 
 const openCodeManualHtml = renderToStaticMarkup(
   createElement(ManualComposer, {
