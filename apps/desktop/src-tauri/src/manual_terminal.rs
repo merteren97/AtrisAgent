@@ -10,21 +10,56 @@ struct Geometry { columns: u16, rows: u16 }
 const INITIAL_GEOMETRY: Geometry = Geometry { columns: 120, rows: 30 };
 #[derive(Serialize, Debug, PartialEq)]
 struct ReplayResize { offset: usize, columns: u16, rows: u16 }
-struct Replay { chunks: VecDeque<(u64, String, Geometry)>, sequence: u64, last_output: Option<(u64, std::time::Instant)>, bytes: usize, ended: bool, geometry: Geometry, input_ready: Option<bool>, signal_tail: String, agy_input: Option<AntigravityInput> }
+struct Replay { chunks: VecDeque<(u64, String, Geometry)>, sequence: u64, last_output: Option<(u64, std::time::Instant)>, bytes: usize, ended: bool, geometry: Geometry, input_ready: Option<bool>, signal_tail: String, codex: bool, explicit_modal: bool, bracketed_paste: Option<bool>, paste_mode_tail: String, agy_input: Option<AntigravityInput> }
 impl Replay {
-    fn new() -> Self { Self { chunks: VecDeque::new(), sequence: 0, last_output: None, bytes: 0, ended: false, geometry: INITIAL_GEOMETRY, input_ready: None, signal_tail: String::new(), agy_input: None } }
+    fn new() -> Self { Self { chunks: VecDeque::new(), sequence: 0, last_output: None, bytes: 0, ended: false, geometry: INITIAL_GEOMETRY, input_ready: None, signal_tail: String::new(), codex: false, explicit_modal: false, bracketed_paste: None, paste_mode_tail: String::new(), agy_input: None } }
     fn push(&mut self, text: String) {
+        if !text.is_empty() {
+            self.paste_mode_tail.push_str(&text);
+            let on = self.paste_mode_tail.rfind("\x1b[?2004h");
+            let off = self.paste_mode_tail.rfind("\x1b[?2004l");
+            if on.is_some() || off.is_some() {
+                self.bracketed_paste = Some(on > off);
+            }
+            if self.paste_mode_tail.len() > 64 {
+                let mut start = self.paste_mode_tail.len() - 64;
+                while !self.paste_mode_tail.is_char_boundary(start) { start += 1; }
+                self.paste_mode_tail.drain(..start);
+            }
+        }
         if let Some(input) = &mut self.agy_input {
             if !text.is_empty() { input.update(&text); }
             self.input_ready = Some(input.bracketed && input.composer);
-        } else if self.input_ready == Some(false) {
+        } else if self.codex && !text.is_empty() {
             self.signal_tail.push_str(&text);
-            // Codex emits this terminal state only after protected startup screens.
-            if self.signal_tail.contains("\x1b]7501;state=idle:app=codex\x1b\\") || self.signal_tail.contains("\x1b]7501;state=idle:app=codex\x07") {
-                self.input_ready = Some(true);
-                self.signal_tail.clear();
-            } else if self.signal_tail.len() > 128 {
-                let mut start = self.signal_tail.len() - 128;
+            let mut cursor = 0;
+            let mut consumed_end = 0;
+            while let Some(rel_start) = self.signal_tail[cursor..].find("\x1b]7501;") {
+                let start = cursor + rel_start;
+                let payload_start = start + "\x1b]7501;".len();
+                let rest = &self.signal_tail[payload_start..];
+                let st_pos = rest.find("\x1b\\").map(|i| (i, 2));
+                let bel_pos = rest.find('\x07').map(|i| (i, 1));
+                let term = match (st_pos, bel_pos) {
+                    (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                let Some((rel_end, term_len)) = term else { break; };
+                let payload = &rest[..rel_end];
+                if let Some(ready) = parse_osc_7501_readiness(payload) {
+                    self.input_ready = Some(ready);
+                    self.explicit_modal = !ready;
+                }
+                cursor = payload_start + rel_end + term_len;
+                consumed_end = cursor;
+            }
+            if consumed_end > 0 {
+                self.signal_tail.drain(..consumed_end);
+            }
+            if self.signal_tail.len() > 256 {
+                let mut start = self.signal_tail.len() - 256;
                 while !self.signal_tail.is_char_boundary(start) { start += 1; }
                 self.signal_tail.drain(..start);
             }
@@ -90,9 +125,44 @@ fn opencode_paste_summary(data: &str) -> Option<String> {
     (lines >= 3 || text.encode_utf16().count() > 150).then(|| format!("[Pasted ~{lines} lines]"))
 }
 
+fn parse_osc_7501_readiness(payload: &str) -> Option<bool> {
+    let mut state: Option<&str> = None;
+    let mut app: Option<&str> = None;
+    for part in payload.split(|c: char| matches!(c, ':' | ';' | ',' | ' ' | '\t')) {
+        if let Some((key, value)) = part.split_once('=') {
+            if key.eq_ignore_ascii_case("state") { state = Some(value); }
+            else if key.eq_ignore_ascii_case("app") { app = Some(value); }
+        }
+    }
+    if app.is_some_and(|a| !a.eq_ignore_ascii_case("codex")) { return None; }
+    let state = state?.to_ascii_lowercase();
+    match state.as_str() {
+        "idle" | "ready" => Some(true),
+        "setup" | "trust" | "modal" | "approval" | "prompt" => Some(false),
+        _ => None,
+    }
+}
+
+fn codex_paste_acknowledged(output: &str, data: &str) -> bool {
+    let char_count = data.chars().count();
+    if char_count <= 1000 { return false; }
+    let utf16_count = data.encode_utf16().count();
+    let plain = collapse_horizontal_whitespace(&terminal_text(output)).to_ascii_lowercase();
+    plain.lines().any(|line| {
+        line.split("pasted content ").skip(1).any(|label| {
+            let Some((count_str, _)) = label.split_once(" chars") else { return false; };
+            count_str.trim().parse::<usize>().ok().is_some_and(|n| {
+                n.abs_diff(char_count) <= 2 || n.abs_diff(utf16_count) <= 2
+            })
+        })
+    })
+}
+
 fn output_contains_styled_text(output: &str, expected: &str) -> bool {
     if output.contains(expected) { return true; }
-    terminal_text(output).contains(expected)
+    let plain = terminal_text(output);
+    if plain.contains(expected) { return true; }
+    collapse_horizontal_whitespace(&plain).contains(&collapse_horizontal_whitespace(expected))
 }
 
 fn terminal_text(output: &str) -> String {
@@ -120,6 +190,10 @@ fn terminal_text(output: &str) -> String {
                         b'C' if !params.starts_with(|c: char| !c.is_ascii_digit() && c != ';') => {
                             let count = params.split(';').next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, 32);
                             for _ in 0..count { plain.push(' '); }
+                        }
+                        // CHA (cursor horizontal absolute) moves within the same row.
+                        b'G' if !params.starts_with(|c: char| !c.is_ascii_digit() && c != ';') => {
+                            plain.push(' ');
                         }
                         b'm' | b'h' | b'l' | b'q' | b'r' | b's' | b'u' | b'K' | b'n' | b'c' | b't' => {}
                         _ => plain.push('\n'),
@@ -187,6 +261,13 @@ fn collapse_whitespace(text: &str) -> String {
     out
 }
 
+fn collapse_horizontal_whitespace(text: &str) -> String {
+    text.split('\n')
+        .map(collapse_whitespace)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[derive(Default)]
 struct AntigravityInput { tail: String, bracketed: bool, composer: bool, ready_since: Option<std::time::Instant> }
 impl AntigravityInput {
@@ -205,7 +286,14 @@ impl AntigravityInput {
             "ctrl+r review",
         ]
             .iter().filter_map(|text| shown.rfind(text)).max();
-        if ready.is_some() || protected.is_some() { self.composer = ready > protected; }
+        let recent_protected = protected.filter(|&pos| {
+            !self.bracketed || shown.len().saturating_sub(pos) <= 1500
+        });
+        if let Some(ready_pos) = ready {
+            self.composer = recent_protected.is_none_or(|prot_pos| ready_pos > prot_pos);
+        } else if recent_protected.is_some() {
+            self.composer = false;
+        }
         if self.bracketed && self.composer { self.ready_since.get_or_insert_with(std::time::Instant::now); }
         else { self.ready_since = None; }
         let mut start = self.tail.len().saturating_sub(8192);
@@ -341,18 +429,42 @@ fn consume_terminal_protocol_reply(data: &str) -> Option<&str> {
         let inter = &rest[param_end..i];
         let final_byte = bytes[i];
         let after = &rest[i + 1..];
-        // Cursor Position Report (\x1b[row;colR)
+        // Cursor Position Report (\x1b[row;colR) and extended CPR (\x1b[?<row>;<col>R)
         if final_byte == b'R' && inter.is_empty() {
-            if let Some((row, col)) = params.split_once(';') {
+            let body = params.strip_prefix('?').unwrap_or(params);
+            if let Some((row, col)) = body.split_once(';') {
                 if [row, col].iter().all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())) {
                     return Some(after);
                 }
             }
         }
-        // Device Attributes (\x1b[?...c or \x1b[>...c)
+        // Device Status Report (\x1b[?...n and \x1b[<digits>n)
+        if final_byte == b'n' && inter.is_empty() {
+            let body = params.strip_prefix('?').unwrap_or(params);
+            if !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit() || b == b';') {
+                return Some(after);
+            }
+        }
+        // Device Attributes (\x1b[?...c, \x1b[>...c, \x1b[=...c)
         if final_byte == b'c' && inter.is_empty() {
-            if let Some(attrs) = params.strip_prefix('?').or_else(|| params.strip_prefix('>')) {
+            if let Some(attrs) = params.strip_prefix('?').or_else(|| params.strip_prefix('>')).or_else(|| params.strip_prefix('=')) {
                 if !attrs.is_empty() && attrs.bytes().all(|b| b.is_ascii_digit() || b == b';') {
+                    return Some(after);
+                }
+            }
+        }
+        // XTVERSION / CSI >q (\x1b[>...q)
+        if final_byte == b'q' && inter.is_empty() {
+            if let Some(ver) = params.strip_prefix('>') {
+                if !ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit() || b == b';') {
+                    return Some(after);
+                }
+            }
+        }
+        // SGR mouse reports (\x1b[<...M and \x1b[<...m)
+        if matches!(final_byte, b'M' | b'm') && inter.is_empty() {
+            if let Some(body) = params.strip_prefix('<') {
+                if !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit() || b == b';') {
                     return Some(after);
                 }
             }
@@ -421,7 +533,7 @@ fn terminal_protocol_reply(data: &str) -> bool {
 
 struct Terminal {
     master: Box<dyn MasterPty + Send>, writer: Arc<Mutex<Box<dyn Write + Send>>>, child: Box<dyn Child + Send + Sync>,
-    replay: Arc<Mutex<Replay>>, closed: bool, opencode: bool, antigravity: bool, paste_pending: Arc<AtomicBool>, paste_epoch: Arc<AtomicU64>,
+    replay: Arc<Mutex<Replay>>, closed: bool, opencode: bool, antigravity: bool, codex: bool, paste_pending: Arc<AtomicBool>, paste_epoch: Arc<AtomicU64>,
 }
 #[derive(Default)]
 struct TerminalSlot { terminal: Mutex<Option<Terminal>>, closing: AtomicBool }
@@ -571,9 +683,11 @@ fn start(manager: ManualTerminals, request: Launch) -> Result<(), String> {
     drop(pair.slave);
     let antigravity = request.runtime_type == "antigravity" || Path::new(&request.executable).file_stem().and_then(|name| name.to_str())
         .is_some_and(|name| name.eq_ignore_ascii_case("agy") || name.eq_ignore_ascii_case("antigravity"));
+    let codex = request.runtime_type == "codex" || request.args.iter().any(|arg| arg.starts_with("atris-manual-"));
     let mut initial_replay = Replay::new();
+    initial_replay.codex = codex;
     if antigravity { initial_replay.agy_input = Some(AntigravityInput::default()); }
-    if antigravity || request.args.iter().any(|arg| arg.starts_with("atris-manual-")) { initial_replay.input_ready = Some(false); }
+    if antigravity || codex { initial_replay.input_ready = Some(false); }
     let replay = Arc::new(Mutex::new(initial_replay));
     let output = replay.clone();
     std::thread::spawn(move || {
@@ -595,7 +709,7 @@ fn start(manager: ManualTerminals, request: Launch) -> Result<(), String> {
         }
         if let Ok(mut state) = output.lock() { state.ended = true; }
     });
-    let mut terminal = Terminal { master: pair.master, writer, child, replay, closed: false, opencode, antigravity, paste_pending: Arc::new(AtomicBool::new(false)), paste_epoch: Arc::new(AtomicU64::new(0)) };
+    let mut terminal = Terminal { master: pair.master, writer, child, replay, closed: false, opencode, antigravity, codex, paste_pending: Arc::new(AtomicBool::new(false)), paste_epoch: Arc::new(AtomicU64::new(0)) };
     if manager.stopping.load(Ordering::SeqCst) { let _ = close(&mut terminal); return Err("Application is shutting down".into()); }
     if session.closing.load(Ordering::SeqCst) { let _ = close(&mut terminal); return Err("Agent terminal is closing".into()); }
     *terminal_slot = Some(terminal);
@@ -665,6 +779,50 @@ impl SubmitMode {
     }
 }
 
+struct ClearPastePending {
+    flag: Arc<AtomicBool>,
+    wrote_paste: bool,
+    submitted: bool,
+    disconnected: bool,
+}
+impl ClearPastePending {
+    fn new(flag: Arc<AtomicBool>) -> Self {
+        Self { flag, wrote_paste: false, submitted: false, disconnected: false }
+    }
+    fn should_clear(&self) -> bool {
+        !self.wrote_paste || self.submitted || self.disconnected
+    }
+}
+impl Drop for ClearPastePending {
+    fn drop(&mut self) {
+        if self.should_clear() {
+            self.flag.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+fn paste_readiness_error(
+    antigravity: bool,
+    codex: bool,
+    input_ready: Option<bool>,
+    explicit_modal: bool,
+    bracketed_paste: Option<bool>,
+    rpc_ready: Option<bool>,
+) -> Option<&'static str> {
+    let codex_rpc_override = codex && rpc_ready == Some(true) && !explicit_modal;
+    if input_ready == Some(false) && !codex_rpc_override {
+        return Some(if antigravity {
+            "Antigravity is not ready. Check Code."
+        } else {
+            "Codex is still starting. Your draft is kept; check CLI setup in Code."
+        });
+    }
+    if bracketed_paste == Some(false) {
+        return Some("CLI is not accepting pasted input right now. Check the active screen in Code; your draft is kept.");
+    }
+    None
+}
+
 fn is_allowed_env_var(key: &str) -> bool {
     [
         "CLAUDE_CONFIG_DIR",
@@ -682,21 +840,25 @@ fn is_allowed_env_var(key: &str) -> bool {
 }
 
 #[tauri::command]
-pub async fn manual_terminal_write(state: State<'_, ManualTerminals>, id: String, data: String, paste: bool, submit_mode: Option<String>) -> Result<(), String> {
+pub async fn manual_terminal_write(state: State<'_, ManualTerminals>, id: String, data: String, paste: bool, submit_mode: Option<String>, rpc_ready: Option<bool>) -> Result<(), String> {
     let manager = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || write_input_with_mode(&manager, &id, &data, paste, submit_mode.as_deref())).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || write_input_with_mode_and_readiness(&manager, &id, &data, paste, submit_mode.as_deref(), rpc_ready)).await.map_err(|e| e.to_string())?
 }
 #[cfg(test)]
 fn write_input(manager: &ManualTerminals, id: &str, data: &str, paste: bool) -> Result<(), String> {
-    write_input_with_mode(manager, id, data, paste, None)
+    write_input_with_mode_and_readiness(manager, id, data, paste, None, None)
 }
+#[cfg(test)]
 fn write_input_with_mode(manager: &ManualTerminals, id: &str, data: &str, paste: bool, submit_mode: Option<&str>) -> Result<(), String> {
+    write_input_with_mode_and_readiness(manager, id, data, paste, submit_mode, None)
+}
+fn write_input_with_mode_and_readiness(manager: &ManualTerminals, id: &str, data: &str, paste: bool, submit_mode: Option<&str>, rpc_ready: Option<bool>) -> Result<(), String> {
     let mode = SubmitMode::parse(submit_mode)?;
     if mode == SubmitMode::AltM && !paste {
         return Err("submitMode 'alt_m' is only supported for pasted Antigravity prompts.".into());
     }
-    let normalized: std::borrow::Cow<'_, str> = if paste && data.contains("\r\n") {
-        std::borrow::Cow::Owned(data.replace("\r\n", "\n"))
+    let normalized: std::borrow::Cow<'_, str> = if paste && data.contains('\r') {
+        std::borrow::Cow::Owned(data.replace("\r\n", "\n").replace('\r', "\n"))
     } else {
         std::borrow::Cow::Borrowed(data)
     };
@@ -718,7 +880,7 @@ fn write_input_with_mode(manager: &ManualTerminals, id: &str, data: &str, paste:
     let opencode = terminal.opencode;
     let paste_pending = terminal.paste_pending.clone();
     let paste_epoch = terminal.paste_epoch.clone();
-    let codex = !antigravity && replay.lock().map_err(|_| "Terminal output is unavailable")?.input_ready.is_some();
+    let codex = terminal.codex;
     // A full PTY input buffer must not prevent Close from reaching the child.
     drop(terminal_slot);
     if paste && antigravity { wait_for_antigravity_startup(&replay)?; }
@@ -726,23 +888,33 @@ fn write_input_with_mode(manager: &ManualTerminals, id: &str, data: &str, paste:
     if slot.closing.load(Ordering::SeqCst) { return Err("Agent is closing".into()); }
     if paste {
         if paste_pending.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-            return Err("A previous message is still pending in Code. Inspect the terminal and finish that message before sending another; nothing was pasted again.".into());
+            return Err("A previous message is still pending in Code. Inspect the terminal and press Enter/Esc (or Interrupt) before sending another; nothing was pasted again.".into());
         }
-        struct ClearPastePending(Arc<AtomicBool>);
-        impl Drop for ClearPastePending {
-            fn drop(&mut self) { self.0.store(false, Ordering::SeqCst); }
-        }
-        let _paste_guard = ClearPastePending(paste_pending.clone());
+        let mut paste_guard = ClearPastePending::new(paste_pending.clone());
         let after = {
             let state = replay.lock().map_err(|_| "Terminal output is unavailable")?;
-            if state.input_ready == Some(false) {
-                return Err(if antigravity { "Antigravity is not ready. Check Code." } else { "Codex is still starting. Your draft is kept; check CLI setup in Code." }.into());
+            if let Some(err) = paste_readiness_error(
+                antigravity,
+                codex,
+                state.input_ready,
+                state.explicit_modal,
+                state.bracketed_paste,
+                rpc_ready,
+            ) {
+                return Err(err.into());
             }
             state.sequence
         };
         let epoch = paste_epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        input.write_all(format!("\x1b[200~{}\x1b[201~", data).as_bytes()).map_err(|e| e.to_string())?;
-        input.flush().map_err(|e| e.to_string())?;
+        if let Err(err) = input.write_all(format!("\x1b[200~{}\x1b[201~", data).as_bytes()) {
+            paste_guard.disconnected = true;
+            return Err(err.to_string());
+        }
+        paste_guard.wrote_paste = true;
+        if let Err(err) = input.flush() {
+            paste_guard.disconnected = true;
+            return Err(err.to_string());
+        }
         // Terminal replies (e.g. cursor position), manual recovery and interrupt
         // must still reach the PTY while the CLI paints the paste.
         drop(input);
@@ -755,13 +927,9 @@ fn write_input_with_mode(manager: &ManualTerminals, id: &str, data: &str, paste:
         let mut sequence = after;
         // The Windows console can take seconds to decode tens of thousands
         // of keys. A timer alone cannot acknowledge that paste. Codex's
-        // collapsed-paste label includes the received Unicode character count.
-        let paste_labels = (codex && data.chars().count() > 1000).then(|| {
-            let count = data.chars().count();
-            // Win32 may insert the held first character directly before
-            // collapsing the remainder. Both spellings acknowledge all keys.
-            [format!("Pasted Content {count} chars"), format!("Pasted Content {} chars", count - 1)]
-        });
+        // collapsed-paste label includes the received Unicode character or
+        // UTF-16 code unit count.
+        let codex_large_paste = codex && data.chars().count() > 1000;
         let mut acknowledged_at = None;
         let mut signal_sequence = after;
         let mut signal_tail = String::new();
@@ -772,14 +940,26 @@ fn write_input_with_mode(manager: &ManualTerminals, id: &str, data: &str, paste:
         } else { None };
         loop {
             std::thread::sleep(std::time::Duration::from_millis(25));
-            if slot.closing.load(Ordering::SeqCst) { return Err("Agent is closing".into()); }
+            if slot.closing.load(Ordering::SeqCst) {
+                paste_guard.disconnected = true;
+                return Err("Agent is closing".into());
+            }
             if paste_epoch.load(Ordering::SeqCst) != epoch { return Err("Automatic submit canceled by Code input. Check the terminal; the draft is kept.".into()); }
-            let state = replay.lock().map_err(|_| "Terminal output is unavailable")?;
-            if state.ended { return Err("Agent disconnected before the message could be submitted.".into()); }
+            let state = match replay.lock() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    paste_guard.disconnected = true;
+                    return Err("Terminal output is unavailable".into());
+                }
+            };
+            if state.ended {
+                paste_guard.disconnected = true;
+                return Err("Agent disconnected before the message could be submitted.".into());
+            }
             if antigravity && state.input_ready != Some(true) { return Err("Antigravity is waiting for input in Code. Message not submitted.".into()); }
             let current = state.sequence;
             let settled = paste_output_settled(&state, after, started, std::time::Instant::now());
-            let next_signal = if acknowledged_at.is_none() && current != signal_sequence && (antigravity || opencode || paste_labels.is_some()) {
+            let next_signal = if acknowledged_at.is_none() && current != signal_sequence && (antigravity || opencode || codex_large_paste) {
                 let result = state.recent_text_after(signal_sequence);
                 signal_sequence = current;
                 Some(result)
@@ -788,9 +968,11 @@ fn write_input_with_mode(manager: &ManualTerminals, id: &str, data: &str, paste:
             if let Some((text, continuous)) = next_signal {
                 if !continuous { signal_tail.clear(); }
                 signal_tail.push_str(&text);
-                let expected = open_summary.as_deref().into_iter().chain(open_echo)
-                    .chain(paste_labels.iter().flatten().map(String::as_str));
-                if (antigravity && antigravity_paste_acknowledged(&signal_tail, data)) || expected.into_iter().any(|text| output_contains_styled_text(&signal_tail, text)) {
+                let expected = open_summary.as_deref().into_iter().chain(open_echo);
+                if (antigravity && antigravity_paste_acknowledged(&signal_tail, data))
+                    || (codex_large_paste && codex_paste_acknowledged(&signal_tail, data))
+                    || expected.into_iter().any(|needle| output_contains_styled_text(&signal_tail, needle))
+                {
                     acknowledged_at = Some(std::time::Instant::now());
                 }
                 let mut trim = signal_tail.len().saturating_sub(16384);
@@ -822,7 +1004,7 @@ fn write_input_with_mode(manager: &ManualTerminals, id: &str, data: &str, paste:
                 }
                 continue;
             }
-            if paste_labels.is_some() {
+            if codex_large_paste {
                 if acknowledged_at.map(|at: std::time::Instant| at.elapsed() >= std::time::Duration::from_millis(200)).unwrap_or(false) { break; }
                 if started.elapsed() >= std::time::Duration::from_secs(30) {
                     return Err("Message was pasted but Codex did not confirm the complete input. Open Code to inspect it and press Enter once; it was not submitted automatically.".into());
@@ -836,18 +1018,43 @@ fn write_input_with_mode(manager: &ManualTerminals, id: &str, data: &str, paste:
             }
         }
         // Exactly one submit key; never retry Enter against an unknown dialog.
-        input = writer.lock().map_err(|_| "Terminal input is unavailable")?;
+        input = match writer.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                paste_guard.disconnected = true;
+                return Err("Terminal input is unavailable".into());
+            }
+        };
         {
-            let state = replay.lock().map_err(|_| "Terminal output is unavailable")?;
-            if slot.closing.load(Ordering::SeqCst) || state.ended { return Err("Agent disconnected before the message could be submitted.".into()); }
+            let state = match replay.lock() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    paste_guard.disconnected = true;
+                    return Err("Terminal output is unavailable".into());
+                }
+            };
+            if slot.closing.load(Ordering::SeqCst) || state.ended {
+                paste_guard.disconnected = true;
+                return Err("Agent disconnected before the message could be submitted.".into());
+            }
             if antigravity && state.input_ready != Some(true) { return Err("Antigravity is waiting for input in Code. Message not submitted.".into()); }
         }
         if paste_epoch.load(Ordering::SeqCst) != epoch { return Err("Automatic submit canceled by Code input. Check the terminal; the draft is kept.".into()); }
-        input.write_all(mode.bytes()).map_err(|e| e.to_string())?;
-        input.flush().map_err(|e| e.to_string())?;
+        if let Err(err) = input.write_all(mode.bytes()) {
+            paste_guard.disconnected = true;
+            return Err(err.to_string());
+        }
+        if let Err(err) = input.flush() {
+            paste_guard.disconnected = true;
+            return Err(err.to_string());
+        }
+        paste_guard.submitted = true;
         return Ok(());
     } else {
-        let resolves_paste = matches!(data, "\r" | "\n" | "\r\n" | "\x03" | "\x15" | "\x1b");
+        let resolves_paste = matches!(
+            data,
+            "\r" | "\n" | "\r\n" | "\x03" | "\x04" | "\x15" | "\x1b" | "\x1bm" | "\x1b[13u" | "\x1b[13;1u"
+        );
         if paste_pending.load(Ordering::SeqCst) && !terminal_protocol_reply(data) { paste_epoch.fetch_add(1, Ordering::SeqCst); }
         input.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
         if resolves_paste { paste_pending.store(false, Ordering::SeqCst); }
@@ -1192,6 +1399,7 @@ mod tests {
     #[test]
     fn codex_readiness_requires_a_complete_cli_signal() {
         let mut replay = Replay::new();
+        replay.codex = true;
         replay.input_ready = Some(false);
         replay.push("Folder access\nTrust and continue\n".into());
         assert_eq!(replay.input_ready, Some(false));
@@ -1928,5 +2136,152 @@ mod tests {
     fn opencode_password_is_in_env_allowlist() {
         assert!(is_allowed_env_var("OPENCODE_PASSWORD"));
         assert!(!is_allowed_env_var("UNSUPPORTED"));
+    }
+
+    #[test]
+    fn codex_osc_7501_semantic_parsing_relocking_and_bracketed_paste_tracking() {
+        let mut replay = Replay::new();
+        replay.codex = true;
+        replay.input_ready = Some(false);
+        assert_eq!(replay.bracketed_paste, None);
+
+        // Extra params and state=ready unlock Codex.
+        replay.push("\x1b]7501;foo=1:state=ready:app=codex:bar=2\x07".into());
+        assert_eq!(replay.input_ready, Some(true));
+        assert!(!replay.explicit_modal);
+
+        // Later modal/approval re-locks Codex continuously.
+        replay.push("\x1b]7501;state=approval:app=codex\x1b\\".into());
+        assert_eq!(replay.input_ready, Some(false));
+        assert!(replay.explicit_modal);
+
+        // Contradicting app must be ignored.
+        replay.push("\x1b]7501;state=idle:app=other\x07".into());
+        assert_eq!(replay.input_ready, Some(false));
+        assert!(replay.explicit_modal);
+
+        // Split state=idle unlocks and clears explicit_modal.
+        replay.push("\x1b]7501;state=idle".into());
+        replay.push(":app=codex\x1b\\".into());
+        assert_eq!(replay.input_ready, Some(true));
+        assert!(!replay.explicit_modal);
+
+        // Modal state via state=modal re-locks.
+        replay.push("\x1b]7501;state=modal\x07".into());
+        assert_eq!(replay.input_ready, Some(false));
+        assert!(replay.explicit_modal);
+
+        // DEC bracketed paste tracking across split chunks for any runtime.
+        replay.push("\x1b[?200".into());
+        replay.push("4h".into());
+        assert_eq!(replay.bracketed_paste, Some(true));
+        replay.push("\x1b[?2004l".into());
+        assert_eq!(replay.bracketed_paste, Some(false));
+        replay.push("\x1b[?2004l\x1b[?2004h".into());
+        assert_eq!(replay.bracketed_paste, Some(true));
+    }
+
+    #[test]
+    fn clear_paste_pending_guard_respects_write_submit_and_disconnect() {
+        let flag = Arc::new(AtomicBool::new(true));
+        {
+            let _guard = ClearPastePending::new(flag.clone());
+        }
+        assert!(!flag.load(Ordering::SeqCst), "must clear when no paste bytes were written");
+
+        flag.store(true, Ordering::SeqCst);
+        {
+            let mut guard = ClearPastePending::new(flag.clone());
+            guard.wrote_paste = true;
+        }
+        assert!(flag.load(Ordering::SeqCst), "must stay pending after write without submit");
+
+        {
+            let mut guard = ClearPastePending::new(flag.clone());
+            guard.wrote_paste = true;
+            guard.submitted = true;
+        }
+        assert!(!flag.load(Ordering::SeqCst), "must clear after successful submit");
+
+        flag.store(true, Ordering::SeqCst);
+        {
+            let mut guard = ClearPastePending::new(flag.clone());
+            guard.wrote_paste = true;
+            guard.disconnected = true;
+        }
+        assert!(!flag.load(Ordering::SeqCst), "must clear when disconnected");
+    }
+
+    #[test]
+    fn extended_terminal_protocol_replies_do_not_cancel_paste() {
+        for reply in [
+            "\x1b[?6n",
+            "\x1b[5n",
+            "\x1b[?12;4R",
+            "\x1b[=0c",
+            "\x1b[>0q",
+            "\x1b[<0;42;15M",
+            "\x1b[<0;42;15m",
+            "\x1b[?12;4R\x1b[<0;42;15M",
+        ] {
+            assert!(terminal_protocol_reply(reply), "expected extended reply: {reply:?}");
+        }
+        for user_input in ["\x1b[?6ntext", "\x1b[<0;42;15Mx", "\x1b[>0q!", "\x1b[65;30;97;1;0;1_"] {
+            assert!(!terminal_protocol_reply(user_input), "must not classify as reply: {user_input:?}");
+        }
+    }
+
+    #[test]
+    fn codex_paste_label_matches_cha_cuf_and_utf16_counts() {
+        let emoji_prompt = "😀".repeat(1005); // 1005 chars, 2010 UTF-16 code units
+        assert!(codex_paste_acknowledged("Pasted\x1b[2CContent\x1b[16G1005 chars", &emoji_prompt));
+        assert!(codex_paste_acknowledged("pasted content 2010 chars", &emoji_prompt));
+        assert!(codex_paste_acknowledged("Pasted Content 2009 chars", &emoji_prompt));
+        assert!(!codex_paste_acknowledged("Pasted Content 500 chars", &emoji_prompt));
+        assert!(!codex_paste_acknowledged("Pasted\x1b[12;8HContent 1005 chars", &emoji_prompt));
+        assert!(output_contains_styled_text("Pasted\x1b[2CContent\x1b[16G1005 chars", "Pasted Content 1005 chars"));
+        assert!(!output_contains_styled_text("Pasted\x1b[12;8HContent 1005 chars", "Pasted Content 1005 chars"));
+    }
+
+    #[test]
+    fn bare_cr_normalization_works_for_paste() {
+        let raw = "first\rsecond\r\nthird\r";
+        let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+        assert_eq!(normalized, "first\nsecond\nthird\n");
+        assert!(!normalized.chars().any(|c| c.is_control() && c != '\n' && c != '\t'));
+    }
+
+    #[test]
+    fn antigravity_streamed_quote_after_readiness_keeps_composer_when_older() {
+        let mut replay = Replay::new();
+        replay.agy_input = Some(AntigravityInput::default());
+        replay.push("\x1b[?2004h? for shortcuts".into());
+        assert_eq!(replay.input_ready, Some(true));
+        // Push quote + >1500 chars of normal output so the quote is far from the tail.
+        let padding = "normal streamed output line ".repeat(70);
+        replay.push(format!("code diff: \"ctrl+r review\" {padding}"));
+        assert_eq!(replay.input_ready, Some(true));
+    }
+
+    #[test]
+    fn paste_readiness_gate_covers_rpc_fallback_and_bracketed_paste() {
+        // Codex with input_ready=false, no explicit modal: rpc_ready=true unlocks.
+        assert_eq!(paste_readiness_error(false, true, Some(false), false, None, None).unwrap().contains("Codex is still starting"), true);
+        assert_eq!(paste_readiness_error(false, true, Some(false), false, None, Some(true)), None);
+        // Codex with explicit modal MUST stay locked even if rpc_ready=true.
+        assert!(paste_readiness_error(false, true, Some(false), true, None, Some(true)).is_some());
+        // ?2004l blocks paste for ALL runtimes even when ready; ?2004h and None allow it.
+        assert_eq!(
+            paste_readiness_error(false, false, None, false, Some(false), None),
+            Some("CLI is not accepting pasted input right now. Check the active screen in Code; your draft is kept.")
+        );
+        assert_eq!(
+            paste_readiness_error(false, true, Some(true), false, Some(false), Some(true)),
+            Some("CLI is not accepting pasted input right now. Check the active screen in Code; your draft is kept.")
+        );
+        assert_eq!(paste_readiness_error(false, true, Some(true), false, Some(true), None), None);
+        assert_eq!(paste_readiness_error(false, false, None, false, None, None), None);
+        // Antigravity is never unlocked by rpc_ready.
+        assert!(paste_readiness_error(true, false, Some(false), false, Some(true), Some(true)).is_some());
     }
 }

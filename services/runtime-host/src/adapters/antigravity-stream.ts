@@ -67,6 +67,28 @@ function stringValue(...values: unknown[]): string {
   return '';
 }
 
+function rawStringValue(...values: unknown[]): string {
+  for (const value of values) {
+    if (typeof value === 'string' && value.length > 0) return value;
+  }
+  return '';
+}
+
+function structuredErrorFallback(...values: unknown[]): string {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim()) return value;
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      const rec = value as Record<string, unknown>;
+      if (typeof rec.message === 'string' && rec.message.trim()) return rec.message;
+      const parts: string[] = [];
+      if (typeof rec.status === 'string' && rec.status.trim()) parts.push(rec.status.trim());
+      if (rec.code !== undefined && rec.code !== null && String(rec.code).trim()) parts.push(`code=${String(rec.code).trim()}`);
+      if (parts.length > 0) return parts.join(' ');
+    }
+  }
+  return '';
+}
+
 function numberValue(...values: unknown[]): number | undefined {
   for (const value of values) {
     if (typeof value === 'number' && Number.isFinite(value)) return value;
@@ -450,7 +472,7 @@ export function parseAntigravityStreamLine(line: string): AntigravityParsedEvent
     const nestedToolInfo = recordValue(nestedStep.tool_info);
     const stepIndex = numberValue(step.step_index, nestedStep.step_index, envelope.step_index);
     const stepType = stringValue(step.step_type, nestedStep.type) || 'progress';
-    const deltaContent = stringValue(step.text_delta, nestedStep.text_delta);
+    const deltaContent = rawStringValue(step.text_delta, nestedStep.text_delta);
     const snapshotContent = stringValue(
       step.text,
       step.message,
@@ -460,15 +482,19 @@ export function parseAntigravityStreamLine(line: string): AntigravityParsedEvent
     );
     const content = deltaContent || snapshotContent;
     const contentIsDelta = Boolean(deltaContent);
-    const thinking = stringValue(
-      step.thinking_delta,
-      step.thought_delta,
-      nestedStep.thinking_delta,
-      nestedStep.thought_delta,
-      step.thinking,
-      step.thought,
-      nestedStep.thinking,
-      nestedStep.thought,
+    const thinking = (
+      rawStringValue(
+        step.thinking_delta,
+        step.thought_delta,
+        nestedStep.thinking_delta,
+        nestedStep.thought_delta,
+      )
+      || stringValue(
+        step.thinking,
+        step.thought,
+        nestedStep.thinking,
+        nestedStep.thought,
+      )
     ) || undefined;
     const toolName = stringValue(
       step.tool_name,
@@ -598,13 +624,15 @@ export function parseAntigravityStreamLine(line: string): AntigravityParsedEvent
   if (eventName === 'result') {
     const result = nonEmptyRecord(envelope.result, envelope);
     const status = stringValue(result.status, envelope.status);
-    const rawError = stringValue(result.error?.message, result.error, envelope.error?.message, envelope.error);
+    const rawError = structuredErrorFallback(result.error, envelope.error);
     const booleanSuccess = typeof result.success === 'boolean'
       ? result.success
       : typeof envelope.success === 'boolean' ? envelope.success : undefined;
-    const explicitFailure = /^(?:error|failed|failure|cancelled|canceled)$/i.test(status);
-    const explicitSuccess = /^(?:success|succeeded|completed|done)$/i.test(status);
-    const success = booleanSuccess ?? (explicitSuccess ? true : explicitFailure || Boolean(rawError) ? false : undefined);
+    const explicitFailure = /(?:^|[^a-z])(?:timeout|timed_out|abort|aborted|interrupt|interrupted|max[_-]?turns|incomplete|partial|fail|failed|failure|err|error|cancel|canceled|cancelled|denied|rejected|refused|blocked|stopped|rate_limited|quota_exceeded)(?:$|[^a-z])/i.test(status);
+    const explicitSuccess = /^(?:ok|success|succeeded|completed|complete|done|finished)$/i.test(status);
+    const success = explicitFailure
+      ? false
+      : (booleanSuccess ?? (explicitSuccess ? true : (rawError ? false : undefined)));
     if (success === undefined) return { kind: 'malformed', rawLine: line };
     const errorDiagnostics = !success
       ? extractStructuredErrorDiagnostics(

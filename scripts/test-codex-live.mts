@@ -53,7 +53,27 @@ try {
  for(let index=0;index<modes.length;index++){
   await settled(session,'idle policy update boundary');
   const mode=modes[index], before=session.activity().at;
-  const result=await session.apply({...session.status(),mode,fullAccessConfirmed:true});assert.equal(result.mode,mode);assert.equal(result.threadId,identity);
+  const status = session.status();
+  const fullAccessArgs = mode === 'full-access'
+    ? {
+        userId: 'acceptance-user',
+        workspaceId: agent.cwd,
+        sessionId: agent.id,
+        policyRevision: status.revision ?? 1,
+        scope: 'manual' as const,
+        fullAccessConfirmation: {
+          confirmed: true as const,
+          userId: 'acceptance-user',
+          workspaceId: agent.cwd,
+          sessionId: agent.id,
+          runtimeType: 'codex' as const,
+          policyRevision: status.revision ?? 1,
+          scope: 'manual' as const,
+          confirmedAt: new Date().toISOString(),
+        },
+      }
+    : {};
+  const result=await session.apply({...status,mode,...fullAccessArgs});assert.equal(result.mode,mode);assert.equal(result.threadId,identity);
   fs.writeFileSync(path.join(root,`send-${index}`),'send');
   await wait(()=>fs.existsSync(path.join(root,`sent-${index}`)),`native send ${mode}`);
   await wait(()=>session.activity().at!==before && session.status().available,`turn completion ${mode}`);

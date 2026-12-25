@@ -30,13 +30,42 @@ assert.deepEqual(normalizeV2Event({
   properties: { sessionID, id: 'frm_1', title: 'Confirm', fields: [{ key: 'ok', type: 'boolean', title: 'Proceed?' }] },
 });
 assert.deepEqual(normalizeV2Event(event('form.replied', { id: 'frm_1', answer: { ok: true } })), {
-  type: 'question.replied', properties: { sessionID, requestID: 'frm_1', answers: [] },
+  type: 'question.replied', properties: { sessionID, requestID: 'frm_1', answers: [], answer: { ok: true } },
+});
+assert.deepEqual(normalizeV2Event({
+  type: 'form.replied',
+  data: { form: { id: 'frm_nested', sessionId: sessionID, answer: { ok: false } } },
+}), {
+  type: 'question.replied', properties: { sessionID, requestID: 'frm_nested', answers: [], answer: { ok: false } },
+});
+assert.deepEqual(normalizeV2Event({
+  type: 'form.cancelled',
+  data: { form: { id: 'frm_nested', sessionID } },
+}), {
+  type: 'question.rejected', properties: { sessionID, requestID: 'frm_nested' },
 });
 assert.deepEqual(normalizeV2Event(event('form.cancelled', { id: 'frm_1' })), {
   type: 'question.rejected', properties: { sessionID, requestID: 'frm_1' },
 });
+assert.deepEqual(normalizeV2Event(event('permission.asked', { id: 'perm_b', permission: 'bash', title: 'Run cmd?' })), {
+  type: 'permission.asked', properties: { sessionID, id: 'perm_b', type: 'bash', title: 'Run cmd?', metadata: undefined },
+});
+assert.deepEqual(normalizeV2Event({
+  type: 'session.text.delta',
+  data: { sessionId: sessionID, delta: 'Hi', partID: 'prt_1', messageID: 'msg_1' },
+}), {
+  type: 'message.part.updated',
+  properties: { sessionID, delta: 'Hi', part: { type: 'text', id: 'prt_1' }, partID: 'prt_1', messageID: 'msg_1' },
+});
+assert.deepEqual(normalizeV2Event(event('session.tool.failed', { id: 'call_f', error: 'plain string failure' })), {
+  type: 'message.part.updated',
+  properties: { sessionID, part: { type: 'tool', id: 'call_f', tool: undefined, state: { status: 'error', error: 'plain string failure' } } },
+});
 assert.deepEqual(normalizeV2Event(event('session.execution.failed', { error: { message: 'Provider failed' } })), {
   type: 'session.error', properties: { sessionID, error: 'Provider failed' },
+});
+assert.deepEqual(normalizeV2Event(event('session.execution.failed', { error: 'string error' })), {
+  type: 'session.error', properties: { sessionID, error: 'string error' },
 });
 assert.deepEqual(normalizeV2Event(event('session.execution.succeeded')), { type: 'session.idle', properties: { sessionID } });
 assert.equal(normalizeV2Event({ type: 'session.execution.succeeded', data: {} }), undefined);

@@ -983,7 +983,9 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
   }
 
   async respondToApproval(requestId: string, decision: ApprovalDecision): Promise<void> {
-    const [sessionId, permissionId] = requestId.split(':', 2);
+    const colonIdx = requestId.indexOf(':');
+    const sessionId = colonIdx > 0 ? requestId.slice(0, colonIdx) : '';
+    const permissionId = colonIdx > 0 ? requestId.slice(colonIdx + 1) : '';
     const context = this.sessionContext.get(sessionId);
     if (!context || !permissionId) throw new Error('OpenCode approval request must be `<sessionId>:<permissionId>`.');
     const server = this.getServer(context.serverKey);
@@ -1075,20 +1077,23 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
 
   override async cancel(sessionId: string): Promise<void> {
     this.markSessionCancelled(sessionId);
-    const context = this.sessionContext.get(sessionId);
-    if (context) {
-      const server = this.servers.get(context.serverKey);
-      if (server && server.process.exitCode === null && !server.process.killed) {
-        const cancelPath = isOpenCodeV2(server.version)
-          ? `/api/session/${encodeURIComponent(context.runtimeSessionId)}/interrupt`
-          : `/session/${encodeURIComponent(context.runtimeSessionId)}/abort`;
-        const aborted = await this.fetchServer(server, cancelPath, { method: 'POST' }, 2_000)
-          .then((response) => response.ok, () => false);
-        if (server.dedicated) await terminateProcessTree(server.process);
-        else if (!aborted) throw new Error('OpenCode did not confirm session cancellation; retry before cleaning its worktree.');
+    try {
+      const context = this.sessionContext.get(sessionId);
+      if (context) {
+        const server = this.servers.get(context.serverKey);
+        if (server && server.process.exitCode === null && !server.process.killed) {
+          const cancelPath = isOpenCodeV2(server.version)
+            ? `/api/session/${encodeURIComponent(context.runtimeSessionId)}/interrupt`
+            : `/session/${encodeURIComponent(context.runtimeSessionId)}/abort`;
+          const aborted = await this.fetchServer(server, cancelPath, { method: 'POST' }, 2_000)
+            .then((response) => response.ok, () => false);
+          if (server.dedicated) await terminateProcessTree(server.process);
+          else if (!aborted) throw new Error('OpenCode did not confirm session cancellation; retry before cleaning its worktree.');
+        }
       }
+    } finally {
+      this.cleanupSession(sessionId);
     }
-    this.cleanupSession(sessionId);
   }
 
   override async shutdown(): Promise<void> {
@@ -1515,33 +1520,34 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
       true,
     );
     if (!response.ok || !response.body) throw new Error(`OpenCode event stream failed (${response.status}).`);
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+    if (contentType && !contentType.includes('text/event-stream')) {
+      throw new Error(`OpenCode event stream returned unexpected content-type (${contentType}).`);
+    }
     let readyFired = false;
-    let handshakeTimedOut = false;
-    let handshakeTimer: ReturnType<typeof setTimeout> | undefined;
     const markReady = () => {
       if (readyFired) return;
       readyFired = true;
-      if (handshakeTimer) {
-        clearTimeout(handshakeTimer);
-        handshakeTimer = undefined;
-      }
       ready?.();
     };
-    if (!v2) {
-      markReady();
-    } else {
-      handshakeTimer = setTimeout(() => {
-        if (readyFired) return;
-        handshakeTimedOut = true;
-        const timeoutErr = new Error(`OpenCode v2 event stream did not confirm readiness within ${this.sseHandshakeTimeoutMs}ms.`);
-        controller.abort(timeoutErr);
-        rejectReady?.(timeoutErr);
-      }, this.sseHandshakeTimeoutMs);
-    }
+    markReady();
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     const MAX_SSE_BUFFER_CHARS = 2 * 1024 * 1024;
     let buffer = '';
+    let droppingOversizedFrame = false;
+    const processFrame = (frame: string) => {
+      const data = frame
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith('data:'))
+        .map((line) => line.slice(5).replace(/^ /, ''))
+        .join('\n');
+      if (!data) return;
+      try {
+        const parsed = JSON.parse(data);
+        this.handleServerEvent(sessionId, parsed, v2);
+      } catch { /* ignore malformed SSE */ }
+    };
     const readChunkWithAbort = async (): Promise<{ done: boolean; value?: Uint8Array }> => {
       if (controller.signal.aborted) {
         return { done: true, value: undefined };
@@ -1564,36 +1570,69 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
       while (!controller.signal.aborted) {
         const { value, done } = await readChunkWithAbort();
         if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const frames = buffer.split(/\r?\n\r?\n/);
-        buffer = frames.pop() || '';
-        if (buffer.length > MAX_SSE_BUFFER_CHARS) {
-          buffer = buffer.slice(-MAX_SSE_BUFFER_CHARS);
-        }
-        for (const frame of frames) {
-          const data = frame.split(/\r?\n/).filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trim()).join('\n');
-          if (!data) continue;
-          try {
-            const parsed = JSON.parse(data);
-            if (v2 && !readyFired && parsed && typeof parsed === 'object' && typeof parsed.type === 'string') {
-              markReady();
+        const chunkText = decoder.decode(value, { stream: true });
+        if (!chunkText) continue;
+        let combined = buffer + chunkText;
+        buffer = '';
+        while (combined.length > 0) {
+          const boundaryMatch = /\r?\n\r?\n/.exec(combined);
+          if (!boundaryMatch) {
+            if (droppingOversizedFrame) break;
+            if (combined.length > MAX_SSE_BUFFER_CHARS) {
+              droppingOversizedFrame = true;
+              const context = this.sessionContext.get(sessionId);
+              if (context) {
+                this.emitEvent({
+                  id: crypto.randomUUID(),
+                  type: 'agent_error',
+                  missionId: context.missionId,
+                  taskId: context.taskId,
+                  agentInstanceId: sessionId,
+                  error: `OpenCode SSE frame exceeded ${MAX_SSE_BUFFER_CHARS} chars and was dropped.`,
+                  timestamp: new Date().toISOString(),
+                });
+              }
+              break;
             }
-            this.handleServerEvent(sessionId, parsed, v2);
-          } catch { /* ignore malformed SSE */ }
+            buffer = combined;
+            break;
+          }
+          const frame = combined.slice(0, boundaryMatch.index);
+          combined = combined.slice(boundaryMatch.index + boundaryMatch[0].length);
+          if (droppingOversizedFrame) {
+            droppingOversizedFrame = false;
+            continue;
+          }
+          if (frame.length > MAX_SSE_BUFFER_CHARS) {
+            const context = this.sessionContext.get(sessionId);
+            if (context) {
+              this.emitEvent({
+                id: crypto.randomUUID(),
+                type: 'agent_error',
+                missionId: context.missionId,
+                taskId: context.taskId,
+                agentInstanceId: sessionId,
+                error: `OpenCode SSE frame exceeded ${MAX_SSE_BUFFER_CHARS} chars and was dropped.`,
+                timestamp: new Date().toISOString(),
+              });
+            }
+            continue;
+          }
+          processFrame(frame);
+        }
+      }
+      const tail = decoder.decode();
+      if (!droppingOversizedFrame) {
+        const remaining = buffer + tail;
+        if (remaining.trim()) {
+          processFrame(remaining);
         }
       }
     } catch (error) {
       if (controller.signal.aborted && readyFired) return;
       throw error;
     } finally {
-      if (handshakeTimer) {
-        clearTimeout(handshakeTimer);
-        handshakeTimer = undefined;
-      }
       try { await reader.cancel(); } catch { /* ignore already-closed stream */ }
-    }
-    if (handshakeTimedOut) {
-      throw new Error(`OpenCode v2 event stream did not confirm readiness within ${this.sseHandshakeTimeoutMs}ms.`);
     }
     if (!readyFired) {
       throw new Error('OpenCode event stream closed before connecting.');
@@ -1609,11 +1648,18 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
     let effectiveEnvelope = envelope;
     if (isV2) {
       const rawData = envelope?.data;
+      const rawSessionId = typeof rawData?.sessionID === 'string' && rawData.sessionID
+        ? rawData.sessionID
+        : (typeof rawData?.sessionId === 'string' && rawData.sessionId ? rawData.sessionId : undefined);
       let toolNames = this.v2ToolNames.get(sessionId);
-      if (envelope?.type === 'session.tool.called' && typeof rawData?.id === 'string') {
+      if (rawSessionId === context.runtimeSessionId && envelope?.type === 'session.tool.called' && typeof rawData?.id === 'string') {
         const name = (typeof rawData.tool === 'string' && rawData.tool) || (typeof rawData.name === 'string' && rawData.name) || 'tool';
         if (!toolNames) { toolNames = new Map(); this.v2ToolNames.set(sessionId, toolNames); }
         toolNames.set(rawData.id, name);
+        if (toolNames.size > 1_000) {
+          const oldest = toolNames.keys().next().value;
+          if (oldest !== undefined) toolNames.delete(oldest);
+        }
       }
       const knownToolName = typeof rawData?.id === 'string' ? toolNames?.get(rawData.id) : undefined;
       const normalized = normalizeV2Event(envelope, knownToolName);
@@ -1624,8 +1670,15 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
         const converted = v2Questions(props.fields, props.title || 'Question');
         const questions = converted ? normalizeOpenCodeQuestions(converted) : undefined;
         if (!questions) {
-          this.emitFailure(sessionId, 'OpenCode form payload is unsupported or exceeds question limits.');
-          this.cleanupSession(sessionId);
+          this.emitEvent({
+            id: crypto.randomUUID(),
+            type: 'agent_error',
+            missionId: context.missionId,
+            taskId: context.taskId,
+            agentInstanceId: sessionId,
+            error: 'OpenCode form payload is unsupported or exceeds question limits.',
+            timestamp: new Date().toISOString(),
+          });
           return;
         }
         const key = JSON.stringify([sessionId, props.id]);
@@ -1650,7 +1703,12 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
     }
     const event = effectiveEnvelope.payload || effectiveEnvelope;
     const properties = event.properties || event;
-    const relatedSessionId = properties.sessionID || properties.sessionId || properties.info?.sessionID || properties.part?.sessionID;
+    const relatedSessionId = properties.sessionID
+      || properties.sessionId
+      || properties.info?.sessionID
+      || properties.info?.sessionId
+      || properties.part?.sessionID
+      || properties.part?.sessionId;
     if (relatedSessionId && relatedSessionId !== context.runtimeSessionId) return;
     const type = event.type || effectiveEnvelope.type;
     const timestamp = new Date().toISOString();
@@ -1695,8 +1753,10 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
       const text = properties.delta || part.text;
       if (part.type === 'text' && text) {
         this.flushReasoningBuffer(sessionId);
-        this.appendTextDelta(sessionId, part, typeof properties.delta === 'string' ? properties.delta : undefined);
-        this.emitEvent({ id: crypto.randomUUID(), type: 'text_delta', missionId: context.missionId, agentInstanceId: sessionId, content: text, timestamp });
+        const emittedDelta = this.appendTextDelta(sessionId, part, typeof properties.delta === 'string' ? properties.delta : undefined);
+        if (emittedDelta) {
+          this.emitEvent({ id: crypto.randomUUID(), type: 'text_delta', missionId: context.missionId, agentInstanceId: sessionId, content: emittedDelta, timestamp });
+        }
       }
       if (part.type === 'reasoning') {
         this.appendReasoningDelta(sessionId, part, typeof properties.delta === 'string' ? properties.delta : undefined);
@@ -1705,7 +1765,7 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
         this.flushReasoningBuffer(sessionId);
         const correlation = openCodeCorrelationFields(part, properties);
         if (part.state?.status === 'running') this.emitEvent({ id: crypto.randomUUID(), type: 'tool_call_started', missionId: context.missionId, agentInstanceId: sessionId, toolName: part.tool || 'tool', args: part.state?.input || {}, ...correlation, timestamp });
-        if (['completed', 'error'].includes(part.state?.status)) this.emitEvent({ id: crypto.randomUUID(), type: 'tool_call_completed', missionId: context.missionId, agentInstanceId: sessionId, toolName: part.tool || 'tool', result: JSON.stringify(part.state?.output || part.state?.error || ''), success: part.state?.status === 'completed', ...correlation, timestamp });
+        if (['completed', 'error'].includes(part.state?.status)) this.emitEvent({ id: crypto.randomUUID(), type: 'tool_call_completed', missionId: context.missionId, agentInstanceId: sessionId, toolName: part.tool || 'tool', result: JSON.stringify(part.state?.output ?? part.state?.error ?? ''), success: part.state?.status === 'completed', ...correlation, timestamp });
       }
     } else if (type === 'message.updated') {
       if (relatedSessionId !== context.runtimeSessionId) return;
@@ -1757,7 +1817,7 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
     }
   }
 
-  private appendTextDelta(sessionId: string, part: Record<string, any>, delta?: string): void {
+  private appendTextDelta(sessionId: string, part: Record<string, any>, delta?: string): string {
     let entry = this.accumulatedTextBySession.get(sessionId);
     if (!entry) {
       entry = { text: '' };
@@ -1787,14 +1847,36 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
       entry.lastSnapshot = partText;
     }
 
+    let emittedDelta = '';
     if (increment && entry.text.length < MAX_TURN_OUTPUT_CHARS) {
       const prefixEnd = Math.max(0, entry.text.length - REDACT_BOUNDARY_WINDOW_CHARS);
-      const combined = entry.text.slice(0, prefixEnd) + redactSecrets(entry.text.slice(prefixEnd) + increment);
-      entry.text = combined.length <= MAX_TURN_OUTPUT_CHARS ? combined : combined.slice(0, MAX_TURN_OUTPUT_CHARS);
+      const tailBefore = entry.text.slice(prefixEnd);
+      const redactedTail = redactSecrets(tailBefore + increment);
+      const combined = entry.text.slice(0, prefixEnd) + redactedTail;
+      const bounded = combined.length <= MAX_TURN_OUTPUT_CHARS ? combined : combined.slice(0, MAX_TURN_OUTPUT_CHARS);
+      if (bounded.startsWith(entry.text)) {
+        emittedDelta = bounded.slice(entry.text.length);
+      } else {
+        const redactedIncrement = redactSecrets(increment);
+        const matchIdx = redactedIncrement ? redactedTail.lastIndexOf(redactedIncrement) : -1;
+        if (matchIdx >= 0) {
+          emittedDelta = redactedTail.slice(matchIdx);
+        } else {
+          const marker = '[REDACTED]';
+          const markerIdx = redactedTail.lastIndexOf(marker);
+          emittedDelta = markerIdx >= 0 ? redactedTail.slice(markerIdx + marker.length) : '';
+        }
+        const remainingBudget = Math.max(0, MAX_TURN_OUTPUT_CHARS - entry.text.length);
+        if (emittedDelta.length > remainingBudget) {
+          emittedDelta = emittedDelta.slice(0, remainingBudget);
+        }
+      }
+      entry.text = bounded;
     }
     if (entry.lastSnapshot && entry.lastSnapshot.length > MAX_TURN_OUTPUT_CHARS) {
       entry.lastSnapshot = entry.lastSnapshot.slice(0, MAX_TURN_OUTPUT_CHARS);
     }
+    return emittedDelta;
   }
 
   private appendReasoningDelta(sessionId: string, part: Record<string, any>, delta?: string): void {

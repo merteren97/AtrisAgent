@@ -21,6 +21,34 @@ export function forgetManualActivity(id: string) {
     return { agents, launched };
   });
 }
+export function shouldUpdateActivityEntry(prev: AgentActivity | undefined, entry: AgentActivity, hasQueuedPrompts = false): boolean {
+  const meaningful = !prev || prev.lifecycle !== entry.lifecycle || prev.state !== entry.state || prev.at !== entry.at;
+  const stale = !prev || entry.checkedAt - prev.checkedAt >= 8000;
+  return meaningful || stale || hasQueuedPrompts;
+}
+export async function refreshManualActivity(agentId: string): Promise<AgentActivity | null> {
+  if (!isTauriRuntime()) return null;
+  const epoch = useManualActivity.getState().launched[agentId];
+  try {
+    const snapshot = await invoke<TerminalSnapshot>('manual_terminal_snapshot', { id: agentId, after: 0, statusOnly: true });
+    const activity: { state: string; at?: string; naming?: ManualNamingUpdate } = snapshot.status === 'open'
+      ? await apiRequest<{ state: string; at?: string; naming?: ManualNamingUpdate }>(`/manual/agents/${agentId}/activity`).catch(() => ({ state: 'unknown', at: undefined }))
+      : { state: 'unknown', at: undefined };
+    if (epoch !== useManualActivity.getState().launched[agentId]) return null;
+    if (!Object.values(useManualStore.getState().conversations).flat().some(c => c.agents.some(a => a.id === agentId))) return null;
+    useManualStore.getState().applyNaming(activity.naming);
+    const verified = activity.at && Date.parse(activity.at) >= (epoch || 0) && Date.parse(activity.at) <= Date.now() + 5000;
+    const entry: AgentActivity = { lifecycle: snapshot.status, state: verified ? activity.state : 'unknown', at: verified ? activity.at : undefined, checkedAt: Date.now() };
+    useManualActivity.setState(state => ({ agents: { ...state.agents, [agentId]: entry } }));
+    return entry;
+  } catch {
+    if (epoch !== useManualActivity.getState().launched[agentId]) return null;
+    if (!Object.values(useManualStore.getState().conversations).flat().some(c => c.agents.some(a => a.id === agentId))) return null;
+    const entry: AgentActivity = { lifecycle: 'disconnected', state: 'unknown', checkedAt: Date.now() };
+    useManualActivity.setState(state => ({ agents: { ...state.agents, [agentId]: entry } }));
+    return entry;
+  }
+}
 export function activityNotice(item: AgentActivity | undefined, acknowledged?: string, now = Date.now()): 'attention' | 'completed' | null {
   if (!item || item.lifecycle !== 'open' || now - item.checkedAt > 15000 || !item.at || !Number.isFinite(Date.parse(item.at))) return null;
   if (item.state !== 'attention' && item.state !== 'completed') return null;
@@ -82,9 +110,8 @@ export function useManualActivityMonitor() {
             const next = { ...state.agents };
             for (const [id, entry] of Object.entries(updates)) {
               const prev = state.agents[id];
-              const meaningful = !prev || prev.lifecycle !== entry.lifecycle || prev.state !== entry.state || prev.at !== entry.at;
-              const stale = !prev || entry.checkedAt - prev.checkedAt >= 8000;
-              if (meaningful || stale) {
+              const hasQueued = (useManualStore.getState().queuedPrompts[id]?.length ?? 0) > 0;
+              if (shouldUpdateActivityEntry(prev, entry, hasQueued)) {
                 next[id] = entry;
                 changed = true;
               }

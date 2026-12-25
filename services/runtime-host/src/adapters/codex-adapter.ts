@@ -463,6 +463,9 @@ export class CodexAdapter extends BaseRuntimeAdapter {
         (input as AgentInput & { attachments?: ProviderAttachment[] }).attachments,
       );
       if (appServer.activeTurnId) {
+        if (appServer.activeTurnId === 'active') {
+          throw new Error(`Codex session ${sessionId} turn id is not yet confirmed for steering; retry shortly.`);
+        }
         await this.sendAppServerRpc(appServer, 'turn/steer', {
           threadId: appServer.threadId,
           expectedTurnId: appServer.activeTurnId,
@@ -683,6 +686,7 @@ export class CodexAdapter extends BaseRuntimeAdapter {
     let chunks: Buffer[] = [], buffered = 0;
     const stderrDecoder = new StringDecoder('utf8');
     let stderrBuffer = '';
+    let initialized = false;
     let startupCompleted = false;
 
     child.stdout?.on('data', (chunk: Buffer) => {
@@ -775,6 +779,7 @@ export class CodexAdapter extends BaseRuntimeAdapter {
         clientInfo: { name: 'AtrisAgent', version: '0.2.0' },
         capabilities: { experimentalApi: true },
       });
+      initialized = true;
       this.writeAppServerMessage(state, { method: 'initialized', params: {} });
 
       const sandbox = resolveCodexSandboxMode({ ...options, sessionId }, permissionMode);
@@ -836,7 +841,7 @@ export class CodexAdapter extends BaseRuntimeAdapter {
       this.activeSessions.delete(sessionId);
       this.sessionContext.delete(sessionId);
       this.unregisterProcess(sessionId);
-      if (!startupCompleted) {
+      if (!initialized && !startupCompleted) {
         throw Object.assign(error instanceof Error ? error : new Error(String(error)), { appServerStartupFailed: true });
       }
       throw error;
@@ -894,12 +899,35 @@ export class CodexAdapter extends BaseRuntimeAdapter {
     const stdoutDecoder = new StringDecoder('utf8');
     const stderrDecoder = new StringDecoder('utf8');
     let buffer = '';
+    let droppingOversizedLine = false;
     child.stdout?.on('data', (chunk: Buffer) => {
-      buffer += stdoutDecoder.write(chunk);
-      const lines = buffer.split(/\r?\n/);
-      buffer = lines.pop() || '';
-      if (buffer.length > MAX_STREAM_BUFFER_CHARS) buffer = buffer.slice(-MAX_STREAM_BUFFER_CHARS);
-      for (const line of lines) this.handleJsonLine(sessionId, line);
+      let combined = buffer + stdoutDecoder.write(chunk);
+      buffer = '';
+      while (combined.length > 0) {
+        const newlineIdx = combined.indexOf('\n');
+        if (newlineIdx === -1) {
+          if (droppingOversizedLine) return;
+          if (combined.length > MAX_STREAM_BUFFER_CHARS) {
+            droppingOversizedLine = true;
+            this.handleDiagnosticLine(sessionId, `Codex stdout line exceeded ${MAX_STREAM_BUFFER_CHARS} chars and was truncated.`);
+            return;
+          }
+          buffer = combined;
+          return;
+        }
+        let rawLine = combined.slice(0, newlineIdx);
+        combined = combined.slice(newlineIdx + 1);
+        if (rawLine.endsWith('\r')) rawLine = rawLine.slice(0, -1);
+        if (droppingOversizedLine) {
+          droppingOversizedLine = false;
+          continue;
+        }
+        if (rawLine.length > MAX_STREAM_BUFFER_CHARS) {
+          this.handleDiagnosticLine(sessionId, `Codex stdout line exceeded ${MAX_STREAM_BUFFER_CHARS} chars and was truncated.`);
+          continue;
+        }
+        this.handleJsonLine(sessionId, rawLine);
+      }
     });
     let stderrBuffer = '';
     child.stderr?.on('data', (chunk: Buffer) => {
@@ -912,10 +940,18 @@ export class CodexAdapter extends BaseRuntimeAdapter {
     child.on('error', (error) => this.emitFailure(sessionId, error.message));
     child.on('close', (code, signal) => {
       const stdoutTail = stdoutDecoder.end();
-      if (stdoutTail) buffer += stdoutTail;
+      if (stdoutTail && !droppingOversizedLine) {
+        if (buffer.length + stdoutTail.length <= MAX_STREAM_BUFFER_CHARS) {
+          buffer += stdoutTail;
+        } else {
+          droppingOversizedLine = true;
+          buffer = '';
+          this.handleDiagnosticLine(sessionId, `Codex stdout line exceeded ${MAX_STREAM_BUFFER_CHARS} chars and was truncated.`);
+        }
+      }
       const stderrTail = stderrDecoder.end();
       if (stderrTail) stderrBuffer += stderrTail;
-      if (buffer.trim()) this.handleJsonLine(sessionId, buffer);
+      if (!droppingOversizedLine && buffer.trim()) this.handleJsonLine(sessionId, buffer.replace(/\r$/, ''));
       if (stderrBuffer.trim()) this.handleDiagnosticLine(sessionId, stderrBuffer);
       this.unregisterProcess(sessionId);
       session.endedAt = new Date().toISOString();
@@ -945,9 +981,10 @@ export class CodexAdapter extends BaseRuntimeAdapter {
 
   private handleJsonLine(sessionId: string, line: string): void {
     const context = this.sessionContext.get(sessionId);
-    if (!context || this.isSessionCancelled(sessionId) || !line.trim()) return;
+    const cleaned = line.replace(/^\uFEFF/, '');
+    if (!context || this.isSessionCancelled(sessionId) || !cleaned.trim()) return;
     let event: any;
-    try { event = JSON.parse(line); } catch { return; }
+    try { event = JSON.parse(cleaned); } catch { return; }
     const timestamp = new Date().toISOString();
     if (event.type === 'thread.started' && event.thread_id) {
       const session = this.activeSessions.get(sessionId);
@@ -1182,12 +1219,17 @@ export class CodexAdapter extends BaseRuntimeAdapter {
     const timestamp = new Date().toISOString();
 
     if (state.threadId && params.threadId && params.threadId !== state.threadId) return;
-    const turnId = identifierValue(params.turnId, params.turn?.id);
-    if (turnId && state.activeTurnId && state.activeTurnId !== 'active' && turnId !== state.activeTurnId) return;
     if (method === 'turn/started') {
-      state.activeTurnId = identifierValue(params.turn?.id, params.turnId) || state.activeTurnId || 'active';
+      const startedTurnId = identifierValue(params.turn?.id, params.turnId);
+      if (this.terminalSessions.has(sessionId) && startedTurnId !== state.activeTurnId) {
+        this.terminalSessions.delete(sessionId);
+      }
+      state.activeTurnId = startedTurnId || state.activeTurnId || 'active';
       return;
     }
+    const isTerminalError = method === 'error' && !params.willRetry;
+    const turnId = identifierValue(params.turnId, params.turn?.id);
+    if (!isTerminalError && turnId && state.activeTurnId && state.activeTurnId !== 'active' && turnId !== state.activeTurnId) return;
     if (method === 'item/agentMessage/delta' || method === 'agent_message_delta') {
       if (params.channel === 'analysis' || params.phase === 'analysis') return;
       const delta = typeof params.delta === 'string' ? params.delta : typeof params.text === 'string' ? params.text : '';
@@ -1244,6 +1286,17 @@ export class CodexAdapter extends BaseRuntimeAdapter {
     if (method === 'error' && !params.willRetry) {
       state.activeTurnId = undefined;
       this.emitFailure(sessionId, params.error?.message || params.message || 'Codex app-server error');
+      const session = this.activeSessions.get(sessionId);
+      if (session) session.endedAt = timestamp;
+      this.activeSessions.delete(sessionId);
+      this.sessionContext.delete(sessionId);
+      this.terminalSessions.delete(sessionId);
+      this.finalMessages.delete(sessionId);
+      this.fallbackToolEventSequence.delete(sessionId);
+      if (state.threadId && this.reusableAppServers.get(state.threadId) === state) {
+        this.reusableAppServers.delete(state.threadId);
+      }
+      void this.closeAppServer(state);
     }
   }
 
@@ -1372,13 +1425,34 @@ function normalizeAppServerItem(item: Record<string, any>): Record<string, any> 
   if (!item || typeof item !== 'object') return {};
   const typeMap: Record<string, string> = {
     agentMessage: 'agent_message',
+    AgentMessage: 'agent_message',
     commandExecution: 'command_execution',
+    CommandExecution: 'command_execution',
     mcpToolCall: 'mcp_tool_call',
+    McpToolCall: 'mcp_tool_call',
     fileChange: 'file_change',
+    FileChange: 'file_change',
+    reasoning: 'reasoning',
+    Reasoning: 'reasoning',
   };
+  let text = typeof item.text === 'string' ? item.text : undefined;
+  if (text === undefined && Array.isArray(item.content)) {
+    const parts = item.content
+      .map((entry: any) => {
+        if (typeof entry === 'string') return entry;
+        if (!entry || typeof entry !== 'object') return '';
+        if (typeof entry.Text === 'string') return entry.Text;
+        if (typeof entry.text === 'string') return entry.text;
+        if (typeof entry.output_text === 'string') return entry.output_text;
+        return '';
+      })
+      .filter(Boolean);
+    if (parts.length > 0) text = parts.join('');
+  }
   return {
     ...item,
     type: typeMap[item.type] || item.type,
+    ...(text !== undefined ? { text } : {}),
     aggregated_output: item.aggregated_output ?? item.aggregatedOutput,
     exit_code: item.exit_code ?? item.exitCode,
   };
@@ -1424,9 +1498,9 @@ export function buildCodexExecArgs(
     ...controlPlaneArgs,
   ];
   if (options.model) args.push('--model', options.model);
-  if (options.reasoningLevel) args.push('-c', `model_reasoning_effort="${options.reasoningLevel}"`);
+  if (options.reasoningLevel) args.push('-c', `model_reasoning_effort=${JSON.stringify(options.reasoningLevel)}`);
   args.push(...imageArgs);
-  args.push(finalPrompt);
+  args.push('--', finalPrompt);
   return args;
 }
 

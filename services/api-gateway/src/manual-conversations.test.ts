@@ -10,7 +10,7 @@ import { LocalEventBus } from '@atris-agent-code/event-bus';
 import express from 'express';
 import type { AddressInfo } from 'node:net';
 import type { RuntimeHost, runCommand } from '@atris-agent-code/runtime-host';
-import { attachManagedWorkers, type ManualMessage, ManualConversationStore, installManualConversations, parseManualTranscript } from './manual-conversations';
+import { attachManagedWorkers, type ManualMessage, ManualConversationStore, installManualConversations, parseManualTranscript, sendPaginatedChatSnapshot } from './manual-conversations';
 import { LiveProjectChanges } from './live-project-changes';
 import { isLocalDataRequest } from './local-data-access';
 import { manualContentTitle } from './manual-titles';
@@ -44,7 +44,7 @@ import { parseAntigravityModelsOutput, resolveAntigravityCliRoute } from '../../
   let exitCode = 0;
   const command: typeof runCommand = async (executable, args, options) => {
     assert.equal(executable, 'codex.exe');
-    assert.equal(options?.timeoutMs, 5000);
+    assert.equal(options?.timeoutMs, 10000);
     const key = args!.join(' '); calls.push(key);
     assert.notEqual(key, '--version', 'Version output must never be required for launch compatibility');
     if (key === failure) throw new Error('Fixture timeout');
@@ -216,13 +216,14 @@ try {
   fs.appendFileSync(historyPath, '\n' + userRow(historyAgent, 'New live message', 'new-live'));
   const livePage = await getPage({ anchor: olderPage.messages[0].id, known: olderPage.revision });
   assert.equal(livePage.messages[0].id, olderPage.messages[0].id);
-  assert.equal(livePage.messages.length, 61);
-  assert.equal(livePage.messages[60].text, 'New live message');
+  assert.equal(livePage.messages.length, 62);
+  assert.equal(livePage.messages[60].tools?.[0]?.name, 'Read', 'Tool run between user messages is preserved instead of dropped');
+  assert.equal(livePage.messages[61].text, 'New live message');
   assert.notEqual(livePage.memoryRevision, olderPage.memoryRevision);
   const oldestPage = await getPage({ anchor: livePage.messages[0].id, older: '1' });
-  assert.equal(oldestPage.messages.length, 69);
+  assert.equal(oldestPage.messages.length, 70);
   assert.equal(oldestPage.hasOlder, false);
-  assert.equal(new Set(oldestPage.messages.map((message: { id: string }) => message.id)).size, 69);
+  assert.equal(new Set(oldestPage.messages.map((message: { id: string }) => message.id)).size, 70);
   assert.equal((await getPage({ anchor: 'evicted-record' })).messages.length, 30);
   assert.equal((await (await fetch(historyRoute)).json()).messages.length, 70);
   assert.equal((await fetch(`${historyRoute}?view=chat&older=1`)).status, 400);
@@ -1776,6 +1777,50 @@ try {
       prodSqlite.close();
       fs.rmSync(prodDir, { recursive: true, force: true });
     }
+  }
+
+  // Regression tests for toolUseId preservation, foldRoleToolRuns question & synthetic assistant, all-tool recentTools, Claude line-index & isMeta
+  {
+    const claudeId = randomUUID();
+    const sharedMsgId = 'msg_shared_1';
+    const parsedClaude = parseManualTranscript([
+      JSON.stringify({ sessionId: claudeId, type: 'user', uuid: 'u-meta', isMeta: true, message: { content: 'synthetic meta prompt' } }),
+      JSON.stringify({ sessionId: claudeId, type: 'user', uuid: 'u-real', message: { content: 'real user prompt' } }),
+      JSON.stringify({ sessionId: claudeId, type: 'assistant', message: { id: sharedMsgId, content: [{ type: 'text', text: 'Part 1' }] } }),
+      JSON.stringify({ sessionId: claudeId, type: 'assistant', message: { id: sharedMsgId, content: [{ type: 'text', text: 'Part 2' }] } }),
+    ].join('\n'), claudeId);
+    assert.deepEqual(parsedClaude.map((m) => m.text), ['real user prompt', 'Part 1', 'Part 2']);
+    assert.equal(new Set(parsedClaude.map((m) => m.id)).size, 3);
+
+    const captureRes = () => {
+      let body: any;
+      return {
+        set: () => {},
+        type: () => ({ send: (s: string) => { body = JSON.parse(s); return body; } }),
+        json: (v: any) => { body = v; return v; },
+        getBody: () => body,
+      };
+    };
+    const allToolRes = captureRes();
+    sendPaginatedChatSnapshot(allToolRes as any, {}, [
+      { id: 't1', role: 'tool', toolName: 'read_file', toolUseId: 'use_123', text: 'reading' },
+    ], {});
+    assert.equal(allToolRes.getBody().recentTools.length, 1);
+    assert.equal(allToolRes.getBody().recentTools[0].toolUseId, 'use_123');
+
+    const betweenUsersRes = captureRes();
+    sendPaginatedChatSnapshot(betweenUsersRes as any, {}, [
+      { id: 'u1', role: 'user', text: 'first' },
+      { id: 't-run', role: 'tool', toolName: 'read_file', toolUseId: 'use_a', text: 'ok', failed: false },
+      { id: 't-q', role: 'tool', toolName: 'ask_question', text: 'pick one', question: { id: 'q1', questions: [{ header: 'H', question: 'Pick?', options: [{ label: 'A' }], multiple: false, custom: false }] } },
+      { id: 'u2', role: 'user', text: 'second' },
+    ], {});
+    const folded = betweenUsersRes.getBody().messages;
+    assert.equal(folded.length, 4, 'tool run between users becomes synthetic assistant and question stays standalone');
+    assert.equal(folded[1].role, 'assistant');
+    assert.equal(folded[1].tools?.[0]?.id, 'use_a');
+    assert.equal(folded[2].role, 'tool');
+    assert.equal(folded[2].question?.id, 'q1');
   }
 
   console.log('Manual conversation persistence, isolation, idempotency, transcript and route tests passed.');

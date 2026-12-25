@@ -606,7 +606,7 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
       supportsPrintTimeout: /(?:^|\s)--print-timeout(?:\s|=|,|$)/.test(help),
       supportsAutoMode: /(?:--mode[^\r\n]*\bauto\b|choices:[^\r\n]*\bauto\b|accept-edits[^\r\n]*\bauto\b|\bauto\b[^\r\n]*accept-edits)/i.test(help),
       supportsDangerouslySkipPermissions: /(?:^|\s)--dangerously-skip-permissions(?:\s|=|,|$)/.test(help),
-      supportsInputStreamJson: /(?:^|\s)--input-format(?:\s|=|,|$)/.test(help) && /stream-json/.test(help),
+      supportsInputStreamJson: /(?:^|\r?\n)[^\r\n]*--input-format(?:\s|=|,|$)[^\r\n]*stream-json/i.test(help),
     };
     this.cliOptionsByProfile.set(profileId || 'default', this.cliOptions);
     return {
@@ -1186,6 +1186,7 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
     const stdoutDecoder = new StringDecoder('utf8');
     const stderrDecoder = new StringDecoder('utf8');
     let buffer = '';
+    let droppingOversizedLine = false;
     let finalized = false;
     let exitFinalizeTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -1196,14 +1197,38 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
       this.stderrBuffers.set(sessionId, redacted.slice(-MAX_STDERR_CHARS));
     };
 
+    const emitOversizedLineWarning = () => {
+      const ctx = this.sessionContext.get(sessionId);
+      if (!ctx || this.isSessionCancelled(sessionId)) return;
+      this.emitEvent({
+        id: crypto.randomUUID(),
+        type: 'agent_error',
+        missionId: ctx.missionId,
+        taskId: ctx.taskId,
+        agentInstanceId: sessionId,
+        error: `Antigravity stdout line exceeded ${MAX_STREAM_LINE_CHARS} chars and was dropped.`,
+        timestamp: new Date().toISOString(),
+      });
+    };
+
     const flushBufferedOutput = () => {
-      buffer += stdoutDecoder.end();
+      const tail = stdoutDecoder.end();
+      if (tail && !droppingOversizedLine) {
+        if (buffer.length + tail.length <= MAX_STREAM_LINE_CHARS) {
+          buffer += tail;
+        } else {
+          droppingOversizedLine = true;
+          buffer = '';
+          emitOversizedLineWarning();
+        }
+      }
       appendStderrChunk(stderrDecoder.end());
-      if (!buffer.trim()) {
+      if (droppingOversizedLine || !buffer.trim()) {
         buffer = '';
+        droppingOversizedLine = false;
         return;
       }
-      this.handleStreamLine(sessionId, buffer);
+      this.handleStreamLine(sessionId, buffer.replace(/\r$/, ''));
       buffer = '';
     };
 
@@ -1211,9 +1236,9 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
       if (finalized) return;
       finalized = true;
       if (exitFinalizeTimer) clearTimeout(exitFinalizeTimer);
+      flushBufferedOutput();
       this.clearSoftTerminalCandidate(sessionId);
       this.clearTerminalRelease(sessionId);
-      flushBufferedOutput();
       this.recordProcessTerminationOutcome(sessionId, code, signal);
 
       const context = this.sessionContext.get(sessionId);
@@ -1248,17 +1273,33 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
     this.sessionReleaseHandlers.set(sessionId, () => finalizeNativeSession(0, null));
 
     child.stdout?.on('data', (chunk: Buffer) => {
-      buffer += stdoutDecoder.write(chunk);
-      if (buffer.length > MAX_STREAM_LINE_CHARS && !buffer.includes('\n')) {
-        buffer = buffer.slice(-MAX_STREAM_LINE_CHARS);
-        return;
+      let combined = buffer + stdoutDecoder.write(chunk);
+      buffer = '';
+      while (combined.length > 0) {
+        const newlineIdx = combined.indexOf('\n');
+        if (newlineIdx === -1) {
+          if (droppingOversizedLine) return;
+          if (combined.length > MAX_STREAM_LINE_CHARS) {
+            droppingOversizedLine = true;
+            emitOversizedLineWarning();
+            return;
+          }
+          buffer = combined;
+          return;
+        }
+        let rawLine = combined.slice(0, newlineIdx);
+        combined = combined.slice(newlineIdx + 1);
+        if (rawLine.endsWith('\r')) rawLine = rawLine.slice(0, -1);
+        if (droppingOversizedLine) {
+          droppingOversizedLine = false;
+          continue;
+        }
+        if (rawLine.length > MAX_STREAM_LINE_CHARS) {
+          emitOversizedLineWarning();
+          continue;
+        }
+        this.handleStreamLine(sessionId, rawLine);
       }
-      const lines = buffer.split(/\r?\n/);
-      buffer = lines.pop() || '';
-      if (buffer.length > MAX_STREAM_LINE_CHARS) {
-        buffer = buffer.slice(-MAX_STREAM_LINE_CHARS);
-      }
-      for (const line of lines) this.handleStreamLine(sessionId, line);
     });
     child.stderr?.on('data', (chunk: Buffer) => {
       appendStderrChunk(stderrDecoder.write(chunk));
@@ -1427,6 +1468,20 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
           const previous = this.stderrBuffers.get(activeTurnSessionId) || '';
           this.stderrBuffers.set(activeTurnSessionId, `${previous}${redactSecrets(chunk)}`.slice(-MAX_STDERR_CHARS));
         },
+        onWarning: (warning) => {
+          if (!activeTurnSessionId || !warning) return;
+          const ctx = this.sessionContext.get(activeTurnSessionId);
+          if (!ctx || this.isSessionCancelled(activeTurnSessionId)) return;
+          this.emitEvent({
+            id: crypto.randomUUID(),
+            type: 'agent_error',
+            missionId: ctx.missionId,
+            taskId: ctx.taskId,
+            agentInstanceId: activeTurnSessionId,
+            error: redactSecrets(warning),
+            timestamp: new Date().toISOString(),
+          });
+        },
         onTerminal: (outcome) => {
           for (const [providerId, entry] of this.reusablePersistentTransports.entries()) {
             if (entry.transport === transport) {
@@ -1537,6 +1592,9 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
   private finalizePersistentTurn(sessionId: string, outcome: PendingTerminalOutcome): void {
     const entry = this.persistentSessionTransports.get(sessionId);
     if (!entry) return;
+    if (outcome.kind === 'completed' && (entry.transport.isTurnActive || entry.transport.queuedTurnCount > 0)) {
+      return;
+    }
     this.persistentSessionTransports.delete(sessionId);
     entry.setActiveTurnSession(undefined);
 
@@ -1558,8 +1616,14 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
     this.pendingTerminalBySession.delete(sessionId);
     this.terminalSessions.delete(sessionId);
 
-    if (outcome.kind === 'completed' && entry.preserveProviderSession && entry.transport.isAlive && !this.isSessionCancelled(sessionId)) {
-      const providerId = entry.transport.sessionId || session?.runtimeSessionId || sessionId;
+    if (
+      outcome.kind === 'completed'
+      && entry.preserveProviderSession
+      && entry.transport.isAlive
+      && entry.transport.sessionId
+      && !this.isSessionCancelled(sessionId)
+    ) {
+      const providerId = entry.transport.sessionId;
       this.reusablePersistentTransports.set(providerId, {
         transport: entry.transport,
         controlPlaneSessionId: entry.controlPlaneSessionId,
@@ -1594,14 +1658,13 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
     const context = this.sessionContext.get(sessionId);
     if (!context || this.isSessionCancelled(sessionId) || !line.trim()) return;
     const parsed = parseAntigravityStreamLine(line);
+    if (parsed.kind === 'malformed') {
+      return;
+    }
     const softTerminalResult = this.softTerminalResultsBySession.get(sessionId);
     this.clearSoftTerminalCandidate(sessionId);
     const timestamp = new Date().toISOString();
 
-    if (parsed.kind === 'malformed') {
-      if (softTerminalResult !== undefined) this.scheduleSoftTerminalCandidate(sessionId, softTerminalResult);
-      return;
-    }
     if (parsed.kind === 'unknown') {
       if (softTerminalResult !== undefined) this.scheduleSoftTerminalCandidate(sessionId, softTerminalResult);
       this.emitEvent({
@@ -1704,7 +1767,7 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
         emitted = true;
       }
 
-      if (parsed.content && !isPureThoughtStep) {
+      if (parsed.content && !isPureThoughtStep && !isToolStep) {
         this.recordSessionOutput(sessionId, parsed.content, Boolean(parsed.contentIsDelta));
         this.emitEvent({ id: crypto.randomUUID(), type: 'text_delta', missionId: context.missionId, agentInstanceId: sessionId, content: parsed.content, timestamp });
         emitted = true;
@@ -1780,7 +1843,7 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
         : '';
       const finalResult = (redactedResult && redactedResult.length >= finalAccumulated.length
         ? redactedResult
-        : finalAccumulated) || this.lastOutputBySession.get(sessionId) || 'Antigravity task completed';
+        : finalAccumulated) || this.lastOutputBySession.get(sessionId) || '';
       this.recordTerminalOutcome(sessionId, {
         kind: 'completed',
         result: finalResult,

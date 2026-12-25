@@ -213,15 +213,22 @@ function buildSafeClaudeToolItem(
 export function parseManualTranscript(source: string, sessionId: string): ManualMessage[] {
   const messages = new Map<string, ManualMessage>();
   const toolMessageIdByUseId = new Map<string, string>();
-  for (const line of source.split('\n')) {
+  const lines = source.split('\n');
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+    const line = lines[lineIndex];
     let item: any;
     try { item = JSON.parse(line); } catch { continue; } // Last line can still be in flight.
     if (item.sessionId !== sessionId || item.isSidechain || !['user', 'assistant'].includes(item.type)) continue;
+    if (item.type === 'user' && item.isMeta === true) continue;
     const content = item.message?.content;
     const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : Array.isArray(content) ? content : [];
     blocks.forEach((block: any, index: number) => {
-      const id = `${item.uuid || item.message?.id || ''}:${index}`;
-      if (id === `:${index}`) return;
+      const id = item.uuid
+        ? `${item.uuid}:${index}`
+        : item.message?.id
+          ? `${item.message.id}:L${lineIndex}:${index}`
+          : '';
+      if (!id) return;
       if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
         messages.set(id, { id, role: item.type, text: block.text });
       } else if (block.type === 'tool_use') {
@@ -1436,6 +1443,7 @@ function sanitizeSnapshotMessage(msg: ManualMessage): ManualMessage {
     ? (sanitizePublicText(msg.text, 500) ?? '')
     : (sanitizePublicText(msg.text) ?? '');
   const toolName = msg.toolName ? sanitizePublicText(msg.toolName, 120) : undefined;
+  const toolUseId = typeof msg.toolUseId === 'string' ? sanitizePublicText(msg.toolUseId, 128) : undefined;
   const model = msg.model ? sanitizePublicText(msg.model, 120) : undefined;
   const question = msg.question ? sanitizeSnapshotQuestion(msg.question) : undefined;
   return {
@@ -1443,6 +1451,7 @@ function sanitizeSnapshotMessage(msg: ManualMessage): ManualMessage {
     role: msg.role,
     text: safeText,
     ...(toolName ? { toolName } : {}),
+    ...(toolUseId ? { toolUseId } : {}),
     ...(msg.failed !== undefined ? { failed: msg.failed } : {}),
     ...(question ? { question } : {}),
     ...(thinking ? { thinking } : {}),
@@ -1478,7 +1487,7 @@ function foldRoleToolRuns(prefixMessages: ManualMessage[]): ManualMessage[] {
   let i = 0;
   while (i < prefixMessages.length) {
     const current = prefixMessages[i];
-    if (current.role !== 'tool') {
+    if (current.role !== 'tool' || current.question) {
       folded.push({
         ...current,
         ...(current.tools ? { tools: current.tools.map(cloneToolItem) } : {}),
@@ -1488,7 +1497,7 @@ function foldRoleToolRuns(prefixMessages: ManualMessage[]): ManualMessage[] {
     }
 
     const run: ManualMessage[] = [];
-    while (i < prefixMessages.length && prefixMessages[i].role === 'tool') {
+    while (i < prefixMessages.length && prefixMessages[i].role === 'tool' && !prefixMessages[i].question) {
       run.push(prefixMessages[i]);
       i += 1;
     }
@@ -1630,6 +1639,13 @@ function foldRoleToolRuns(prefixMessages: ManualMessage[]): ManualMessage[] {
       i += 1;
     } else if (prev && prev.role === 'assistant') {
       prev.tools = [...(prev.tools || []), ...foldedTools];
+    } else {
+      folded.push({
+        id: run[0].id,
+        role: 'assistant',
+        text: '',
+        tools: foldedTools,
+      });
     }
   }
   return folded;
@@ -1648,7 +1664,7 @@ export function sendPaginatedChatSnapshot(
       break;
     }
   }
-  const rawRecentTools = lastVisibleIdx >= 0 ? messages.slice(lastVisibleIdx + 1) : [];
+  const rawRecentTools = lastVisibleIdx >= 0 ? messages.slice(lastVisibleIdx + 1) : messages;
   const prefixMessages = lastVisibleIdx >= 0 ? messages.slice(0, lastVisibleIdx + 1) : [];
   const visible = foldRoleToolRuns(prefixMessages);
   const recentTools = rawRecentTools.map(sanitizeSnapshotMessage);
@@ -1888,12 +1904,12 @@ export function installManualConversations(app: Application, sqlite: Database.Da
     }
     if (agent.runtimeType === 'codex') {
       await verifyManualCodexCompatibility(installation.path);
+      if (store.codexSessions.get(agent.id)) return fail('A Codex terminal is already open or starting for this agent.', 409);
       const authenticatedUserId = resolveAuthenticatedUserId(req);
       const currentPolicyRevision = typeof agent.policyRevision === 'number' && agent.policyRevision >= 1 ? agent.policyRevision : 1;
       const launchMode = store.codexLaunchMode(agent, authenticatedUserId, req.body?.fullAccessConfirmation);
       const launchAgent = { ...agent, codexPermissionMode: launchMode };
       args = bridge.prepareCodex(launchAgent, true);
-      if (store.codexSessions.get(agent.id)) return fail('A Codex terminal is already open or starting for this agent.', 409);
       const { maxAccessMode, mcpAccess } = resolveParentAccess(launchAgent);
       const effectivePolicyRevision = typeof launchAgent.policyRevision === 'number' && launchAgent.policyRevision >= 1
         ? launchAgent.policyRevision
@@ -1959,7 +1975,15 @@ export function installManualConversations(app: Application, sqlite: Database.Da
         const userId = resolveAuthenticatedUserId(req);
         if (userId) {
           const mode = store.executionStore?.getPermissionPreference('manual:' + agent.id, userId)?.requestedMode;
-          if (mode === 'auto_safe') store.openCodeSessions.get(agent.id)?.setAutoApprove(true);
+          if (mode === 'auto_safe') {
+            try {
+              store.openCodeSessions.get(agent.id)?.setAutoApprove(true);
+            } catch (error) {
+              await store.openCodeSessions.get(agent.id)?.close().catch(() => {});
+              if (grant) manualCoordination.revokeToken(grant.token);
+              throw error;
+            }
+          }
         }
         res.json({
           id: agent.id,
@@ -2309,13 +2333,14 @@ export function installManualConversations(app: Application, sqlite: Database.Da
       const session = store.codexSessions.get(agent.id);
       if (!session) return fail('Open this Codex agent before sending prompts.', 409);
       await session.steer(text, required(req.body?.expectedTurnId, 'turn ID'));
+      store.markTurnStarted(agent.id);
       res.status(202).json({ accepted: true, queued: false, delivery });
       return;
     }
     const openCodeSession = store.openCodeSessions.get(agent.id);
     if (!openCodeSession) return fail('Open this OpenCode agent before sending prompts.', 409);
-    store.markTurnStarted(agent.id);
     const result = await openCodeSession.sendPrompt(text, delivery ?? 'auto');
+    store.markTurnStarted(agent.id);
     res.status(202).json({
       accepted: true,
       queued: result.queued,
@@ -2328,8 +2353,8 @@ export function installManualConversations(app: Application, sqlite: Database.Da
     const inboxId = idParam(req, 'inboxId');
     const openCodeSession = store.openCodeSessions.get(agent.id);
     if (!openCodeSession) return fail('Open this OpenCode agent before steering inbox messages.', 409);
-    store.markTurnStarted(agent.id);
     await openCodeSession.steerInbox(inboxId);
+    store.markTurnStarted(agent.id);
     res.json({ ok: true });
   }));
   app.delete('/api/manual/agents/:id/inbox/:inboxId', route(async (req, res) => {
@@ -2343,8 +2368,13 @@ export function installManualConversations(app: Application, sqlite: Database.Da
   app.get('/api/manual/agents/:id/activity', route((req, res) => {
     const id = idParam(req, 'id');
     // The shell polls every open terminal, including unselected Code panes.
-    const naming = store.needsTitle(id) ? store.readMessages(id).naming : store.syncTitles(id, []);
-    res.json({ ...(store.codexSessions.get(id)?.activity() || store.openCodeSessions.get(id)?.activity() || bridge.activity(store.agent(id))), naming });
+    let naming: ReturnType<typeof store.syncTitles> | undefined;
+    try {
+      naming = store.needsTitle(id) ? store.readMessages(id).naming : store.syncTitles(id, []);
+    } catch {
+      naming = undefined;
+    }
+    res.json({ ...(store.codexSessions.get(id)?.activity() || store.openCodeSessions.get(id)?.activity() || bridge.activity(store.agent(id))), ...(naming ? { naming } : {}) });
   }));
   app.patch('/api/manual/agents/:id/model', route(async (req, res) => {
     const agent = store.agent(idParam(req, 'id'));

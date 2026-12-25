@@ -342,3 +342,43 @@ test('adapter tags Unity MCP tool step errors in tool_call_completed events', as
   assert.ok(String(toolDone.result).includes('[Unity MCP tool error: mcp_unity_scene_query]'));
   assert.ok(String(toolDone.result).includes('Scene bridge disconnected'));
 });
+
+test('preserves whitespace-only streaming deltas for text and thinking', () => {
+  const stepSpace = parseAntigravityStreamLine(JSON.stringify({
+    event: 'step_update',
+    step_update: { step_index: 1, step_type: 'agent_response', text_delta: ' ', thinking_delta: '\n' },
+  }));
+  assert.equal(stepSpace.kind, 'step');
+  if (stepSpace.kind !== 'step') return;
+  assert.equal(stepSpace.content, ' ');
+  assert.equal(stepSpace.contentIsDelta, true);
+  assert.equal(stepSpace.thinking, '\n');
+});
+
+test('result envelope handles non-standard statuses and explicit failure overrides success:true', () => {
+  const ok = parseAntigravityStreamLine(JSON.stringify({ event: 'result', result: { status: 'ok', response: 'hi' } }));
+  assert.equal(ok.kind, 'result');
+  if (ok.kind === 'result') assert.equal(ok.success, true);
+
+  for (const status of ['incomplete', 'partial', 'timeout', 'max_turns', 'interrupted', 'aborted']) {
+    const res = parseAntigravityStreamLine(JSON.stringify({ event: 'result', result: { status, success: true } }));
+    assert.equal(res.kind, 'result', `status ${status} must not be malformed`);
+    if (res.kind === 'result') assert.equal(res.success, false, `status ${status} must infer success: false`);
+  }
+
+  const structuredNoMsg = parseAntigravityStreamLine(JSON.stringify({
+    event: 'result',
+    result: { status: 'FAILED', error: { status: 'RESOURCE_EXHAUSTED', code: 429 } },
+  }));
+  assert.equal(structuredNoMsg.kind, 'result');
+  if (structuredNoMsg.kind === 'result') {
+    assert.equal(structuredNoMsg.success, false);
+    assert.ok(structuredNoMsg.error?.includes('RESOURCE_EXHAUSTED'));
+  }
+
+  const unknownStatus = parseAntigravityStreamLine(JSON.stringify({
+    event: 'result',
+    result: { status: 'pending' },
+  }));
+  assert.equal(unknownStatus.kind, 'malformed');
+});

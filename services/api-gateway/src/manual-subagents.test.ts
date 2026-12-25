@@ -1689,6 +1689,80 @@ async function run() {
     assert(manager.readSubagentTranscript(rotation.agentId,finished.id)?.messages.length);
     assert.equal(manager.list(rotation.agentId).archivedCount,2);
 
+    // Regression: generic placeholder task_completed result does not overwrite streamedText
+    {
+      const phDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atris-subagent-ph-'));
+      let phBus!: LocalEventBus;
+      const claudeProfile: AccountProfile = {
+        id: 'acc-claude',
+        runtimeType: 'claude_code',
+        provider: 'anthropic',
+        profileName: 'Claude Code',
+        authMethod: 'cli_login',
+        authStatus: 'connected',
+        configDir: phDir,
+        supportedModels: [],
+        usageScope: 'account',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      const claudeModels: ModelDescriptor[] = [
+        {
+          catalogId: 'claude_code:acc-claude:claude-sonnet-4-6',
+          runtimeId: 'claude_code',
+          accountProfileId: 'acc-claude',
+          providerId: 'anthropic',
+          runtimeModelId: 'claude-sonnet-4-6',
+          displayName: 'Claude Sonnet 4.6',
+          supportedRoles: ['orchestrator', 'builder', 'reviewer', 'researcher', 'qa'],
+          supportedReasoning: ['medium', 'high'],
+          defaultReasoning: 'medium',
+          inputModalities: ['text'],
+          availability: 'available',
+          source: 'discovered',
+        },
+      ];
+      const phManager = new ManualSubagentManager({
+        dataDir: phDir,
+        runtimeHost: {
+          getAccountProfileManager: () => ({ getProfiles: async () => [claudeProfile] } as any),
+          getModelCatalogService: () => ({
+            getCachedCatalog: () => claudeModels,
+            discoverLiveModels: async () => claudeModels,
+          } as any),
+        },
+        createAdapter: (_rt, bus) => {
+          phBus = bus;
+          return {
+            configureProfile: () => {},
+            spawnAgent: async (opts) => {
+              setTimeout(() => {
+                phBus.emit({ id: 'd1', type: 'text_delta', missionId: opts.missionId, agentInstanceId: opts.sessionId!, content: 'Real streamed answer', timestamp: new Date().toISOString() });
+                phBus.emit({ id: 'tc1', type: 'agent_tool_call', missionId: opts.missionId, agentInstanceId: opts.sessionId!, toolCallId: 'atc-1', toolName: 'read_file', args: { path: 'a.ts' }, timestamp: new Date().toISOString() } as any);
+                phBus.emit({ id: 'e1', type: 'agent_error', missionId: opts.missionId, agentInstanceId: opts.sessionId!, error: 'transient warning', timestamp: new Date().toISOString() } as any);
+                phBus.emit({ id: 'done1', type: 'task_completed', missionId: opts.missionId, taskId: opts.taskId, agentInstanceId: opts.sessionId!, result: 'Claude task completed', timestamp: new Date().toISOString() });
+              }, 10);
+              return { id: opts.sessionId!, agentInstanceId: opts.sessionId!, runtimeSessionId: 'claude-ph-1', startedAt: new Date().toISOString(), endedAt: null };
+            },
+            cancel: async () => {},
+            shutdown: async () => {},
+          };
+        },
+      });
+      try {
+        const phParent = { ...parent, agentId: 'placeholder-parent' };
+        const spawned = await phManager.spawn(phParent, { name: 'ph-worker', instruction: 'Test placeholder', cli: 'Claude Code' });
+        await phManager.awaitSubagents(phParent.agentId, { agentId: String(spawned.id), timeoutMs: 3000 });
+        const transcript = phManager.readSubagentTranscript(phParent.agentId, String(spawned.id));
+        const assistant = transcript?.messages.find((m) => m.role === 'assistant');
+        assert.equal(assistant?.text, 'Real streamed answer');
+        assert.equal(assistant?.tools?.[0]?.id, 'atc-1');
+      } finally {
+        await phManager.closeAll();
+        fs.rmSync(phDir, { recursive: true, force: true });
+      }
+    }
+
     console.log('Manual cross-CLI subagent tests passed.');
   } finally {
     await manager.closeAll();

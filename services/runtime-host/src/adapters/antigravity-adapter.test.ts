@@ -880,6 +880,39 @@ claude-opus-4-6-thinking   Claude Opus 4.6 (Thinking)
     }
   }
 
+  // Regression tests: tool-step content exclusion, no placeholder on empty result, malformed doesn't reset soft-terminal timer,
+  // supportsInputStreamJson requires same-line match.
+  {
+    const regBus = new LocalEventBus();
+    const regEvents: AgentEvent[] = [];
+    regBus.on('*', (e) => { regEvents.push(e); });
+    const regAdapter = new AntigravityAdapter(regBus, {
+      getHelpText: async () => '--input-format json\n--output-format stream-json\n--sandbox\n--mode\n',
+      runCommand: async () => ({ stdout: '', stderr: '', exitCode: 0 }),
+    });
+    regAdapter.discoverInstallation = async () => ({ installed: true, path: 'agy.exe' });
+    await regAdapter.probeCapabilities('prof-mismatch');
+    assert(regAdapter.hasPersistentStreamJsonSupport('prof-mismatch') === false, 'supportsInputStreamJson requires stream-json on --input-format line');
+
+    (regAdapter as any).sessionContext.set('agy-reg', { missionId: 'm-reg', taskId: 't-reg' });
+    const fakeChild = Object.assign(new EventEmitter(), { exitCode: null, signalCode: null }) as unknown as ChildProcess;
+    (regAdapter as any).activeProcesses.set('agy-reg', fakeChild);
+
+    // Tool-step content must NOT be emitted as text_delta or accumulated
+    (regAdapter as any).handleStreamLine('agy-reg', JSON.stringify({
+      event: 'step_update',
+      step_update: { step_index: 1, step_type: 'tool_call', state: 'DONE', tool_name: 'read_file', text: 'TOOL_INTERNAL_OUTPUT' },
+    }));
+    assert(!regEvents.some((e) => e.type === 'text_delta'), 'tool-step content is excluded from assistant text_delta');
+    assert(!(regAdapter as any).accumulatedOutputBySession.get('agy-reg'), 'tool-step content is excluded from accumulatedOutputBySession');
+
+    // Empty result with no streamed text emits empty string instead of placeholder
+    (regAdapter as any).handleStreamLine('agy-reg', JSON.stringify({ event: 'result', result: { status: 'SUCCESS' } }));
+    const outcome = (regAdapter as any).pendingTerminalBySession.get('agy-reg');
+    assert(outcome?.kind === 'completed' && outcome.result === '', 'empty result emits empty string instead of placeholder');
+    (regAdapter as any).cleanupSessionState('agy-reg');
+  }
+
   console.log(`\nAntigravity adapter tests: ${passed} passed, ${failed} failed`);
   if (failed > 0) process.exit(1);
 }

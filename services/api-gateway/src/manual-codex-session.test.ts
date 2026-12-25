@@ -22,6 +22,7 @@ if(m.method==='fixture/startup')return send({id:m.id,result:{args:process.argv.s
 if(m.method==='thread/start'||m.method==='thread/resume') {if(!p.ephemeral)thread=p.threadId||'root';return send({id:m.id,result:{thread:{id:p.ephemeral?'title':thread},cwd:process.cwd(),approvalPolicy:'on-request',approvalsReviewer:'user',sandbox:{type:'workspaceWrite'}}});}
 if(m.method==='turn/steer')return send({id:m.id,result:{turnId:p.threadId==='root'&&p.input[0].text==='follow up'?p.expectedTurnId:null}});
 if(m.method==='fixture/event'){send(p.event);return send({id:m.id,result:{}});}
+if(m.method==='fixture/raw'){process.stdout.write(p.raw);return send({id:m.id,result:{}});}
 if(m.method==='fixture/fault'){fault=p.value;return send({id:m.id,result:{}});}
 if(m.method==='fixture/large')return send({id:m.id,result:{payload:'ğ'.repeat(9*1024*1024)}});
 if(m.method==='thread/settings/update') {if(fault==='timeout')return; if(fault==='error'){fault=null;return send({id:m.id,error:{message:'policy rejected',code:-32600}});}mode=p.approvalsReviewer==='auto_review'?'auto':p.permissions;
@@ -179,5 +180,69 @@ try {
   const disconnected=e.session.apply({...e.session.status(),mode:'read-only'});
   e.socket.terminate(); await assert.rejects(disconnected,/disconnect/);
   assert.equal(effectiveCodexMode({approvalPolicy:'never',approvalsReviewer:'auto_review',sandboxPolicy:{type:'dangerFullAccess'}}),undefined);
+  // Sandbox policy casing normalization.
+  assert.equal(effectiveCodexMode({approvalPolicy:'never',approvalsReviewer:'user',sandboxPolicy:{type:'danger-full-access'}}),'full-access');
+  assert.equal(effectiveCodexMode({approvalPolicy:'never',approvalsReviewer:'user',sandboxPolicy:{type:'danger_full_access'}}),'full-access');
+  assert.equal(effectiveCodexMode({approvalPolicy:'on-request',approvalsReviewer:'user',sandboxPolicy:{type:'workspace-write'}}),'ask-for-approval');
+  assert.equal(effectiveCodexMode({approvalPolicy:'on-request',approvalsReviewer:'auto_review',sandboxPolicy:{type:'workspace_write'}}),'approve-for-me');
+  assert.equal(effectiveCodexMode({approvalPolicy:'on-request',approvalsReviewer:'user',sandboxPolicy:{type:'read-only'}}),'read-only');
+  assert.equal(effectiveCodexMode({approvalPolicy:'on-request',approvalsReviewer:'user',sandboxPolicy:{type:'read_only'}}),'read-only');
+
+  // Resilient stdout JSONL reader: non-JSON banners, blank lines, BOM/CRLF, arrays/primitives do not kill session.
+  const f = await open('resilient');
+  await f.rpc('fixture/raw', {raw: '\r\nWARNING: banner line token=super-secret-value\n\uFEFF[1,2,3]\n"str"\n   \n'});
+  assert.equal(f.session.isClosed(), false, 'Non-JSON stdout lines must not kill the session');
+  assert.equal(f.session.status().available, true);
+  await f.rpc('fixture/raw', {raw: '\uFEFF' + JSON.stringify({method:'turn/started',params:{thread_id:'root',turn_id:'snake-turn'}}) + '\r\n'});
+  assert.equal(f.session.activity().state, 'working');
+  assert.equal(f.session.activity().steerTurnId, 'snake-turn');
+  // Non-retriable error clears active/turn state and approvals.
+  await f.rpc('fixture/event', {event:{id:'u-input-1',method:'item/requestUserInput',params:{threadId:'root'}}});
+  assert.equal(f.session.activity().state, 'attention');
+  assert.equal(f.session.activity().steerTurnId, undefined, 'Interactive user-input modal suppresses steerTurnId');
+  await f.rpc('fixture/event', {event:{method:'thread/status/changed',params:{threadId:'root',status:{type:'active',activeFlags:['waitingOnUserInput']}}}});
+  assert.equal(f.session.activity().state, 'attention', 'waitingOnUserInput activeFlag must keep pending requestUserInput in attention');
+  await f.rpc('fixture/event', {event:{method:'error',params:{threadId:'root',willRetry:false}}});
+  assert.equal(f.session.activity().state, 'ready');
+  assert.equal(f.session.activity().steerTurnId, undefined);
+  // Elicitation modal enters attention and resolves cleanly.
+  await f.rpc('fixture/event', {event:{method:'turn/started',params:{threadId:'root',turn:{id:'turn-elicit'}}}});
+  await f.rpc('fixture/event', {event:{id:'elicit-1',method:'mcp/elicitation',params:{threadId:'root'}}});
+  assert.equal(f.session.activity().state, 'attention');
+  assert.equal(f.session.activity().steerTurnId, undefined);
+  await f.rpc('fixture/event', {event:{method:'serverRequest/resolved',params:{threadId:'root',requestId:'elicit-1'}}});
+  assert.equal(f.session.activity().state, 'working');
+  assert.equal(f.session.activity().steerTurnId, 'turn-elicit');
+
+  // Single-thread thread/closed followed by fresh explicit user thread/resume does not trigger ambiguity.
+  await f.rpc('fixture/event', {event:{method:'thread/closed',params:{threadId:'root'}}});
+  await f.rpc('thread/resume', {threadId:'fresh-thread'});
+  assert.equal(f.session.status().threadId, 'fresh-thread');
+  assert.equal(f.session.status().available, true, 'Fresh user thread after single-thread thread/closed stays unambiguous');
+  // Concurrent second thread sets ambiguity, and subsequent thread/closed must NOT clear it.
+  await f.rpc('thread/resume', {threadId:'other-thread'});
+  assert.equal(f.session.status().available, false);
+  await f.rpc('fixture/event', {event:{method:'thread/closed',params:{threadId:'other-thread'}}});
+  await f.rpc('thread/resume', {threadId:'post-ambiguous-thread'});
+  assert.equal(f.session.status().available, false, 'Sticky ambiguity must not be cleared after concurrent threads');
+
+  // Missing params on initialize and thread/start must not throw TypeError or kill session,
+  // and activity() must stay unknown after initialize until thread/start verifies thread + settings.
+  const gEndpoint = await sessions.create('no-params', {executable:process.execPath, cwd:root, env:{}, mode:'ask-for-approval', onThread:() => {}});
+  const gSocket = new WebSocket(gEndpoint.url, {headers:{Authorization:`Bearer ${gEndpoint.token}`}});
+  sockets.push(gSocket);
+  await once(gSocket, 'open');
+  const gPending = new Map<number, (m: any) => void>();
+  gSocket.on('message', bytes => { const m = JSON.parse(bytes.toString()); gPending.get(m.id)?.(m); });
+  const gRpc = (method: string) => new Promise<any>((resolve, reject) => {
+    const id = ++next; gPending.set(id, m => { gPending.delete(id); m.error ? reject(new Error(m.error.message)) : resolve(m.result); });
+    gSocket.send(JSON.stringify({method, id}));
+  });
+  await gRpc('initialize');
+  assert.equal(sessions.get('no-params')?.activity().state, 'unknown', 'initialize alone must not report ready before thread/start');
+  await gRpc('thread/start');
+  assert.equal(sessions.get('no-params')?.status().available, true, 'Missing params on initialize/thread/start succeeds safely');
+  assert.equal(sessions.get('no-params')?.activity().state, 'ready', 'Verified thread/start reports ready');
+
   console.log('Live permission protocol: authentication, four modes, notification confirmation, stale identity/revision, isolation, active turn/approval, helpers, ambiguity, refusal, timeout and disconnect passed.');
 } finally {for(const socket of sockets)socket.terminate();await sessions.closeAll();fs.rmSync(root,{recursive:true,force:true});}

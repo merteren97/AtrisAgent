@@ -98,12 +98,21 @@ export function resolveStableTurnKeys(
   prevMap: Map<string, string>,
 ): { keys: string[]; nextMap: Map<string, string> } {
   const nextMap = new Map<string, string>();
+  const usedKeys = new Set<string>();
   const keys = turns.map((turn, index) => {
     if (turn.kind === 'message') {
-      return turn.key;
+      const resolved = usedKeys.has(turn.key) ? `${turn.key}:${index}` : turn.key;
+      usedKeys.add(resolved);
+      return resolved;
     }
     const existing = prevMap.get(`first:${turn.firstMessageId}`) ?? prevMap.get(`last:${turn.lastMessageId}`);
-    const resolved = existing ?? (index < turns.length - 1 ? turn.anchorId : turn.key);
+    let resolved = existing && !usedKeys.has(existing)
+      ? existing
+      : (index < turns.length - 1 ? turn.anchorId : turn.key);
+    if (usedKeys.has(resolved)) {
+      resolved = `${resolved}:${index}`;
+    }
+    usedKeys.add(resolved);
     nextMap.set(`first:${turn.firstMessageId}`, resolved);
     nextMap.set(`last:${turn.lastMessageId}`, resolved);
     return resolved;

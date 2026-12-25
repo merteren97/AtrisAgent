@@ -36,9 +36,10 @@ try {
   assert.equal(parseUser(wrapped.replaceAll('\n','\r\n'))[0].text,'Merhaba','Windows transcript line endings are supported');
   const codeRequest = 'Review this XML:\n```xml\n<ADDITIONAL_METADATA>keep this</ADDITIONAL_METADATA>\n<USER_REQUEST>example</USER_REQUEST>\n```';
   assert.equal(parseUser(`<USER_REQUEST>\n${codeRequest}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>clock</ADDITIONAL_METADATA>`)[0].text,codeRequest,'Nested tag examples inside the request are preserved');
-  for (const unchanged of [codeRequest,'<USER_REQUEST>unfinished', '<USER_REQUEST>hello</USER_REQUEST>\nUser-authored trailing text', '<USER_REQUEST>hello</USER_REQUEST><UNKNOWN>keep</UNKNOWN>', '<USER_REQUEST>hello</USER_REQUEST><ADDITIONAL_METADATA>unfinished']) {
+  for (const unchanged of [codeRequest,'<USER_REQUEST>unfinished', '<USER_REQUEST>hello</USER_REQUEST>\nUser-authored trailing text', '<USER_REQUEST>hello</USER_REQUEST><ADDITIONAL_METADATA>unfinished']) {
     assert.equal(parseUser(unchanged)[0].text,unchanged,'Ordinary content, unknown suffixes and incomplete envelopes are preserved');
   }
+  assert.equal(parseUser('<USER_REQUEST>hello</USER_REQUEST><UNKNOWN>keep</UNKNOWN>')[0].text,'hello','Unknown self-contained trailing metadata tags are unwrapped');
   assert.equal(parseUser('<USER_REQUEST>\n \n</USER_REQUEST><ADDITIONAL_METADATA>clock</ADDITIONAL_METADATA>').length,0,'Empty requests do not create empty bubbles');
   const assistantEnvelope = parseAntigravityTranscript(JSON.stringify({step_index:5,type:'PLANNER_RESPONSE',source:'MODEL',status:'DONE',content:wrapped}),session);
   assert.equal(assistantEnvelope[0].text,wrapped,'Assistant explanations are not normalized as user envelopes');
@@ -1121,6 +1122,47 @@ try {
     assert.match(workerSynTranscript.messages[1].text, /Deep check passed/i);
 
     assert.throws(() => bridge.readSubagentTranscript(extParent, `ext-cli:${randomUUID()}:1:0`), (err: any) => err.status === 404);
+  }
+
+  // Regression: persisted sessionId survives missing/ambiguous log; CANCELLED ask_question is terminal; error PLANNER_RESPONSE renders; unknown trailing metadata tag unwraps
+  {
+    const regSess = randomUUID();
+    const regAgent: ManualAgent = {
+      id: randomUUID(),
+      conversationId: randomUUID(),
+      providerSessionId: randomUUID(),
+      name: 'Reg',
+      catalogId: 'test',
+      runtimeType: 'antigravity',
+      model: 'gemini-test',
+      accountProfileId: 'test',
+      cwd: root,
+      configDir: root,
+      sharedProfile: false,
+      createdAt: new Date().toISOString(),
+    };
+    const regDir = path.join(root, 'app', 'manual-sessions', regAgent.id);
+    fs.mkdirSync(regDir, { recursive: true });
+    const missingLaunchId = randomUUID();
+    fs.writeFileSync(path.join(regDir, 'antigravity-binding.json'), JSON.stringify({ launchId: missingLaunchId, sessionId: regSess }));
+    assert.equal(bridge.boundSessionId(regAgent), regSess, 'Persisted sessionId must be returned when log file is missing');
+    fs.writeFileSync(path.join(regDir, `antigravity-${missingLaunchId}.log`), `Created conversation ${regSess}\nCreated conversation ${randomUUID()}\n`);
+    assert.equal(bridge.boundSessionId(regAgent), regSess, 'Persisted sessionId must be returned even if log mentions multiple conversations');
+
+    const regTranscript = [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: '<USER_REQUEST>\nHello\n</USER_REQUEST>\n<NEW_METADATA_TAG>\ninfo\n</NEW_METADATA_TAG>' }),
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', tool_calls: [{ id: 'tc-q', name: 'ask_question', args: { questions: [{ question: 'Proceed?', options: ['Yes'] }] } }] }),
+      JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'CANCELLED', tool_call_id: 'tc-q', content: 'Cancelled by user.' }),
+      JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'ERROR', error: 'Rate limit exceeded' }),
+    ].join('\n') + '\n';
+    const regTranscriptDir = path.join(provider, 'brain', regSess, '.system_generated', 'logs');
+    fs.mkdirSync(regTranscriptDir, { recursive: true });
+    fs.writeFileSync(path.join(regTranscriptDir, 'transcript_full.jsonl'), regTranscript);
+    const regRead = bridge.read(regAgent);
+    assert.equal(regRead.messages[0]?.text, 'Hello');
+    assert.equal(regRead.questions.length, 0, 'CANCELLED ask_question must not remain pending');
+    assert.equal(regRead.messages.at(-1)?.failed, true);
+    assert.equal(regRead.messages.at(-1)?.text, 'Rate limit exceeded');
   }
 
   console.log('Antigravity transcript parsing, isolated log binding, resume and ambiguity tests passed.');

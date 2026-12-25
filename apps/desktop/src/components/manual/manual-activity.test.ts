@@ -7,6 +7,7 @@ import {
   forgetManualActivity,
   markManualClosed,
   markManualLaunch,
+  shouldUpdateActivityEntry,
   useManualActivity,
   type AgentActivity,
 } from './manual-activity';
@@ -85,4 +86,22 @@ test('markManualLaunch, markManualClosed, and forgetManualActivity reset stale s
   forgetManualActivity('agent-1');
   assert.equal(useManualActivity.getState().agents['agent-1'], undefined);
   assert.equal(useManualActivity.getState().launched['agent-1'], undefined);
+});
+
+test('shouldUpdateActivityEntry throttles unchanged polls for 8s unless queued prompts exist', () => {
+  const base: AgentActivity = {
+    lifecycle: 'open',
+    state: 'completed',
+    at: '2026-01-01T00:00:00.000Z',
+    checkedAt: 1000,
+  };
+  const freshUnchanged: AgentActivity = { ...base, checkedAt: 4000 };
+  const staleUnchanged: AgentActivity = { ...base, checkedAt: 9000 };
+  const changedState: AgentActivity = { ...base, state: 'working', checkedAt: 2000 };
+
+  assert.equal(shouldUpdateActivityEntry(base, freshUnchanged, false), false);
+  assert.equal(shouldUpdateActivityEntry(base, freshUnchanged, true), true);
+  assert.equal(shouldUpdateActivityEntry(base, staleUnchanged, false), true);
+  assert.equal(shouldUpdateActivityEntry(base, changedState, false), true);
+  assert.equal(shouldUpdateActivityEntry(undefined, freshUnchanged, false), true);
 });

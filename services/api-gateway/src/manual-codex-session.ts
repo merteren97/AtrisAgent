@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { StringDecoder } from 'node:string_decoder';
 import { spawn, execFile, type ChildProcessWithoutNullStreams } from 'child_process';
 import type { AddressInfo } from 'node:net';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -8,6 +9,7 @@ import {
   type FullAccessConfirmationScope,
 } from '@atris-agent-code/domain';
 import { isCodexPermissionMode } from './manual-codex-permissions';
+import { redactSecrets } from './usage-limits-service';
 
 type Json = Record<string, any>;
 const unavailable = (message: string, status = 409) => Object.assign(new Error(message), {status});
@@ -23,10 +25,11 @@ export function codexChildEnvironment(overrides: Record<string, string>): NodeJS
 export function effectiveCodexMode(settings?: Json): CodexPermissionMode | undefined {
   if (!settings) return;
   const {approvalPolicy: approval, approvalsReviewer: reviewer, sandboxPolicy: sandbox} = settings;
-  if (sandbox?.type === 'dangerFullAccess' && approval === 'never' && reviewer === 'user') return 'full-access';
+  const rawType = typeof sandbox?.type === 'string' ? sandbox.type.toLowerCase().replace(/[-_]/g, '') : undefined;
+  if (rawType === 'dangerfullaccess' && approval === 'never' && reviewer === 'user') return 'full-access';
   if (approval !== 'on-request') return;
-  if (sandbox?.type === 'readOnly' && reviewer === 'user') return 'read-only';
-  if (sandbox?.type === 'workspaceWrite') {
+  if (rawType === 'readonly' && reviewer === 'user') return 'read-only';
+  if (rawType === 'workspacewrite') {
     if (reviewer === 'auto_review') return 'approve-for-me';
     if (reviewer === 'user') return 'ask-for-approval';
   }
@@ -63,6 +66,7 @@ export class ManualCodexSession {
   private closing?: Promise<void>;
   private generation = 0;
   private threadId?: string;
+  private threadClosed = false;
   private ambiguous = false;
   private settings?: Json;
   private revision = 0;
@@ -72,6 +76,8 @@ export class ManualCodexSession {
   private activityAt = new Date().toISOString();
   private providerRetry = false;
   private startupFailure?: string;
+  private diagnostics: string[] = [];
+  private lastStderr?: string;
   private approvals = new Set<string>();
   private requests = new Map<string, {method: string; user: boolean}>();
   private helperThreads = new Set<string>();
@@ -80,6 +86,7 @@ export class ManualCodexSession {
   private applying = false;
   private expiry: ReturnType<typeof setTimeout>;
   private bindingPending = false;
+  private bindDirty = false;
   private onClosed?: (reason: string) => void;
 
   constructor(private options: Options) {
@@ -135,22 +142,63 @@ export class ManualCodexSession {
       {cwd:this.options.cwd, env:{...codexChildEnvironment(this.options.env), ...coordinationEnv}, windowsHide:true, stdio:'pipe'});
       let chunks: Buffer[] = [], buffered = 0;
       this.child.stdout.on('data', (data: Buffer) => {
+        if (this.closed) return;
         let start = 0, end: number;
         while ((end = data.indexOf(10, start)) >= 0) {
+          if (this.closed) return;
           chunks.push(data.subarray(start, end)); buffered += end - start;
           if (buffered > MAX_RPC_BYTES) { void this.close('Codex exceeded the protocol frame size limit.'); return; }
           const line = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, buffered);
           chunks = []; buffered = 0; start = end + 1;
-          try { this.receive(JSON.parse(line.toString('utf8')), line); }
-          catch { void this.close('Codex returned an invalid protocol frame.'); return; }
+          const hasBom = line.length >= 3 && line[0] === 0xef && line[1] === 0xbb && line[2] === 0xbf;
+          const hasCr = line.length > 0 && line[line.length - 1] === 0x0d;
+          const text = line.toString('utf8').replace(/^\uFEFF/, '').replace(/\r$/, '');
+          if (!text.trim()) continue;
+          let parsed: unknown;
+          try { parsed = JSON.parse(text); }
+          catch { this.recordDiagnostic('stdout', `ignored non-json stdout line (len=${text.length})`); continue; }
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            this.recordDiagnostic('stdout', `ignored non-object stdout frame (len=${text.length})`);
+            continue;
+          }
+          this.receive(parsed as Json, hasBom || hasCr ? undefined : line);
         }
+        if (this.closed) return;
         if (start < data.length) {chunks.push(data.subarray(start)); buffered += data.length - start;}
         if (buffered > MAX_RPC_BYTES) void this.close('Codex exceeded the protocol buffer size limit.');
       });
-      // Drain without persisting potentially private provider diagnostics.
-      this.child.stderr.resume();
+      // Capture a bounded, redacted tail of stderr for unexpected exit diagnostics.
+      const stderrDecoder = new StringDecoder('utf8');
+      let stderrBuf = '';
+      let droppingOversizedStderr = false;
+      this.child.stderr.on('data', (data: Buffer) => {
+        if (this.closed) return;
+        stderrBuf += stderrDecoder.write(data);
+        let idx: number;
+        while ((idx = stderrBuf.indexOf('\n')) >= 0) {
+          const line = stderrBuf.slice(0, idx).replace(/\r$/, '');
+          stderrBuf = stderrBuf.slice(idx + 1);
+          if (droppingOversizedStderr) {
+            droppingOversizedStderr = false;
+            continue;
+          }
+          this.recordDiagnostic('stderr', line);
+        }
+        if (!droppingOversizedStderr && stderrBuf.length > 4096) {
+          droppingOversizedStderr = true;
+          stderrBuf = '';
+        } else if (droppingOversizedStderr) {
+          stderrBuf = '';
+        }
+      });
       this.child.once('error', () => { void this.close('Could not start the Codex app-server.'); });
-      this.child.once('exit', code => { void this.close(`Codex app-server exited (code ${code}).`); });
+      this.child.once('exit', code => {
+        const trailing = stderrBuf + stderrDecoder.end();
+        stderrBuf = '';
+        if (!droppingOversizedStderr && trailing.trim()) { this.recordDiagnostic('stderr', trailing); }
+        const detail = code !== 0 && this.lastStderr ? `: ${this.lastStderr}` : '.';
+        void this.close(`Codex app-server exited (code ${code})${detail}`);
+      });
       await new Promise<void>((resolve, reject) => { this.child!.once('spawn', resolve); this.child!.once('error', reject); });
       return {url:`ws://127.0.0.1:${(this.server.address() as AddressInfo).port}`, token:this.token};
     } catch (error) { await this.close(); throw error; }
@@ -164,35 +212,58 @@ export class ManualCodexSession {
     client.on('message', bytes => {
       try {
         const message = JSON.parse(bytes.toString());
+        if (!message || typeof message !== 'object' || Array.isArray(message)) return;
         const method = message.method;
+        const params = (message.params && typeof message.params === 'object' && !Array.isArray(message.params))
+          ? message.params
+          : {};
         if (!method && message.id !== undefined) {
           if (this.approvals.delete(JSON.stringify(message.id)) && !this.approvals.size) {
             this.activityAt = new Date().toISOString();
           }
         }
-        const target = message.params?.threadId;
-        if (this.threadId && target && target !== this.threadId && !this.helperThreads.has(target)) this.ambiguous = true;
+        const target = params.threadId;
+        const isEphemeralStart = method === 'thread/start' && Boolean(params.ephemeral);
+        if (this.threadId && !this.threadClosed && !isEphemeralStart && target && target !== this.threadId && !this.helperThreads.has(target)) {
+          this.ambiguous = true;
+        }
+        const helperSources = ['thread_title', 'helper', 'subagent', 'background', 'title'];
+        const threadSource = String(params.threadSource ?? '').toLowerCase();
         const user = ((method === 'thread/resume' || method === 'thread/fork') && !this.helperThreads.has(target)) ||
-          (method === 'thread/start' && !message.params?.ephemeral && message.params?.threadSource === 'user');
+          (method === 'thread/start' && !params.ephemeral && (
+            threadSource === 'user' || (!this.threadId && !helperSources.includes(threadSource))
+          ));
         if (this.applying && (user || target === this.threadId) && ['thread/start','thread/resume','thread/fork','turn/start','turn/steer','thread/settings/update'].includes(method)) {
           this.sendClient({id:message.id, error:{code:-32000, message:'Permissions are being updated. Retry this action after the update.'}}); return;
         }
         if (method === 'initialize') {
-          message.params.capabilities = {...message.params.capabilities, experimentalApi:true};
+          message.params = params;
+          params.capabilities = (params.capabilities && typeof params.capabilities === 'object' && !Array.isArray(params.capabilities))
+            ? {...params.capabilities, experimentalApi:true}
+            : {experimentalApi:true};
         }
         if (message.id !== undefined && method) {
+          while (this.requests.size >= 512) {
+            let evictKey: string | undefined;
+            for (const [candidateKey, entry] of this.requests.entries()) {
+              if (!entry.user) { evictKey = candidateKey; break; }
+            }
+            if (evictKey === undefined) evictKey = this.requests.keys().next().value;
+            if (evictKey === undefined) break;
+            this.requests.delete(evictKey);
+          }
           this.requests.set(JSON.stringify(message.id), {method, user});
-          if (this.requests.size > 512) throw new Error('Too many pending requests');
           if (user) {
             // Remote TUI may downgrade its local bootstrap config to read-only.
             // The selected launch mode is explicit; ask Codex to enforce and report it.
             const mode = this.options.mode;
-            message.params.permissions = profileIds[mode];
-            delete message.params.sandbox;
-            message.params.approvalPolicy = mode === 'full-access' ? 'never' : 'on-request';
-            message.params.approvalsReviewer = mode === 'approve-for-me' ? 'auto_review' : 'user';
-            message.params.cwd = this.options.cwd;
-            message.params.runtimeWorkspaceRoots = [this.options.cwd];
+            message.params = params;
+            params.permissions = profileIds[mode];
+            delete params.sandbox;
+            params.approvalPolicy = mode === 'full-access' ? 'never' : 'on-request';
+            params.approvalsReviewer = mode === 'approve-for-me' ? 'auto_review' : 'user';
+            params.cwd = this.options.cwd;
+            params.runtimeWorkspaceRoots = [this.options.cwd];
           }
         }
         this.write(message);
@@ -233,7 +304,10 @@ export class ManualCodexSession {
       if (request?.method === 'initialize' && !message.error) this.initialized = true;
       if (request?.user && message.result?.thread?.id) {
         const id = message.result.thread.id;
-        if (this.threadId && this.threadId !== id) this.ambiguous = true;
+        if (this.threadId && this.threadId !== id && !this.threadClosed) {
+          this.ambiguous = true;
+        }
+        this.threadClosed = false;
         this.threadId = id; this.generation++; this.revision++;
         this.activeTurnId = undefined; this.active = false; this.providerRetry = false; this.clearApprovals();
         const r = message.result;
@@ -244,13 +318,14 @@ export class ManualCodexSession {
       }
     }
     const params = message.params;
-    if (message.method === 'serverRequest/resolved' && (!params?.threadId || params.threadId === this.threadId)) {
+    const eventThreadId = params?.threadId ?? params?.thread_id ?? params?.turn?.threadId;
+    if (message.method === 'serverRequest/resolved' && (!eventThreadId || eventThreadId === this.threadId)) {
       const requestId = params?.requestId ?? params?.id;
       if (requestId !== undefined && this.approvals.delete(JSON.stringify(requestId)) && !this.approvals.size) {
         this.activityAt = new Date().toISOString();
       }
     }
-    if (params?.threadId === this.threadId) {
+    if (eventThreadId === this.threadId) {
       if (message.method === 'thread/settings/updated') {
         this.settings = params.threadSettings; this.revision++;
         const verification = this.verification;
@@ -260,23 +335,66 @@ export class ManualCodexSession {
           else verification.reject(unavailable('Codex reported a different effective policy. The preference was not changed.'));
         }
       }
-      if (message.method === 'turn/started') { this.activeTurnId = params.turn?.id; this.active = true; this.providerRetry = false; this.clearApprovals(); this.activityAt = new Date().toISOString(); this.bindHistory(); }
+      if (message.method === 'turn/started') { this.activeTurnId = params.turn?.id ?? params.turnId ?? params.turn_id; this.active = true; this.providerRetry = false; this.clearApprovals(); this.activityAt = new Date().toISOString(); this.bindHistory(); }
       if (message.method === 'turn/completed') { this.activeTurnId = undefined; this.active = false; this.hasCompletedTurn = true; this.providerRetry = false; this.clearApprovals(); this.activityAt = new Date().toISOString(); this.bindHistory(); }
-      if (message.method === 'error' && params.willRetry) this.providerRetry = true;
+      if (message.method === 'error') {
+        if (params?.willRetry) {
+          this.providerRetry = true;
+        } else {
+          this.active = false;
+          this.activeTurnId = undefined;
+          this.providerRetry = false;
+          this.clearApprovals();
+          this.activityAt = new Date().toISOString();
+        }
+      }
       if (message.method === 'thread/status/changed') {
+        const wasActive = this.active;
         this.active = params.status?.type === 'active';
         if (!this.active) {
           this.activeTurnId = undefined;
           this.providerRetry = false;
           this.clearApprovals();
-        } else if (Array.isArray(params.status?.activeFlags) && !params.status.activeFlags.includes('waitingOnApproval')) {
+        } else if (Array.isArray(params.status?.activeFlags) && !params.status.activeFlags.some((flag: unknown) => typeof flag === 'string' && flag.startsWith('waitingOn'))) {
           this.clearApprovals();
         }
+        if (this.active !== wasActive) {
+          this.activityAt = new Date().toISOString();
+        }
       }
-      if (message.method === 'thread/closed') { this.activeTurnId = undefined; this.settings = undefined; this.active = false; this.providerRetry = false; this.clearApprovals(); this.generation++; }
-      if (message.id !== undefined && message.method?.includes('requestApproval')) { this.approvals.add(JSON.stringify(message.id)); this.activityAt = new Date().toISOString(); }
+      if (message.method === 'thread/closed') { this.activeTurnId = undefined; this.settings = undefined; this.active = false; this.providerRetry = false; this.clearApprovals(); this.threadClosed = true; this.generation++; }
+      if (message.id !== undefined && typeof message.method === 'string' && (
+        message.method.includes('requestApproval')
+        || message.method.includes('requestUserInput')
+        || message.method.includes('elicitation')
+      )) {
+        this.approvals.add(JSON.stringify(message.id));
+        this.activityAt = new Date().toISOString();
+      }
     }
     this.sendClient(message, frame);
+  }
+  private redactDiagnostic(text: string): string {
+    return redactSecrets(text)
+      .replace(/(?:Bearer|Basic)\s+[A-Za-z0-9._\-+/=]+/gi, '[REDACTED]')
+      .replace(/\b(?:sk|ghp|gho|ghs|ghu|github_pat|xox[baprs])-[A-Za-z0-9_-]{8,}\b/g, '[REDACTED]')
+      .replace(/\b(?:ghp|gho|ghs|ghu|github_pat)_[A-Za-z0-9_]{12,}\b/g, '[REDACTED]')
+      .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, '[REDACTED]')
+      .replace(/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED]')
+      .replace(/:\/\/[^/\s:@]+:[^/\s@]+@/g, '://[REDACTED]@')
+      .replace(/([?&](?:key|api_key|apikey|token|access_token|secret|password)=)[^&\s"'<>]+/gi, '$1[REDACTED]')
+      .replace(/(["']?(?:token|secret|password|passwd|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|authorization)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)/gi, '$1[REDACTED]')
+      .replace(/[\x00-\x1f\x7f]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 200);
+  }
+  private recordDiagnostic(source: 'stdout' | 'stderr', text: string): void {
+    const redacted = this.redactDiagnostic(text);
+    if (!redacted) return;
+    this.diagnostics.push(`[${source}] ${redacted}`);
+    if (this.diagnostics.length > 20) this.diagnostics.shift();
+    if (source === 'stderr') this.lastStderr = redacted;
   }
   private clearApprovals(): void {
     if (!this.approvals.size) return;
@@ -284,12 +402,20 @@ export class ManualCodexSession {
     this.activityAt = new Date().toISOString();
   }
   private bindHistory(): void {
-    if (!this.threadId || this.bindingPending || this.closed) return;
+    if (!this.threadId || this.closed) return;
+    if (this.bindingPending) { this.bindDirty = true; return; }
     const id = this.threadId;
     this.bindingPending = true;
+    this.bindDirty = false;
     void this.rpc('thread/read', {threadId:id, includeTurns:false}).then(result => {
       if (result.thread?.id === id && typeof result.thread.path === 'string') this.options.onThread(id, result.thread.path);
-    }).catch(() => {}).finally(() => {this.bindingPending = false;});
+    }).catch(() => {}).finally(() => {
+      this.bindingPending = false;
+      if (this.bindDirty && !this.closed && this.threadId) {
+        this.bindDirty = false;
+        this.bindHistory();
+      }
+    });
   }
   private rpc(method: string, params: Json): Promise<any> {
     const id = `atris-${randomUUID()}`;
@@ -311,7 +437,8 @@ export class ManualCodexSession {
       policy:this.settings ? {sandbox:this.settings.sandboxPolicy?.type, approval:this.settings.approvalPolicy, reviewer:this.settings.approvalsReviewer, cwd:this.settings.cwd} : undefined};
   }
   activity(): {state: string; at: string; steerTurnId?: string} {
-    return {state:this.approvals.size ? 'attention' : this.active ? 'working' : this.hasCompletedTurn ? 'completed' : this.initialized ? 'ready' : 'unknown', at:this.activityAt,
+    const ready = this.initialized && Boolean(this.threadId) && Boolean(this.settings) && !this.ambiguous;
+    return {state:this.approvals.size ? 'attention' : this.active ? 'working' : this.hasCompletedTurn ? 'completed' : ready ? 'ready' : 'unknown', at:this.activityAt,
       ...(this.active && this.activeTurnId && !this.approvals.size && !this.ambiguous && !this.applying ? {steerTurnId:this.activeTurnId} : {})};
   }
   async steer(text: string, expectedTurnId: string): Promise<void> {
@@ -323,7 +450,7 @@ export class ManualCodexSession {
       threadId: this.threadId, expectedTurnId,
       input: [{ type: 'text', text, text_elements: [] }],
     });
-    if (result?.turnId !== expectedTurnId) throw unavailable('Codex did not confirm delivery. Check Code before retrying.');
+    if ((result?.turnId ?? result?.turn_id) !== expectedTurnId) throw unavailable('Codex did not confirm delivery. Check Code before retrying.');
   }
   async apply(input: {
     mode: unknown;

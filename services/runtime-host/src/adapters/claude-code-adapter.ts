@@ -43,6 +43,7 @@ import {
 import { findExecutable, getHelpText, redactSecrets, runCommand, runtimeProfileEnv, sanitizedChildEnv, spawnHidden, terminateProcessTree } from '../runtime-utils';
 
 const MAX_AUTH_OUTPUT_CHARS = 32_768;
+const MAX_TURN_OUTPUT_CHARS = 512 * 1024;
 const MAX_STREAM_BUFFER_CHARS = 2 * 1024 * 1024;
 
 interface PendingAuth {
@@ -151,6 +152,7 @@ export class ClaudeCodeAdapter extends BaseRuntimeAdapter {
     controlPlaneKey: string;
   }>();
   private toolNamesBySession = new Map<string, Map<string, string>>();
+  private accumulatedTextBySession = new Map<string, string>();
   private terminalSessions = new Set<string>();
   private supportsAutoModeByProfile = new Map<string, boolean>();
 
@@ -404,13 +406,16 @@ export class ClaudeCodeAdapter extends BaseRuntimeAdapter {
     try {
       const result = await runCommand('claude', ['auth', 'status'], { env: this.env(profileId), timeoutMs: 10_000 });
       const text = result.stdout.trim();
-      if (!text) return 'connected';
+      if (!text) return 'login_required';
       try {
         const status = JSON.parse(text);
-        const loggedIn = status.loggedIn ?? status.authenticated ?? (typeof status.status === 'string' ? status.status === 'logged_in' : true);
-        return loggedIn ? 'connected' : 'login_required';
+        if (!status || typeof status !== 'object' || Array.isArray(status)) return 'login_required';
+        if (typeof status.loggedIn === 'boolean') return status.loggedIn ? 'connected' : 'login_required';
+        if (typeof status.authenticated === 'boolean') return status.authenticated ? 'connected' : 'login_required';
+        if (typeof status.status === 'string') return status.status === 'logged_in' ? 'connected' : 'login_required';
+        return 'login_required';
       } catch {
-        return 'connected';
+        return 'login_required';
       }
     } catch {
       return 'login_required';
@@ -625,6 +630,7 @@ export class ClaudeCodeAdapter extends BaseRuntimeAdapter {
       controlPlaneKey,
     });
     this.toolNamesBySession.set(sessionId, new Map());
+    this.accumulatedTextBySession.delete(sessionId);
     this.terminalSessions.delete(sessionId);
     this.registerProcess(sessionId, child);
     this.emitEvent({ id: crypto.randomUUID(), type: 'agent_started', missionId: options.missionId, agentInstanceId: sessionId, role: String(options.role || 'builder'), model: options.model || 'Claude default', timestamp: new Date().toISOString() });
@@ -632,13 +638,22 @@ export class ClaudeCodeAdapter extends BaseRuntimeAdapter {
     const stdoutDecoder = new StringDecoder('utf8');
     const stderrDecoder = new StringDecoder('utf8');
     let buffer = '';
+    let droppingOversizedLine = false;
     let finalized = false;
     const finalizeSession = (exitCode: number | null, spawnError?: string) => {
       if (finalized) return;
       finalized = true;
       const tail = stdoutDecoder.end();
-      if (tail) buffer += tail;
-      if (buffer.trim()) this.handleStreamLine(sessionId, buffer);
+      if (tail && !droppingOversizedLine) {
+        if (buffer.length + tail.length <= MAX_STREAM_BUFFER_CHARS) {
+          buffer += tail;
+        } else {
+          droppingOversizedLine = true;
+          buffer = '';
+          this.emitAgentError(sessionId, `Claude Code stdout line exceeded ${MAX_STREAM_BUFFER_CHARS} chars and was dropped.`);
+        }
+      }
+      if (!droppingOversizedLine && buffer.trim()) this.handleStreamLine(sessionId, buffer.replace(/\r$/, ''));
       const stderrTail = stderrDecoder.end();
       if (stderrTail.trim() && !this.isSessionCancelled(sessionId)) {
         this.emitAgentError(sessionId, redactSecrets(stderrTail));
@@ -657,8 +672,26 @@ export class ClaudeCodeAdapter extends BaseRuntimeAdapter {
         } else if (exitCode !== 0) {
           this.terminalSessions.add(sessionId);
           this.emitFailure(sessionId, `Claude Code exited with code ${exitCode}`, exitCode);
+        } else {
+          this.terminalSessions.add(sessionId);
+          const streamed = this.accumulatedTextBySession.get(sessionId);
+          const context = this.sessionContext.get(sessionId);
+          if (streamed && context) {
+            this.emitEvent({
+              id: crypto.randomUUID(),
+              type: 'task_completed',
+              missionId: context.missionId,
+              taskId: context.taskId,
+              agentInstanceId: sessionId,
+              result: redactSecrets(streamed),
+              timestamp: new Date().toISOString(),
+            });
+          } else {
+            this.emitFailure(sessionId, 'Claude Code exited without emitting a result event.', exitCode);
+          }
         }
       }
+      this.accumulatedTextBySession.delete(sessionId);
       this.terminalSessions.delete(sessionId);
       this.clearSessionCancellation(sessionId);
       this.sessionContext.delete(sessionId);
@@ -666,13 +699,33 @@ export class ClaudeCodeAdapter extends BaseRuntimeAdapter {
 
     child.stdout?.on('data', (chunk: Buffer) => {
       if (this.isSessionCancelled(sessionId)) return;
-      buffer += stdoutDecoder.write(chunk);
-      const lines = buffer.split(/\r?\n/);
-      buffer = lines.pop() || '';
-      if (buffer.length > MAX_STREAM_BUFFER_CHARS) {
-        buffer = buffer.slice(-MAX_STREAM_BUFFER_CHARS);
+      let combined = buffer + stdoutDecoder.write(chunk);
+      buffer = '';
+      while (combined.length > 0) {
+        const newlineIdx = combined.indexOf('\n');
+        if (newlineIdx === -1) {
+          if (droppingOversizedLine) return;
+          if (combined.length > MAX_STREAM_BUFFER_CHARS) {
+            droppingOversizedLine = true;
+            this.emitAgentError(sessionId, `Claude Code stdout line exceeded ${MAX_STREAM_BUFFER_CHARS} chars and was dropped.`);
+            return;
+          }
+          buffer = combined;
+          return;
+        }
+        let rawLine = combined.slice(0, newlineIdx);
+        combined = combined.slice(newlineIdx + 1);
+        if (rawLine.endsWith('\r')) rawLine = rawLine.slice(0, -1);
+        if (droppingOversizedLine) {
+          droppingOversizedLine = false;
+          continue;
+        }
+        if (rawLine.length > MAX_STREAM_BUFFER_CHARS) {
+          this.emitAgentError(sessionId, `Claude Code stdout line exceeded ${MAX_STREAM_BUFFER_CHARS} chars and was dropped.`);
+          continue;
+        }
+        this.handleStreamLine(sessionId, rawLine);
       }
-      for (const line of lines) this.handleStreamLine(sessionId, line);
     });
     child.stderr?.on('data', (chunk: Buffer) => {
       if (this.isSessionCancelled(sessionId)) return;
@@ -709,10 +762,27 @@ export class ClaudeCodeAdapter extends BaseRuntimeAdapter {
       });
     }
     if (message.type === 'assistant') {
-      const blocks = message.message?.content || message.content || [];
-      for (const block of Array.isArray(blocks) ? blocks : []) {
-        if (block.type === 'text' && block.text) this.emitEvent({ id: crypto.randomUUID(), type: 'text_delta', missionId: context.missionId, agentInstanceId: sessionId, content: block.text, timestamp });
-        if ((block.type === 'thinking' || block.type === 'reasoning') && block.thinking) this.emitEvent({ id: crypto.randomUUID(), type: 'agent_thought', missionId: context.missionId, taskId: context.taskId, agentInstanceId: sessionId, thought: block.thinking, timestamp });
+      const rawContent = message.message?.content ?? message.content;
+      const blocks = typeof rawContent === 'string'
+        ? (rawContent ? [{ type: 'text', text: rawContent }] : [])
+        : (Array.isArray(rawContent) ? rawContent : []);
+      for (const block of blocks) {
+        if (!block || typeof block !== 'object') continue;
+        if (block.type === 'text' && block.text) {
+          const prev = this.accumulatedTextBySession.get(sessionId) || '';
+          if (prev.length < MAX_TURN_OUTPUT_CHARS) {
+            const next = prev + block.text;
+            this.accumulatedTextBySession.set(
+              sessionId,
+              next.length <= MAX_TURN_OUTPUT_CHARS ? next : next.slice(0, MAX_TURN_OUTPUT_CHARS),
+            );
+          }
+          this.emitEvent({ id: crypto.randomUUID(), type: 'text_delta', missionId: context.missionId, agentInstanceId: sessionId, content: block.text, timestamp });
+        }
+        const thoughtText = block.thinking ?? block.reasoning ?? block.text;
+        if ((block.type === 'thinking' || block.type === 'reasoning') && thoughtText) {
+          this.emitEvent({ id: crypto.randomUUID(), type: 'agent_thought', missionId: context.missionId, taskId: context.taskId, agentInstanceId: sessionId, thought: thoughtText, timestamp });
+        }
         if (block.type === 'tool_use') {
           const toolCallId = identifierValue(block.id);
           const toolName = stringValue(block.name) || 'tool';
@@ -735,8 +805,9 @@ export class ClaudeCodeAdapter extends BaseRuntimeAdapter {
         }
       }
     } else if (message.type === 'user') {
-      for (const block of message.message?.content || []) {
-        if (block.type === 'tool_result') {
+      const userContent = message.message?.content;
+      for (const block of Array.isArray(userContent) ? userContent : []) {
+        if (block && typeof block === 'object' && block.type === 'tool_result') {
           const toolCallId = identifierValue(block.tool_use_id);
           const toolName = (toolCallId ? this.toolNamesBySession.get(sessionId)?.get(toolCallId) : undefined)
             || stringValue(block.name, block.tool_name)
@@ -759,8 +830,24 @@ export class ClaudeCodeAdapter extends BaseRuntimeAdapter {
       if (this.terminalSessions.has(sessionId) || this.isSessionCancelled(sessionId)) return;
       this.terminalSessions.add(sessionId);
       this.recordProviderUsage(sessionId, message);
-      if (message.is_error || message.subtype === 'error') this.emitFailure(sessionId, message.result || message.error || 'Claude run failed');
-      else this.emitEvent({ id: crypto.randomUUID(), type: 'task_completed', missionId: context.missionId, taskId: context.taskId, agentInstanceId: sessionId, result: message.result || 'Claude task completed', timestamp });
+      const isFailure = Boolean(message.is_error)
+        || (typeof message.subtype === 'string' && message.subtype.startsWith('error'))
+        || Boolean(message.error);
+      if (isFailure) {
+        const rawErr = message.result ?? message.error;
+        const errText = typeof rawErr === 'string'
+          ? rawErr
+          : (rawErr && typeof rawErr === 'object' && typeof rawErr.message === 'string'
+            ? rawErr.message
+            : (rawErr !== undefined ? JSON.stringify(rawErr) : 'Claude run failed'));
+        this.emitFailure(sessionId, errText || 'Claude run failed');
+      } else {
+        const streamed = this.accumulatedTextBySession.get(sessionId) || '';
+        const finalResult = (typeof message.result === 'string' && message.result)
+          ? redactSecrets(message.result)
+          : redactSecrets(streamed);
+        this.emitEvent({ id: crypto.randomUUID(), type: 'task_completed', missionId: context.missionId, taskId: context.taskId, agentInstanceId: sessionId, result: finalResult, timestamp });
+      }
     }
   }
 

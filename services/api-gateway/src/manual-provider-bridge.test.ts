@@ -5,7 +5,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { ManualProviderBridge, parseCodexManualTranscript } from './manual-provider-bridge';
+import { ManualProviderBridge, parseCodexManualTranscript, readTail } from './manual-provider-bridge';
 import type { ManualAgent } from './manual-conversations';
 import { CODEX_PERMISSION_MODES } from '@atris-agent-code/domain';
 import { codexPermissionArgs } from './manual-codex-permissions';
@@ -240,5 +240,43 @@ try {
   assert.equal(bridge.activity(openAgent).state,'unknown','Restart does not reuse a previous turn notification');
   assert.deepEqual(bridge.autoApprove(openAgent),{available:false,enabled:false}, 'A restarted TUI never inherits a stale permission indicator');
   assert.equal(pathToFileURL(script).protocol,'file:');
+  // Regression: readTail skips partial lead line when truncated
+  {
+    const tailFile = path.join(temporary, 'tail-truncate.jsonl');
+    fs.writeFileSync(tailFile, 'FIRST_PARTIAL_LINE_THAT_IS_LONG\n{"ok":true}\n', 'utf8');
+    const tail = readTail(tailFile, 16);
+    assert.equal(tail.truncated, true);
+    assert.equal(tail.source.trim(), '{"ok":true}');
+  }
+
+  // Regression: Claude activity handles PostToolUseFailure / StopFailure / SessionEnd and skips completed tool_use in attention summary
+  {
+    const claudeRoot = path.join(temporary, 'claude-reg');
+    const projDir = path.join(claudeRoot, 'projects', 'p1');
+    fs.mkdirSync(projDir, { recursive: true });
+    const cSess = randomUUID();
+    const cTranscript = path.join(projDir, `${cSess}.jsonl`);
+    fs.writeFileSync(cTranscript, [
+      JSON.stringify({ sessionId: cSess, message: { content: [{ type: 'tool_use', id: 'tu_done', name: 'Bash', input: {} }] } }),
+      JSON.stringify({ sessionId: cSess, message: { content: [{ type: 'tool_result', tool_use_id: 'tu_done' }] } }),
+      JSON.stringify({ sessionId: cSess, message: { content: [{ type: 'tool_use', id: 'tu_open', name: 'Edit', input: {} }] } }),
+    ].join('\n') + '\n');
+    const cAgent: ManualAgent = { ...openAgent, id: randomUUID(), runtimeType: 'claude_code', providerSessionId: cSess, configDir: claudeRoot, sharedProfile: false };
+    const cDir = path.join(temporary, 'manual-sessions', cAgent.id);
+    fs.mkdirSync(cDir, { recursive: true });
+    const now = Date.now();
+    fs.writeFileSync(path.join(cDir, 'bindings.jsonl'), [
+      JSON.stringify({ sessionId: cSess, transcriptPath: cTranscript, event: 'PermissionRequest', at: new Date(now).toISOString() }),
+    ].join('\n') + '\n');
+    assert.equal(bridge.activity(cAgent).state, 'attention');
+    assert.equal(bridge.agentActivitySummary(cAgent).attentionPreview, 'Permission requested: Edit');
+    fs.appendFileSync(path.join(cDir, 'bindings.jsonl'), JSON.stringify({ sessionId: cSess, transcriptPath: cTranscript, event: 'PostToolUseFailure', at: new Date(now + 1000).toISOString() }) + '\n');
+    assert.equal(bridge.activity(cAgent).state, 'working');
+    fs.appendFileSync(path.join(cDir, 'bindings.jsonl'), JSON.stringify({ sessionId: cSess, transcriptPath: cTranscript, event: 'StopFailure', at: new Date(now + 2000).toISOString() }) + '\n');
+    assert.equal(bridge.activity(cAgent).state, 'completed');
+    fs.appendFileSync(path.join(cDir, 'bindings.jsonl'), JSON.stringify({ sessionId: cSess, transcriptPath: cTranscript, event: 'SessionEnd', at: new Date(now + 3000).toISOString() }) + '\n');
+    assert.equal(bridge.activity(cAgent).state, 'ready');
+  }
+
   console.log('Codex hook binding, transcript isolation, resume and OpenCode plugin regression tests passed.');
 } finally { fs.rmSync(temporary,{recursive:true,force:true}); }

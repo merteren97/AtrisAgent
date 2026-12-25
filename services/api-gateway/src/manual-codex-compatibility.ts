@@ -12,11 +12,23 @@ export async function verifyManualCodexCompatibility(executable: string, command
   }
   const probe = async (args: string[]) => {
     try {
-      const result = await command(executable, args, {timeoutMs:5000});
-      if (result.exitCode !== 0) throw new Error('Probe failed');
+      const result = await command(executable, args, {timeoutMs:10000});
+      if (result.exitCode !== 0) {
+        const detail = typeof result.exitCode === 'number' ? `exit code ${result.exitCode}` : 'non-zero exit';
+        throw incompatible(`Could not verify Codex CLI ${args.join(' ')} (${detail}). Reconnect the Codex installation in Accounts and retry.`);
+      }
       return result.stdout;
-    } catch {
-      throw incompatible(`Could not verify Codex CLI ${args.join(' ')}. Reconnect the Codex installation in Accounts and retry.`);
+    } catch (error) {
+      if ((error as {status?: number})?.status === 400) throw error;
+      const message = error instanceof Error ? error.message : String(error ?? '');
+      const reason = /timed?\s*out|timeout|ETIMEDOUT/i.test(message)
+        ? 'timed out'
+        : /ENOENT|not found/i.test(message)
+          ? 'executable not found'
+          : /EACCES|EPERM|permission/i.test(message)
+            ? 'permission denied'
+            : 'probe failed';
+      throw incompatible(`Could not verify Codex CLI ${args.join(' ')} (${reason}). Reconnect the Codex installation in Accounts and retry.`);
     }
   };
   const help = await probe(['--help']);

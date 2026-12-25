@@ -1249,6 +1249,63 @@ try {
       configureRuntimeControlPlaneBridge(undefined);
     }
   }
+
+  // Claude Code regression tests: exitCode===0 without result event, error subtype/object, empty result,
+  // user content array guard, string assistant content, reasoning field.
+  {
+    const bus = new LocalEventBus();
+    const events: any[] = [];
+    bus.on('*', (e) => { events.push(e); });
+
+    let mode: 'no-output' | 'streamed-only' | 'error-subtype' | 'empty-result' = 'no-output';
+    const claude = new ClaudeCodeAdapter(bus, (() => {
+      const child = new MockChildProcess();
+      queueMicrotask(() => {
+        if (mode === 'streamed-only') {
+          child.sendJson({ type: 'assistant', message: { content: 'Streamed text' } });
+          child.sendJson({ type: 'assistant', message: { content: [{ type: 'reasoning', reasoning: 'Thought text' }] } });
+          child.sendJson({ type: 'user', message: { content: 'not-an-array' } });
+        } else if (mode === 'error-subtype') {
+          child.sendJson({ type: 'result', subtype: 'error_max_turns', error: { message: 'hit max turns' } });
+        } else if (mode === 'empty-result') {
+          child.sendJson({ type: 'assistant', message: { content: [{ type: 'text', text: 'Final answer' }] } });
+          child.sendJson({ type: 'result', subtype: 'success', result: '' });
+        }
+        child.emit('close', 0, null);
+      });
+      return child as unknown as ChildProcess;
+    }) as any);
+    claude.probeCapabilities = async () => ({
+      structuredEventStreaming: true, sessionResume: true, modelSelection: true,
+      reasoningControl: true, toolCallEvents: true, interactiveApproval: false,
+      usageInfo: true, cancellation: true, worktreeAwareness: true,
+      headlessAuth: true, nativeSubAgent: true,
+    });
+
+    mode = 'no-output';
+    await claude.spawnAgent({ sessionId: 'cc-reg-1', missionId: 'm', taskId: 't1', prompt: 'hi', role: 'builder', cwd: tempRoot, enableCoordinationMcp: false });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.ok(events.some((e) => e.agentInstanceId === 'cc-reg-1' && e.type === 'task_failed' && e.error.includes('without emitting a result event')));
+
+    mode = 'streamed-only';
+    await claude.spawnAgent({ sessionId: 'cc-reg-2', missionId: 'm', taskId: 't2', prompt: 'hi', role: 'builder', cwd: tempRoot, enableCoordinationMcp: false });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.ok(events.some((e) => e.agentInstanceId === 'cc-reg-2' && e.type === 'task_completed' && e.result === 'Streamed text'));
+    assert.ok(events.some((e) => e.agentInstanceId === 'cc-reg-2' && e.type === 'agent_thought' && e.thought === 'Thought text'));
+
+    mode = 'error-subtype';
+    await claude.spawnAgent({ sessionId: 'cc-reg-3', missionId: 'm', taskId: 't3', prompt: 'hi', role: 'builder', cwd: tempRoot, enableCoordinationMcp: false });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.ok(events.some((e) => e.agentInstanceId === 'cc-reg-3' && e.type === 'task_failed' && e.error.includes('hit max turns')));
+
+    mode = 'empty-result';
+    await claude.spawnAgent({ sessionId: 'cc-reg-4', missionId: 'm', taskId: 't4', prompt: 'hi', role: 'builder', cwd: tempRoot, enableCoordinationMcp: false });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.ok(events.some((e) => e.agentInstanceId === 'cc-reg-4' && e.type === 'task_completed' && e.result === 'Final answer'));
+
+    await claude.shutdown();
+    console.log('[PASS] Claude Code regression tests (exit 0 without result, error subtype, empty result, string/reasoning content)');
+  }
 } finally {
   try { fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* ignore Windows EBUSY */ }
 }

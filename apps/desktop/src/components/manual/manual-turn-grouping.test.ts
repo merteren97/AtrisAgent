@@ -423,6 +423,27 @@ test('prepending an older message from the same assistant turn preserves anchor 
   assert.equal(secondRender.keys[1], firstRender.keys[0], 'React render key stays identical across pagination prepend');
 });
 
+test('resolveStableTurnKeys never produces duplicate keys when a single turn splits in two', () => {
+  const combined: ManualMessage[] = [
+    { id: 'a1', role: 'assistant', thinking: 'Step 1', tools: [tool('t1', 'read_file')], text: 'Working...' },
+    { id: 'a2', role: 'assistant', text: 'Done.' },
+  ];
+  const initialTurns = groupManualMessagesIntoTurns(combined);
+  assert.equal(initialTurns.length, 1);
+  const initialKeys = resolveStableTurnKeys(initialTurns, new Map());
+
+  // Same firstMessageId (a1) and lastMessageId (a2) now split by a user/tool/question boundary.
+  const split: ManualMessage[] = [
+    { id: 'a1', role: 'assistant', thinking: 'Step 1', tools: [tool('t1', 'read_file')], text: 'Working...' },
+    { id: 't-mid', role: 'tool', toolName: 'ask_question', text: 'Mid-turn boundary' },
+    { id: 'a2', role: 'assistant', text: 'Done.' },
+  ];
+  const splitTurns = groupManualMessagesIntoTurns(split);
+  assert.equal(splitTurns.length, 3);
+  const splitKeys = resolveStableTurnKeys(splitTurns, initialKeys.nextMap);
+  assert.equal(new Set(splitKeys.keys).size, splitKeys.keys.length, 'Split turns must have unique React keys');
+});
+
 test('TurnProcessView localizes normalized tool summaries in Turkish while preserving explicit model toolSummary', () => {
   const expectedToolKeys = [
     'tool.plan',

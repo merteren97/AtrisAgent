@@ -18,6 +18,8 @@ assert.throws(() => addManualFiles(Array.from({ length: MAX_ATTACHMENTS }, (_, i
 assert.throws(() => addManualFiles([file('large.png', MAX_ATTACHMENT_SIZE)], [file('another.png', MAX_ATTACHMENT_SIZE), file('third.png', MAX_ATTACHMENT_SIZE)]), /25 MB/);
 const sent = 'Inspect this\n\nAttached files (read these local paths to inspect their contents, including images):\n- "screen.png": "C:\\\\Temp\\\\abc.png"';
 assert.deepEqual(displayManualPrompt(sent), {text:'Inspect this', attachments:[{name:'screen.png',path:'C:\\Temp\\abc.png'}]});
+const sentCrlf = 'Inspect this\r\n\r\nAttached files (read these local paths to inspect their contents, including images):\r\n- "screen.png": "C:\\\\Temp\\\\abc.png"\r\n';
+assert.deepEqual(displayManualPrompt(sentCrlf), {text:'Inspect this', attachments:[{name:'screen.png',path:'C:\\Temp\\abc.png'}]}, 'handles CRLF line endings');
 assert.deepEqual(displayManualPrompt('Inspect this\n\nAttached files (read these local paths to inspect their contents, including images):\n- invalid'), {text:'Inspect this\n\nAttached files (read these local paths to inspect their contents, including images):\n- invalid', attachments:[]});
 const generated = 'Screens: [Light](AtrisAgent/landing-app-parity-light.png) · ![Dark](AtrisAgent/landing-app-parity-dark.PNG) · [Hub](AtrisHub/atrisagent-hub-light.png)';
 assert.deepEqual(assistantProjectImages(generated), [

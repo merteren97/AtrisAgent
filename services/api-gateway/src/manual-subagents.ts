@@ -1550,12 +1550,15 @@ export class ManualSubagentManager {
           sub.updatedAt = new Date().toISOString();
           this.schedulePersist(state.parentAgentId);
         }
-      } else if (event.type === 'tool_call_started') {
-        const toolId = event.toolCallId || `${sessionId}:tool:${toolMap.size + 1}`;
-        const { toolKind, labelKey, labelParams, summary, target, detail } = summarizeToolStart(event.toolName, event.args);
+      } else if (event.type === 'tool_call_started' || (event.type as string) === 'agent_tool_call') {
+        const toolEvent = event as any;
+        const toolName = String(toolEvent.toolName || toolEvent.tool || 'Tool');
+        const toolArgs = toolEvent.args ?? toolEvent.input;
+        const toolId = String(toolEvent.toolCallId || `${sessionId}:tool:${toolMap.size + 1}`);
+        const { toolKind, labelKey, labelParams, summary, target, detail } = summarizeToolStart(toolName, toolArgs);
         toolMap.set(toolId, {
           id: toolId,
-          name: event.toolName,
+          name: toolName,
           summary,
           toolKind,
           labelKey,
@@ -1566,6 +1569,12 @@ export class ManualSubagentManager {
         });
         syncAssistantTools();
         sub.statusMessage = sanitizePublicText(summary, 160);
+        sub.updatedAt = new Date().toISOString();
+        this.schedulePersist(state.parentAgentId);
+      } else if ((event.type as string) === 'agent_error') {
+        const errEvent = event as any;
+        const rawErr = errEvent.error ?? errEvent.message ?? 'Agent error';
+        sub.statusMessage = sanitizePublicText(String(rawErr), 160);
         sub.updatedAt = new Date().toISOString();
         this.schedulePersist(state.parentAgentId);
       } else if (event.type === 'tool_call_completed') {
@@ -1734,7 +1743,12 @@ export class ManualSubagentManager {
         const id=nativeQuestions.get(event.requestId);
         if(id) this.exchange.dismissNative(communication,id);
       } else if (event.type === 'task_completed') {
-        finalize({ status: 'completed', resultText: event.result || streamedText });
+        const rawResult = typeof event.result === 'string' ? event.result.trim() : '';
+        const isGenericPlaceholder = rawResult === 'Claude task completed' || rawResult === 'Antigravity task completed';
+        const resultText = streamedText.trim() && isGenericPlaceholder
+          ? streamedText
+          : (event.result || streamedText);
+        finalize({ status: 'completed', resultText });
       } else if (event.type === 'task_failed') {
         finalize({ status: 'failed', error: event.error || 'Subagent task failed.' });
       }

@@ -619,11 +619,11 @@ function extractMcpSubagentConversationId(
 
 function userRequestText(content: string): string {
   // The CLI records a prompt envelope, not just what was typed. Only unwrap a
-  // complete envelope with recognized trailing metadata; never strip arbitrary
-  // XML/Markdown from a user's request or from an assistant's response.
+  // complete envelope with self-contained trailing metadata tags; never strip
+  // arbitrary XML/Markdown from a user's request or from an assistant's response.
   const envelope = /^\s*<USER_REQUEST>\s*\n?([\s\S]*)<\/USER_REQUEST>([\s\S]*)$/.exec(content);
   if (!envelope) return content;
-  const metadata = /\s*<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|USERSETTINGSCHANGE)>[\s\S]*?<\/\1>\s*/y;
+  const metadata = /\s*<([A-Z][A-Z0-9_]*)(?:\s[^>]*)?>[\s\S]*?<\/\1>\s*/y;
   const suffix = envelope[2];
   let offset = 0;
   while (suffix.slice(offset).trim()) {
@@ -1134,13 +1134,68 @@ function parseTranscriptInternal(source: string, sessionId: string): ParsedTrans
   }
 
   const sortedSteps = [...steps.entries()].sort(([a], [b]) => a - b);
+  const candidateExplicitCallId = (candidate: any): string | undefined => {
+    if (typeof candidate?.tool_call_id === 'string' && candidate.tool_call_id.trim()) return candidate.tool_call_id.trim();
+    if (typeof candidate?.call_id === 'string' && candidate.call_id.trim()) return candidate.call_id.trim();
+    if (typeof candidate?.id === 'string' && candidate.id.trim()) return candidate.id.trim();
+    return undefined;
+  };
+  const resolveToolResultStep = (stepIdx: number, call: any, callIdx: number, usedResultSteps: Set<number>): any => {
+    const callId = typeof call?.id === 'string' && call.id.trim()
+      ? call.id.trim()
+      : typeof call?.tool_call_id === 'string' && call.tool_call_id.trim()
+        ? call.tool_call_id.trim()
+        : undefined;
+    const isCompatibleCandidate = (candidate: any): boolean => {
+      if (!callId) return true;
+      const candidateCallId = candidateExplicitCallId(candidate);
+      return !candidateCallId || candidateCallId === callId;
+    };
+    if (callId) {
+      for (const [candidateIdx, candidate] of sortedSteps) {
+        if (candidateIdx <= stepIdx || candidate?.type !== 'GENERIC' || usedResultSteps.has(candidateIdx)) continue;
+        const candidateCallId = candidateExplicitCallId(candidate);
+        if (candidateCallId && candidateCallId === callId) {
+          usedResultSteps.add(candidateIdx);
+          return candidate;
+        }
+      }
+    }
+    const parentMatched: Array<[number, any]> = [];
+    for (const [candidateIdx, candidate] of sortedSteps) {
+      if (candidateIdx <= stepIdx || candidate?.type !== 'GENERIC' || usedResultSteps.has(candidateIdx)) continue;
+      if (candidate.parent_step_index === stepIdx && isCompatibleCandidate(candidate)) {
+        parentMatched.push([candidateIdx, candidate]);
+      }
+    }
+    if (parentMatched.length > 0) {
+      const [candidateIdx, candidate] = parentMatched[0];
+      usedResultSteps.add(candidateIdx);
+      return candidate;
+    }
+    const direct = steps.get(stepIdx + 1 + callIdx);
+    if (direct?.type === 'GENERIC' && !usedResultSteps.has(stepIdx + 1 + callIdx) && isCompatibleCandidate(direct)) {
+      usedResultSteps.add(stepIdx + 1 + callIdx);
+      return direct;
+    }
+    for (const [candidateIdx, candidate] of sortedSteps) {
+      if (candidateIdx <= stepIdx || usedResultSteps.has(candidateIdx)) continue;
+      if (candidate?.type === 'PLANNER_RESPONSE' || candidate?.type === 'USER_INPUT') break;
+      if (candidate?.type === 'GENERIC' && isCompatibleCandidate(candidate)) {
+        usedResultSteps.add(candidateIdx);
+        return candidate;
+      }
+    }
+    return undefined;
+  };
+  const prePassUsedResults = new Set<number>();
   for (const [stepIdx, step] of sortedSteps) {
     if (step.type !== 'PLANNER_RESPONSE' || step.source !== 'MODEL' || !Array.isArray(step.tool_calls)) continue;
     step.tool_calls.forEach((call: any, callIdx: number) => {
       const name = typeof call?.name === 'string' ? call.name.trim() : '';
       const rawArgs = call?.args && typeof call.args === 'object' && !Array.isArray(call.args) ? call.args : {};
       const args = unwrapAntigravityArgsRecord(rawArgs);
-      const resultStep = steps.get(stepIdx + 1 + callIdx);
+      const resultStep = resolveToolResultStep(stepIdx, call, callIdx, prePassUsedResults);
       if (name === 'swarm') {
         const action = typeof args.action === 'string' ? args.action.trim().toLowerCase() : '';
         if (action === 'kill' && typeof args.name === 'string' && args.name.trim() && resultStep?.status !== 'ERROR') {
@@ -1172,6 +1227,7 @@ function parseTranscriptInternal(source: string, sessionId: string): ParsedTrans
 
   const messages: ManualMessage[] = [];
   const unresolvedQuestions = new Map<number, ManualQuestion[]>();
+  const usedResultSteps = new Set<number>();
   let hasRunningSubagent = false;
 
   for (const [stepIndex, item] of sortedSteps) {
@@ -1181,6 +1237,27 @@ function parseTranscriptInternal(source: string, sessionId: string): ParsedTrans
       if (!text.trim()) continue;
       unresolvedQuestions.clear();
       messages.push({ id: `${sessionId}:${stepIndex}`, role: 'user', text });
+      continue;
+    }
+
+    const itemStatus = String(item.status || '').toUpperCase();
+    const isCancelledStatus = (st: string) => st === 'CANCELLED' || st === 'CANCELED';
+
+    if (item.type === 'PLANNER_RESPONSE' && item.source === 'MODEL' && (itemStatus === 'ERROR' || isCancelledStatus(itemStatus))) {
+      const rawText = typeof item.content === 'string' ? item.content : '';
+      const errorText = typeof item.error === 'string' && item.error.trim() ? item.error.trim() : '';
+      const text = rawText.trim() || errorText;
+      if (text) {
+        unresolvedQuestions.clear();
+        const model = typeof item.model === 'string' && item.model.trim() ? item.model.trim() : undefined;
+        messages.push({
+          id: `${sessionId}:${stepIndex}`,
+          role: 'assistant',
+          text,
+          failed: true,
+          ...(model ? { model } : {}),
+        });
+      }
       continue;
     }
 
@@ -1214,9 +1291,9 @@ function parseTranscriptInternal(source: string, sessionId: string): ParsedTrans
         const toolName = typeof call?.name === 'string' && call.name.trim() ? call.name.trim() : 'Tool';
         const rawArgs = call?.args && typeof call.args === 'object' && !Array.isArray(call.args) ? call.args : {};
         const args = unwrapAntigravityArgsRecord(rawArgs);
-        const resultStepIndex = stepIndex + 1 + callIndex;
-        const candidateResult = steps.get(resultStepIndex);
-        const resultStep = candidateResult?.type === 'GENERIC' ? candidateResult : undefined;
+        const resultStep = resolveToolResultStep(stepIndex, call, callIndex, usedResultSteps);
+        const resultStatus = String(resultStep?.status || '').toUpperCase();
+        const isTerminalResult = resultStatus === 'DONE' || resultStatus === 'ERROR' || isCancelledStatus(resultStatus);
         const question = toolName === 'ask_question'
           ? parseAntigravityQuestions(args.questions, `${sessionId}:question:${stepIndex}:${callIndex}`)
           : undefined;
@@ -1255,7 +1332,7 @@ function parseTranscriptInternal(source: string, sessionId: string): ParsedTrans
               : undefined;
 
         let status: ManualToolItem['status'];
-        if (resultStep?.status === 'ERROR') {
+        if (resultStatus === 'ERROR' || isCancelledStatus(resultStatus)) {
           status = 'failed';
         } else if (toolName === 'invoke_subagent') {
           if ((subagentIdMatch && completedSubagents.has(subagentIdMatch.toLowerCase())) || hasLaterFinalPlannerResponse) {
@@ -1292,7 +1369,7 @@ function parseTranscriptInternal(source: string, sessionId: string): ParsedTrans
           }
         }
 
-        const safeOutput = resultStep && (resultStep.status === 'DONE' || resultStep.status === 'ERROR') && cleanedResultContent
+        const safeOutput = resultStep && isTerminalResult && cleanedResultContent
           ? sanitizePublicText(cleanedResultContent, 4000)
           : undefined;
         const toolId = typeof call?.id === 'string' && call.id.trim()
@@ -1318,16 +1395,16 @@ function parseTranscriptInternal(source: string, sessionId: string): ParsedTrans
           ...(question ? { question } : {}),
         });
 
-        if (resultStep && (resultStep.status === 'DONE' || resultStep.status === 'ERROR')) {
+        if (resultStep && isTerminalResult) {
           stepToolMessages.push({
             id: `${sessionId}:${resultStep.step_index}`,
             role: 'tool',
-            text: safeOutput || (resultStep.status === 'ERROR' ? 'Tool failed.' : 'Tool completed.'),
+            text: safeOutput || (isCancelledStatus(resultStatus) ? 'Tool cancelled.' : resultStatus === 'ERROR' ? 'Tool failed.' : 'Tool completed.'),
             toolName,
             toolUseId: toolId,
-            ...(status === 'running' ? {} : { failed: status === 'failed' || resultStep.status === 'ERROR' }),
+            ...(status === 'running' ? {} : { failed: status === 'failed' || resultStatus === 'ERROR' || isCancelledStatus(resultStatus) }),
           });
-          if (toolName === 'ask_question' && resultStep.status === 'DONE' && cleanedResultContent) {
+          if (toolName === 'ask_question' && resultStatus === 'DONE' && cleanedResultContent) {
             const parsedAnswers: Array<{ index: string; value: string }> = [];
             for (const rawLine of cleanedResultContent.replace(/\r/g, '').split('\n')) {
               const line = rawLine.trim();
@@ -1472,17 +1549,17 @@ export class ManualAntigravityBridge {
     let text: string;
     try {
       const stat = fs.lstatSync(log);
-      if (!stat.isFile() || stat.isSymbolicLink()) return;
+      if (!stat.isFile() || stat.isSymbolicLink()) return binding.sessionId;
       text = readTail(log,128*1024).source;
-    } catch { return; }
+    } catch { return binding.sessionId; }
     const ids = new Set([...text.matchAll(/\bCreated conversation ([a-f0-9-]{36})\b/gi)].map(match=>match[1].toLowerCase()).filter(id=>UUID.test(id)));
-    if (ids.size > 1) return; // Ambiguous log: never guess a root or subagent.
-    const discovered = [...ids][0];
+    if (!binding.sessionId && ids.size > 1) return; // Ambiguous log: never guess a root or subagent.
+    const discovered = ids.size === 1 ? [...ids][0] : undefined;
     if (discovered && binding.sessionId && discovered !== binding.sessionId.toLowerCase()) return;
-    const sessionId = discovered || binding.sessionId;
+    const sessionId = binding.sessionId || discovered;
     if (discovered && !binding.sessionId) {
       // Keep the exact binding after bounded logs rotate beyond the creation event.
-      this.writeBinding(agent,{...binding,sessionId});
+      this.writeBinding(agent,{...binding,sessionId:discovered});
     }
     return sessionId;
   }
@@ -1907,7 +1984,11 @@ export class ManualAntigravityBridge {
       return { state: 'completed', at };
     }
 
-    return { state: 'working', at };
+    if (latestStep?.type === 'USER_INPUT' || latestStep?.type === 'PLANNER_RESPONSE') {
+      return { state: 'working', at };
+    }
+
+    return { state: 'unknown', at };
   }
 
   private resolveBrainSubpath(sessionId: string, ...segments: string[]): string | undefined {
