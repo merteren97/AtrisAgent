@@ -410,10 +410,11 @@ export class ManualOpenCodeV2Session {
         await this.switchModel(this.options.model, this.options.reasoning).catch(() => undefined);
       }
       await this.hydrateSessionState();
+      if (this.closed) throw httpError('OpenCode v2 session closed during startup.', 409);
       this.startSseLoop(false);
 
+      if (this.closed) throw httpError('OpenCode v2 session closed during startup.', 409);
       // Wire post-startup exit callback now that startup succeeded.
-      void onClosed;
       this.exitCallback = onClosed;
 
       return { url: this.url, password: this.password, sessionId: this.sessionId };
@@ -589,6 +590,7 @@ export class ManualOpenCodeV2Session {
   }
 
   private hydratePendingPermissions(rows: unknown[]): void {
+    const activeIds = new Set<string>();
     for (const raw of rows) {
       if (!raw || typeof raw !== 'object') continue;
       const item = raw as {
@@ -603,6 +605,7 @@ export class ManualOpenCodeV2Session {
         title?: unknown;
       };
       if (typeof item.id !== 'string' || !item.id) continue;
+      activeIds.add(item.id);
       this.markManualDecisionPermission(item.id);
       this.pendingPermissions.set(item.id, {
         id: item.id,
@@ -617,10 +620,22 @@ export class ManualOpenCodeV2Session {
       });
       this.activityAt = new Date().toISOString();
     }
+    const bufferedIds = new Set(this.bufferedPermissions.map((p) => p.id));
+    for (const existingId of [...this.pendingPermissions.keys()]) {
+      if (!activeIds.has(existingId) && !bufferedIds.has(existingId)) {
+        this.pendingPermissions.delete(existingId);
+        this.manualDecisionPermissionIds.delete(existingId);
+        this.autoApprovedIds.delete(existingId);
+      }
+    }
   }
 
-  private ingestMessagesSnapshot(rows: any[]): number {
+  private ingestMessagesSnapshot(rows: any[]): { ingested: number; ingestedAssistant: boolean; ingestedIds: Set<string> } {
     let ingested = 0;
+    let ingestedAssistant = false;
+    const ingestedIds = new Set<string>();
+    const nonEmpty = (value: unknown): string | undefined =>
+      typeof value === 'string' && value.length > 0 ? value : undefined;
     for (const row of rows) {
       if (!row || typeof row !== 'object') continue;
       const info = row.info && typeof row.info === 'object' ? row.info : row;
@@ -630,17 +645,13 @@ export class ManualOpenCodeV2Session {
         : (row.role === 'user' || row.role === 'assistant' ? row.role : undefined);
       if (!msgId || !role) continue;
       const parts = Array.isArray(row.parts) ? row.parts : Array.isArray(info.parts) ? info.parts : undefined;
-      const rawText = typeof row.text === 'string'
-        ? row.text
-        : typeof row.content === 'string'
-          ? row.content
-          : typeof info.text === 'string'
-            ? info.text
-            : typeof info.content === 'string'
-              ? info.content
-              : parts
-                ? parts.filter((p: any) => p?.type === 'text' && typeof p.text === 'string').map((p: any) => p.text).join('')
-                : '';
+      const rawText = nonEmpty(row.text)
+        ?? nonEmpty(row.content)
+        ?? nonEmpty(info.text)
+        ?? nonEmpty(info.content)
+        ?? (parts
+          ? parts.filter((p: any) => p?.type === 'text' && typeof p.text === 'string').map((p: any) => p.text).join('')
+          : '');
       const tools: ManualToolItem[] = [];
       if (role === 'assistant' && Array.isArray(parts)) {
         parts.forEach((part: any, index: number) => {
@@ -707,10 +718,12 @@ export class ManualOpenCodeV2Session {
           ...(mergedTools && mergedTools.length > 0 ? { tools: mergedTools } : {}),
         });
         ingested++;
+        ingestedIds.add(mapKey);
+        if (role === 'assistant') ingestedAssistant = true;
       }
     }
     this.scheduleHistoryFlush();
-    return ingested;
+    return { ingested, ingestedAssistant, ingestedIds };
   }
 
   private async refreshMessagesSnapshot(): Promise<void> {
@@ -720,12 +733,14 @@ export class ManualOpenCodeV2Session {
       if (!res.ok) return;
       const payload = (await res.json().catch(() => undefined)) as any;
       if (Array.isArray(payload?.data) && payload.data.length > 0) {
-        const ingested = this.ingestMessagesSnapshot(payload.data);
-        if (ingested > 0) {
-          for (const key of this.ephemeralStreamKeys) {
-            this.messageMap.delete(key);
+        const result = this.ingestMessagesSnapshot(payload.data);
+        if (result.ingested > 0) {
+          for (const key of [...this.ephemeralStreamKeys]) {
+            if (result.ingestedAssistant || result.ingestedIds.has(key)) {
+              this.messageMap.delete(key);
+              this.ephemeralStreamKeys.delete(key);
+            }
           }
-          this.ephemeralStreamKeys.clear();
         }
         this.persistHistorySync();
       }
@@ -788,21 +803,41 @@ export class ManualOpenCodeV2Session {
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
+      let droppingOversizedFrame = false;
       while (!this.closed && !signal.aborted) {
         const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        if (buffer.length > MAX_SSE_BUFFER_BYTES) {
-          buffer = '';
+        if (done) {
+          buffer += decoder.decode();
           break;
+        }
+        buffer += decoder.decode(value, { stream: true });
+        if (droppingOversizedFrame) {
+          const boundary = buffer.search(/\r?\n\r?\n/);
+          if (boundary < 0) {
+            buffer = buffer.slice(-4);
+            continue;
+          }
+          const sepMatch = buffer.slice(boundary).match(/^\r?\n\r?\n/);
+          buffer = buffer.slice(boundary + (sepMatch ? sepMatch[0].length : 2));
+          droppingOversizedFrame = false;
         }
         let boundary: number;
         while ((boundary = buffer.search(/\r?\n\r?\n/)) >= 0) {
           const frame = buffer.slice(0, boundary);
           const sepMatch = buffer.slice(boundary).match(/^\r?\n\r?\n/);
           buffer = buffer.slice(boundary + (sepMatch ? sepMatch[0].length : 2));
+          if (frame.length > MAX_SSE_BUFFER_BYTES) {
+            continue;
+          }
           this.processSseFrame(frame);
         }
+        if (buffer.length > MAX_SSE_BUFFER_BYTES) {
+          buffer = buffer.slice(-4);
+          droppingOversizedFrame = true;
+        }
+      }
+      if (!droppingOversizedFrame && buffer.trim()) {
+        this.processSseFrame(buffer);
       }
     } catch {
       // Reconnect handled in finally if still open.
@@ -813,7 +848,8 @@ export class ManualOpenCodeV2Session {
     const dataLines: string[] = [];
     for (const line of frame.split(/\r?\n/)) {
       if (line.startsWith('data:')) {
-        dataLines.push(line.slice(5).trimStart());
+        const afterColon = line.slice(5);
+        dataLines.push(afterColon.startsWith(' ') ? afterColon.slice(1) : afterColon);
       }
     }
     if (!dataLines.length) return;
@@ -956,10 +992,18 @@ export class ManualOpenCodeV2Session {
       }
 
       case 'permission.replied': {
-        if (typeof data.id === 'string') {
-          this.pendingPermissions.delete(data.id);
-          this.manualDecisionPermissionIds.delete(data.id);
-          this.bufferedPermissions = this.bufferedPermissions.filter((p) => p.id !== data.id);
+        const permId = typeof data.id === 'string'
+          ? data.id
+          : typeof data.requestID === 'string'
+            ? data.requestID
+            : typeof data.permissionID === 'string'
+              ? data.permissionID
+              : undefined;
+        if (permId) {
+          this.pendingPermissions.delete(permId);
+          this.manualDecisionPermissionIds.delete(permId);
+          this.autoApprovedIds.delete(permId);
+          this.bufferedPermissions = this.bufferedPermissions.filter((p) => p.id !== permId);
           this.activityAt = nowIso;
         }
         break;
@@ -983,8 +1027,16 @@ export class ManualOpenCodeV2Session {
 
       case 'form.replied':
       case 'form.cancelled': {
-        if (typeof data.id === 'string') {
-          this.pendingForms.delete(data.id);
+        const form = formObj ?? data;
+        const formId = typeof form.id === 'string'
+          ? form.id
+          : typeof data.formID === 'string'
+            ? data.formID
+            : typeof data.formId === 'string'
+              ? data.formId
+              : undefined;
+        if (formId) {
+          this.pendingForms.delete(formId);
           this.activityAt = nowIso;
         }
         break;
@@ -1126,11 +1178,15 @@ export class ManualOpenCodeV2Session {
           body: JSON.stringify({ decision: 'once' }),
         },
       );
-      if (res.ok || res.status === 404 || res.status === 409) {
+      if (res.ok || res.status === 404) {
         this.pendingPermissions.delete(requestId);
+      } else if (res.status === 409) {
+        this.autoApprovedIds.delete(requestId);
+        this.markManualDecisionPermission(requestId);
       }
     } catch {
-      // Ignore transient auto-approve errors.
+      this.autoApprovedIds.delete(requestId);
+      this.markManualDecisionPermission(requestId);
     }
   }
 

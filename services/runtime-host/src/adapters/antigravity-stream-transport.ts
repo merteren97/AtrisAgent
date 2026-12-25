@@ -119,6 +119,7 @@ export interface AntigravityStreamTransportOptions {
   onEvent?: (parsed: AntigravityParsedEvent) => void;
   onHandshake?: (providerSessionId?: string) => void;
   onStderr?: (chunk: string) => void;
+  onWarning?: (message: string) => void;
   onTerminal?: (outcome: AntigravityTransportTerminalOutcome) => void;
 }
 
@@ -714,6 +715,7 @@ export class AntigravityStreamTransport {
         if (combined.length > MAX_STREAM_BUFFER_CHARS) {
           this.droppingOversizedLine = true;
           this.lineBuffer = '';
+          this.options.onWarning?.(`Dropped oversized Antigravity NDJSON line exceeding ${MAX_STREAM_BUFFER_CHARS} chars.`);
           return;
         }
         this.lineBuffer = combined;
@@ -729,6 +731,7 @@ export class AntigravityStreamTransport {
         continue;
       }
       if (rawLine.length > MAX_STREAM_BUFFER_CHARS) {
+        this.options.onWarning?.(`Dropped oversized Antigravity NDJSON line exceeding ${MAX_STREAM_BUFFER_CHARS} chars.`);
         continue;
       }
       this.processStdoutLine(rawLine);
@@ -770,6 +773,11 @@ export class AntigravityStreamTransport {
     }
 
     const active = this.activeTurn;
+    const isResult = parsed.kind === 'result';
+    if (isResult && active) {
+      this.activeTurn = null;
+      this.state = this.isAlive ? 'ready' : 'closed';
+    }
     active?.options?.onLine?.(line, parsed);
     active?.options?.onEvent?.(parsed);
     this.options.onLine?.(line, parsed);
@@ -786,8 +794,6 @@ export class AntigravityStreamTransport {
     }
 
     if (parsed.kind === 'result') {
-      this.activeTurn = null;
-      this.state = this.isAlive ? 'ready' : 'closed';
       if (parsed.success) {
         const redactedResultContent = parsed.content
           ? redactSecrets(parsed.content).slice(0, MAX_TURN_OUTPUT_CHARS)

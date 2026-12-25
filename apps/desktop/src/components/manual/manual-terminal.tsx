@@ -171,7 +171,15 @@ function createEngine(id: string) {
       lastUsedAt = Date.now();
       const wasParked = container.parentElement === parking;
       root.appendChild(container);
-      if (wasParked) void poll();
+      if (wasParked) {
+        const attachEpoch = epoch;
+        void enqueue(async () => {
+          if (disposed || attachEpoch !== epoch) return;
+          const flushed = outputFrames.flush();
+          if (flushed) await new Promise<void>(resolve => terminal.write(flushed, resolve));
+        });
+        void poll();
+      }
       resize();
     },
     park() {

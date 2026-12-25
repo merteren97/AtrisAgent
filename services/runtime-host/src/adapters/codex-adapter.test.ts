@@ -23,7 +23,7 @@ assertEqual(
     '-c', 'approval_policy="never"', '--skip-git-repo-check',
     '-c', 'mcp_servers.atris.enabled=true',
     '--model', 'gpt-builder', '-c', 'model_reasoning_effort="high"',
-    'Implement the task',
+    '--', 'Implement the task',
   ],
   'Builder Codex args explicitly preserve workspace-write, noninteractive approval, model, reasoning, and control-plane configuration',
 );
@@ -37,14 +37,14 @@ assertEqual(
     'exec', '--json', '--sandbox', 'read-only',
     '-c', 'approval_policy="never"', '--skip-git-repo-check',
     '--model', 'gpt-research', '-c', 'model_reasoning_effort="medium"',
-    'Research the task',
+    '--', 'Research the task',
   ],
   'Researcher Codex args explicitly preserve read-only, noninteractive approval, model, and reasoning configuration',
 );
 
 for (const role of ['orchestrator', 'researcher', 'reviewer', 'qa', 'builder', 'unknown-role', undefined]) {
   const sandbox = role === 'builder' ? 'workspace-write' : 'read-only';
-  const expected = ['exec', '--json', '--sandbox', sandbox, '-c', 'approval_policy="never"', '--skip-git-repo-check', 'Task'];
+  const expected = ['exec', '--json', '--sandbox', sandbox, '-c', 'approval_policy="never"', '--skip-git-repo-check', '--', 'Task'];
   assertEqual(buildCodexExecArgs({ role }, 'Task'), expected, `${role || 'Default'} role enforces positive-grant permission policy`);
   assertEqual(buildCodexExecArgs({ role, planningControls: {} }, 'Task'), expected, `${role || 'Default'} role with empty planning controls enforces positive-grant policy`);
 }
@@ -109,7 +109,7 @@ for (const [mode, sandbox, policy, reviewer] of modes) {
       prompt,
       ['-c', 'mcp_servers.atris.enabled=true'],
     ),
-    ['exec', '--json', '--sandbox', sandbox, '-c', `approval_policy="${policy}"`, '-c', `approvals_reviewer="${reviewer}"`, '--skip-git-repo-check', '-c', 'mcp_servers.atris.enabled=true', '--model', 'chosen-model', '-c', 'model_reasoning_effort="high"', prompt],
+    ['exec', '--json', '--sandbox', sandbox, '-c', `approval_policy="${policy}"`, '-c', `approvals_reviewer="${reviewer}"`, '--skip-git-repo-check', '-c', 'mcp_servers.atris.enabled=true', '--model', 'chosen-model', '-c', 'model_reasoning_effort="high"', '--', prompt],
     `${mode} applies to writable builder with exact exec-supported arguments and preserves prompt/config`,
   );
   assertEqual(
@@ -118,7 +118,7 @@ for (const [mode, sandbox, policy, reviewer] of modes) {
       prompt,
       ['-c', 'mcp_servers.atris.enabled=true'],
     ),
-    ['exec', '--json', '--sandbox', sandbox, '-c', `approval_policy="${policy}"`, '-c', `approvals_reviewer="${reviewer}"`, '--skip-git-repo-check', '-c', 'mcp_servers.atris.enabled=true', '--model', 'chosen-model', '-c', 'model_reasoning_effort="high"', prompt],
+    ['exec', '--json', '--sandbox', sandbox, '-c', `approval_policy="${policy}"`, '-c', `approvals_reviewer="${reviewer}"`, '--skip-git-repo-check', '-c', 'mcp_servers.atris.enabled=true', '--model', 'chosen-model', '-c', 'model_reasoning_effort="high"', '--', prompt],
     `${mode} applies to planning_only explicit write grant`,
   );
 }
@@ -149,7 +149,7 @@ for (const value of ['', 'never', 'danger-full-access', 'FULL-ACCESS', 'full-acc
 }
 assertEqual(
   buildCodexExecArgs({ planningControls: { codexPermissionMode: 'read-only', approval_policy: 'never', args: ['--dangerously-bypass-approvals-and-sandbox'] } as SpawnAgentOptions['planningControls'] }, 'Task'),
-  ['exec', '--json', '--sandbox', 'read-only', '-c', 'approval_policy="on-request"', '-c', 'approvals_reviewer="user"', '--skip-git-repo-check', 'Task'],
+  ['exec', '--json', '--sandbox', 'read-only', '-c', 'approval_policy="on-request"', '-c', 'approvals_reviewer="user"', '--skip-git-repo-check', '--', 'Task'],
   'Unknown planning control keys cannot inject flags or override approval policy',
 );
 
@@ -420,4 +420,108 @@ child.emit('close', 0, null);
   );
   assert.ok(validFullExec.includes('danger-full-access') && validFullExec.includes('approval_policy="never"'));
   console.log('[PASS] Codex Phase P1B unified permission translation and full_access clamping');
+}
+
+// Regression tests: dash-prefixed prompt separator, turn/started ordering, PascalCase items,
+// non-retryable error cleanup, BOM stripping, activeTurnId==='active' steer guard,
+// and no exec fallback after app-server initialize succeeds.
+{
+  const dashArgs = buildCodexExecArgs({ role: 'builder', reasoningLevel: 'high' }, '--help me fix this');
+  assert.equal(dashArgs.at(-2), '--');
+  assert.equal(dashArgs.at(-1), '--help me fix this');
+
+  const reg = new CodexAdapter() as any;
+  const regEvents: any[] = [];
+  reg.emitEvent = (ev: unknown) => regEvents.push(ev);
+  reg.activeSessions.set('reg-s1', { id: 'reg-s1', agentInstanceId: 'reg-s1', runtimeSessionId: 'thr-reg', startedAt: '', endedAt: null });
+  reg.sessionContext.set('reg-s1', { missionId: 'm-reg', taskId: 't-reg' });
+  const regChild = Object.assign(new EventEmitter(), { exitCode: null, killed: false, stdin: new PassThrough() });
+  const regState = {
+    sessionId: 'reg-s1',
+    threadId: 'thr-reg',
+    activeTurnId: 'old-turn',
+    closed: false,
+    pendingRpc: new Map(),
+    pendingApprovals: new Map(),
+    cleanupControlPlane: () => undefined,
+    child: regChild,
+  };
+  reg.appServerBySession.set('reg-s1', regState);
+
+  // turn/started with a new turnId must update activeTurnId (never dropped by old turnId filter)
+  reg.handleAppServerMessage(regState, { method: 'turn/started', params: { threadId: 'thr-reg', turn: { id: 'new-turn' } } });
+  assert.equal(regState.activeTurnId, 'new-turn');
+
+  // PascalCase item types and content[] text extraction
+  reg.handleAppServerMessage(regState, {
+    method: 'item/completed',
+    params: {
+      turnId: 'new-turn',
+      item: {
+        type: 'AgentMessage',
+        id: 'pascal-1',
+        content: [{ Text: 'Hello ' }, { output_text: 'PascalCase' }],
+      },
+    },
+  });
+  assert.ok(regEvents.some((e) => e.type === 'text_delta' && e.content === 'Hello PascalCase'));
+
+  // BOM-prefixed JSON line parses cleanly
+  reg.handleJsonLine('reg-s1', '\uFEFF' + JSON.stringify({
+    type: 'item.completed',
+    item: { type: 'reasoning', text: 'BOM thought' },
+  }));
+  assert.ok(regEvents.some((e) => e.type === 'agent_thought' && e.thought === 'BOM thought'));
+
+  // sendInput rejects steering when activeTurnId === 'active'
+  regState.activeTurnId = 'active';
+  await assert.rejects(reg.sendInput('reg-s1', { type: 'text', content: 'steer' }), /turn id is not yet confirmed/i);
+
+  // Terminal non-retryable error is never dropped by turnId mismatch and cleans up session
+  regState.activeTurnId = 'new-turn';
+  reg.handleAppServerMessage(regState, {
+    method: 'error',
+    params: { turnId: 'other-turn', willRetry: false, error: { message: 'fatal rpc error' } },
+  });
+  assert.ok(regEvents.some((e) => e.type === 'task_failed' && e.error === 'fatal rpc error'));
+  assert.equal(reg.activeSessions.has('reg-s1'), false);
+  assert.equal(reg.appServerBySession.has('reg-s1'), false);
+
+  // thread/resume failure after initialize must NOT fall back to codex exec
+  let fallbackSpawnCount = 0;
+  const noFallback = new CodexAdapter(undefined, ((_cmd: string, args: string[]) => {
+    fallbackSpawnCount += 1;
+    const child = Object.assign(new EventEmitter(), {
+      stdout: new PassThrough(), stdin: new PassThrough(), stderr: new PassThrough(), exitCode: null as number | null, killed: false,
+      kill(this: any) { this.killed = true; this.exitCode = 0; queueMicrotask(() => this.emit('close', 0, null)); return true; },
+    });
+    if (args[0] === 'app-server') {
+      child.stdin.on('data', (chunk: Buffer) => {
+        for (const line of chunk.toString('utf8').split(/\r?\n/).filter(Boolean)) {
+          const msg = JSON.parse(line);
+          if (msg.method === 'initialize') {
+            child.stdout.write(JSON.stringify({ id: msg.id, result: { serverInfo: { name: 'codex' } } }) + '\n');
+          } else if (msg.method === 'thread/resume') {
+            child.stdout.write(JSON.stringify({ id: msg.id, error: { code: -32000, message: 'rollout missing' } }) + '\n');
+          }
+        }
+      });
+    }
+    return child as any;
+  }) as any);
+  noFallback.probeCapabilities = async () => ({
+    structuredEventStreaming: true, sessionResume: true, modelSelection: true,
+    reasoningControl: true, toolCallEvents: true, interactiveApproval: true,
+    usageInfo: true, cancellation: true, worktreeAwareness: true,
+    headlessAuth: true, nativeSubAgent: false,
+  });
+  await assert.rejects(
+    noFallback.spawnAgent({
+      missionId: 'm-nf', taskId: 't-nf', role: 'builder', prompt: 'Resume',
+      cwd: process.cwd(), providerSessionId: 'thr-missing', enableCoordinationMcp: false,
+    }),
+    /rollout missing/,
+  );
+  assert.equal(fallbackSpawnCount, 1, 'must not spawn codex exec fallback after app-server initialize succeeded');
+  console.log('[PASS] Codex regression tests (dash separator, turn/started, PascalCase, BOM, error cleanup, no post-init fallback)');
 }

@@ -12,7 +12,7 @@ export const tui = async (api, options) => {
   const routeStateFile = path.join(root, 'opencode-route-state.json');
   const modelFile = path.join(api.state.path.state, 'model.json');
   const read = (file) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return undefined; } };
-  const save = (file, value) => { fs.writeFileSync(file+'.tmp', JSON.stringify(value), {mode:0o600}); fs.renameSync(file+'.tmp', file); };
+  const save = (file, value) => { const tmp = file+'.tmp-'+Math.random().toString(36).slice(2); fs.writeFileSync(tmp, JSON.stringify(value), {mode:0o600}); fs.renameSync(tmp, file); };
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   const commands = () => api.keymap.getCommandEntries({visibility:'registered',namespace:'palette'}).map(entry => entry.command);
   const mode = () => {
@@ -32,8 +32,10 @@ export const tui = async (api, options) => {
     for (let attempt = 0; attempt < 30 && !disposed; attempt++) {
       await sleep(20);
       const after = variants();
-      const key = Object.keys(after).find(key => after[key] !== before[key]);
-      if (key) return {key, value:after[key], previous:before[key] || 'default'};
+      const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
+      const key = Object.keys(after).find(k => after[k] !== before[k])
+        || [...keys].find(k => (after[k] || 'default') !== (before[k] || 'default'));
+      if (key) return {key, value:after[key] || 'default', previous:before[key] || 'default'};
     }
     throw new Error('OpenCode did not confirm its reasoning selection.');
   };
@@ -47,6 +49,7 @@ export const tui = async (api, options) => {
       return true;
     }
     if (desired !== 'default' && !list.includes(desired)) throw new Error('The CLI does not support this reasoning variant.');
+    if ((variants()[route.model] || 'default') === desired) return true;
     // Public TUI commands mutate the real selection. The process-private state file
     // confirms which model is active and what the command actually selected.
     let selected = await cycle();
@@ -87,6 +90,7 @@ export const tui = async (api, options) => {
         } catch { modeError = 'Could not change OpenCode Auto mode. Retry or use Code.'; }
         fs.rmSync(requestFile, {force:true});
       }
+      if (enabled !== undefined && !request && !api.ui.dialog.open && modeError?.startsWith('Close the dialog')) modeError = undefined;
       if (enabled !== undefined) save(modeFile, {version:4,enabled,at:Date.now(),...(modeError ? {error:modeError} : {})});
       const route = read(routeFile);
       if (!route?.id) return;

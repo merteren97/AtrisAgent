@@ -63,10 +63,11 @@ function ProjectImagePreview({ image, cwd, open, onOpenChange }: { image: Projec
   </>;
 }
 export function displayManualPrompt(text: string): { text: string; attachments: Attachment[] } {
+  const normalized = text.replace(/\r\n?/g, '\n');
   const marker = 'Attached files (read these local paths to inspect their contents, including images):\n';
-  const offset = text.lastIndexOf(marker);
-  if (offset < 0 || (offset > 0 && text.slice(offset - 2, offset) !== '\n\n')) return { text, attachments: [] };
-  const lines = text.slice(offset + marker.length).trimEnd().split('\n');
+  const offset = normalized.lastIndexOf(marker);
+  if (offset < 0 || (offset > 0 && normalized.slice(offset - 2, offset) !== '\n\n')) return { text, attachments: [] };
+  const lines = normalized.slice(offset + marker.length).trimEnd().split('\n');
   const attachments: Attachment[] = [];
   for (const line of lines) {
     const match = /^- ("(?:\\.|[^"\\])*"): ("(?:\\.|[^"\\])*")$/.exec(line);
@@ -77,7 +78,7 @@ export function displayManualPrompt(text: string): { text: string; attachments: 
       attachments.push({ name, path });
     } catch { return { text, attachments: [] }; }
   }
-  return attachments.length ? { text: text.slice(0, offset).trimEnd(), attachments } : { text, attachments: [] };
+  return attachments.length ? { text: normalized.slice(0, offset).trimEnd(), attachments } : { text, attachments: [] };
 }
 
 export function SentAttachment({ attachment, agentId, cwd }: { attachment: Attachment; agentId: string; cwd?: string }) {

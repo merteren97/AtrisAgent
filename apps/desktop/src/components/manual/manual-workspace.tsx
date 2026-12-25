@@ -52,6 +52,12 @@ const EMPTY_FILES: File[] = [];
 const EMPTY_QUEUED: ManualQueuedPrompt[] = [];
 
 const OPTIMISTIC_BUSY_MS = 4500;
+const isCodexRpcReady = (state?: string) => state === 'ready' || state === 'completed';
+const isCodexRpcLive = (state?: string) => state === 'ready' || state === 'completed' || state === 'working';
+const agentStillExists = (target: Pick<ManualAgent, 'id' | 'conversationId'>) =>
+  Object.values(useManualStore.getState().conversations).some(items =>
+    items.some(c => c.id === target.conversationId && c.agents.some(item => item.id === target.id)),
+  );
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 const cliName = (kind: string) => ({ claude_code: 'Claude Code', codex: 'Codex', opencode: 'OpenCode', antigravity: 'Antigravity', openai_compatible: 'Local / API' }[kind] || kind);
 const selectStyle = 'h-9 w-full min-w-0 rounded-md border border-input bg-background px-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
@@ -251,6 +257,10 @@ export function ManualWorkspace() {
   const dragDepth = useRef(0);
   const lifecycleEpoch = useRef(0);
   const prevStatusesRef = useRef<Record<string, TerminalSnapshot['status']>>({});
+  const snapshotErrorCountsRef = useRef<Record<string, number>>({});
+  const attentionRef = useRef(false);
+  const inputReadyRef = useRef<Record<string, boolean | null | undefined>>({});
+  inputReadyRef.current = inputReady;
   const optimisticBusyUntil = useRef<Record<string, number>>({});
   const lastDirectSendAt = useRef<Record<string, number>>({});
   const deliveryChains = useRef<Record<string, Promise<void>>>({});
@@ -329,8 +339,17 @@ export function ManualWorkspace() {
       setStatuses(previous => {
         let next = previous;
         results.forEach((result, index) => {
-          const value = result.status === 'fulfilled' ? result.value[1] : 'disconnected';
-          if (previous[ids[index]] !== value) { if (next === previous) next = { ...previous }; next[ids[index]] = value; }
+          const id = ids[index];
+          if (result.status === 'fulfilled') {
+            snapshotErrorCountsRef.current[id] = 0;
+            const value = result.value[1];
+            if (previous[id] !== value) { if (next === previous) next = { ...previous }; next[id] = value; }
+          } else {
+            const count = (snapshotErrorCountsRef.current[id] || 0) + 1;
+            snapshotErrorCountsRef.current[id] = count;
+            if (previous[id] === 'open' && count < 3) return;
+            if (previous[id] !== 'disconnected') { if (next === previous) next = { ...previous }; next[id] = 'disconnected'; }
+          }
         });
         return next;
       });
@@ -349,7 +368,7 @@ export function ManualWorkspace() {
   useEffect(() => {
     const prev = prevStatusesRef.current;
     for (const item of conversation?.agents || []) {
-      if (item.runtimeType === 'opencode' && prev[item.id] === 'open' && (statuses[item.id] === 'exited' || statuses[item.id] === 'disconnected')) {
+      if (item.runtimeType === 'opencode' && prev[item.id] === 'open' && (statuses[item.id] === 'exited' || statuses[item.id] === 'closed')) {
         void apiRequest(`/manual/agents/${item.id}/opencode-runtime`, { method: 'DELETE' }).catch(() => {});
       }
     }
@@ -368,20 +387,26 @@ export function ManualWorkspace() {
   }, [agentId, observations]);
   const launch = async (target: ManualAgent, showCode = false) => {
     if (!native) return;
-    const request = await apiRequest<{codexRuntimeId?: string; openCodeRuntimeId?: string}>(`/manual/agents/${target.id}/launch`, { method: 'POST', timeoutMs: 60_000 });
-    try { await invoke('manual_terminal_start', { request }); }
-    catch (error) {
-      if (request.codexRuntimeId) await apiRequest(`/manual/agents/${target.id}/codex-runtime`, {method:'DELETE', body:JSON.stringify({runtimeId:request.codexRuntimeId})}).catch(() => {});
-      if (request.openCodeRuntimeId) await apiRequest(`/manual/agents/${target.id}/opencode-runtime`, {method:'DELETE', body:JSON.stringify({runtimeId:request.openCodeRuntimeId})}).catch(() => {});
-      await apiRequest(`/manual/agents/${target.id}/coordination`, {method:'DELETE'}).catch(() => {});
+    markManualLaunch(target.id);
+    try {
+      const request = await apiRequest<{codexRuntimeId?: string; openCodeRuntimeId?: string}>(`/manual/agents/${target.id}/launch`, { method: 'POST', timeoutMs: 60_000 });
+      try { await invoke('manual_terminal_start', { request }); }
+      catch (error) {
+        if (request.codexRuntimeId) await apiRequest(`/manual/agents/${target.id}/codex-runtime`, {method:'DELETE', body:JSON.stringify({runtimeId:request.codexRuntimeId})}).catch(() => {});
+        if (request.openCodeRuntimeId) await apiRequest(`/manual/agents/${target.id}/opencode-runtime`, {method:'DELETE', body:JSON.stringify({runtimeId:request.openCodeRuntimeId})}).catch(() => {});
+        await apiRequest(`/manual/agents/${target.id}/coordination`, {method:'DELETE'}).catch(() => {});
+        throw error;
+      }
+      lifecycleEpoch.current += 1;
+      useManualStore.getState().hideAgent(target.id, false);
+      ensureManualTerminal(target.id, true);
+      setStatuses(previous => ({ ...previous, [target.id]: 'open' })); setGeneration(value => value + 1);
+      setInputReady(previous => ({...previous, [target.id]: target.runtimeType === 'codex' || target.runtimeType === 'antigravity' ? false : null}));
+      if (showCode) setSurface(target.conversationId, 'code');
+    } catch (error) {
+      forgetManualActivity(target.id);
       throw error;
     }
-    lifecycleEpoch.current += 1;
-    useManualStore.getState().hideAgent(target.id, false); markManualLaunch(target.id);
-    ensureManualTerminal(target.id, true);
-    setStatuses(previous => ({ ...previous, [target.id]: 'open' })); setGeneration(value => value + 1);
-    setInputReady(previous => ({...previous, [target.id]: target.runtimeType === 'codex' || target.runtimeType === 'antigravity' ? false : null}));
-    if (showCode) setSurface(target.conversationId, 'code');
   };
   const action = async (label: string, run: () => Promise<unknown>, propagate = false): Promise<boolean> => {
     if (actionPending.current) return false;
@@ -495,7 +520,19 @@ export function ManualWorkspace() {
   }, [agent?.id, live]);
   const lastVisible = messages[messages.length - 1];
   const questionIndex = recentTools.map(message => Boolean(message.question)).lastIndexOf(true);
-  const unresolvedQuestion = questionIndex >= 0 && !recentTools.slice(questionIndex + 1).some(message => !message.toolName) ? recentTools[questionIndex].question : undefined;
+  const questionMessage = questionIndex >= 0 ? recentTools[questionIndex] : undefined;
+  const questionToolUseId = (questionMessage as (ManualMessage & { toolUseId?: string }) | undefined)?.toolUseId;
+  const questionResolved = questionIndex >= 0 && (
+    questionToolUseId
+      ? recentTools.some(message =>
+          message.id !== questionMessage?.id
+          && !message.question
+          && (message as ManualMessage & { toolUseId?: string }).toolUseId === questionToolUseId
+          && (!message.toolName || message.failed !== undefined)
+        )
+      : recentTools.slice(questionIndex + 1).some(message => !message.toolName)
+  );
+  const unresolvedQuestion = questionMessage && !questionResolved ? questionMessage.question : undefined;
   const activity = recentTools[recentTools.length - 1];
   const replyQuestion = async (question: ManualQuestion, answers: string[][]) => {
     if (agent?.runtimeType === 'antigravity') {
@@ -520,12 +557,15 @@ export function ManualWorkspace() {
   const steerMode = snapshot?.steerCapabilities?.mode ?? (agent?.runtimeType === 'antigravity' ? 'antigravity_alt_m' : 'none');
   const canUrgentSteer = steerMode === 'opencode_v2_inbox' || steerMode === 'antigravity_alt_m';
   const observation = agent ? observations[agent.id] : undefined;
+  const codexRpcConfirmed = Boolean(agent?.runtimeType === 'codex' && isCodexRpcLive(observation?.state));
+  const codexSetupPending = Boolean(live && agent?.runtimeType === 'codex' && inputReady[agent.id] === false && !codexRpcConfirmed);
   const lastTurn = groupedTurns[groupedTurns.length - 1];
   const pinnedTurn = lastTurn?.kind === 'assistant_turn' ? lastTurn : undefined;
   useEffect(() => {
     refreshCodexLive();
   }, [codexInputReady, observation?.state, refreshCodexLive]);
   const attention = Boolean(live && (observation?.state === 'attention' || questions.length > 0 || Boolean(unresolvedQuestion)));
+  attentionRef.current = attention;
 
   const stageAttachment = useCallback(
     async (id: string, file: File) => invoke<string>('manual_stage_attachment', { id, name: file.name, data: Array.from(new Uint8Array(await file.arrayBuffer())) }),
@@ -561,7 +601,7 @@ export function ManualWorkspace() {
 
   const send = () => {
     if (!agent || !live || !native) return;
-    if (agent.runtimeType === 'codex' && inputReady[agent.id] === false) {
+    if (agent.runtimeType === 'codex' && inputReadyRef.current[agent.id] === false && !codexRpcConfirmed) {
       setError(t('Codex is still starting. Your draft is kept; check CLI setup in Code.'));
       return;
     }
@@ -637,16 +677,23 @@ export function ManualWorkspace() {
     void (async () => {
       try {
         const fresh = await apiRequest<{ state?: string; steerTurnId?: string }>(`/manual/agents/${targetAgent.id}/activity`).catch(() => ({ state: undefined, steerTurnId: undefined }));
+        const liveAttention = attentionRef.current;
+        const liveCodexRpcReady = targetAgent.runtimeType === 'codex' && isCodexRpcReady(fresh.state);
+        if (targetAgent.runtimeType === 'codex' && inputReadyRef.current[targetAgent.id] === false && !isCodexRpcLive(fresh.state)) {
+          setError(t('Codex is still starting. Your draft is kept; check CLI setup in Code.'));
+          return;
+        }
         const busy = fresh.state === 'working'
           || (fresh.state === undefined && (observations[targetAgent.id]?.state === 'working' || (optimisticBusyUntil.current[targetAgent.id] || 0) > Date.now()));
+        if (fresh.state === undefined && !busy) {
+          setError(t('Could not check agent status. Your draft is kept; please retry.'));
+          return;
+        }
         if (!busy) {
           delete optimisticBusyUntil.current[targetAgent.id];
         }
         const latest = useManualStore.getState();
-        const stillExists = Object.values(latest.conversations).some(items =>
-          items.some(c => c.id === targetAgent.conversationId && c.agents.some(item => item.id === targetAgent.id)),
-        );
-        if (!stillExists) return;
+        if (!agentStillExists(targetAgent)) return;
         const latestDraft = latest.drafts[targetAgent.id] || '';
         const latestFiles = latest.attachments[targetAgent.id] || EMPTY_FILES;
         const sameDraft = latestDraft === currentDraft
@@ -655,8 +702,8 @@ export function ManualWorkspace() {
         if (!sameDraft || (!latestDraft.trim() && !latestFiles.length)) return;
 
         const codex = targetAgent.runtimeType === 'codex';
-        const steerTurnId = codex && fresh.state === 'working' && !attention ? fresh.steerTurnId : undefined;
-        const blocked = codex && (attention || !['ready', 'completed', 'working'].includes(fresh.state ?? ''));
+        const steerTurnId = codex && fresh.state === 'working' && !liveAttention ? fresh.steerTurnId : undefined;
+        const blocked = codex && (liveAttention || !['ready', 'completed', 'working'].includes(fresh.state ?? ''));
         if (blocked || (busy && !steerTurnId)) {
           latest.enqueuePrompt(targetAgent.id, {
             id: crypto.randomUUID(),
@@ -684,12 +731,19 @@ export function ManualWorkspace() {
           return;
         }
         markOptimisticBusy(targetAgent.id);
-        void apiRequest(`/manual/agents/${targetAgent.id}/turn-started`, { method: 'POST' }).catch(() => {});
         await serializeDelivery(targetAgent.id, async () => {
           try {
             await sendManualDraft(targetAgent, {
               stage: stageAttachment,
-              write: (id, prompt) => invoke('manual_terminal_write', { id, data: prompt, paste: true }),
+              write: async (id, prompt) => {
+                await invoke('manual_terminal_write', {
+                  id,
+                  data: prompt,
+                  paste: true,
+                  ...(liveCodexRpcReady && inputReadyRef.current[id] === false ? { rpcReady: true } : {}),
+                });
+                void apiRequest(`/manual/agents/${id}/turn-started`, { method: 'POST' }).catch(() => {});
+              },
             });
           } catch (e) {
             delete optimisticBusyUntil.current[targetAgent.id];
@@ -722,45 +776,71 @@ export function ManualWorkspace() {
   };
 
   const dispatchQueuedItem = (item: ManualQueuedPrompt, allowSteer: boolean) => {
-    if (!agent || !live || !native || attention || item.status === 'sending') return;
+    const lockKey = `queue:${item.id}`;
+    if (!agent || !live || !native || attentionRef.current || item.status === 'sending' || sendCheckInFlight.current.has(lockKey)) return;
     const targetAgent = agent;
+    sendCheckInFlight.current.add(lockKey);
+    useManualStore.getState().updateQueuedPrompt(targetAgent.id, item.id, { status: 'sending', error: undefined });
     setError(null);
     void (async () => {
-      const fresh = await apiRequest<{ state?: string }>(`/manual/agents/${targetAgent.id}/activity`).catch(() => ({ state: undefined }));
-      const busy = fresh.state === 'working'
-        || (fresh.state === undefined && (observations[targetAgent.id]?.state === 'working' || (optimisticBusyUntil.current[targetAgent.id] || 0) > Date.now()));
-      if (!busy) {
-        delete optimisticBusyUntil.current[targetAgent.id];
-      }
-      if ((!allowSteer && busy) || (targetAgent.runtimeType === 'codex' && !['ready','completed'].includes(fresh.state ?? ''))) {
-        useManualStore.getState().updateQueuedPrompt(targetAgent.id, item.id, { status: 'queued', error: undefined });
-        return;
-      }
-      const submitMode = targetAgent.runtimeType === 'antigravity' && busy && snapshot?.steerCapabilities?.queuedMessagesSetting !== 'send-immediately'
-        ? 'alt_m'
-        : 'enter';
-      useManualStore.getState().updateQueuedPrompt(targetAgent.id, item.id, { status: 'sending', error: undefined });
-      markOptimisticBusy(targetAgent.id);
-      void apiRequest(`/manual/agents/${targetAgent.id}/turn-started`, { method: 'POST' }).catch(() => {});
-      await serializeDelivery(targetAgent.id, async () => {
-        try {
-          const sent = await sendManualPayload(targetAgent, { text: item.text, files: item.files }, {
-            stage: stageAttachment,
-            write: (id, prompt) => invoke('manual_terminal_write', { id, data: prompt, paste: true, submitMode }),
-          });
-          if (sent) {
-            useManualStore.getState().removeQueuedPrompt(targetAgent.id, item.id);
-          } else {
+      try {
+        const fresh = await apiRequest<{ state?: string }>(`/manual/agents/${targetAgent.id}/activity`).catch(() => ({ state: undefined }));
+        const stillQueued = useManualStore.getState().queuedPrompts[targetAgent.id]?.some(entry => entry.id === item.id);
+        if (!stillQueued) return;
+        const liveCodexRpcReady = targetAgent.runtimeType === 'codex' && isCodexRpcReady(fresh.state);
+        if (attentionRef.current || (inputReadyRef.current[targetAgent.id] === false && !liveCodexRpcReady)) {
+          useManualStore.getState().updateQueuedPrompt(targetAgent.id, item.id, { status: 'queued', error: undefined });
+          return;
+        }
+        const busy = fresh.state === 'working'
+          || (fresh.state === undefined && (observations[targetAgent.id]?.state === 'working' || (optimisticBusyUntil.current[targetAgent.id] || 0) > Date.now()));
+        if (!busy) {
+          delete optimisticBusyUntil.current[targetAgent.id];
+        }
+        if ((!allowSteer && busy) || (targetAgent.runtimeType === 'codex' && !liveCodexRpcReady)) {
+          useManualStore.getState().updateQueuedPrompt(targetAgent.id, item.id, { status: 'queued', error: undefined });
+          return;
+        }
+        const submitMode = targetAgent.runtimeType === 'antigravity' && busy && snapshot?.steerCapabilities?.queuedMessagesSetting !== 'send-immediately'
+          ? 'alt_m'
+          : 'enter';
+        markOptimisticBusy(targetAgent.id);
+        await serializeDelivery(targetAgent.id, async () => {
+          try {
+            const sent = await sendManualPayload(targetAgent, { text: item.text, files: item.files }, {
+              stage: stageAttachment,
+              write: (id, prompt) => invoke('manual_terminal_write', {
+                id,
+                data: prompt,
+                paste: true,
+                submitMode,
+                ...(liveCodexRpcReady && inputReadyRef.current[id] === false ? { rpcReady: true } : {}),
+              }),
+            });
+            if (sent) {
+              void apiRequest(`/manual/agents/${targetAgent.id}/turn-started`, { method: 'POST' }).catch(() => {});
+              useManualStore.getState().removeQueuedPrompt(targetAgent.id, item.id);
+            } else {
+              delete optimisticBusyUntil.current[targetAgent.id];
+              setBusyTick(v => v + 1);
+              if (!agentStillExists(targetAgent)) {
+                useManualStore.getState().removeQueuedPrompt(targetAgent.id, item.id);
+              } else {
+                useManualStore.getState().updateQueuedPrompt(targetAgent.id, item.id, {
+                  status: 'error',
+                  error: t('Could not send queued message. Check the agent and retry.'),
+                });
+              }
+            }
+          } catch (e) {
             delete optimisticBusyUntil.current[targetAgent.id];
             setBusyTick(v => v + 1);
-            useManualStore.getState().removeQueuedPrompt(targetAgent.id, item.id);
+            useManualStore.getState().updateQueuedPrompt(targetAgent.id, item.id, { status: 'error', error: errorText(e) });
           }
-        } catch (e) {
-          delete optimisticBusyUntil.current[targetAgent.id];
-          setBusyTick(v => v + 1);
-          useManualStore.getState().updateQueuedPrompt(targetAgent.id, item.id, { status: 'error', error: errorText(e) });
-        }
-      });
+        });
+      } finally {
+        sendCheckInFlight.current.delete(lockKey);
+      }
     })();
   };
 
@@ -774,32 +854,46 @@ export function ManualWorkspace() {
     if (agent.runtimeType === 'codex' && (!observed || observed.checkedAt <= head.createdAt)) return;
     const state = observed?.state;
     if (state !== 'completed' && state !== 'ready') return;
-    if (inputReady[agent.id] === false) return;
+    const liveCodexRpcReady = agent.runtimeType === 'codex' && isCodexRpcReady(state);
+    if (inputReady[agent.id] === false && !liveCodexRpcReady) return;
     if ((optimisticBusyUntil.current[agent.id] || 0) > Date.now()) return;
 
-    useManualStore.getState().updateQueuedPrompt(agent.id, head.id, { status: 'sending', error: undefined });
-    markOptimisticBusy(agent.id);
-    void apiRequest(`/manual/agents/${agent.id}/turn-started`, { method: 'POST' }).catch(() => {});
-    void serializeDelivery(agent.id, async () => {
+    const targetAgent = agent;
+    useManualStore.getState().updateQueuedPrompt(targetAgent.id, head.id, { status: 'sending', error: undefined });
+    markOptimisticBusy(targetAgent.id);
+    void serializeDelivery(targetAgent.id, async () => {
       try {
-        const sent = await sendManualPayload(agent, { text: head.text, files: head.files }, {
+        const sent = await sendManualPayload(targetAgent, { text: head.text, files: head.files }, {
           stage: stageAttachment,
-          write: (id, prompt) => invoke('manual_terminal_write', { id, data: prompt, paste: true }),
+          write: (id, prompt) => invoke('manual_terminal_write', {
+            id,
+            data: prompt,
+            paste: true,
+            ...(liveCodexRpcReady && inputReadyRef.current[id] === false ? { rpcReady: true } : {}),
+          }),
         });
         if (sent) {
-          useManualStore.getState().removeQueuedPrompt(agent.id, head.id);
+          void apiRequest(`/manual/agents/${targetAgent.id}/turn-started`, { method: 'POST' }).catch(() => {});
+          useManualStore.getState().removeQueuedPrompt(targetAgent.id, head.id);
         } else {
-          delete optimisticBusyUntil.current[agent.id];
+          delete optimisticBusyUntil.current[targetAgent.id];
           setBusyTick(v => v + 1);
-          useManualStore.getState().removeQueuedPrompt(agent.id, head.id);
+          if (!agentStillExists(targetAgent)) {
+            useManualStore.getState().removeQueuedPrompt(targetAgent.id, head.id);
+          } else {
+            useManualStore.getState().updateQueuedPrompt(targetAgent.id, head.id, {
+              status: 'error',
+              error: t('Could not send queued message. Check the agent and retry.'),
+            });
+          }
         }
       } catch (e) {
-        delete optimisticBusyUntil.current[agent.id];
+        delete optimisticBusyUntil.current[targetAgent.id];
         setBusyTick(v => v + 1);
-        useManualStore.getState().updateQueuedPrompt(agent.id, head.id, { status: 'error', error: errorText(e) });
+        useManualStore.getState().updateQueuedPrompt(targetAgent.id, head.id, { status: 'error', error: errorText(e) });
       }
     });
-  }, [agent, live, native, attention, queuedForAgent, observations, inputReady, busyTick, stageAttachment, serializeDelivery, markOptimisticBusy]);
+  }, [agent, live, native, attention, queuedForAgent, observations, inputReady, busyTick, stageAttachment, serializeDelivery, markOptimisticBusy, t]);
 
   const handleHandOffToOrchestrator = async () => {
     if (!conversation || !agent || handoffPending) return;
@@ -968,6 +1062,12 @@ export function ManualWorkspace() {
 
                       if (turn.kind === 'message') {
                         const message = turn.message;
+                        const messageQuestionAlreadyRendered = Boolean(
+                          message.question && (
+                            questions.some(q => q.id === message.question!.id)
+                            || unresolvedQuestion?.id === message.question.id
+                          ),
+                        );
                         return (
                           <article key={`${agent.id}:${turnRenderKey}`} data-chat-message data-message-id={turn.anchorId} className={message.role === 'user' ? 'ml-auto max-w-[90%] rounded-xl bg-secondary px-4 py-3' : `min-w-0${showAuthor ? '' : ' !mt-2.5'}`}>
                             {showAuthor && (
@@ -988,6 +1088,16 @@ export function ManualWorkspace() {
                               swarm={snapshot?.swarm}
                               onOpenSubagent={handleOpenSubagent}
                             />
+                            {message.question && !messageQuestionAlreadyRendered && (
+                              <div className="mt-3">
+                                <ManualQuestionCard
+                                  draftScope={`manual:${agent.id}`}
+                                  request={message.question}
+                                  onReply={live ? answers => replyQuestion(message.question!, answers) : undefined}
+                                  onOpenCode={() => setSurface(conversation.id, 'code')}
+                                />
+                              </div>
+                            )}
                           </article>
                         );
                       }
@@ -1040,7 +1150,7 @@ export function ManualWorkspace() {
                     })}
                      {unresolvedQuestion && !questions.length && <ManualQuestionCard key={`${agent.id}:${unresolvedQuestion.id}`} draftScope={`manual:${agent.id}`} request={unresolvedQuestion} onReply={agent.runtimeType === 'antigravity' && live ? answers => replyQuestion(unresolvedQuestion, answers) : undefined} onOpenCode={() => setSurface(conversation.id, 'code')} />}
                      {questions.map(question => <ManualQuestionCard key={`${agent.id}:${question.id}`} draftScope={`manual:${agent.id}`} request={question} onReply={live ? answers => replyQuestion(question, answers) : undefined} onOpenCode={() => setSurface(conversation.id, 'code')} />)}
-                   {live && observations[agent.id]?.state !== 'completed' && !questions.length && !unresolvedQuestion && !pinnedTurn?.allTools.some(tool => !tool.artifact && tool.status === 'running') && (activity || lastVisible?.role === 'user') && <div role="status" className="flex items-center gap-2 text-xs text-muted-foreground"><Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-primary" /><span className="truncate">{activity ? (activity.failed ? t('{tool} failed', { tool: activity.toolName || t('Tool') }) : t('{tool} · working…', { tool: activity.toolName || t('Tool') })) : t('Thinking…')}</span></div>}
+                   {live && (observation?.state === 'working' || (optimisticBusyUntil.current[agent.id] || 0) > Date.now()) && !questions.length && !unresolvedQuestion && !pinnedTurn?.allTools.some(tool => !tool.artifact && tool.status === 'running') && (activity || lastVisible?.role === 'user') && <div role="status" className="flex items-center gap-2 text-xs text-muted-foreground"><Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-primary" /><span className="truncate">{activity ? (activity.failed ? t('{tool} failed', { tool: activity.toolName || t('Tool') }) : t('{tool} · working…', { tool: activity.toolName || t('Tool') })) : t('Thinking…')}</span></div>}
                 </>}
               </div>
               </div>
@@ -1101,7 +1211,7 @@ export function ManualWorkspace() {
                  pending={Boolean(pending)}
                  autoApprove={autoApprove}
                  routeStatus={routeStatus}
-                 setupPending={Boolean(live) && agent.runtimeType === 'codex' && inputReady[agent.id] === false}
+                 setupPending={codexSetupPending}
                  onOpenCode={() => setSurface(conversation.id, 'code')}
                  onOpenAgent={() => void action('open', () => launch(agent))}
                  onInterrupt={() => interrupt(agent)}

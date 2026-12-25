@@ -1,7 +1,7 @@
 import type { CanonicalReasoning } from '@atris-agent-code/domain';
 
 export const isOpenCodeV2 = (version?: string): boolean =>
-  Number(version?.match(/(?:^|\s)v?(\d+)\./i)?.[1]) >= 2;
+  Number(version?.match(/(?:^|[\s/-])v?(\d+)\./i)?.[1]) >= 2;
 
 export function v2ModelRef(route?: string, variant?: string) {
   if (!route) return undefined;
@@ -64,9 +64,15 @@ export function v2Questions(fields: V2Field[], title: string) {
 }
 
 export function v2FormAnswer(fields: V2Field[], answers: string[][]) {
-  if (answers.length !== fields.length) throw new Error('OpenCode form answers do not match its fields.');
+  if (!Array.isArray(answers) || answers.length !== fields.length) {
+    throw new Error('OpenCode form answers do not match its fields.');
+  }
   return Object.fromEntries(fields.map((field, index) => {
-    const selected = answers[index].map(label => field.options?.find(item => item.label === label)?.value ?? label);
+    const rawAnswers = answers[index];
+    if (!Array.isArray(rawAnswers) || rawAnswers.some(entry => typeof entry !== 'string')) {
+      throw new Error(`OpenCode form answer for field "${field.key}" must be an array of strings.`);
+    }
+    const selected = rawAnswers.map(label => field.options?.find(item => item.label === label)?.value ?? label);
     if (!selected.length && field.type !== 'multiselect') return [field.key, undefined];
     if (field.type === 'boolean' && !['true','false'].includes(selected[0])) throw new Error('A boolean answer is required.');
     if (field.type === 'integer' || field.type === 'number') {

@@ -72,6 +72,23 @@ try {
   automatic=false;
   await wait(()=>!bridge.autoApprove(agent).enabled);
   assert.equal(calls.filter(command=>command==='permission.mode').length,1,'A Code-side mode change does not cause an inverse toggle');
+  // Regression: returning to default variant is detected even if model key is deleted from model.json
+  {
+    let localCurrent: string | undefined = 'low';
+    const origDispatch = api.keymap.dispatchCommand;
+    api.keymap.dispatchCommand = async (cmd: string) => {
+      if (cmd !== 'variant.cycle') return origDispatch(cmd);
+      localCurrent = localCurrent === 'low' ? undefined : 'low';
+      const variantObj = localCurrent ? { [agent.model]: localCurrent } : {};
+      fs.writeFileSync(path.join(root, 'mock-state/model.json'), JSON.stringify({ variant: variantObj }));
+    };
+    const defaultRoute = { ...agent, model: agent.model, reasoning: '' };
+    bridge.updateOpenCodeRoute(defaultRoute);
+    const defaultRev = read('opencode-route.json').id;
+    messages = [{ id: 'msg_def', role: 'user', model: { providerID: 'openai', modelID: 'test', variant: 'low' } }];
+    await wait(() => read('opencode-route-state.json').id === defaultRev);
+    api.keymap.dispatchCommand = origDispatch;
+  }
   dispose();
   assert.equal(bridge.autoApprove(agent).available,false,'A disposed TUI never advertises working live controls');
 

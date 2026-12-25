@@ -34,11 +34,15 @@ try {
     completed({type: 'AgentMessage', id: 'agent-2', phase: 'final_answer', content: [{type: 'Text', text: 'Done'}]}),
     completed({type: 'Reasoning', id: 'reason-1', summary_text: ['PRIVATE'], raw_content: ['PRIVATE']}),
     completed({type: 'HookPrompt', id: 'hook-1', content: [{type: 'text', text: 'PRIVATE'}]}),
-    completed({type: 'AgentMessage', id: 'bad-case', content: [{type: 'text', text: 'wrong case'}]}),
-    completed({type: 'UserMessage', id: 'bad-user', content: [{type: 'Text', text: 'wrong case'}]}),
+    completed({type: 'agent_message', id: 'case-agent', content: [{type: 'text', text: 'Case resilient agent'}]}),
+    completed({type: 'user_message', id: 'case-user', content: [{type: 'Text', text: 'Case resilient user'}]}),
   ].join('\n');
   assert.deepEqual(parseCodexManualTranscript(exact, session).map(message => [message.id, message.role, message.text]), [
-    [`${session}:user-1`, 'user', 'Real user'], [`${session}:agent-1`, 'assistant', 'Working'], [`${session}:agent-2`, 'assistant', 'Done'],
+    [`${session}:user-1`, 'user', 'Real user'],
+    [`${session}:agent-1`, 'assistant', 'Working'],
+    [`${session}:agent-2`, 'assistant', 'Done'],
+    [`${session}:case-agent`, 'assistant', 'Case resilient agent'],
+    [`${session}:case-user`, 'user', 'Case resilient user'],
   ]);
 
   const publicAnswers = [
@@ -234,6 +238,58 @@ try {
     readCodexManualHistory(other, session);
   }
   assert.equal(readCodexManualHistory(lru, session).loading, true, 'An evicted cursor starts bounded pagination again');
+
+  // Steered user messages in the same turn without explicit IDs must not overwrite each other.
+  const steered = parseCodexManualTranscript([
+    line('event_msg', {type: 'user_message', turn_id: 'turn-s', message: 'First prompt'}),
+    line('event_msg', {type: 'user_message', turn_id: 'turn-s', message: 'Steered follow-up'}),
+  ].join('\n'), session);
+  assert.deepEqual(steered.map(m => m.text), ['First prompt', 'Steered follow-up']);
+  assert.equal(new Set(steered.map(m => m.id)).size, 2);
+
+  // Adjacent cross-format user message mirrors dedupe cleanly, while promoting explicit IDs.
+  const userMirrors = parseCodexManualTranscript([
+    line('event_msg', {type: 'user_message', turn_id: 'turn-m', message: 'Mirror prompt'}),
+    completed({type: 'UserMessage', id: 'user-mirror-1', content: [{type: 'text', text: 'Mirror prompt'}]}, 'turn-m'),
+    line('response_item', {type: 'message', role: 'user', content: [{type: 'input_text', text: 'Injected developer context must stay private'}]}),
+  ].join('\n'), session);
+  assert.deepEqual(userMirrors.map(m => [m.id, m.text]), [
+    [`${session}:user-mirror-1`, 'Mirror prompt'],
+  ]);
+
+  // BOM + CRLF + alternate event_msg text/content fields.
+  const bomAndAlt = parseCodexManualTranscript([
+    '\uFEFF' + line('event_msg', {type: 'user_message', text: 'Via text field'}) + '\r',
+    line('event_msg', {type: 'agent_message', content: [{type: 'output_text', text: 'Via content field'}]}) + '\r',
+  ].join('\n'), session);
+  assert.deepEqual(bomAndAlt.map(m => [m.role, m.text]), [
+    ['user', 'Via text field'],
+    ['assistant', 'Via content field'],
+  ]);
+
+  // Newer tool call item shapes and their outputs.
+  const newerTools = parseCodexManualTranscript([
+    line('response_item', {type: 'local_shell_call', call_id: 'sh-1'}),
+    line('response_item', {type: 'local_shell_call_output', call_id: 'sh-1'}),
+    line('response_item', {type: 'shell_call', call_id: 'sh-2'}),
+    line('response_item', {type: 'shell_call_output', call_id: 'sh-2'}),
+    line('response_item', {type: 'web_search_call', call_id: 'ws-1'}),
+    line('response_item', {type: 'web_search_call_output', call_id: 'ws-1'}),
+    line('response_item', {type: 'mcp_tool_call', call_id: 'mcp-1', tool: 'list_files'}),
+    line('response_item', {type: 'mcp_tool_call_output', call_id: 'mcp-1', status: 'failed'}),
+  ].join('\n'), session);
+  assert.equal(newerTools.length, 8);
+  assert.equal(newerTools[0].toolName, 'shell');
+  assert.equal(newerTools[4].toolName, 'web_search');
+  assert.equal(newerTools[6].toolName, 'list_files');
+  assert.equal(newerTools[7].failed, true);
+
+  // Rollback edge case: non-truncated history with 0 user turns must not erase assistant/tool state.
+  const rollbackNoUser = filename('rollback-no-user');
+  fs.writeFileSync(rollbackNoUser, assistant('only-assistant', 'Welcome') + '\n');
+  assert.deepEqual(texts(readCodexManualHistory(rollbackNoUser, session)), ['Welcome']);
+  fs.appendFileSync(rollbackNoUser, line('event_msg', {type: 'thread_rolled_back', num_turns: 1}) + '\n');
+  assert.deepEqual(texts(readCodexManualHistory(rollbackNoUser, session)), ['Welcome']);
 
   console.log('Bounded Codex public-history parser, incremental IO, UTF-8, cache, revisions and reset tests passed.');
 } finally { fs.rmSync(temporary, {recursive: true, force: true}); }

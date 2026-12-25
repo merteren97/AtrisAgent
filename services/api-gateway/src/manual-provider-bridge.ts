@@ -46,7 +46,7 @@ process.stdin.on('end', () => {
     if (typeof sessionId !== 'string' || !/^[a-zA-Z0-9_-]{8,128}$/.test(sessionId.replace(/-/g, '_'))) return;
     if (typeof transcriptPath !== 'string' || !transcriptPath.endsWith('.jsonl')) return;
     const event = input.hook_event_name;
-    if (!['SessionStart','UserPromptSubmit','Stop','PermissionRequest','PreToolUse','PostToolUse'].includes(event)) return;
+    if (!['SessionStart','UserPromptSubmit','Stop','PermissionRequest','PreToolUse','PostToolUse','PostToolUseFailure','StopFailure','SessionEnd'].includes(event)) return;
     const output = process.argv[2];
     if (!output) return;
     const at = new Date().toISOString();
@@ -166,10 +166,12 @@ export const AtrisManualSession = async ({client, directory}) => {
     const info = event.properties?.info;
     if (event.type === 'session.created' && info?.id && !info.parentID) { sessionId = info.id; activityState = ''; activity('ready'); flush(); }
     if (event.properties?.sessionID === sessionId) {
-      if (event.type === 'session.idle' && !pending.size && activityState === 'working') activity('completed');
+      if (event.type === 'session.idle' && !pending.size && (activityState === 'working' || activityState === 'attention')) activity('completed');
+      if (event.type === 'session.error' && activityState === 'working') activity(pending.size ? 'attention' : 'completed');
       if (event.type === 'session.status' && event.properties?.status?.type === 'busy' && !pending.size) activity('working');
     }
     if (event.type === 'permission.asked' && event.properties?.sessionID === sessionId) activity('attention');
+    if (event.type === 'permission.replied' && event.properties?.sessionID === sessionId && !pending.size && activityState === 'attention') activity('working');
     if (event.type === 'message.updated' && info?.sessionID === sessionId && ['user','assistant'].includes(info.role)) {
       roles.set(info.id, info.role); flush();
     }
@@ -179,7 +181,7 @@ export const AtrisManualSession = async ({client, directory}) => {
       pending.set(request.id, {id:request.id, sessionID:sessionId, questions:request.questions}); savePending(); return;
     }
     if (['question.replied','question.rejected'].includes(event.type) && event.properties?.requestID) {
-      if (pending.delete(event.properties.requestID)) { savePending(); activity('working'); }
+      if (pending.delete(event.properties.requestID)) { savePending(); if (!pending.size) activity('working'); }
       try {
         const queued = JSON.parse(fs.readFileSync(replyFile, 'utf8'));
         if (queued.id === event.properties.requestID && queued.sessionID === sessionId) fs.rmSync(replyFile, {force:true});
@@ -232,9 +234,17 @@ export function readTail(filename: string, limit = MAX_HISTORY_BYTES): {source: 
   try {
     const size = fs.fstatSync(file).size;
     const length = Math.min(size, limit);
+    const truncated = size > length;
     const bytes = Buffer.alloc(length);
     const count = fs.readSync(file, bytes, 0, length, size - length);
-    return {source: bytes.subarray(0, count).toString('utf8'), truncated: size > length};
+    let buf = bytes.subarray(0, count);
+    if (truncated) {
+      const newline = buf.indexOf(10);
+      if (newline >= 0) {
+        buf = buf.subarray(newline + 1);
+      }
+    }
+    return {source: buf.toString('utf8'), truncated};
   } finally { fs.closeSync(file); }
 }
 
@@ -254,7 +264,7 @@ function codexIdentity(filename: string, id: string): boolean {
       offset += read;
       if (newline >= 0) break;
     }
-    const first = JSON.parse(Buffer.concat(parts).toString('utf8'));
+    const first = JSON.parse(Buffer.concat(parts).toString('utf8').replace(/^\uFEFF/, ''));
     const source = first?.payload?.source;
     return first?.type === 'session_meta' && (first.payload?.id === id || first.payload?.session_id === id)
       && !(source && typeof source === 'object' && ('subagent' in source || source.type === 'subagent'));
@@ -363,13 +373,24 @@ export class ManualProviderBridge {
     const bindings = agent.runtimeType === 'claude_code' ? this.claudeBindings(agent) : this.codexBindings(agent, 'activity');
     const current = bindings.at(-1);
     if (!current) return { state: 'unknown' };
-    const states: Record<string, string> = { SessionStart: 'ready', UserPromptSubmit: 'working', PostToolUse: 'working', PermissionRequest: 'attention', Stop: 'completed' };
+    const states: Record<string, string> = {
+      SessionStart: 'ready',
+      UserPromptSubmit: 'working',
+      PostToolUse: 'working',
+      PostToolUseFailure: 'working',
+      PermissionRequest: 'attention',
+      Stop: 'completed',
+      StopFailure: 'completed',
+      SessionEnd: 'ready',
+    };
+    const normalizePath = (p: string) => process.platform === 'win32' ? p.toLowerCase() : p;
+    const currentPath = normalizePath(current.transcriptPath);
     let latest: { state: string; at?: string } = { state: 'unknown' };
     for (const line of readTail(path.join(this.directory(agent), 'bindings.jsonl'), 128 * 1024).source.split('\n')) {
       try {
         const event = JSON.parse(line);
         if (event.sessionId !== current.sessionId || typeof event.at !== 'string' || !Number.isFinite(Date.parse(event.at)) || !states[event.event]) continue;
-        if (fs.realpathSync(event.transcriptPath) !== current.transcriptPath) continue;
+        if (normalizePath(fs.realpathSync(event.transcriptPath)) !== currentPath) continue;
         if (!latest.at || Date.parse(event.at) >= Date.parse(latest.at)) latest = { state: states[event.event], at: event.at };
       } catch { /* Ignore incomplete and foreign hook records. */ }
     }
@@ -456,7 +477,7 @@ export class ManualProviderBridge {
   }
   prepareClaude(agent: ManualAgent, hasInitialTranscript: boolean): string[] {
     const command = this.hookCommand(agent);
-    const hooks = Object.fromEntries(['SessionStart','UserPromptSubmit','Stop','PermissionRequest','PreToolUse','PostToolUse'].map(event => [event, [{hooks:[{type:'command', command:process.platform === 'win32' ? command.commandWindows : command.command, timeout:5}]}]]));
+    const hooks = Object.fromEntries(['SessionStart','UserPromptSubmit','Stop','PermissionRequest','PreToolUse','PostToolUse','PostToolUseFailure','StopFailure','SessionEnd'].map(event => [event, [{hooks:[{type:'command', command:process.platform === 'win32' ? command.commandWindows : command.command, timeout:12}]}]]));
     const bound = this.claudeBindings(agent).at(-1);
     // A file avoids Windows .cmd/PowerShell stripping embedded JSON quotation marks.
     // Content-addressed files are immutable; an existing unmanaged file is never overwritten.
@@ -469,7 +490,13 @@ export class ManualProviderBridge {
     const filename = path.join(this.directory(agent), 'bindings.jsonl');
     if (!fs.existsSync(filename)) return [];
     const records = new Map<string, {sessionId: string; transcriptPath: string}>();
-    const root = fs.realpathSync(this.codexRoot(agent));
+    let root: string;
+    try {
+      root = fs.realpathSync(this.codexRoot(agent));
+    } catch (error: any) {
+      if (error?.code === 'ENOENT') return [];
+      throw error;
+    }
     for (const line of readTail(filename, 128 * 1024).source.split('\n')) {
       try {
         const binding = JSON.parse(line);
@@ -495,15 +522,20 @@ export class ManualProviderBridge {
     const bound = this.codexBindings(agent, 'activity').at(-1);
     // Remote resume rejects TUI-side permission flags. The owning server and
     // confirmed thread request supply the selected policy for managed sessions.
-    return [...(bound ? ['resume', bound.sessionId] : []), '--profile', profile, '--model', agent.model, ...(agent.reasoning ? ['-c', `model_reasoning_effort="${agent.reasoning}"`] : []), ...(managed ? [] : codexPermissionArgs(agent.codexPermissionMode || 'ask-for-approval'))];
+    return [...(bound ? ['resume', bound.sessionId] : []), '--profile', profile, '--model', agent.model, ...(agent.reasoning ? ['-c', `model_reasoning_effort=${JSON.stringify(agent.reasoning)}`] : []), ...(managed ? [] : codexPermissionArgs(agent.codexPermissionMode || 'ask-for-approval'))];
   }
   bindCodexRuntime(agent: ManualAgent, sessionId: string, transcriptPath: string): void {
     try {
       const actual = fs.realpathSync(transcriptPath);
       const relative = path.relative(fs.realpathSync(this.codexRoot(agent)), actual);
       if (relative.startsWith('..') || path.isAbsolute(relative) || !codexIdentity(actual, sessionId)) return;
+      const latest = this.codexBindings(agent, 'activity').at(-1);
+      const samePath = latest && (process.platform === 'win32'
+        ? latest.transcriptPath.toLowerCase() === actual.toLowerCase()
+        : latest.transcriptPath === actual);
+      if (latest && latest.sessionId === sessionId && samePath) return;
       const directory = this.directory(agent); fs.mkdirSync(directory, {recursive:true, mode:0o700});
-      fs.appendFileSync(path.join(directory, 'bindings.jsonl'), JSON.stringify({sessionId, transcriptPath:actual, event:'SessionStart', at:new Date().toISOString()})+'\n', {mode:0o600});
+      fs.appendFileSync(path.join(directory, 'bindings.jsonl'), JSON.stringify({sessionId, transcriptPath:actual, event:'Bind', at:new Date().toISOString()})+'\n', {mode:0o600});
     } catch { /* The rollout may not exist until the first completed turn; retry on the next event. */ }
   }
   prepareOpenCode(agent: ManualAgent, version?: string): {args: string[]; env: Record<string,string>} {
@@ -639,7 +671,7 @@ export class ManualProviderBridge {
     if (agent.runtimeType === 'antigravity') {
       let questionText: string | undefined;
       try {
-        const readResult = new ManualAntigravityBridge(this.dataDir).read(agent);
+        const readResult = new ManualAntigravityBridge(this.dataDir, this.antigravityTranscriptRoot).read(agent);
         questionText = readResult.questions[0]?.questions?.[0]?.question;
       } catch {
         // Best effort preview extraction.
@@ -718,6 +750,7 @@ export class ManualProviderBridge {
         if (target && fs.existsSync(target.transcriptPath)) {
           const tail = readTail(target.transcriptPath, 128 * 1024).source;
           const lines = tail.split('\n').reverse();
+          const completedToolUseIds = new Set<string>();
           for (const line of lines) {
             if (!line.trim()) continue;
             let item: any;
@@ -726,7 +759,12 @@ export class ManualProviderBridge {
             const content = item.message?.content;
             if (!Array.isArray(content)) continue;
             for (const block of [...content].reverse()) {
+              if (block?.type === 'tool_result' && typeof block.tool_use_id === 'string' && block.tool_use_id) {
+                completedToolUseIds.add(block.tool_use_id);
+                continue;
+              }
               if (block?.type === 'tool_use') {
+                if (typeof block.id === 'string' && completedToolUseIds.has(block.id)) continue;
                 if (block.name === 'AskUserQuestion' && Array.isArray(block.input?.questions) && typeof block.input.questions[0]?.question === 'string') {
                   preview = block.input.questions[0].question;
                   attentionKind = 'question';

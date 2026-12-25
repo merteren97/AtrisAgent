@@ -655,6 +655,39 @@ try {
   assert.equal(resumedSession.activity().state, 'attention', 'Blocked sensitive/dangerous requests keep session in attention for manual approval');
   assert.equal(resumedSession.activity().attentionKind, 'approval');
 
+  // Regression: empty scalar text falls back to parts; form.replied unwraps data.form; permission.replied accepts requestID/permissionID; hydrate prunes stale permissions
+  {
+    const session = resumedSession as any;
+    session.ingestMessagesSnapshot([{
+      id: 'msg_empty_scalar',
+      role: 'assistant',
+      text: '',
+      parts: [{ type: 'text', text: 'From parts fallback' }],
+    }]);
+    assert.equal(session.messageMap.get(`${resumed.sessionId}:msg_empty_scalar`)?.text, 'From parts fallback');
+
+    session.handleEvent({
+      type: 'form.created',
+      data: { form: { id: 'frm_unwrap', sessionID: resumed.sessionId, title: 'Q', fields: [{ key: 'a', title: 'A?', type: 'string' }] } },
+    });
+    assert.equal(session.pendingForms.has('frm_unwrap'), true);
+    session.handleEvent({ type: 'form.replied', data: { form: { id: 'frm_unwrap', sessionID: resumed.sessionId } } });
+    assert.equal(session.pendingForms.has('frm_unwrap'), false);
+
+    session.pendingPermissions.set('perm_stale', { id: 'perm_stale', action: 'edit' });
+    session.hydratePendingPermissions([{ id: 'perm_live', action: 'read' }]);
+    assert.equal(session.pendingPermissions.has('perm_stale'), false);
+    assert.equal(session.pendingPermissions.has('perm_live'), true);
+    session.handleEvent({ type: 'permission.replied', data: { requestID: 'perm_live' } });
+    assert.equal(session.pendingPermissions.has('perm_live'), false);
+
+    // Ephemeral stream key preserved when snapshot only ingests a user message
+    session.ephemeralStreamKeys.add(`${resumed.sessionId}:stream:99`);
+    session.messageMap.set(`${resumed.sessionId}:stream:99`, { id: `${resumed.sessionId}:stream:99`, role: 'assistant', text: 'streaming...' });
+    const resUserOnly = session.ingestMessagesSnapshot([{ id: 'msg_user_only', role: 'user', text: 'hello' }]);
+    assert.equal(resUserOnly.ingestedAssistant, false);
+  }
+
   console.log('OpenCode v2 managed session unit tests passed.');
 } finally {
   await sessions.closeAll();

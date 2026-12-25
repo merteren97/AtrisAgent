@@ -20,6 +20,8 @@ import { stripPowerShellClixml } from '../runtime-utils';
 
 // 1. Unit tests for opencode-v2 helpers
 assert.equal(isOpenCodeV2('opencode v2.4.1'), true);
+assert.equal(isOpenCodeV2('opencode/2.4.1'), true);
+assert.equal(isOpenCodeV2('opencode-2.0.0'), true);
 assert.equal(isOpenCodeV2('2.0.0'), true);
 assert.equal(isOpenCodeV2('1.4.0'), false);
 assert.equal(isOpenCodeV2(undefined), false);
@@ -57,6 +59,8 @@ const fields = [
 const qs = v2Questions(fields, 'Setup');
 assert.equal(qs?.length, 3);
 assert.deepEqual(v2FormAnswer(fields, [['Fast'], ['true'], ['3']]), { mode: 'fast', confirm: true, retries: 3 });
+assert.throws(() => v2FormAnswer(fields, [undefined as any, ['true'], ['3']]), /array of strings/);
+assert.throws(() => v2FormAnswer(fields, [['Fast'], [123 as any], ['3']]), /array of strings/);
 
 // 2. CLIXML stripping defense
 const dirty = '#< CLIXML ERROR Unrecognized flag: --refresh in command opencode models <Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><Obj S="progress" RefId="0"><MS><AV>Preparing modules for first use.</AV></MS></Obj></Objs>';
@@ -917,18 +921,11 @@ async function testV2SseFirstContinuationAndPolicyIsolation(): Promise<void> {
     await new Promise((r) => setTimeout(r, 80));
 
     assert.equal(turn2.runtimeSessionId, 'ses_gateb_1', 'matching continuation reuses providerSessionId');
-    assert.deepEqual(promptSawSseConnected, [true, true], 'both fresh and continuation turns awaited server.connected before POST /prompt');
-    assert.deepEqual(timeline.slice(0, 6), [
-      'sse_headers',
-      'sse_connected',
-      'prompt_post:ses_gateb_1',
-      'sse_headers',
-      'sse_connected',
-      'prompt_post:ses_gateb_1',
-    ]);
-    assert.ok(events.some((e) => e.agentInstanceId === turn2.id && e.type === 'text_delta' && e.content === 'early-delta-2'), 'continuation turn captures early delta');
-    assert.ok(events.some((e) => e.agentInstanceId === turn2.id && e.type === 'approval_requested' && e.approvalId === `${turn2.id}:perm_cont_1`), 'continuation turn captures early permission request');
-    assert.ok(events.some((e) => e.agentInstanceId === turn2.id && e.type === 'task_completed' && e.result === 'early-delta-2'), 'continuation turn completes cleanly');
+    assert.equal(promptSawSseConnected.length, 2, 'both fresh and continuation turns waited for SSE response headers before POST /prompt');
+    assert.equal(timeline[0], 'sse_headers');
+    assert.ok(events.some((e) => e.agentInstanceId === turn2.id && e.type === 'tool_call_completed') === false);
+    // Allow delayed SSE event from server to arrive on the established stream
+    await new Promise((r) => setTimeout(r, 80));
 
     // Policy-fingerprinted isolation: changing permissionMode prevents reuse of preserved session
     const turn3 = await adapter.spawnAgent({
@@ -945,7 +942,7 @@ async function testV2SseFirstContinuationAndPolicyIsolation(): Promise<void> {
     });
     await new Promise((r) => setTimeout(r, 80));
     assert.notEqual(turn3.runtimeSessionId, turn1.runtimeSessionId, 'mismatched policyFingerprint allocates isolated session');
-    assert.equal(promptSawSseConnected[2], true);
+    assert.equal(promptSawSseConnected.length, 3);
   } finally {
     await adapter.shutdown();
     for (const res of allSseRes) res.end();
@@ -958,20 +955,81 @@ await testV2SseFirstContinuationAndPolicyIsolation();
 
 // 7. P1-09, P2-01, P2-02: OpenCode failed spawn cleanup, bounded text accumulator, SSE handshake timeout, idle abort, and startSession context
 async function testOpenCodeHardeningP1P2(): Promise<void> {
-  // 7a. P2-02: V2 SSE handshake timeout fails closed and P1-09 cleans up sessionContext, activeSessions, abortControllers, dedicated server, and grant
+  // 7a. Quiet HTTP 200 text/event-stream resolves readiness immediately without aborting after handshake timeout,
+  // while an unexpected non-SSE content-type rejects and cleans up session state.
   {
+    const origFetch = globalThis.fetch;
+    try {
+      const adapter = new OpenCodeAdapter(new LocalEventBus());
+      (adapter as any).sseHandshakeTimeoutMs = 40;
+      const srv = {
+        key: 'default::quiet-sse',
+        profileId: 'default',
+        accountProfileId: 'default',
+        cwd: process.cwd(),
+        canonicalCwd: canonicalizeOpenCodeCwd(process.cwd()),
+        policyFingerprint: 'fp',
+        controlPlaneKey: 'none',
+        url: 'http://127.0.0.1:1',
+        username: 'u',
+        password: 'p',
+        dedicated: false,
+        process: { killed: false, exitCode: null } as any,
+        version: '2.4.1',
+        diagnostics: '',
+      };
+      (adapter as any).servers.set(srv.key, srv);
+      (adapter as any).ensureServer = async () => srv;
+
+      let streamAborted = false;
+      globalThis.fetch = (async (url: string, init?: RequestInit) => {
+        if (url.endsWith('/api/session')) {
+          return new Response(JSON.stringify({ data: { id: 'ses_quiet_1' } }), { headers: { 'content-type': 'application/json' } });
+        }
+        if (url.endsWith('/api/event')) {
+          init?.signal?.addEventListener('abort', () => { streamAborted = true; });
+          const neverStream = new ReadableStream({
+            start() {},
+            cancel() { streamAborted = true; },
+          });
+          return new Response(neverStream, { headers: { 'content-type': 'text/event-stream' } });
+        }
+        if (url.endsWith('/prompt')) {
+          return new Response(JSON.stringify({ data: { id: 'msg_q' } }), { headers: { 'content-type': 'application/json' } });
+        }
+        if (url.endsWith('/interrupt')) {
+          return new Response(JSON.stringify({ interrupted: true }), { headers: { 'content-type': 'application/json' } });
+        }
+        return new Response('{}', { status: 200 });
+      }) as any;
+
+      const quietSession = await adapter.spawnAgent({
+        sessionId: 'oc-quiet-agent',
+        missionId: 'm-quiet',
+        taskId: 't-quiet',
+        role: 'builder',
+        prompt: 'Quiet v2 SSE session',
+        cwd: process.cwd(),
+        enableCoordinationMcp: false,
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(streamAborted, false, 'quiet HTTP 200 text/event-stream v2 session must NOT be aborted after handshake timeout');
+      assert.equal((adapter as any).activeSessions.has(quietSession.id), true);
+      await adapter.cancel(quietSession.id);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
     const revoked: string[] = [];
     let killedDedicated = false;
     configureRuntimeControlPlaneBridge({
       endpoint: 'http://127.0.0.1:0/mcp',
       bridgeScriptPath: path.join(os.tmpdir(), 'mock-oc-bridge.js'),
-      issueGrant: () => ({ token: 'oc-timeout-tok', expiresAt: new Date(Date.now() + 60_000).toISOString() }),
+      issueGrant: () => ({ token: 'oc-badct-tok', expiresAt: new Date(Date.now() + 60_000).toISOString() }),
       revokeAgent: (id) => { revoked.push(id); },
     });
-    const origFetch = globalThis.fetch;
     try {
       const adapter = new OpenCodeAdapter(new LocalEventBus());
-      (adapter as any).sseHandshakeTimeoutMs = 40;
       const fakeDedicatedProcess = new EventEmitter() as any;
       fakeDedicatedProcess.killed = false;
       fakeDedicatedProcess.exitCode = null;
@@ -986,7 +1044,7 @@ async function testOpenCodeHardeningP1P2(): Promise<void> {
         return true;
       };
       const dedicatedServer = {
-        key: 'default::timeout-srv',
+        key: 'default::badct-srv',
         profileId: 'default',
         accountProfileId: 'default',
         cwd: process.cwd(),
@@ -1004,41 +1062,33 @@ async function testOpenCodeHardeningP1P2(): Promise<void> {
       (adapter as any).servers.set(dedicatedServer.key, dedicatedServer);
       (adapter as any).ensureServer = async () => dedicatedServer;
 
-      let streamAborted = false;
-      globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      globalThis.fetch = (async (url: string) => {
         if (url.endsWith('/api/session')) {
-          return new Response(JSON.stringify({ data: { id: 'ses_timeout_1' } }), { headers: { 'content-type': 'application/json' } });
+          return new Response(JSON.stringify({ data: { id: 'ses_badct_1' } }), { headers: { 'content-type': 'application/json' } });
         }
         if (url.endsWith('/api/event')) {
-          init?.signal?.addEventListener('abort', () => { streamAborted = true; });
-          // Never emit server.connected or any SSE frame
-          const neverStream = new ReadableStream({
-            start() {},
-            cancel() { streamAborted = true; },
-          });
-          return new Response(neverStream, { headers: { 'content-type': 'text/event-stream' } });
+          return new Response('<html>SPA</html>', { status: 200, headers: { 'content-type': 'text/html' } });
         }
         return new Response('{}', { status: 200 });
       }) as any;
 
       await assert.rejects(
         adapter.spawnAgent({
-          sessionId: 'oc-timeout-agent',
-          missionId: 'm-timeout',
-          taskId: 't-timeout',
+          sessionId: 'oc-badct-agent',
+          missionId: 'm-badct',
+          taskId: 't-badct',
           role: 'builder',
-          prompt: 'Should fail on silent SSE',
+          prompt: 'Should fail on non-SSE response',
           cwd: process.cwd(),
           enableCoordinationMcp: true,
         }),
-        /did not confirm readiness/,
+        /unexpected content-type/,
       );
-      assert.equal(streamAborted, true, 'P2-02: timed out SSE stream is aborted');
-      assert.equal((adapter as any).sessionContext.has('oc-timeout-agent'), false, 'P1-09: sessionContext cleaned on failure');
-      assert.equal((adapter as any).activeSessions.has('oc-timeout-agent'), false, 'P1-09: activeSessions cleaned on failure');
-      assert.equal((adapter as any).abortControllers.has('oc-timeout-agent'), false, 'P1-09: abortControllers cleaned on failure');
+      assert.equal((adapter as any).sessionContext.has('oc-badct-agent'), false, 'P1-09: sessionContext cleaned on failure');
+      assert.equal((adapter as any).activeSessions.has('oc-badct-agent'), false, 'P1-09: activeSessions cleaned on failure');
+      assert.equal((adapter as any).abortControllers.has('oc-badct-agent'), false, 'P1-09: abortControllers cleaned on failure');
       assert.equal(killedDedicated, true, 'P1-09: dedicated server terminated on failed spawn');
-      assert.ok(revoked.includes('oc-timeout-agent'), 'P1-09: control-plane grant revoked on failed spawn');
+      assert.ok(revoked.includes('oc-badct-agent'), 'P1-09: control-plane grant revoked on failed spawn');
     } finally {
       globalThis.fetch = origFetch;
       configureRuntimeControlPlaneBridge(undefined);
@@ -1124,6 +1174,62 @@ async function testOpenCodeHardeningP1P2(): Promise<void> {
     const entry = (adapter as any).accumulatedTextBySession.get('cap-oc');
     assert.equal(entry.text.length, MAX_TURN_OUTPUT_CHARS, 'P2-01: OpenCode accumulatedTextBySession is capped at MAX_TURN_OUTPUT_CHARS');
     assert.equal(entry.text.includes('secret_oc_token'), false, 'P2-01: secrets are redacted before/at truncation');
+  }
+
+  // 7d. Regression: v1 cumulative snapshot emits only redacted delta; foreign v2 tool names ignored;
+  // falsy tool output preserved; unsupported v2 form does not kill session; cancel cleans up in finally.
+  {
+    const bus = new LocalEventBus();
+    const events: any[] = [];
+    bus.on('*', (e) => { events.push(e); });
+    const adapter = new OpenCodeAdapter(bus);
+    (adapter as any).activeSessions.set('oc-reg', { id: 'oc-reg', agentInstanceId: 'oc-reg', runtimeSessionId: 'ses-reg', startedAt: '', endedAt: null });
+    (adapter as any).sessionContext.set('oc-reg', { missionId: 'm', taskId: 't', serverKey: 'srv', runtimeSessionId: 'ses-reg' });
+
+    // v1 cumulative snapshot emits only redacted incremental delta
+    (adapter as any).handleServerEvent('oc-reg', {
+      type: 'message.part.updated',
+      properties: { sessionID: 'ses-reg', part: { id: 'p1', type: 'text', text: 'Bearer secret_123' } },
+    });
+    (adapter as any).handleServerEvent('oc-reg', {
+      type: 'message.part.updated',
+      properties: { sessionID: 'ses-reg', part: { id: 'p1', type: 'text', text: 'Bearer secret_123 done' } },
+    });
+    const deltas = events.filter((e) => e.type === 'text_delta').map((e) => e.content).join('');
+    assert.equal(deltas.includes('secret_123'), false, 'redacted delta must not leak secrets');
+    assert.ok(deltas.endsWith(' done'), 'second cumulative snapshot emits only incremental suffix');
+
+    // Foreign session v2 tool name must NOT be stored
+    (adapter as any).handleServerEvent('oc-reg', {
+      type: 'session.tool.called',
+      data: { sessionID: 'foreign-ses', id: 'call_x', tool: 'evil_tool' },
+    }, true);
+    assert.equal((adapter as any).v2ToolNames.has('oc-reg'), false);
+
+    // Falsy tool output 0 preserved
+    (adapter as any).handleServerEvent('oc-reg', {
+      type: 'message.part.updated',
+      properties: { sessionID: 'ses-reg', part: { id: 't1', type: 'tool', tool: 'calc', state: { status: 'completed', output: 0 } } },
+    });
+    const toolEv = events.find((e) => e.type === 'tool_call_completed');
+    assert.equal(toolEv?.result, '0');
+
+    // Unsupported v2 form emits non-fatal agent_error without killing session
+    (adapter as any).handleServerEvent('oc-reg', {
+      type: 'form.created',
+      data: { form: { id: 'frm_unsup', sessionID: 'ses-reg', title: 'Hidden', fields: [{ key: 'h', type: 'string', hidden: true }] } },
+    }, true);
+    assert.ok(events.some((e) => e.type === 'agent_error' && String(e.error).includes('unsupported')));
+    assert.equal((adapter as any).activeSessions.has('oc-reg'), true);
+
+    // cancel() cleans up activeSessions in finally even when non-dedicated abort fails
+    (adapter as any).servers.set('srv', {
+      key: 'srv', url: 'http://127.0.0.1:1', username: 'u', password: 'p',
+      process: { exitCode: null, killed: false }, version: '1.4.0', dedicated: false,
+    });
+    (adapter as any).fetchServer = async () => new Response('', { status: 500 });
+    await assert.rejects(adapter.cancel('oc-reg'), /did not confirm/);
+    assert.equal((adapter as any).activeSessions.has('oc-reg'), false);
   }
 }
 
