@@ -6,16 +6,43 @@ import { cn } from '@/lib/utils';
 import { t, useLanguageStore } from '@/stores/language-store';
 import { useRightDockStore } from '@/stores/right-dock-store';
 
-type FileChange = { path: string; status: string; state?: string; taskId?: string };
-type Snapshot = { files: FileChange[]; mode?: string; quality?: 'pending' | 'failed' | 'verified' };
+export type ChatFileChange = { path: string; status: string; state?: string; taskId?: string };
+export type ChatChangeSnapshot = { files: ChatFileChange[]; mode?: string; quality?: 'pending' | 'failed' | 'verified' };
 const statusText: Record<string, string> = { added: 'Added', deleted: 'Deleted', modified: 'Modified', renamed: 'Renamed' };
+
+export function useChatChangeSummary(endpoint: string | null): ChatChangeSnapshot | undefined {
+  const [snapshot, setSnapshot] = useState<ChatChangeSnapshot>();
+  useEffect(() => {
+    if (!endpoint) {
+      setSnapshot(undefined);
+      return;
+    }
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const load = async () => {
+      let interval = 4000;
+      try {
+        if (document.visibilityState === 'hidden') return;
+        const result = await apiRequest<ChatChangeSnapshot>(endpoint, { signal: controller.signal, cache: 'no-store' });
+        if (!controller.signal.aborted && Array.isArray(result.files)) {
+          setSnapshot(previous => JSON.stringify(previous) === JSON.stringify(result) ? previous : result);
+          if (result.mode === 'isolated' || result.mode === 'direct') interval = 12000;
+        }
+      } catch { /* Keep the last good summary. The full panel exposes errors and retry. */ }
+      finally { if (!controller.signal.aborted) timer = setTimeout(load, interval); }
+    };
+    void load();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [endpoint]);
+  return snapshot;
+}
 
 export function ChatChangeSummary({
   endpoint,
   maxWidthClass = 'max-w-3xl',
 }: {
   endpoint: string;
-  maxWidthClass?: 'max-w-3xl' | 'max-w-4xl';
+  maxWidthClass?: 'max-w-3xl' | 'max-w-4xl' | (string & {});
 }) {
   const dockOpen = useRightDockStore(state => state.open);
   if (dockOpen) return null;
@@ -27,36 +54,18 @@ function Summary({
   maxWidthClass,
 }: {
   endpoint: string;
-  maxWidthClass: 'max-w-3xl' | 'max-w-4xl';
+  maxWidthClass: string;
 }) {
   useLanguageStore(state => state.language);
-  const [snapshot, setSnapshot] = useState<Snapshot>();
-  useEffect(() => {
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    const load = async () => {
-      let interval = 4000;
-      try {
-        if (document.visibilityState === 'hidden') return;
-        const result = await apiRequest<Snapshot>(endpoint, { signal: controller.signal, cache: 'no-store' });
-        if (!controller.signal.aborted && Array.isArray(result.files)) {
-          setSnapshot(previous => JSON.stringify(previous) === JSON.stringify(result) ? previous : result);
-          if (result.mode === 'isolated' || result.mode === 'direct') interval = 12000;
-        }
-      } catch { /* Keep the last good summary. The full panel exposes errors and retry. */ }
-      finally { if (!controller.signal.aborted) timer = setTimeout(load, interval); }
-    };
-    void load();
-    return () => { controller.abort(); clearTimeout(timer); };
-  }, [endpoint]);
+  const snapshot = useChatChangeSummary(endpoint);
   const files = snapshot?.files;
   if (!files?.length) return null;
 
   const count = (status: string) => files.filter(file => file.status === status && file.state !== 'reverted').length;
   const changeCounts = ([['added', 'Added'], ['modified', 'Modified'], ['deleted', 'Deleted'], ['renamed', 'Renamed']] as const)
     .flatMap(([status, label]) => count(status) ? [`${count(status)} ${t(label)}`] : []);
-  const isWide = maxWidthClass === 'max-w-4xl';
-  return <div className={isWide ? 'mx-auto w-full max-w-4xl shrink-0 px-4 pt-1' : 'w-full shrink-0 px-4 pt-1'}>
+  const isWide = maxWidthClass !== 'max-w-3xl';
+  return <div className={isWide ? cn('mx-auto w-full shrink-0 px-4 pt-1', maxWidthClass) : 'w-full shrink-0 px-4 pt-1'}>
     <section aria-label={t('Changed files')} className={isWide ? 'flex w-full items-start gap-2 rounded-xl border border-border/70 bg-card/70 px-2.5 py-1.5' : 'mx-auto flex w-full max-w-3xl items-start gap-2 rounded-xl border border-border/70 bg-card/70 px-2.5 py-1.5'}>
       <FileDiff aria-hidden="true" className="mt-1.5 size-4 shrink-0 text-primary" />
       <details className="group min-w-0 flex-1">

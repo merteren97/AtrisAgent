@@ -12,20 +12,34 @@ import { McpSetup, type McpLink } from '../manual/mcp-connections';
 type WorkerRole = typeof workerRoles[number];
 export type TurnWorker = { scope: string; id: string; role: WorkerRole };
 
-export function WebAgentButton({ manualWorkspace, onWorker, disabled, draft }: {
+export function WebAgentButton({ manualWorkspace, onWorker, disabled, draft, open: controlledOpen, onOpenChange, hideTrigger }: {
   draft?: string;
   manualWorkspace?: string;
   onWorker?: (worker: TurnWorker) => void;
   disabled?: boolean;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  hideTrigger?: boolean;
 }) {
   const { t } = useI18n();
   const { workspaceId, scopeKey } = useOrchestratorPreferences();
   const workspace = manualWorkspace ?? workspaceId;
-  const [open, setOpen] = useState(false);
+  const [internalOpen, setInternalOpen] = useState(false);
+  const open = controlledOpen ?? internalOpen;
+  const setOpen = (next: boolean) => {
+    if (controlledOpen === undefined) setInternalOpen(next);
+    onOpenChange?.(next);
+  };
   const [role, setRole] = useState<WorkerRole>();
   const [pairing, setPairing] = useState<McpLink>();
   const kind = manualWorkspace ? 'manual' : role ? 'worker' : 'orchestrator';
-  useEffect(() => { setOpen(false); setRole(undefined); setPairing(undefined); }, [workspace, scopeKey]);
+  useEffect(() => {
+    setInternalOpen(false);
+    onOpenChange?.(false);
+    setRole(undefined);
+    setPairing(undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [workspace, scopeKey]);
 
   function created(link: McpLink) {
     if (!workspace || link.workspaceId !== workspace || link.kind !== kind) return;
@@ -43,11 +57,13 @@ export function WebAgentButton({ manualWorkspace, onWorker, disabled, draft }: {
   }
 
   return <>
-    <Button type="button" size="icon" variant="ghost" className="size-8 shrink-0"
-      title={t('External MCP')} aria-label={t('External MCP')} disabled={disabled || !workspace}
-      onClick={() => { setRole(undefined); setPairing(undefined); setOpen(true); }}>
-      <Unplug className="size-4" />
-    </Button>
+    {!hideTrigger && (
+      <Button type="button" size="icon" variant="ghost" className="size-8 shrink-0"
+        title={t('External MCP')} aria-label={t('External MCP')} disabled={disabled || !workspace}
+        onClick={() => { setRole(undefined); setPairing(undefined); setOpen(true); }}>
+        <Unplug className="size-4" />
+      </Button>
+    )}
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogContent className={pairing ? 'flex h-[80vh] flex-col overflow-hidden sm:max-w-2xl' : 'max-h-[90dvh] overflow-y-auto sm:max-w-lg'}>
         <DialogHeader>

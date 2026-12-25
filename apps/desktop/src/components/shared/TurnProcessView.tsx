@@ -18,6 +18,7 @@ import {
   Brain,
   Check,
   ChevronRight,
+  ChevronUp,
   FilePenLine,
   FileText,
   Layers,
@@ -747,6 +748,7 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
   renderAction,
   openArtifact: controlledArtifact,
   onOpenArtifact,
+  dockControl,
 }: {
   thinking?: string;
   thinkingTokens?: number;
@@ -761,6 +763,12 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
   renderAction?: (id: string) => React.ReactNode;
   openArtifact?: TArtifact | null;
   onOpenArtifact?: (artifact: TArtifact | null) => void;
+  dockControl?: {
+    part: 'trigger' | 'drawer';
+    open: boolean;
+    onToggle: () => void;
+    panelId?: string;
+  };
 }) {
   const { t } = useI18n();
   const [internalArtifact, setInternalArtifact] = useState<TArtifact | null>(null);
@@ -929,16 +937,155 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
     return parts.join(' · ');
   };
 
+  const activityDetailsContent = (
+    <div className="ml-1.5 space-y-2 border-l border-border/60 pl-3">
+      {normalizedSteps.map(step => step.interimText?.trim() && (
+        <div key={step.id} className="rounded-lg bg-muted/25 px-2.5 py-1.5 text-xs leading-relaxed text-foreground/85 break-words">
+          <MarkdownContent content={step.interimText.trim()} cwd={cwd} />
+        </div>
+      ))}
+      {stats.thoughtCount > 0 && (
+        <details key="thoughts" className="group/thought min-w-0">
+          <summary className="flex cursor-pointer list-none items-center gap-2 py-1 font-medium">
+            <ChevronRight className="size-3.5 shrink-0 group-open/thought:rotate-90" />
+            <Brain className="size-3.5 shrink-0 text-primary/80" />
+            {stats.thoughtCount === 1 ? t('Thought') : t('{count} thoughts', {count:stats.thoughtCount})}
+          </summary>
+          <div className="divide-y divide-border/50 border-l border-primary/25 pl-2.5">
+            {normalizedSteps.map(step => step.thinking?.trim() && (
+              <div key={step.id} className="py-1.5 whitespace-pre-wrap [overflow-wrap:anywhere] leading-relaxed text-muted-foreground">
+                {step.thinkingTokens ? <div className="mb-1 text-[10px] tabular-nums">{t('Thought · {count} tokens', { count:formatTokenCount(step.thinkingTokens) })}</div> : null}
+                {step.thinking.trim()}
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
+      {stats.nonSubagentTools.length > 0 && (
+        <details key="actions" className="group/actions min-w-0">
+          <summary className="flex cursor-pointer list-none items-center gap-2 py-1 font-medium">
+            <ChevronRight className="size-3.5 group-open/actions:rotate-90" />
+            {t('Actions')} · {stats.nonSubagentTools.length}
+          </summary>
+          <div className="space-y-1">
+            {stats.nonSubagentTools.map(tool => renderAction?.(tool.id) ?? <ToolActivityRow key={tool.id} tool={tool} settled={settled} />)}
+          </div>
+        </details>
+      )}
+      {stats.subagents.length > 0 && (
+        <details key="subagents" className="group/agents min-w-0">
+          <summary className="flex cursor-pointer list-none items-center gap-2 py-1 font-medium">
+            <ChevronRight className="size-3.5 group-open/agents:rotate-90" />
+            {t('Subagents')} · {stats.subagents.length}
+          </summary>
+          <SubagentActivityCards subagents={stats.subagents} swarm={swarm} onOpenSubagent={onOpenSubagent} />
+        </details>
+      )}
+    </div>
+  );
+
+  const artifactPreview = !isControlled && (
+    <ArtifactPreviewDialog
+      artifact={activeArtifact}
+      cwd={cwd}
+      onClose={() => { internalLookupRef.current += 1; setActiveArtifact(null); }}
+      onLocalFileLink={(path) => {
+        const lookup = ++internalLookupRef.current;
+        const match = findMatchingArtifact(stats.allTools, path);
+        if (match) {
+          setActiveArtifact(match);
+          return;
+        }
+        if (!isMarkdownFilePath(path)) return;
+        const title = markdownPreviewTitle(path);
+        setActiveArtifact({ title, path, loading: true } as TArtifact);
+        void loadLocalMarkdownPreview({ cwd, path })
+          .then((doc) => {
+            if (internalLookupRef.current === lookup) {
+              setActiveArtifact({ title: doc.title, path: doc.path, content: doc.content } as TArtifact);
+            }
+          })
+          .catch((error: unknown) => {
+            if (internalLookupRef.current === lookup) {
+              setActiveArtifact({
+                title,
+                path,
+                error: error instanceof Error ? error.message : t('Unable to load document.'),
+              } as TArtifact);
+            }
+          });
+      }}
+    />
+  );
+
+  if (dockControl) {
+    if (dockControl.part === 'trigger') {
+      if (!stats.hasRailContent) return null;
+      return (
+        <button
+          type="button"
+          data-activity-dock-trigger
+          aria-expanded={dockControl.open}
+          aria-controls={dockControl.panelId}
+          onClick={dockControl.onToggle}
+          className={`flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-lg px-2 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+            dockControl.open
+              ? 'bg-accent/80 text-foreground'
+              : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground'
+          }`}
+        >
+          {stats.hasRunningTool ? (
+            <Loader2 aria-label={t('Working')} className="h-3.5 w-3.5 shrink-0 animate-spin motion-reduce:animate-none text-primary" />
+          ) : stats.hasFailedTool ? (
+            <AlertCircle aria-label={t('Failed')} className="h-3.5 w-3.5 shrink-0 text-destructive" />
+          ) : (
+            <Layers aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-success/85" />
+          )}
+          <span className="min-w-0 truncate font-medium text-foreground/90 tabular-nums">
+            {buildSummaryLabel()}
+          </span>
+          {stats.lastPreview && !stats.hasRunningTool && !settled && (
+            <span className="hidden min-w-0 flex-1 truncate text-muted-foreground/75 lg:inline">
+              {stats.lastPreview}
+            </span>
+          )}
+          <ChevronUp
+            aria-hidden="true"
+            className={`ml-auto h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none ${
+              dockControl.open ? 'rotate-180' : ''
+            }`}
+          />
+        </button>
+      );
+    }
+
+    return (
+      <>
+        {dockControl.open && stats.hasRailContent && (
+          <div
+            id={dockControl.panelId}
+            role="region"
+            aria-label={t('Activity details')}
+            className="mb-1.5 max-h-[min(18rem,40vh)] w-full overflow-y-auto overscroll-contain rounded-xl border border-border bg-card p-2.5 text-xs text-foreground shadow-sm [overflow-wrap:anywhere]"
+          >
+            {activityDetailsContent}
+          </div>
+        )}
+        {artifactPreview}
+      </>
+    );
+  }
+
   return (
     <div data-turn-activity={pinned ? 'pinned' : 'inline'} className={pinned
       ? `mx-auto w-full min-w-0 shrink-0 py-1 ${pinned === 'orchestrator' ? 'max-w-4xl px-4' : 'px-4'}`
       : settled ? 'mt-2.5 space-y-2' : 'mb-2.5 space-y-2'}>
-      {contextControl && <div className={`relative mx-auto flex w-full justify-end ${pinned==='orchestrator'?'':'max-w-3xl'}`}>
+      {contextControl && <div className={`relative mx-auto flex w-full justify-end ${pinned==='orchestrator'?'':pinned==='manual'?'max-w-4xl xl:max-w-5xl 2xl:max-w-6xl':'max-w-3xl'}`}>
         <div className={stats.hasRailContent ? 'absolute right-1 top-1 z-10' : ''}>{contextControl}</div>
       </div>}
       {stats.hasRailContent && (
         <details
-          className={`group/rail rounded-xl border border-border/65 bg-card/45 text-xs transition-colors open:border-border/85 open:bg-card/65 ${pinned === 'manual' || pinned === 'planning' ? 'mx-auto w-full max-w-3xl' : ''}`}
+          className={`group/rail rounded-xl border border-border/65 bg-card/45 text-xs transition-colors open:border-border/85 open:bg-card/65 ${pinned === 'manual' ? 'mx-auto w-full max-w-4xl xl:max-w-5xl 2xl:max-w-6xl' : pinned === 'planning' ? 'mx-auto w-full max-w-3xl' : ''}`}
         >
           <summary className={`flex cursor-pointer list-none items-center gap-2 px-3 py-2 select-none text-muted-foreground hover:text-foreground ${contextControl?'pr-24':''}`}>
             <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none group-open/rail:rotate-90" />
@@ -960,50 +1107,7 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
           </summary>
 
           <div className={`border-t border-border/50 px-3 py-2.5 ${pinned ? 'max-h-[clamp(5rem,calc(60vh-18rem),18rem)] overflow-y-auto overscroll-contain [overflow-wrap:anywhere]' : ''}`} aria-label={t('Activity details')}>
-            <div className="ml-1.5 space-y-2 border-l border-border/60 pl-3">
-              {normalizedSteps.map(step => step.interimText?.trim() && (
-                <div key={step.id} className="rounded-lg bg-muted/25 px-2.5 py-1.5 text-xs leading-relaxed text-foreground/85 break-words">
-                  <MarkdownContent content={step.interimText.trim()} cwd={cwd} />
-                </div>
-              ))}
-              {stats.thoughtCount > 0 && (
-                <details key="thoughts" className="group/thought min-w-0">
-                  <summary className="flex cursor-pointer list-none items-center gap-2 py-1 font-medium">
-                    <ChevronRight className="size-3.5 shrink-0 group-open/thought:rotate-90" />
-                    <Brain className="size-3.5 shrink-0 text-primary/80" />
-                    {stats.thoughtCount === 1 ? t('Thought') : t('{count} thoughts', {count:stats.thoughtCount})}
-                  </summary>
-                  <div className="divide-y divide-border/50 border-l border-primary/25 pl-2.5">
-                    {normalizedSteps.map(step => step.thinking?.trim() && (
-                      <div key={step.id} className="py-1.5 whitespace-pre-wrap [overflow-wrap:anywhere] leading-relaxed text-muted-foreground">
-                        {step.thinkingTokens ? <div className="mb-1 text-[10px] tabular-nums">{t('Thought · {count} tokens', { count:formatTokenCount(step.thinkingTokens) })}</div> : null}
-                        {step.thinking.trim()}
-                      </div>
-                    ))}
-                  </div>
-                </details>
-              )}
-              {stats.nonSubagentTools.length > 0 && (
-                <details key="actions" className="group/actions min-w-0">
-                  <summary className="flex cursor-pointer list-none items-center gap-2 py-1 font-medium">
-                    <ChevronRight className="size-3.5 group-open/actions:rotate-90" />
-                    {t('Actions')} · {stats.nonSubagentTools.length}
-                  </summary>
-                  <div className="space-y-1">
-                    {stats.nonSubagentTools.map(tool => renderAction?.(tool.id) ?? <ToolActivityRow key={tool.id} tool={tool} settled={settled} />)}
-                  </div>
-                </details>
-              )}
-              {stats.subagents.length > 0 && (
-                <details key="subagents" className="group/agents min-w-0">
-                  <summary className="flex cursor-pointer list-none items-center gap-2 py-1 font-medium">
-                    <ChevronRight className="size-3.5 group-open/agents:rotate-90" />
-                    {t('Subagents')} · {stats.subagents.length}
-                  </summary>
-                  <SubagentActivityCards subagents={stats.subagents} swarm={swarm} onOpenSubagent={onOpenSubagent} />
-                </details>
-              )}
-            </div>
+            {activityDetailsContent}
           </div>
         </details>
       )}
@@ -1042,40 +1146,20 @@ function TurnProcessViewInner<TArtifact extends SharedToolArtifact = SharedToolA
         </div>
       )}
 
-      {!isControlled && (
-        <ArtifactPreviewDialog
-          artifact={activeArtifact}
-          cwd={cwd}
-          onClose={() => { internalLookupRef.current += 1; setActiveArtifact(null); }}
-          onLocalFileLink={(path) => {
-            const lookup = ++internalLookupRef.current;
-            const match = findMatchingArtifact(stats.allTools, path);
-            if (match) {
-              setActiveArtifact(match);
-              return;
-            }
-            if (!isMarkdownFilePath(path)) return;
-            const title = markdownPreviewTitle(path);
-            setActiveArtifact({ title, path, loading: true } as TArtifact);
-            void loadLocalMarkdownPreview({ cwd, path })
-              .then((doc) => {
-                if (internalLookupRef.current === lookup) {
-                  setActiveArtifact({ title: doc.title, path: doc.path, content: doc.content } as TArtifact);
-                }
-              })
-              .catch((error: unknown) => {
-                if (internalLookupRef.current === lookup) {
-                  setActiveArtifact({
-                    title,
-                    path,
-                    error: error instanceof Error ? error.message : t('Unable to load document.'),
-                  } as TArtifact);
-                }
-              });
-          }}
-        />
-      )}
+      {artifactPreview}
     </div>
+  );
+}
+
+export function hasTurnProcessContent<TArtifact extends SharedToolArtifact = SharedToolArtifact>(
+  steps?: Array<TurnProcessStep<TArtifact>>,
+): boolean {
+  if (!steps?.length) return false;
+  return steps.some(
+    (step) =>
+      Boolean(step.thinking?.trim())
+      || Boolean(step.interimText?.trim())
+      || Boolean(step.tools?.some((tool) => !tool.artifact)),
   );
 }
 

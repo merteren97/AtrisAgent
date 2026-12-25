@@ -228,13 +228,13 @@ assert.match(composer, /aria-label="Attach files or images"/);
 assert.match(composer, /Choose CLI and model/);
 assert.match(composer, /Codex permissions for Codex/);
 assert.match(composer, /<mark[^>]*>@github<\/mark>/, 'planning paints mentions through the real shared MentionTextarea');
-assert.doesNotMatch(composer, /Open memory and references/);
+assert.doesNotMatch(composer, /aria-label="More actions"/);
 const openCodeComposer = renderToStaticMarkup(<ManualComposer {...props} surface="planning" agent={{ ...agent, runtimeType: 'opencode', name: 'OpenCode' }} autoApprove={{ available: true, enabled: false }} onAutoApprove={async () => {}} />);
 assert.match(openCodeComposer, /Enable OpenCode auto-approve/);
 assert.doesNotMatch(openCodeComposer, /Codex permissions/);
 const manual = renderToStaticMarkup(<ManualComposer {...props} onMemory={() => {}} />);
 assert.match(manual, /Manual message composer/);
-assert.match(manual, /Open memory and references/, 'Manual retains its existing memory action');
+assert.match(manual, /aria-label="More actions"/, 'Manual exposes its consolidated actions menu when memory action is provided');
 
 const { AssistantTurnProcess } = await import('@/components/manual/manual-chat-content');
 const processHtml = renderToStaticMarkup(

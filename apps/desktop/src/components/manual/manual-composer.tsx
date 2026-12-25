@@ -1,6 +1,14 @@
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
-import { ArrowRightLeft, Brain, FileText, ImagePlus, Loader2, Send, Shield, ShieldCheck, X } from 'lucide-react';
+import { ArrowRightLeft, Brain, FileText, ImagePlus, Loader2, MoreHorizontal, RotateCcw, Send, Shield, ShieldCheck, Square, Unplug, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
+import { WebAgentButton } from '@/components/orchestrator/web-agent-button';
 import { ChatSessionControls, type ChatControlAgent } from './chat-session-controls';
 import type { DiscoveredModel } from '@/stores/account-store';
 import type { ReactNode } from 'react';
@@ -47,11 +55,12 @@ function FilePreview({ file, onOpen, onRemove }: { file: File; onOpen: () => voi
   </div>;
 }
 
-export function ManualComposer({ agent, agents, live, native, pending, draft, files, autoApprove, routeStatus, permissionControl, webAgentControl, setupPending, onOpenCode, onAutoApprove, onDraft, onAddFiles, onRemoveFile, onSend, onMemory, onHandOffToOrchestrator, handoffPending = false, onApply, surface = 'manual', sendDisabled = false, statusText }: {
+export function ManualComposer({ agent, agents, live, native, pending, draft, files, autoApprove, routeStatus, permissionControl, webAgentControl: _webAgentControl, manualWorkspace, setupPending, onOpenCode, onOpenAgent, onInterrupt, openAgentDisabled, interruptDisabled, onAutoApprove, onDraft, onAddFiles, onRemoveFile, onSend, onMemory, onHandOffToOrchestrator, handoffPending = false, onApply, surface = 'manual', sendDisabled = false, statusText: _statusText }: {
   agent: ChatControlAgent & { name: string }; agents: readonly unknown[]; live: boolean; native: boolean; pending: boolean;
   autoApprove?: OpenCodeAutoApprove; onAutoApprove?: (enabled: boolean) => Promise<void>;
   routeStatus?: {pending: boolean; error?: string};
-  permissionControl?: ReactNode; webAgentControl?: ReactNode; setupPending?: boolean; onOpenCode?: () => void;
+  permissionControl?: ReactNode; webAgentControl?: ReactNode; manualWorkspace?: string; setupPending?: boolean; onOpenCode?: () => void;
+  onOpenAgent?: () => void; onInterrupt?: () => void; openAgentDisabled?: boolean; interruptDisabled?: boolean;
   draft: string; files: File[]; onDraft: (value: string) => void; onAddFiles: (files: File[]) => void; onRemoveFile: (file: File) => void;
   onSend: () => void; onMemory?: () => void; onHandOffToOrchestrator?: () => void; handoffPending?: boolean; onApply: (model: DiscoveredModel, independent: boolean, reasoning?: string) => Promise<boolean>;
   surface?: 'manual' | 'planning'; sendDisabled?: boolean; statusText?: string;
@@ -61,6 +70,7 @@ export function ManualComposer({ agent, agents, live, native, pending, draft, fi
   const textarea = useRef<HTMLTextAreaElement>(null);
   const [height, setHeight] = useState(72);
   const [preview, setPreview] = useState<File | null>(null);
+  const [mcpOpen, setMcpOpen] = useState(false);
   const [requestedMode, setRequestedMode] = useState<boolean | null>(null);
   const [modeError, setModeError] = useState<string>();
   const [mentionOpen, setMentionOpen] = useState(false);
@@ -105,9 +115,14 @@ export function ManualComposer({ agent, agents, live, native, pending, draft, fi
   );
   const canSend = canSendMessage || (slash.local && !pending);
   const submit = () => { if (!slash.intercept() && canSendMessage) onSend(); };
-  return <form title={surface==='planning' ? t('Shift+Enter for a new line')+' · '+t('Drag the handle to resize') : undefined} aria-label={surface === 'manual' ? t('Manual message composer') : t('Planning message composer')} className={`shrink-0 pb-3 pt-2 ${surface === 'planning' ? '@container flex min-h-0 flex-col px-4' : 'px-4'}`} onSubmit={event => { event.preventDefault(); if (canSend) submit(); }}>
+  const widthClass = surface === 'manual' ? 'max-w-4xl xl:max-w-5xl 2xl:max-w-6xl' : 'max-w-3xl';
+  const hasPrimaryMenuItems = Boolean(manualWorkspace || onMemory || onHandOffToOrchestrator);
+  const hasSessionMenuAction = Boolean((!live && onOpenAgent) || (live && onInterrupt));
+  const showMoreMenu = hasPrimaryMenuItems || hasSessionMenuAction;
+  const moreMenuNeedsAttention = !live || handoffPending;
+  return <form title={surface==='planning' ? t('Shift+Enter for a new line')+' · '+t('Drag the handle to resize') : undefined} aria-label={surface === 'manual' ? t('Manual message composer') : t('Planning message composer')} className={`shrink-0 ${surface === 'planning' ? '@container flex min-h-0 flex-col px-4 pb-3 pt-2' : 'px-4 pb-2.5 pt-1.5'}`} onSubmit={event => { event.preventDefault(); if (canSend) submit(); }}>
     {slash.popup}
-    <div className={`relative mx-auto w-full max-w-3xl rounded-2xl border border-input bg-card p-3 shadow-sm transition-colors focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-ring/15 ${surface === 'planning' ? 'flex min-h-0 flex-1 flex-col !p-2 @[440px]:!p-3' : ''}`}>
+    <div className={`relative mx-auto w-full ${widthClass} rounded-2xl border border-input bg-card p-3 shadow-sm transition-colors focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-ring/15 ${surface === 'planning' ? 'flex min-h-0 flex-1 flex-col !p-2 @[440px]:!p-3' : ''}`}>
       {mentionOpen && <div className="absolute bottom-full left-0 z-20 mb-2 w-[min(300px,calc(100vw-2rem))] rounded-lg border border-border bg-popover p-1 shadow-lg"><IntegrationMentionOptions {...integrations} query={mentionQuery} onSelect={chooseIntegration} /></div>}
       <div className={surface === 'planning' ? 'min-h-0 flex-1 overflow-y-auto' : 'contents'}>
       {files.length > 0 && <div aria-label={t('Attached files')} className="mb-2 flex gap-2 overflow-x-auto border-b border-border/60 pb-3">
@@ -126,21 +141,60 @@ export function ManualComposer({ agent, agents, live, native, pending, draft, fi
           <div className="ml-auto flex shrink-0 items-center gap-1">
             <input ref={input} type="file" multiple className="sr-only" aria-label={t('Choose files to attach')} onChange={(event: ChangeEvent<HTMLInputElement>) => { onAddFiles(Array.from(event.target.files || [])); event.target.value = ''; }} />
             <Button type="button" variant="ghost" size="icon" className="h-8 w-8" aria-label={t('Attach files or images')} title={t('Attach files or images')} onClick={() => input.current?.click()}><ImagePlus className="h-4 w-4" /></Button>
-            {webAgentControl}
-            {onMemory && <Button type="button" variant="ghost" size="icon" className="h-8 w-8" aria-label={t('Open memory and references')} title={t('Open memory and references')} onClick={onMemory}><Brain className="h-4 w-4" /></Button>}
-            {onHandOffToOrchestrator && (
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                className="h-8 w-8"
-                aria-label={t('Hand off to Orchestrator')}
-                title={t('Hand off to Orchestrator')}
-                disabled={pending || handoffPending}
-                onClick={onHandOffToOrchestrator}
-              >
-                {handoffPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowRightLeft className="h-4 w-4" />}
-              </Button>
+            {showMoreMenu && (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="relative h-8 w-8"
+                    aria-label={t('More actions')}
+                    title={t('More actions')}
+                  >
+                    <MoreHorizontal className="h-4 w-4" />
+                    {moreMenuNeedsAttention && (
+                      <span
+                        aria-hidden="true"
+                        className={`absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full ${!live ? 'bg-warning' : 'bg-primary'}`}
+                      />
+                    )}
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent side="top" align="end" sideOffset={8} className="w-56">
+                  {manualWorkspace && (
+                    <DropdownMenuItem onSelect={() => setMcpOpen(true)}>
+                      <Unplug className="h-4 w-4" />
+                      <span>{t('External MCP')}</span>
+                    </DropdownMenuItem>
+                  )}
+                  {onMemory && (
+                    <DropdownMenuItem onSelect={onMemory}>
+                      <Brain className="h-4 w-4" />
+                      <span>{t('Memory & references')}</span>
+                    </DropdownMenuItem>
+                  )}
+                  {onHandOffToOrchestrator && (
+                    <DropdownMenuItem disabled={pending || handoffPending} onSelect={onHandOffToOrchestrator}>
+                      {handoffPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowRightLeft className="h-4 w-4" />}
+                      <span>{t('Hand off to Orchestrator')}</span>
+                    </DropdownMenuItem>
+                  )}
+                  {hasPrimaryMenuItems && hasSessionMenuAction && <DropdownMenuSeparator />}
+                  {!live && onOpenAgent && (
+                    <DropdownMenuItem disabled={openAgentDisabled ?? (!native || pending)} onSelect={onOpenAgent}>
+                      <RotateCcw className="h-4 w-4" />
+                      <span>{t('Open agent')}</span>
+                    </DropdownMenuItem>
+                  )}
+                  {live && onInterrupt && (
+                    <DropdownMenuItem disabled={interruptDisabled} onSelect={onInterrupt}>
+                      <Square className="h-4 w-4" />
+                      <span>{t('Interrupt')}</span>
+                    </DropdownMenuItem>
+                  )}
+                </DropdownMenuContent>
+              </DropdownMenu>
             )}
             <Button type="submit" size="icon" className="h-8 w-8" disabled={!canSend} aria-label={t('Send')} title={t('Send')}>
               {pending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
@@ -158,12 +212,14 @@ export function ManualComposer({ agent, agents, live, native, pending, draft, fi
         </div>
       )}
     </div>
-    {setupPending && <p role="status" className="mx-auto mt-2 max-w-3xl px-2 text-xs text-muted-foreground">{t('Codex is starting. Your draft is kept until the CLI is ready.')}{' '}<button type="button" className="font-medium text-foreground underline underline-offset-4" onClick={onOpenCode}>{t('View CLI setup')}</button></p>}
-    {integrationNotice && draft && <p role="status" className="mx-auto mt-2 max-w-3xl px-2 text-xs text-muted-foreground">{t('Integration tool access is not yet available in chat; the mention is text only.')}</p>}
-    {surface === 'manual' && <p className="mx-auto mt-2 max-w-3xl px-2 text-[10px] text-muted-foreground">{agent.name} · {statusText || (live ? t('CLI open') : t('Offline'))}{agent.runtimeType === 'opencode' && autoApprove?.enabled ? ' · '+t('Auto-approve on') : ''}</p>}
-    {requestedMode === null && (modeError || autoApprove?.error) && <p role="alert" className="mx-auto max-w-3xl px-2 text-xs text-destructive">{modeError || autoApprove?.error}</p>}
-    {live && routeStatus?.error && <p role="alert" className="mx-auto max-w-3xl px-2 text-xs text-destructive">{routeStatus.error}</p>}
-    {live && routeStatus?.pending && !routeStatus.error && <p role="status" className="mx-auto max-w-3xl px-2 text-[10px] text-muted-foreground">{t('CLI selection is syncing… Active turns keep their current reasoning; a different model is restored after its next message.')}</p>}
+    {setupPending && <p role="status" className={`mx-auto mt-2 ${widthClass} px-2 text-xs text-muted-foreground`}>{t('Codex is starting. Your draft is kept until the CLI is ready.')}{' '}<button type="button" className="font-medium text-foreground underline underline-offset-4" onClick={onOpenCode}>{t('View CLI setup')}</button></p>}
+    {integrationNotice && draft && <p role="status" className={`mx-auto mt-2 ${widthClass} px-2 text-xs text-muted-foreground`}>{t('Integration tool access is not yet available in chat; the mention is text only.')}</p>}
+    {requestedMode === null && (modeError || autoApprove?.error) && <p role="alert" className={`mx-auto ${widthClass} px-2 text-xs text-destructive`}>{modeError || autoApprove?.error}</p>}
+    {live && routeStatus?.error && <p role="alert" className={`mx-auto ${widthClass} px-2 text-xs text-destructive`}>{routeStatus.error}</p>}
+    {live && routeStatus?.pending && !routeStatus.error && <p role="status" className={`mx-auto ${widthClass} px-2 text-[10px] text-muted-foreground`}>{t('CLI selection is syncing… Active turns keep their current reasoning; a different model is restored after its next message.')}</p>}
+    {surface === 'manual' && manualWorkspace && (
+      <WebAgentButton hideTrigger manualWorkspace={manualWorkspace} draft={draft} open={mcpOpen} onOpenChange={setMcpOpen} />
+    )}
     {preview && <ImageLightbox file={preview} onClose={() => setPreview(null)} />}
   </form>;
 }

@@ -461,15 +461,6 @@ function Editor({
               </Button>
             </nav>
 
-            {/* Status pill (read-only for viewers) */}
-            <span
-              className={`inline-flex h-7 items-center rounded-full px-2.5 text-[11px] font-medium ${
-                planStatus === 'ready' ? 'bg-primary/10 text-primary' : 'bg-muted text-muted-foreground'
-              }`}
-            >
-              {planStatus === 'ready' ? t('Ready') : t('Draft')}
-            </span>
-
             {/* Share avatar stack / button */}
             <ShareTriggerButton
               workspaceId={rawWorkspaceId}

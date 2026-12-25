@@ -5,8 +5,6 @@ import {
   ArrowLeft,
   ArrowRight,
   BookOpen,
-  Check,
-  ChevronDown,
   FileImage,
   FilePlus2,
   FileText,
@@ -19,9 +17,11 @@ import {
   PanelRightOpen,
   Pin,
   Plus,
+  RotateCcw,
   Search,
   Send,
   TerminalSquare,
+  Trash2,
   Upload,
   Users,
   Workflow,
@@ -57,6 +57,7 @@ import {
   type PlanSyncState,
   type PlanningBoardVersion,
   type PlanningCoverFit,
+  type PlanningDocument,
   type PlanningFile,
   type PlanningSource,
 } from '@/stores/planning-store';
@@ -155,6 +156,9 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
   const [pending, setPending] = useState(false);
   const [title, setTitle] = useState('');
   const [dialog, setDialog] = useState<'note' | 'rename' | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<PlanningDocument | null>(null);
+  const [deleteError, setDeleteError] = useState('');
+  const [deleting, setDeleting] = useState(false);
 
   // Living plan executions & handoff
   const [executions, setExecutions] = useState<PlanExecutionRecord[]>([]);
@@ -381,6 +385,48 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
   const create = () => {
     setTitle('');
     store.setCreating(true);
+  };
+
+  const openDeleteDialog = (targetPlan: PlanningDocument) => {
+    setDeleteError('');
+    setDeleteTarget(targetPlan);
+  };
+
+  const confirmDelete = async () => {
+    if (!deleteTarget || deleting) return;
+    const targetPlan = deleteTarget;
+    setDeleting(true);
+    setDeleteError('');
+    try {
+      await store.remove(workspaceId, targetPlan.id);
+      usePlanningChatStore.setState((state) => {
+        const keepKey = (key: string) => {
+          try {
+            const parsed = JSON.parse(key);
+            if (Array.isArray(parsed) && parsed[0] === workspaceId && parsed[1] === targetPlan.id) return false;
+          } catch {
+            // ignore non-JSON keys
+          }
+          return true;
+        };
+        return {
+          plans: Object.fromEntries(Object.entries(state.plans).filter(([key]) => keepKey(key))),
+          activeByPlan: Object.fromEntries(Object.entries(state.activeByPlan).filter(([key]) => keepKey(key))),
+          files: Object.fromEntries(Object.entries(state.files).filter(([key]) => keepKey(key))),
+          staged: Object.fromEntries(Object.entries(state.staged).filter(([key]) => keepKey(key))),
+        };
+      });
+      if (planId === targetPlan.id) {
+        openPlan(null);
+      }
+      setDeleteTarget(null);
+      setNotice(t('Plan and all its files were permanently deleted.'));
+      void usePlanningStore.getState().refresh(workspaceId);
+    } catch (cause) {
+      setDeleteError(message(cause));
+    } finally {
+      setDeleting(false);
+    }
   };
 
   const submitTitle = () =>
@@ -782,7 +828,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
 
       {!plan ? (
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto max-w-6xl px-6 py-8 lg:px-10 lg:py-10">
+          <div className="@container mx-auto max-w-6xl px-6 py-8 lg:px-10 lg:py-10">
             <div className="flex flex-wrap items-start justify-between gap-4">
               <div>
                 <p className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
@@ -973,22 +1019,13 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                             </span>
                             <span className="min-w-0 flex-1">
                               <span className="block truncate text-sm font-semibold">{item.title}</span>
-                              <span className="mt-2 block text-xs text-muted-foreground">
-                                {item.status === 'ready' ? t('Ready to put into action') : t('Shared plan')}
-                              </span>
                             </span>
                             <span
                               className={`flex items-center justify-between gap-3 text-[11px] text-muted-foreground ${
                                 listView ? '' : 'mt-6 w-full border-t border-border/60 pt-3'
                               }`}
                             >
-                              <span
-                                className={`rounded-md px-2 py-1 ${
-                                  item.status === 'ready' ? 'bg-primary/10 text-primary' : 'bg-muted'
-                                }`}
-                              >
-                                {item.status === 'ready' ? t('Ready') : t('Draft')}
-                              </span>
+                              <span>{t('Shared plan')}</span>
                               <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
                             </span>
                           </button>
@@ -1027,6 +1064,66 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
               >
                 {visiblePlans.map((item) => {
                   const linked = linkedByLocalId.get(item.id);
+                  if (libraryTab === 'archive') {
+                    return (
+                      <div
+                        key={item.id}
+                        className={`group min-w-0 rounded-xl border border-border bg-card transition-colors hover:border-primary/40 hover:bg-accent/20 ${
+                          listView ? 'flex flex-wrap items-center gap-4 p-4' : 'flex min-h-48 flex-col p-5'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => (linked ? openLinkedPlan(linked.id) : openPlan(item.id))}
+                          className={`min-w-0 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                            listView ? 'flex flex-1 items-center gap-4 rounded-lg' : 'flex flex-1 flex-col rounded-lg'
+                          }`}
+                        >
+                          <span className={`flex items-center ${listView ? 'gap-3' : 'mb-6 w-full justify-between'}`}>
+                            <span className="flex h-9 w-9 items-center justify-center rounded-lg border border-border bg-muted/40">
+                              <FileText className="h-4 w-4 text-muted-foreground" />
+                            </span>
+                            <span className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
+                              <Archive className="h-3 w-3" />
+                              {t('Archived')}
+                            </span>
+                          </span>
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate text-sm font-semibold">{item.title}</span>
+                          </span>
+                        </button>
+                        <div
+                          className={`flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground ${
+                            listView ? 'shrink-0' : 'mt-6 w-full border-t border-border/60 pt-3'
+                          }`}
+                        >
+                          <span className="tabular-nums">{dateLabel(item.updatedAt, locale)}</span>
+                          <div className="flex items-center gap-1">
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-7 gap-1 px-2 text-[11px]"
+                              disabled={pending || deleting}
+                              onClick={() => void action(() => store.update(workspaceId, item.id, { archivedAt: null }))}
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              {t('Restore')}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-7 gap-1 px-2 text-[11px] text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                              disabled={pending || deleting}
+                              onClick={() => openDeleteDialog(item)}
+                            >
+                              <Trash2 className="h-3 w-3" />
+                              {t('Delete')}
+                            </Button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  }
                   return (
                     <button
                       key={item.id}
@@ -1065,23 +1162,13 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                       </span>
                       <span className="min-w-0 flex-1">
                         <span className="block truncate text-sm font-semibold">{item.title}</span>
-                        <span className="mt-2 block text-xs text-muted-foreground">
-                          {item.status === 'ready' ? t('Ready to put into action') : t('A work in progress')}
-                        </span>
                       </span>
                       <span
                         className={`flex items-center justify-between gap-3 text-[11px] text-muted-foreground ${
                           listView ? '' : 'mt-6 w-full border-t border-border/60 pt-3'
                         }`}
                       >
-                        <span
-                          className={`rounded-md px-2 py-1 ${
-                            item.status === 'ready' ? 'bg-primary/10 text-primary' : 'bg-muted'
-                          }`}
-                        >
-                          {item.status === 'ready' ? t('Ready') : t('Draft')}
-                        </span>
-                        <span>{dateLabel(item.updatedAt, locale)}</span>
+                        <span className="tabular-nums">{dateLabel(item.updatedAt, locale)}</span>
                         <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
                       </span>
                     </button>
@@ -1203,38 +1290,6 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                     <span className="hidden sm:inline">{t('History')}</span>
                   </Button>
                 </nav>
-                {/* Minimalist Status Pill (DropdownMenu) */}
-                <DropdownMenu>
-                  <DropdownMenuTrigger asChild>
-                    <button
-                      type="button"
-                      aria-label={t('Plan status')}
-                      className={`inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-                        plan.status === 'ready'
-                          ? 'bg-primary/10 text-primary hover:bg-primary/15'
-                          : 'bg-muted text-muted-foreground hover:bg-muted/80 hover:text-foreground'
-                      }`}
-                    >
-                      {plan.status === 'ready' ? t('Ready') : t('Draft')}
-                      <ChevronDown className="h-3 w-3 opacity-70" />
-                    </button>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end" className="min-w-32">
-                    <DropdownMenuItem
-                      onSelect={() => void action(() => store.update(workspaceId, plan.id, { status: 'draft' }))}
-                    >
-                      <Check className={`mr-2 h-3.5 w-3.5 ${plan.status === 'draft' ? 'opacity-100' : 'opacity-0'}`} />
-                      {t('Draft')}
-                    </DropdownMenuItem>
-                    <DropdownMenuItem
-                      onSelect={() => void action(() => store.update(workspaceId, plan.id, { status: 'ready' }))}
-                    >
-                      <Check className={`mr-2 h-3.5 w-3.5 ${plan.status === 'ready' ? 'opacity-100' : 'opacity-0'}`} />
-                      {t('Ready')}
-                    </DropdownMenuItem>
-                  </DropdownMenuContent>
-                </DropdownMenu>
-
                 {/* Share icon / avatar stack */}
                 <ShareTriggerButton
                   workspaceId={workspaceId}
@@ -1323,6 +1378,15 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                       <Archive className="mr-2 h-3.5 w-3.5" />
                       {plan.archivedAt ? t('Restore plan') : t('Archive plan')}
                     </DropdownMenuItem>
+                    {plan.archivedAt && (
+                      <DropdownMenuItem
+                        className="text-destructive focus:text-destructive"
+                        onSelect={() => openDeleteDialog(plan)}
+                      >
+                        <Trash2 className="mr-2 h-3.5 w-3.5" />
+                        {t('Delete permanently')}
+                      </DropdownMenuItem>
+                    )}
                   </DropdownMenuContent>
                 </DropdownMenu>
 
@@ -1897,6 +1961,57 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
             <Button disabled={!chosenModel || pending} onClick={handoff}>
               {pending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <ArrowRight className="mr-2 h-4 w-4" />}
               {target === 'manual' ? t('Continue in Manual') : t('Start Orchestrator')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={Boolean(deleteTarget)}
+        onOpenChange={(open) => {
+          if (!open && !deleting) {
+            setDeleteTarget(null);
+            setDeleteError('');
+          }
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>{t('Delete plan permanently?')}</DialogTitle>
+            <DialogDescription>
+              {t('Deleting this plan will permanently remove all of its files (documents, research notes, assets, and history) from disk. Are you sure? This action cannot be undone.')}
+            </DialogDescription>
+          </DialogHeader>
+          {deleteTarget && (
+            <div className="rounded-xl border border-border bg-muted/30 p-3.5 text-sm font-medium">
+              <span className="block truncate">{deleteTarget.title}</span>
+            </div>
+          )}
+          {deleteError && (
+            <p role="alert" className="text-xs text-destructive">
+              {deleteError}
+            </p>
+          )}
+          <DialogFooter className="mt-2">
+            <Button
+              type="button"
+              variant="outline"
+              disabled={deleting}
+              onClick={() => {
+                setDeleteTarget(null);
+                setDeleteError('');
+              }}
+            >
+              {t('Cancel')}
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={deleting}
+              onClick={() => void confirmDelete()}
+            >
+              {deleting ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Trash2 className="mr-2 h-4 w-4" />}
+              {t('Delete permanently')}
             </Button>
           </DialogFooter>
         </DialogContent>

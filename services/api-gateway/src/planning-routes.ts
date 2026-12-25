@@ -68,6 +68,7 @@ export interface PlanningMediaAccess {
   middleware: RequestHandler;
   allowsRequest(req: Request): boolean;
   issue(workspaceId: string, planId: string, path: string): { url: string; expiresAt: string };
+  revokePlan(workspaceId: string, planId: string): void;
 }
 /**
  * Mount middleware before runtime bearer auth; it handles ONLY exact content GET/HEADs
@@ -109,11 +110,27 @@ export function createPlanningMediaAccess(store: PlanningStore, options: { fence
       grants.set(token, { workspaceId, planId, path: relative, expiresAt });
       return { url: `/api/workspaces/${encodeURIComponent(workspaceId)}/plans/${encodeURIComponent(planId)}/content?path=${encodeURIComponent(relative)}&grant=${token}`, expiresAt: new Date(expiresAt).toISOString() };
     },
+    revokePlan: (workspaceId, planId) => {
+      for (const [key, grant] of grants) {
+        if (grant.workspaceId === workspaceId && grant.planId === planId) {
+          grants.delete(key);
+        }
+      }
+    },
   };
 }
 
 /** Register after runtime auth. Uploads require an untouched binary request stream. */
-export function installPlanningRoutes(app: Express, store: PlanningStore, options: { fenced?: Fence; mediaAccess?: PlanningMediaAccess; sqlite?: Database.Database } = {}): PlanningMediaAccess {
+export function installPlanningRoutes(
+  app: Express,
+  store: PlanningStore,
+  options: {
+    fenced?: Fence;
+    mediaAccess?: PlanningMediaAccess;
+    sqlite?: Database.Database;
+    onBeforeDelete?: (workspaceId: string, planId: string) => void | Promise<void>;
+  } = {},
+): PlanningMediaAccess {
   const media = options.mediaAccess || createPlanningMediaAccess(store, { fenced: options.fenced });
   const route = (handler: (req: Request, res: Response, workspaceId: string, planId: string) => unknown): RequestHandler => (req, res) => {
     try {
@@ -131,6 +148,32 @@ export function installPlanningRoutes(app: Express, store: PlanningStore, option
   }));
   app.get(`${BASE}/:planId`, route((_req, res, workspaceId, planId) => res.json(store.get(workspaceId, planId))));
   app.patch(`${BASE}/:planId`, route((req, res, workspaceId, planId) => res.json(store.update(workspaceId, planId, req.body || {}))));
+  app.delete(`${BASE}/:planId`, route((req, res, workspaceId, planId) =>
+    store.withPlanLock(workspaceId, planId, async () => {
+      const existing = store.get(workspaceId, planId);
+      if (!existing.archivedAt) {
+        throw new PlanningError('Archive this plan before deleting it permanently.', 409, 'PLAN_NOT_ARCHIVED');
+      }
+      await options.onBeforeDelete?.(workspaceId, existing.id);
+      if (planId !== existing.id) {
+        await options.onBeforeDelete?.(workspaceId, planId);
+      }
+      media.revokePlan(workspaceId, existing.id);
+      if (planId !== existing.id) {
+        media.revokePlan(workspaceId, planId);
+      }
+      const result = store.delete(workspaceId, existing.id);
+      if (options.sqlite) {
+        try {
+          options.sqlite.prepare(
+            'UPDATE planning_workspace_links SET local_plan_id = NULL WHERE workspace_id = ? AND local_plan_id = ?',
+          ).run(workspaceId, existing.id);
+        } catch {
+          // Minimal test databases may not include planning_workspace_links.
+        }
+      }
+      return res.json(result);
+    })));
   app.get(`${BASE}/:planId/board`, route((_req, res, workspaceId, planId) => res.set('Cache-Control', 'no-store').json(store.readBoard(workspaceId, planId))));
   app.put(`${BASE}/:planId/board`, route((req, res, workspaceId, planId) =>
     store.withPlanLock(workspaceId, planId, () => res.json(store.writeBoard(workspaceId, planId, { board: req.body?.board, expectedRevision: req.body?.expectedRevision })))));

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, ChevronDown, Loader2, Shield, ShieldAlert, ShieldCheck } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, Eye, Loader2, Shield, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { Popover } from 'radix-ui';
 import {
   isKnownAgentRole,
@@ -667,6 +667,19 @@ function runtimeDisplayName(runtimeType: RuntimeType, t: (key: string) => string
   }
 }
 
+function modeIconFor(mode: UnifiedPermissionMode) {
+  switch (mode) {
+    case 'read_only':
+      return Eye;
+    case 'auto_safe':
+      return ShieldCheck;
+    case 'full_access':
+      return ShieldAlert;
+    default:
+      return Shield;
+  }
+}
+
 export function PermissionModePopoverBody({
   runtimeType,
   live,
@@ -705,6 +718,32 @@ export function PermissionModePopoverBody({
         ? t(permissionModeLabel(liveMode))
         : t('Unverified');
 
+  const headerStatusLabel = !live
+    ? t('Offline')
+    : !supportsAnyLiveTransition
+      ? t('Terminal')
+      : liveMode
+        ? t('Live')
+        : t('Unverified');
+
+  const headerStatusClass = !live || !supportsAnyLiveTransition
+    ? 'border-border/70 bg-muted/40 text-muted-foreground'
+    : liveMode
+      ? 'border-success/25 bg-success/10 text-success'
+      : 'border-warning/25 bg-warning/10 text-warning';
+
+  const enforcementLabel = previewPolicy.enforcement === 'verified'
+    ? t('Verified')
+    : previewPolicy.enforcement === 'limited'
+      ? t('Limited')
+      : t('Unsupported');
+
+  const enforcementPillClass = previewPolicy.enforcement === 'verified'
+    ? 'border-success/25 bg-success/10 text-success'
+    : previewPolicy.enforcement === 'limited'
+      ? 'border-warning/25 bg-warning/10 text-warning'
+      : 'border-destructive/25 bg-destructive/10 text-destructive';
+
   const unsupportedReason = runtimeType === 'opencode'
     ? t('Not live-enforced by OpenCode manual session')
     : t('Not live-enforced by this session');
@@ -712,47 +751,35 @@ export function PermissionModePopoverBody({
   return (
     <div className="space-y-3">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-xs font-semibold text-foreground">{t('Permission mode')}</span>
-        <span className="rounded-md border border-border bg-muted/40 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-          {runtimeDisplayName(runtimeType, t)}
+        <span className="text-[13px] font-semibold tracking-tight text-foreground">
+          {t('Permission mode')}
         </span>
+        <div className="flex items-center gap-1.5">
+          <span className="rounded-md border border-border/70 bg-muted/35 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+            {runtimeDisplayName(runtimeType, t)}
+          </span>
+          <span className={cn('rounded-md border px-1.5 py-0.5 text-[10px] font-medium', headerStatusClass)}>
+            {headerStatusLabel}
+          </span>
+        </div>
       </div>
 
-      <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 rounded-lg border border-border bg-muted/30 px-2.5 py-2 text-[11px]">
-        <dt className="text-muted-foreground">{t('Live runtime mode')}</dt>
-        <dd data-testid="live-runtime-mode" className="text-right font-medium text-foreground">
-          {liveStatusText}
-        </dd>
-        <dt className="text-muted-foreground">{t('Saved preference')}</dt>
-        <dd data-testid="saved-preference-mode" className="text-right font-medium text-foreground">
-          {t(permissionModeLabel(savedMode))}
-        </dd>
-        {pendingMode && (
-          <>
-            <dt className="text-muted-foreground">{t('Pending transition')}</dt>
-            <dd data-testid="pending-transition-mode" className="text-right font-medium text-primary">
-              {t(permissionModeLabel(pendingMode))}
-            </dd>
-          </>
-        )}
-      </dl>
-
-      {!supportsAnyLiveTransition && (
-        <p
-          data-testid="saved-preference-only-notice"
-          className="rounded-lg border border-warning/30 bg-warning/10 px-2.5 py-2 text-[11px] leading-snug text-foreground"
-        >
-          {t('Saved preference only — Claude/Antigravity manual sessions manage live approvals in terminal')}
-        </p>
-      )}
-
-      <div role="radiogroup" aria-label={t('Permission mode')} className="space-y-1">
+      <div role="radiogroup" aria-label={t('Permission mode')} className="space-y-1.5">
         {UNIFIED_MODE_OPTIONS.map((option) => {
           const selected = draftMode === option.id;
           const modeLiveSupported = !supportsAnyLiveTransition || supportedLiveModes.includes(option.id);
           const optionDisabled = saving || disabled || !modeLiveSupported;
           const isLiveActive = Boolean(live && supportsAnyLiveTransition && liveMode === option.id);
-          const isSavedActive = savedMode === option.id;
+          const isSavedActive = savedMode === option.id && (!isLiveActive || savedMode !== liveMode);
+          const ModeIcon = modeIconFor(option.id);
+          const iconTone = !modeLiveSupported
+            ? 'text-muted-foreground/60'
+            : option.id === 'full_access'
+              ? 'text-destructive'
+              : selected
+                ? 'text-primary'
+                : 'text-muted-foreground';
+
           return (
             <button
               key={option.id}
@@ -766,41 +793,39 @@ export function PermissionModePopoverBody({
                 onSelectDraft(option.id);
               }}
               className={cn(
-                'flex w-full items-start gap-2 rounded-lg border px-2.5 py-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                'flex w-full items-start gap-2.5 rounded-lg border px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                 !modeLiveSupported
-                  ? 'cursor-not-allowed border-border/60 bg-muted/20 opacity-60'
+                  ? 'cursor-not-allowed border-border/50 bg-muted/15 opacity-60'
                   : selected
-                    ? 'border-primary bg-primary/5'
-                    : 'border-border bg-card/50 hover:bg-accent/40',
+                    ? 'border-primary/60 bg-primary/[0.06] shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.08)]'
+                    : 'border-border/70 bg-transparent hover:border-border hover:bg-accent/50',
               )}
             >
               <span
                 className={cn(
-                  'mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border',
-                  selected && modeLiveSupported
-                    ? 'border-primary bg-primary text-primary-foreground'
-                    : 'border-muted-foreground/40',
+                  'mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md',
+                  selected && modeLiveSupported ? 'bg-primary/10' : 'bg-muted/40',
                 )}
                 aria-hidden="true"
               >
-                {selected && modeLiveSupported && <Check className="h-2.5 w-2.5" />}
+                <ModeIcon className={cn('h-3.5 w-3.5', iconTone)} />
               </span>
               <span className="min-w-0 flex-1">
-                <span className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-foreground">
+                <span className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-foreground">
                   <span>{t(option.label)}</span>
                   {isLiveActive && (
-                    <span className="rounded border border-success/40 bg-success/10 px-1 py-0 text-[10px] font-medium text-success">
+                    <span className="rounded border border-success/30 bg-success/10 px-1.5 py-px text-[10px] font-medium leading-none text-success">
                       {t('Live')}
                     </span>
                   )}
                   {isSavedActive && (
-                    <span className="rounded border border-border bg-muted/50 px-1 py-0 text-[10px] font-normal text-muted-foreground">
+                    <span className="rounded border border-border/80 bg-muted/50 px-1.5 py-px text-[10px] font-medium leading-none text-muted-foreground">
                       {t('Saved')}
                     </span>
                   )}
                   {!modeLiveSupported && (
-                    <span className="rounded border border-border bg-muted/40 px-1 py-0 text-[10px] font-normal text-muted-foreground">
-                      {t('Unsupported')}
+                    <span className="rounded border border-border/70 bg-muted/40 px-1.5 py-px text-[10px] font-medium leading-none text-muted-foreground">
+                      {t('Unavailable')}
                     </span>
                   )}
                 </span>
@@ -808,10 +833,21 @@ export function PermissionModePopoverBody({
                   {t(option.description)}
                 </span>
                 {!modeLiveSupported && (
-                  <span className="mt-1 block text-[11px] font-medium text-warning">
+                  <span className="mt-1 block text-[10px] font-medium text-warning">
                     {unsupportedReason}
                   </span>
                 )}
+              </span>
+              <span
+                className={cn(
+                  'mt-1 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border transition-colors',
+                  selected && modeLiveSupported
+                    ? 'border-primary bg-primary text-primary-foreground'
+                    : 'border-border/90 bg-transparent',
+                )}
+                aria-hidden="true"
+              >
+                {selected && modeLiveSupported && <Check className="h-2.5 w-2.5" />}
               </span>
             </button>
           );
@@ -819,10 +855,10 @@ export function PermissionModePopoverBody({
       </div>
 
       {draftMode === 'full_access' && (!supportsAnyLiveTransition || supportedLiveModes.includes('full_access')) && (
-        <label className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/5 p-2.5 text-xs leading-snug text-foreground">
+        <label className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/[0.06] px-2.5 py-2 text-[11px] leading-snug text-foreground">
           <input
             type="checkbox"
-            className="mt-0.5 shrink-0 accent-primary"
+            className="mt-0.5 shrink-0 accent-destructive"
             checked={fullAccessConfirmed}
             disabled={saving}
             onChange={(event) => onToggleFullAccessConfirmed(event.target.checked)}
@@ -831,7 +867,47 @@ export function PermissionModePopoverBody({
         </label>
       )}
 
-      <EffectiveProtectionPanel policy={previewPolicy} compact />
+      {!supportsAnyLiveTransition && (
+        <p
+          data-testid="saved-preference-only-notice"
+          className="px-0.5 text-[11px] leading-snug text-muted-foreground"
+        >
+          {t('Live approvals are managed in terminal.')}
+        </p>
+      )}
+
+      <details className="group rounded-lg border border-border/70 bg-muted/20">
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-2.5 py-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground [&::-webkit-details-marker]:hidden">
+          <span className="flex items-center gap-1.5">
+            <ChevronRight className="h-3.5 w-3.5 transition-transform group-open:rotate-90" aria-hidden="true" />
+            <span>{t('Details')}</span>
+          </span>
+          <span className={cn('rounded border px-1.5 py-px text-[10px] font-medium leading-none', enforcementPillClass)}>
+            {enforcementLabel}
+          </span>
+        </summary>
+        <div className="space-y-2 border-t border-border/60 p-2.5">
+          <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[11px]">
+            <dt className="text-muted-foreground">{t('Live runtime mode')}</dt>
+            <dd data-testid="live-runtime-mode" className="text-right font-medium text-foreground">
+              {liveStatusText}
+            </dd>
+            <dt className="text-muted-foreground">{t('Saved preference')}</dt>
+            <dd data-testid="saved-preference-mode" className="text-right font-medium text-foreground">
+              {t(permissionModeLabel(savedMode))}
+            </dd>
+            {pendingMode && (
+              <>
+                <dt className="text-muted-foreground">{t('Pending transition')}</dt>
+                <dd data-testid="pending-transition-mode" className="text-right font-medium text-primary">
+                  {t(permissionModeLabel(pendingMode))}
+                </dd>
+              </>
+            )}
+          </dl>
+          <EffectiveProtectionPanel policy={previewPolicy} compact />
+        </div>
+      </details>
 
       {live && supportsAnyLiveTransition && !liveControlAvailable && (
         <p role="status" className="text-[11px] text-muted-foreground">
@@ -845,7 +921,7 @@ export function PermissionModePopoverBody({
         </p>
       )}
 
-      <div className="flex flex-wrap items-center justify-end gap-2 border-t border-border pt-2.5">
+      <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-border/70 pt-2.5">
         <Button type="button" variant="ghost" size="sm" disabled={saving} onClick={onCancel}>
           {t('Cancel')}
         </Button>
@@ -881,7 +957,7 @@ export function PermissionModePopoverBody({
             onClick={() => onApplySelection(false)}
           >
             {saving && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
-            {t('Save preference')}
+            {t('Save')}
           </Button>
         )}
       </div>
@@ -1124,18 +1200,8 @@ export function PermissionModeSelector({
   const liveLabel = effectiveLiveMode ? t(permissionModeLabel(effectiveLiveMode)) : undefined;
 
   const triggerText = pendingMode
-    ? t('Applying {mode}…', { mode: t(permissionModeLabel(pendingMode)) })
-    : live && supportsAnyLiveTransition
-      ? effectiveLiveMode
-        ? effectiveLiveMode === savedMode
-          ? t('Live: {mode}', { mode: liveLabel! })
-          : t('Live: {live} · Saved: {saved}', { live: liveLabel!, saved: savedLabel })
-        : t('Live: Unverified · Saved: {saved}', { saved: savedLabel })
-      : live && !supportsAnyLiveTransition
-        ? t('Terminal · Saved: {mode}', { mode: savedLabel })
-        : hasExplicitSupportedLiveModes
-          ? t('Saved: {mode}', { mode: savedLabel })
-          : savedLabel;
+    ? t('Applying…')
+    : t(permissionModeLabel(summaryMode));
 
   const triggerTitleAndLabel = live
     ? t('Live runtime mode: {live} · Saved preference: {saved}', {
@@ -1233,7 +1299,7 @@ export function PermissionModeSelector({
           side={side}
           sideOffset={8}
           collisionPadding={8}
-          className="z-50 max-h-[min(85vh,740px,var(--radix-popover-content-available-height))] w-[min(400px,calc(100vw-1.5rem))] overflow-y-auto rounded-xl border border-border bg-popover p-3 text-popover-foreground shadow-xl outline-none"
+          className="z-50 max-h-[min(85vh,740px,var(--radix-popover-content-available-height))] w-[min(352px,calc(100vw-1.5rem))] overflow-y-auto rounded-xl border border-border/80 bg-popover p-3.5 text-popover-foreground shadow-xl outline-none"
         >
           <PermissionModePopoverBody
             runtimeType={runtimeType}

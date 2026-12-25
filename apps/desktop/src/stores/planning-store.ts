@@ -225,6 +225,19 @@ interface PlanningState {
   refresh(workspaceId: string): Promise<void>;
   create(workspaceId: string, title: string, content?: string): Promise<PlanningDocument>;
   update(workspaceId: string, planId: string, patch: Partial<PlanningDocument>): Promise<void>;
+  remove(workspaceId: string, planId: string): Promise<void>;
+}
+
+function matchesPlanKey(key: string, workspaceId: string, planId: string): boolean {
+  if (key === `${workspaceId}:${planId}` || key.startsWith(`${workspaceId}:${planId}:`)) {
+    return true;
+  }
+  try {
+    const parsed = JSON.parse(key);
+    return Array.isArray(parsed) && parsed[0] === workspaceId && parsed[1] === planId;
+  } catch {
+    return false;
+  }
 }
 function createDebouncedPlanningStorage(): StateStorage {
   const pending = new Map<string, string>();
@@ -323,6 +336,19 @@ export const usePlanningStore = create<PlanningState>()(persist((set, get) => ({
     const plan = await apiRequest<PlanningDocument>(planApi(workspaceId, planId), { method: 'PATCH', body: JSON.stringify(patch) });
     generations.set(workspaceId, (generations.get(workspaceId) || 0) + 1);
     set(state => ({ plans: { ...state.plans, [workspaceId]: (state.plans[workspaceId] || []).map(item => item.id === plan.id ? plan : item) }, loading: { ...state.loading, [workspaceId]: false } }));
+  },
+  remove: async (workspaceId, planId) => {
+    await apiRequest(planApi(workspaceId, planId), { method: 'DELETE' });
+    generations.set(workspaceId, (generations.get(workspaceId) || 0) + 1);
+    set(state => ({
+      plans: { ...state.plans, [workspaceId]: (state.plans[workspaceId] || []).filter(item => item.id !== planId) },
+      activeByWorkspace: state.activeByWorkspace[workspaceId] === planId
+        ? { ...state.activeByWorkspace, [workspaceId]: null }
+        : state.activeByWorkspace,
+      drafts: Object.fromEntries(Object.entries(state.drafts).filter(([key]) => !matchesPlanKey(key, workspaceId, planId))),
+      locations: Object.fromEntries(Object.entries(state.locations).filter(([key]) => !matchesPlanKey(key, workspaceId, planId))),
+      loading: { ...state.loading, [workspaceId]: false },
+    }));
   },
 }), {
   name: 'atris-planning-workspace', version: 1,

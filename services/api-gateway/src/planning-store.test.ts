@@ -768,3 +768,62 @@ test('patchBoard edits healthy nodes around an untouched corrupt node and repair
   assert.equal(repaired.board!.board.sections[1].body, 'corruptnode');
   assert(store.listHistory('one', 'plan-one', { kind: 'board' }).length > historyBefore);
 });
+
+test('delete rejects unarchived plans and active chat requests, then permanently removes archived plan and all nested files', async (t) => {
+  const { store, resolve, planRoot } = fixture(t);
+  store.create('one', { id: 'sibling-plan', title: 'Sibling plan' });
+  store.writeDocument('one', 'plan-one', { path: 'research/notes.md', content: '# Notes', expectedRevision: null });
+  await store.importAsset('one', 'plan-one', { filename: 'sample.txt', mimeType: 'text/plain', stream: Readable.from(['hello']) });
+  const doc0 = store.readDocument('one', 'plan-one', 'plan.md');
+  store.writeDocument('one', 'plan-one', { path: 'plan.md', content: '# Updated', expectedRevision: doc0.revision });
+  const board0 = store.readBoard('one', 'plan-one')!;
+  store.writeBoard('one', 'plan-one', {
+    expectedRevision: board0.revision,
+    board: { schemaVersion: 1, planId: 'plan-one', updatedAt: '', sections: [{ id: 's1', title: 'S1', kind: 'section', body: 'Body' }] },
+  });
+  store.appendMessage('one', 'plan-one', { id: 'msg-1', role: 'user', text: 'Hi', createdAt: new Date().toISOString() });
+  store.createExecution('one', 'plan-one', { id: 'run-1', target: 'manual' });
+
+  // Unarchived plan cannot be deleted
+  assert.throws(() => store.delete('one', 'plan-one'), status(409, 'PLAN_NOT_ARCHIVED'));
+  assert(fs.existsSync(planRoot));
+  assert(fs.existsSync(path.join(planRoot, 'plan.md')));
+  assert(fs.existsSync(path.join(planRoot, 'research', 'notes.md')));
+  assert(fs.existsSync(path.join(planRoot, 'assets', 'sample.txt')));
+
+  // Archive plan, but keep an active chat prompt pinned
+  store.update('one', 'plan-one', { archivedAt: new Date().toISOString() });
+  const turnId = randomUUID();
+  store.prepareChatPrompt('one', 'plan-one', turnId, 'Active prompt');
+  assert.throws(() => store.delete('one', 'plan-one'), status(409, 'PLAN_CHAT_ACTIVE'));
+  assert(fs.existsSync(planRoot));
+
+  // Release chat prompt; deletion now succeeds and removes everything
+  store.releaseChatPrompt('one', 'plan-one', turnId);
+  const result = store.delete('one', 'plan-one');
+  assert.deepEqual(result, { deleted: true, id: 'plan-one', workspaceId: 'one' });
+  assert(!fs.existsSync(planRoot));
+  assert(!store.list('one').some((plan) => plan.id === 'plan-one'));
+  assert.throws(() => store.get('one', 'plan-one'), status(404, 'PLANNING_NOT_FOUND'));
+
+  // Fresh store instance also sees it removed and sibling plan untouched
+  const restarted = new PlanningStore(resolve);
+  assert.deepEqual(restarted.list('one').map((plan) => plan.id), ['sibling-plan']);
+});
+
+test('delete blocks path traversal and symlinked plan directories without deleting outside files', (t) => {
+  const { root, store, planRoot } = fixture(t);
+  const outside = path.join(root, 'outside');
+  const sentinel = path.join(outside, 'sentinel.md');
+  fs.writeFileSync(sentinel, 'do-not-delete');
+
+  assert.throws(() => store.delete('one', '../outside'), status(400));
+  assert.equal(fs.readFileSync(sentinel, 'utf8'), 'do-not-delete');
+
+  // Replace plan directory with a junction pointing to outside directory
+  const savedDir = `${planRoot}-saved`;
+  fs.renameSync(planRoot, savedDir);
+  fs.symlinkSync(outside, planRoot, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.throws(() => store.delete('one', 'plan-one'), status(409, 'UNSAFE_PLANNING_PATH'));
+  assert.equal(fs.readFileSync(sentinel, 'utf8'), 'do-not-delete');
+});
