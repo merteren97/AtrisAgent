@@ -48,6 +48,7 @@ export interface OpenCodeV2SessionOptions {
   model?: string;
   reasoning?: string;
   coordination?: { endpoint: string; script: string; token: string; runtimeToken?: string };
+  extraMcpServers?: Record<string, { command: string; args: string[] }>;
   startupTimeoutMs?: number;
   onClosed?: () => void;
 }
@@ -193,8 +194,10 @@ export function openCodeChildEnvironment(overrides: Record<string, string>): Nod
 export function buildOpenCodeV2ConfigContent(
   inheritedRaw: string | undefined,
   coordination?: { script: string },
+  extraMcpServers?: Record<string, { command: string; args: string[] }>,
 ): string | undefined {
   let base: Record<string, any> = {};
+  const hasExtras = Boolean(extraMcpServers && Object.keys(extraMcpServers).length > 0);
   if (typeof inheritedRaw === 'string' && inheritedRaw.trim()) {
     try {
       const parsed = JSON.parse(inheritedRaw);
@@ -202,28 +205,42 @@ export function buildOpenCodeV2ConfigContent(
         base = parsed;
       }
     } catch {
-      if (!coordination) return inheritedRaw;
+      if (!coordination && !hasExtras) return inheritedRaw;
     }
   }
-  if (!coordination) {
+  if (!coordination && !hasExtras) {
     return typeof inheritedRaw === 'string' && inheritedRaw.trim() ? inheritedRaw : undefined;
   }
   const existingMcp = base.mcp && typeof base.mcp === 'object' && !Array.isArray(base.mcp) ? base.mcp : {};
   const existingServers = existingMcp.servers && typeof existingMcp.servers === 'object' && !Array.isArray(existingMcp.servers)
     ? existingMcp.servers
     : {};
+  const managedServers: Record<string, unknown> = {};
+  if (coordination) {
+    managedServers.atris_workspace = {
+      type: 'local',
+      command: [process.execPath, coordination.script],
+      disabled: false,
+      codemode: false,
+    };
+  }
+  if (extraMcpServers) {
+    for (const [name, server] of Object.entries(extraMcpServers)) {
+      managedServers[name] = {
+        type: 'local',
+        command: [server.command, ...server.args],
+        disabled: false,
+        codemode: false,
+      };
+    }
+  }
   return JSON.stringify({
     ...base,
     mcp: {
       ...existingMcp,
       servers: {
         ...existingServers,
-        atris_workspace: {
-          type: 'local',
-          command: [process.execPath, coordination.script],
-          disabled: false,
-          codemode: false,
-        },
+        ...managedServers,
       },
     },
   });
@@ -331,7 +348,11 @@ export class ManualOpenCodeV2Session {
           ...(coordination.runtimeToken ? { ATRIS_RUNTIME_TOKEN: coordination.runtimeToken } : {}),
         }
       : {};
-    const configContent = buildOpenCodeV2ConfigContent(process.env.OPENCODE_CONFIG_CONTENT, coordination);
+    const configContent = buildOpenCodeV2ConfigContent(
+      process.env.OPENCODE_CONFIG_CONTENT,
+      coordination,
+      this.options.extraMcpServers,
+    );
     const childEnv: NodeJS.ProcessEnv = {
       ...openCodeChildEnvironment(this.options.env),
       ...coordinationEnv,

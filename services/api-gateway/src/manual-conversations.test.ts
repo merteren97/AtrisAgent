@@ -10,7 +10,7 @@ import { LocalEventBus } from '@atris-agent-code/event-bus';
 import express from 'express';
 import type { AddressInfo } from 'node:net';
 import type { RuntimeHost, runCommand } from '@atris-agent-code/runtime-host';
-import { attachManagedWorkers, type ManualMessage, ManualConversationStore, installManualConversations, parseManualTranscript, sendPaginatedChatSnapshot } from './manual-conversations';
+import { attachManagedWorkers, type ManualMessage, ManualConversationStore, installManualConversations, parseManualTranscript, partitionManualTurnSpans, sendPaginatedChatSnapshot } from './manual-conversations';
 import { LiveProjectChanges } from './live-project-changes';
 import { isLocalDataRequest } from './local-data-access';
 import { manualContentTitle } from './manual-titles';
@@ -1821,6 +1821,60 @@ try {
     assert.equal(folded[1].tools?.[0]?.id, 'use_a');
     assert.equal(folded[2].role, 'tool');
     assert.equal(folded[2].question?.id, 'q1');
+
+    // Turn-aware pagination: multi-step assistant turns (thoughts + tool calls + final reply)
+    // count as 1 visual turn so Show older messages never cuts a turn in half.
+    const bigTurnHistory: ManualMessage[] = [];
+    for (let i = 0; i < 35; i++) {
+      bigTurnHistory.push({ id: `u-${i}`, role: 'user', text: `prompt ${i}` });
+      bigTurnHistory.push({ id: `a-${i}-think`, role: 'assistant', text: '', thinking: `thought ${i}`, model: 'claude' });
+      bigTurnHistory.push({ id: `a-${i}-reply`, role: 'assistant', text: `reply ${i}`, model: 'claude' });
+    }
+    bigTurnHistory.push({ id: 'u-final', role: 'user', text: 'complex prompt' });
+    for (let step = 0; step < 39; step++) {
+      bigTurnHistory.push({
+        id: `a-final-step-${step}`,
+        role: 'assistant',
+        text: '',
+        thinking: `step thought ${step}`,
+        tools: [{ id: `tool-${step}`, name: 'read_file', summary: `Read f${step}.ts`, status: 'completed' }],
+        model: 'claude',
+      });
+    }
+    bigTurnHistory.push({ id: 'a-final-reply', role: 'assistant', text: 'Final synthesized answer', model: 'claude' });
+
+    const spans = partitionManualTurnSpans(bigTurnHistory);
+    // 35*(user + grouped assistant) + 1 user + 1 grouped 40-step assistant = 72 visual turns
+    assert.equal(spans.length, 72);
+    const lastSpan = spans[spans.length - 1];
+    assert.equal(lastSpan.end - lastSpan.start, 40, 'all 40 assistant sub-messages belong to 1 visual turn span');
+
+    const page1Res = captureRes();
+    sendPaginatedChatSnapshot(page1Res as any, {}, bigTurnHistory, {});
+    const page1 = page1Res.getBody();
+    assert.equal(page1.hasOlder, true);
+    assert.equal(page1.messages[page1.messages.length - 1].id, 'a-final-reply');
+    // All 40 sub-messages of the final turn must be present (never sliced mid-turn)
+    assert.ok(page1.messages.some((m: ManualMessage) => m.id === 'a-final-step-0'), 'first thought of final turn stays visible');
+    assert.ok(page1.messages.some((m: ManualMessage) => m.id === 'u-final'), 'preceding user turn stays visible');
+    // Page 1 contains 30 visual turns: turns 42..71 (u-21..u-34 + a-21..a-34 = 28 turns, plus u-final + a-final = 2 turns)
+    assert.equal(page1.messages[0].id, 'u-21');
+
+    // Anchoring to a mid-turn assistant sub-message snaps to the enclosing turn start (never splits a turn)
+    const midAnchorRes = captureRes();
+    sendPaginatedChatSnapshot(midAnchorRes as any, {}, bigTurnHistory, { anchor: 'a-final-step-25' });
+    assert.equal(midAnchorRes.getBody().messages[0].id, 'u-21', 'mid-turn anchor clamps to tail window without splitting');
+
+    const olderRes = captureRes();
+    sendPaginatedChatSnapshot(olderRes as any, {}, bigTurnHistory, { anchor: page1.messages[0].id, older: true });
+    const olderPage = olderRes.getBody();
+    assert.equal(olderPage.hasOlder, true);
+    assert.equal(olderPage.messages[0].id, 'u-6');
+
+    const oldestRes = captureRes();
+    sendPaginatedChatSnapshot(oldestRes as any, {}, bigTurnHistory, { anchor: olderPage.messages[0].id, older: true });
+    assert.equal(oldestRes.getBody().hasOlder, false);
+    assert.equal(oldestRes.getBody().messages[0].id, 'u-0');
   }
 
   console.log('Manual conversation persistence, isolation, idempotency, transcript and route tests passed.');

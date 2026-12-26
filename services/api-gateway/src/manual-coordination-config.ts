@@ -69,20 +69,30 @@ function antigravityWorkspace(storage: string, key: string, content: string): st
 }
 
 /** Provider config contains no credentials; bearer grants travel in the child environment. */
-export function prepareManualCoordination(agent: ManualAgent, dataDir: string, grant: Grant, version?: string): {env:Record<string,string>;args:string[];cwd?:string} {
+export function prepareManualCoordination(
+  agent: ManualAgent,
+  dataDir: string,
+  grant: Grant,
+  version?: string,
+  extraMcpServers?: Record<string, { command: string; args: string[] }>,
+): {env:Record<string,string>;args:string[];cwd?:string} {
   const env: Record<string,string> = {
     ATRIS_CONTROL_PLANE_URL: grant.endpoint,
     ATRIS_CONTROL_PLANE_TOKEN: grant.token,
     ATRIS_MANUAL_COORDINATION: '1',
   };
   const server = {command:process.execPath,args:[grant.script]};
+  const mcpServers: Record<string, { command: string; args: string[] }> = {
+    atris_workspace: server,
+    ...(extraMcpServers || {}),
+  };
   if (!/^[a-zA-Z0-9-]+$/.test(agent.id)) throw new Error('Invalid agent identity.');
   const root = fs.realpathSync.native(dataDir);
   if (agent.runtimeType === 'antigravity') {
     // Keep the extra workspace stable across launches/tabs of the same execution
     // folder. Its contents are only the MCP launcher; grants still rotate in env.
     const cwd = fs.realpathSync.native(agent.cwd);
-    const content = JSON.stringify({mcpServers:{atris_workspace:server}});
+    const content = JSON.stringify({mcpServers});
     const key = createHash('sha256').update(JSON.stringify([cwd,content])).digest('hex');
     const storage = ordinaryDirectory(root, 'manual-antigravity-coordination');
     const configDir = antigravityWorkspace(storage, key, content);
@@ -98,12 +108,28 @@ export function prepareManualCoordination(agent: ManualAgent, dataDir: string, g
   if (agent.runtimeType === 'claude_code') {
     const configDir = fs.mkdtempSync(path.join(directory,'claude-'));
     const filename = path.join(configDir,'claude-mcp.json');
-    fs.writeFileSync(filename,JSON.stringify({mcpServers:{atris_workspace:server}}),{mode:0o600,flag:'wx'});
+    fs.writeFileSync(filename,JSON.stringify({mcpServers}),{mode:0o600,flag:'wx'});
     return {env,args:['--mcp-config',filename]};
   }
   if (agent.runtimeType === 'opencode') {
     const major = Number(String(version || '').match(/(\d+)/)?.[1] || 1);
-    env.ATRIS_MANUAL_OPENCODE_MCP = JSON.stringify({major,server:major >= 2 ? {type:'local',command:[server.command,...server.args],disabled:false,codemode:false} : {type:'local',command:[server.command,...server.args],enabled:true}});
+    const extraServers = extraMcpServers
+      ? Object.fromEntries(
+          Object.entries(extraMcpServers).map(([name, cfg]) => [
+            name,
+            major >= 2
+              ? { type: 'local', command: [cfg.command, ...cfg.args], disabled: false, codemode: false }
+              : { type: 'local', command: [cfg.command, ...cfg.args], enabled: true },
+          ]),
+        )
+      : undefined;
+    env.ATRIS_MANUAL_OPENCODE_MCP = JSON.stringify({
+      major,
+      server: major >= 2
+        ? { type: 'local', command: [server.command, ...server.args], disabled: false, codemode: false }
+        : { type: 'local', command: [server.command, ...server.args], enabled: true },
+      ...(extraServers && Object.keys(extraServers).length ? { extraServers } : {}),
+    });
     return {env,args:[]};
   }
   throw new Error('This provider does not support manual coordination.');

@@ -47,6 +47,7 @@ interface Options {
   onThread: (threadId: string, transcriptPath: string) => void;
   coordination?: {endpoint:string; script:string; token:string; runtimeToken?:string};
   playwright?: {command:string; args:string[]};
+  chromeDevTools?: {command:string; args:string[]};
   onClosed?: () => void;
 }
 
@@ -132,6 +133,11 @@ export class ManualCodexSession {
           '-c', `mcp_servers.atris_playwright.command=${JSON.stringify(this.options.playwright.command)}`,
           '-c', `mcp_servers.atris_playwright.args=${JSON.stringify(this.options.playwright.args)}`,
           '-c', 'mcp_servers.atris_playwright.startup_timeout_sec=30',
+        ] : []),
+        ...(this.options.chromeDevTools ? [
+          '-c', `mcp_servers.atris_chrome_devtools.command=${JSON.stringify(this.options.chromeDevTools.command)}`,
+          '-c', `mcp_servers.atris_chrome_devtools.args=${JSON.stringify(this.options.chromeDevTools.args)}`,
+          '-c', 'mcp_servers.atris_chrome_devtools.startup_timeout_sec=30',
         ] : []),
         ...(this.options.model ? ['-c', `model=${JSON.stringify(this.options.model)}`] : []),
         ...(this.options.reasoning ? ['-c', `model_reasoning_effort=${JSON.stringify(this.options.reasoning)}`] : []),

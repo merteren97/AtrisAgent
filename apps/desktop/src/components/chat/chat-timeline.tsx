@@ -16,7 +16,7 @@ import { useOrchestrationGraphStore } from '@/stores/orchestration-graph-store';
 import { ManualSwarmPanel } from '@/components/manual/manual-swarm-panel';
 import type { ManualSwarmMember, ManualSwarmSummary } from '@/stores/manual-store';
 import { isMarkdownFilePath, loadLocalMarkdownPreview, markdownPreviewTitle } from '@/lib/markdown-file-preview';
-import { DEFAULT_TIMELINE_WINDOW, growTimelineWindow, tailWindow } from '@/lib/timeline-window';
+import { DEFAULT_TIMELINE_WINDOW, growTimelineWindow, tailWindowByTurns } from '@/lib/timeline-window';
 import { ArrowDown, Sparkles, Loader2, Check, AlertCircle, Search, Wrench, Ban, MessageSquarePlus, FolderGit2 } from 'lucide-react';
 import { OrchestratorQuestions } from '@/components/orchestrator/orchestrator-questions';
 import { OrchestratorWorkCard } from '@/components/orchestrator/orchestrator-work-card';
@@ -421,7 +421,11 @@ export function ChatTimeline() {
       .map(item=>({role:item.type,content:item.content})),
     ...activity.steps.map(step=>({role:'activity',thinking:step.thinking,tools:step.tools})),
   ],[visibleTimeline,activity]);
-  const timelineWindow = useMemo(() => tailWindow(activity.history, visibleEntryCount), [activity, visibleEntryCount]);
+  const isAuxiliaryTimelineEntry = (entry: RenderEntry) => entry.kind !== 'item';
+  const timelineWindow = useMemo(
+    () => tailWindowByTurns(activity.history, visibleEntryCount, isAuxiliaryTimelineEntry),
+    [activity, visibleEntryCount],
+  );
 
   useEffect(() => {
     shouldFollowRef.current = true;
@@ -586,7 +590,7 @@ export function ChatTimeline() {
           {timelineWindow.hiddenCount > 0 && (
             <div className="flex justify-center pb-1">
               <Button type="button" variant="outline" size="sm" className="h-7 text-[10px]" onClick={loadOlder}>
-                {t('Load {count} older updates', { count: Math.min(DEFAULT_TIMELINE_WINDOW, timelineWindow.hiddenCount) })}
+                {t('Load {count} older updates', { count: Math.min(DEFAULT_TIMELINE_WINDOW, timelineWindow.hiddenUnits ?? timelineWindow.hiddenCount) })}
               </Button>
             </div>
           )}

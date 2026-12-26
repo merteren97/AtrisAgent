@@ -42,7 +42,7 @@ import { ManualOpenCodeV2Sessions, type OpenCodeV2InboxItem } from './manual-ope
 import { verifyManualCodexCompatibility } from './manual-codex-compatibility';
 import { manualCoordination } from './manual-coordination';
 import { prepareManualCoordination } from './manual-coordination-config';
-import { configuredPlaywrightCommand } from './integration-connections';
+import { configuredBrowserMcpServers, configuredChromeDevToolsCommand, configuredPlaywrightCommand } from './integration-connections';
 import { ManualChangeReview } from './manual-change-review';
 import { liveUndoSelection, type LiveProjectChanges } from './live-project-changes';
 import { DirectProjectReview } from './direct-project-review';
@@ -1651,6 +1651,53 @@ function foldRoleToolRuns(prefixMessages: ManualMessage[]): ManualMessage[] {
   return folded;
 }
 
+/**
+ * Partition folded messages into the exact same visual turns used by the desktop
+ * chat renderer (`groupManualMessagesIntoTurns`). Consecutive normal assistant
+ * records (thoughts, tool runs, interim steps, and final reply) form ONE turn so
+ * pagination counts visual turns rather than individual thought/tool entries and
+ * never slices a turn in half across "Show older messages".
+ */
+export function partitionManualTurnSpans(messages: ManualMessage[]): Array<{ start: number; end: number }> {
+  const spans: Array<{ start: number; end: number }> = [];
+  let activeStart = -1;
+  let activeModel: string | undefined;
+
+  const flush = (end: number) => {
+    if (activeStart >= 0) {
+      spans.push({ start: activeStart, end });
+      activeStart = -1;
+      activeModel = undefined;
+    }
+  };
+
+  for (let i = 0; i < messages.length; i += 1) {
+    const msg = messages[i];
+    if (msg.role !== 'assistant') {
+      flush(i);
+      spans.push({ start: i, end: i + 1 });
+      continue;
+    }
+    if (msg.question || msg.failed) {
+      flush(i);
+      spans.push({ start: i, end: i + 1 });
+      continue;
+    }
+    const nextModel = msg.model?.trim() || undefined;
+    if (activeStart >= 0 && activeModel && nextModel && activeModel !== nextModel) {
+      flush(i);
+    }
+    if (activeStart < 0) {
+      activeStart = i;
+      activeModel = nextModel;
+    } else if (!activeModel && nextModel) {
+      activeModel = nextModel;
+    }
+  }
+  flush(messages.length);
+  return spans;
+}
+
 export function sendPaginatedChatSnapshot(
   res: Response,
   metadata: Record<string, unknown>,
@@ -1668,12 +1715,20 @@ export function sendPaginatedChatSnapshot(
   const prefixMessages = lastVisibleIdx >= 0 ? messages.slice(0, lastVisibleIdx + 1) : [];
   const visible = foldRoleToolRuns(prefixMessages);
   const recentTools = rawRecentTools.map(sanitizeSnapshotMessage);
+  const turnSpans = partitionManualTurnSpans(visible);
   const pageSize = 30;
-  const tailStart = Math.max(0, visible.length - pageSize);
+  const tailTurnStart = Math.max(0, turnSpans.length - pageSize);
   // Provider journals can append, backfill, or evict old records between polls.
-  // Anchor to an ID rather than a tail offset so new replies cannot shift the page.
-  const index = options.anchor ? visible.findIndex(message => message.id === options.anchor) : -1;
-  const start = index < 0 ? tailStart : Math.min(tailStart, Math.max(0, index - (options.older ? pageSize : 0)));
+  // Anchor to an ID and snap to its enclosing visual turn start so a multi-step
+  // assistant turn (thoughts + tools + reply) is never split across pages.
+  const anchorMsgIndex = options.anchor ? visible.findIndex(message => message.id === options.anchor) : -1;
+  const anchorTurnIndex = anchorMsgIndex >= 0
+    ? turnSpans.findIndex(span => anchorMsgIndex >= span.start && anchorMsgIndex < span.end)
+    : -1;
+  const startTurnIndex = anchorTurnIndex < 0
+    ? tailTurnStart
+    : Math.min(tailTurnStart, Math.max(0, anchorTurnIndex - (options.older ? pageSize : 0)));
+  const start = startTurnIndex < turnSpans.length ? turnSpans[startTurnIndex].start : visible.length;
   const memory = createHash('sha256');
   let hasUser = false;
   for (const message of visible) {
@@ -1689,7 +1744,7 @@ export function sendPaginatedChatSnapshot(
     ...(rawSwarm ? { swarm: sanitizeSnapshotSwarm(rawSwarm) } : {}),
     messages: visible.slice(start).map(sanitizeSnapshotMessage),
     recentTools,
-    hasOlder: start > 0,
+    hasOlder: startTurnIndex > 0,
     memoryRevision: hasUser ? memory.digest('hex') : undefined,
   };
   const serialized = JSON.stringify(snapshot);
@@ -1933,6 +1988,7 @@ export function installManualConversations(app: Application, sqlite: Database.Da
           reasoning: agent.reasoning,
           coordination,
           playwright: configuredPlaywrightCommand(sqlite),
+          chromeDevTools: configuredChromeDevToolsCommand(sqlite),
           onClosed: () => { if (coordination) manualCoordination.revokeToken(coordination.token); },
           mode: launchMode,
           ...(authenticatedUserId ? { userId: authenticatedUserId } : {}),
@@ -1966,6 +2022,7 @@ export function installManualConversations(app: Application, sqlite: Database.Da
             model: agent.model,
             reasoning: agent.reasoning,
             coordination: grant ? { endpoint: grant.endpoint, script: grant.script, token: grant.token } : undefined,
+            extraMcpServers: configuredBrowserMcpServers(sqlite),
             onClosed: () => { if (grant) manualCoordination.revokeToken(grant.token); },
           });
         } catch (error) {
@@ -2010,7 +2067,8 @@ export function installManualConversations(app: Application, sqlite: Database.Da
         })
       : undefined;
     try {
-      const coordination = grant ? prepareManualCoordination(agent, dataDir, grant, installation.version) : undefined;
+      const browserServers = agent.runtimeType !== 'codex' ? configuredBrowserMcpServers(sqlite) : undefined;
+      const coordination = grant ? prepareManualCoordination(agent, dataDir, grant, installation.version, browserServers) : undefined;
       if (agent.runtimeType === 'antigravity') args.push(...new ManualAntigravityBridge(dataDir).prepare(agent));
       if (coordination) {
         args.push(...coordination.args); Object.assign(env, coordination.env); launchCwd = coordination.cwd || launchCwd;

@@ -50,6 +50,15 @@ try {
   fs.mkdirSync(managed,{recursive:true}); fs.writeFileSync(path.join(managed,'package.json'),JSON.stringify({name:'@playwright/mcp',version:'0.0.85'})); fs.writeFileSync(path.join(managed,'cli.js'),'fixture');
   assert.equal(reusableNodeInstallation(root,'playwright',{packagePath:managed}),path.resolve(managed,'../../..'));
   assert.equal(reusableNodeInstallation(root,'playwright',{packagePath:root}),undefined);
+  const managedChrome = path.join(root,'integration-packages','chrome-fixture','node_modules','chrome-devtools-mcp');
+  fs.mkdirSync(path.join(managedChrome,'bin'),{recursive:true});
+  fs.writeFileSync(path.join(managedChrome,'package.json'),JSON.stringify({name:'chrome-devtools-mcp',version:'1.17.0',bin:{'chrome-devtools-mcp':'./bin/cli.js'}}));
+  fs.writeFileSync(path.join(managedChrome,'bin','cli.js'),'fixture');
+  assert.equal(reusableNodeInstallation(root,'chrome-devtools',{packagePath:managedChrome}),path.resolve(managedChrome,'../..'));
+  assert.equal(reusableNodeInstallation(root,'chrome-devtools',{packagePath:root}),undefined);
+  assert.equal((await request('chrome-devtools')).status,200);
+  const savedChrome = (db.prepare('SELECT config FROM integration_connections WHERE id = ?').get('chrome-devtools') as any).config;
+  assert.equal(savedChrome,JSON.stringify({version:'fixture',setupGuidance:'Ready'}));
   if (process.env.ATRIS_AUTO_SETUP_LIVE === '1') {
     const result = await setupIntegration('playwright',root);
     assert((result.config as {toolCount:number}).toolCount > 0);

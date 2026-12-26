@@ -673,6 +673,13 @@ fn start(manager: ManualTerminals, request: Launch) -> Result<(), String> {
             let servers = if major >= 2 { mcp.entry("servers").or_insert_with(|| serde_json::json!({})).as_object_mut().ok_or("OpenCode MCP servers must be an object")? } else { mcp };
             if servers.contains_key("atris_workspace") { return Err("The atris_workspace MCP name is already in use".into()); }
             servers.insert("atris_workspace".into(), server);
+            if let Some(serde_json::Value::Object(extras)) = value.get_mut("extraServers").map(serde_json::Value::take) {
+                for (name, extra_server) in extras {
+                    if name.starts_with("atris_") && !servers.contains_key(&name) {
+                        servers.insert(name, extra_server);
+                    }
+                }
+            }
         }
         command.env("OPENCODE_CONFIG_CONTENT", serde_json::to_string(&config).map_err(|_| "Could not prepare OpenCode configuration")?);
     }
