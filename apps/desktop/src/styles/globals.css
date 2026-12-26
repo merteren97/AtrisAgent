@@ -242,7 +242,7 @@ body {
   margin: 8px;
   border: 1px solid var(--color-border);
   border-radius: 14px;
-  overflow: hidden;
+  overflow: clip;
   background: var(--color-background);
   container-type: inline-size;
 }

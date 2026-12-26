@@ -7,6 +7,7 @@ import { useI18n } from '@/stores/language-store';
 export type IntegrationMention = { id: string; mention: string; label: string };
 const CATALOG: IntegrationMention[] = [
   { id:'github', mention:'github', label:'GitHub' },
+  { id:'chrome-devtools', mention:'chrome', label:'Chrome DevTools MCP' },
   { id:'playwright', mention:'playwright', label:'Playwright MCP' },
   { id:'unity-mcp', mention:'unity', label:'Unity MCP' },
   { id:'unity-cli', mention:'unity-cli', label:'Unity CLI' },
@@ -28,7 +29,7 @@ export function useConnectedIntegrationMentions(open: boolean) {
     let active = true;
     setLoading(true); setItems([]); setIncomplete(false);
     const ids = new Set<string>();
-    let pending = 4;
+    let pending = 5;
     const collect = (request:Promise<string[]>) => {
       void request.then(found => {
         if (!active) return;
@@ -37,6 +38,7 @@ export function useConnectedIntegrationMentions(open: boolean) {
       }).catch(() => { if (active) setIncomplete(true); }).finally(() => { if (active && --pending === 0) setLoading(false); });
     };
     collect(apiRequest<{status:string}>('/integrations/github').then(result => result.status === 'connected' ? ['github'] : []));
+    collect(apiRequest<{connection:unknown}>('/integrations/chrome-devtools').then(result => result.connection ? ['chrome-devtools'] : []));
     collect(apiRequest<{connection:unknown}>('/integrations/playwright').then(result => result.connection ? ['playwright'] : []));
     collect(apiRequest<{connections:Record<string, unknown>}>('/integrations/editors').then(result => ['unity-mcp','blender','godot'].filter(id => result.connections[id])));
     collect(apiRequest<{connection:unknown}>('/integrations/unity-cli').then(result => result.connection ? ['unity-cli'] : []));

@@ -83,6 +83,7 @@ assert.notEqual(store.prepareCreation('plan:codex-model'), creation, 'a delibera
 const {
   PlanningChat,
   PlanningMessageRow,
+  computePlanningHistoryWindow,
   isPlanningUpdateFailure,
   buildPlanningUpdateRepairPrompt,
   planningComposerStatusText,
@@ -469,5 +470,36 @@ assert.match(centeredLatestHtml, /Latest messages/);
 const planningChatSource = fs.readFileSync(new URL('./planning-chat.tsx', import.meta.url), 'utf8');
 assert.doesNotMatch(planningChatSource, /MemoryTab|onMemory=/, 'Planning chat must not expose memory UI');
 assert.doesNotMatch(planningChatSource, /Working on your plan|Ready for your next thought/, 'Planning chat must not render a duplicate composer status bar');
+
+// Turn-aware planning history pagination never counts assistant sub-steps/thoughts against the page budget
+// and never splits a multi-message assistant turn across pages.
+{
+  const history: Array<{ id: string; role: 'user' | 'assistant'; turnId: string; content: string; createdAt: string }> = [];
+  for (let i = 0; i < 35; i++) {
+    history.push({ id: `u-${i}`, role: 'user', turnId: `t-${i}`, content: `Prompt ${i}`, createdAt: '' });
+    history.push({ id: `a-${i}-1`, role: 'assistant', turnId: `t-${i}`, content: '', createdAt: '' });
+    history.push({ id: `a-${i}-2`, role: 'assistant', turnId: `t-${i}`, content: `Reply ${i}`, createdAt: '' });
+  }
+  history.push({ id: 'u-big', role: 'user', turnId: 't-big', content: 'Big request', createdAt: '' });
+  for (let step = 0; step < 40; step++) {
+    history.push({ id: `a-big-${step}`, role: 'assistant', turnId: 't-big', content: step === 39 ? 'Final answer' : '', createdAt: '' });
+  }
+
+  const page1 = computePlanningHistoryWindow(history, undefined, 30);
+  // 35*(user+assistant) + user + assistant = 72 turns -> 30 visible, 42 hidden
+  assert.equal(page1.hiddenTurns, 42);
+  assert.equal(history[page1.historyStart].id, 'u-21');
+  assert.ok(history.slice(page1.historyStart).some((m) => m.id === 'a-big-0'), 'multi-step turn is never sliced');
+  assert.ok(page1.prevPageAnchorId, 'older page anchor is provided');
+
+  const page2 = computePlanningHistoryWindow(history, page1.prevPageAnchorId, 30);
+  assert.equal(page2.hiddenTurns, 12);
+  assert.equal(history[page2.historyStart].id, 'u-6');
+
+  const page3 = computePlanningHistoryWindow(history, page2.prevPageAnchorId, 30);
+  assert.equal(page3.hiddenTurns, 0);
+  assert.equal(page3.historyStart, 0);
+  assert.equal(page3.prevPageAnchorId, undefined);
+}
 
 console.log('Planning chat assertions passed: per-tab state/attachments, durable request identity, shared Manual composer/mentions/CLI controls, queue/steer UI, and provider parity.');

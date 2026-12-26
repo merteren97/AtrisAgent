@@ -508,7 +508,7 @@ export function SettingsView() {
   }, [trimmedQuery, visibleSections]);
 
   return (
-    <div className="atris-settings-shell flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background">
+    <div className="atris-settings-shell flex min-h-0 min-w-0 flex-1 flex-col overflow-clip bg-background">
       <div className="atris-settings-layout">
         {/* Left category sidebar (collapses to horizontal strip on narrow panes) */}
         <aside aria-label={t('Settings categories')} className="atris-settings-nav bg-card/30">

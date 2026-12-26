@@ -3,13 +3,13 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { Transport, FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js';
-import { resolvePlaywrightPackage } from './integration-connections';
+import { chromeDevToolsArgs, resolveChromeDevToolsPackage, resolvePlaywrightPackage, type ChromeDevToolsConnectionMode } from './integration-connections';
 import { parseEditorCommand } from './editor-mcp-connections';
 import fs from 'node:fs';
 
 type Scope = { workspaceId: string; sessionId: string; agentId: string };
 type Tool = Awaited<ReturnType<Client['listTools']>>['tools'][number];
-type IntegrationId = 'playwright' | 'unity' | 'blender' | 'godot' | 'github';
+type IntegrationId = 'playwright' | 'chrome-devtools' | 'unity' | 'blender' | 'godot' | 'github';
 type Call = { scope: Scope; integrationId: IntegrationId; workspacePath?: string; tool: string; arguments: Record<string, unknown> };
 
 interface Entry {
@@ -37,6 +37,17 @@ export class IntegrationBroker {
     const pkg = resolvePlaywrightPackage(packagePath);
     const transport = new StdioClientTransport({ command: process.execPath, args: [pkg.entry, '--isolated'], cwd: pkg.directory, stderr: 'ignore', maxBufferSize: 2 * 1024 * 1024 });
     return this.open(scope, 'playwright', transport, options.ttlMs, undefined, 'browser_navigate');
+  }
+
+  async openChromeDevTools(
+    scope: Scope,
+    packagePath: string,
+    options: { ttlMs?: number; connectionMode?: ChromeDevToolsConnectionMode; browserUrl?: string } = {},
+  ): Promise<string> {
+    const pkg = resolveChromeDevToolsPackage(packagePath);
+    const args = chromeDevToolsArgs(pkg.entry, options.connectionMode, options.browserUrl);
+    const transport = new StdioClientTransport({ command: process.execPath, args, cwd: pkg.directory, stderr: 'ignore', maxBufferSize: 2 * 1024 * 1024 });
+    return this.open(scope, 'chrome-devtools', transport, options.ttlMs, undefined, 'take_screenshot');
   }
 
   /** Credentials are obtained by the gateway and never passed to the AI runtime. */

@@ -1,28 +1,49 @@
 import { useEffect, useState } from 'react';
-import { Box, Braces, Github, Globe, Layers3, Loader2, Plug, TerminalSquare, type LucideIcon } from 'lucide-react';
+import { Box, Braces, Check, ChevronDown, Chrome, Copy, Github, Globe, Layers3, Loader2, Plug, TerminalSquare, type LucideIcon } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Input } from '@/components/ui/input';
 import { apiRequest } from '@/lib/api-client';
 import { useBrowserStore } from '@/stores/browser-store';
 import { useI18n } from '@/stores/language-store';
 
 type PlaywrightConnection = { packagePath: string; version: string; verifiedAt: string; toolCount: number; setupGuidance?:string };
+type ChromeDevToolsConnectionMode = 'autoConnect' | 'browserUrl';
+type ChromeDevToolsConnection = {
+  packagePath: string;
+  version: string;
+  verifiedAt: string;
+  toolCount: number;
+  connectionMode: ChromeDevToolsConnectionMode;
+  browserUrl?: string;
+  setupGuidance?: string;
+};
 type GithubStatus = { status: 'not_installed' | 'connected' | 'unverified'; username?: string };
 type EditorId = 'unity-mcp' | 'blender' | 'godot';
 type EditorConnection = { command: string; args: string[]; verifiedAt: string; toolCount: number; serverName: string; serverVersion: string; setupGuidance?:string };
 type UnityConnection = { executable:string; version:string; verifiedAt:string; setupGuidance?:string };
 const isEditor = (id: string): id is EditorId => ['unity-mcp', 'blender', 'godot'].includes(id);
 const UNITY_PACKAGE_URL = 'https://github.com/CoplayDev/unity-mcp.git?path=/MCPForUnity#v10.3.0';
+const CHROME_REMOTE_DEBUG_URL = 'chrome://inspect/#remote-debugging';
 const SETUP_DETAILS:Record<string,string> = {
   github:'Detects GitHub CLI and, on Windows, installs it if needed. Sign-in continues in your browser.',
   playwright:'Installs and verifies the Playwright MCP package in AtrisAgent’s local data folder.',
+  'chrome-devtools':'Installs Chrome DevTools MCP automatically so agents can view and control your open Chrome.',
   'unity-mcp':'Installs the Unity MCP server. You will then add the Unity package to your project.',
   'unity-cli':'Finds an installed Unity Editor through Unity Hub and checks its version.',
   blender:'Installs the Blender MCP server and attempts to install its Blender add-on.',
   godot:'Installs and verifies the Godot MCP server in AtrisAgent’s local data folder.',
 };
-const INSTALL_GUIDES:Record<string,string> = {github:'https://cli.github.com/',playwright:'https://nodejs.org/',godot:'https://godotengine.org/download/', 'unity-cli':'https://unity.com/download', 'unity-mcp':'https://docs.astral.sh/uv/getting-started/installation/',blender:'https://docs.astral.sh/uv/getting-started/installation/'};
+const INSTALL_GUIDES:Record<string,string> = {
+  github:'https://cli.github.com/',
+  playwright:'https://nodejs.org/',
+  'chrome-devtools':'https://github.com/ChromeDevTools/chrome-devtools-mcp',
+  godot:'https://godotengine.org/download/',
+  'unity-cli':'https://unity.com/download',
+  'unity-mcp':'https://docs.astral.sh/uv/getting-started/installation/',
+  blender:'https://docs.astral.sh/uv/getting-started/installation/',
+};
 
 type Integration = {
   id: string;
@@ -35,7 +56,8 @@ type Integration = {
 
 const INTEGRATIONS: Integration[] = [
   { id: 'github', name: 'GitHub', kind: 'Account', description: 'Work with repositories, issues and pull requests from your conversations.', requirement: 'GitHub account connection', icon: Github },
-  { id: 'playwright', name: 'Playwright MCP', kind: 'Browser', description: 'Inspect pages and automate browser workflows with Playwright.', requirement: 'Playwright MCP server and browser', icon: Globe },
+  { id: 'chrome-devtools', name: 'Chrome DevTools MCP', kind: 'Browser', description: 'Let agents view and control your open Google Chrome.', requirement: 'Google Chrome', icon: Chrome },
+  { id: 'playwright', name: 'Playwright MCP', kind: 'Browser', description: 'Inspect pages and automate isolated browser workflows with Playwright.', requirement: 'Playwright MCP server and browser', icon: Globe },
   { id: 'unity-mcp', name: 'Unity MCP', kind: 'Editor', description: 'Connect to a Unity editor and work with your project and scenes.', requirement: 'Unity editor and compatible MCP integration', icon: Box },
   { id: 'unity-cli', name: 'Unity CLI', kind: 'Command line', description: 'Run Unity project tasks, tests and builds from the command line.', requirement: 'Unity editor installation', icon: TerminalSquare },
   { id: 'blender', name: 'Blender MCP', kind: 'Editor', description: 'Connect to Blender to inspect and work with scenes and objects.', requirement: 'Blender and compatible MCP integration', icon: Layers3 },
@@ -50,6 +72,13 @@ export function IntegrationsView() {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [chromeConnection, setChromeConnection] = useState<ChromeDevToolsConnection | null>(null);
+  const [chromeLoading, setChromeLoading] = useState(true);
+  const [chromeBusy, setChromeBusy] = useState(false);
+  const [chromeError, setChromeError] = useState<string | null>(null);
+  const [chromeModeDraft, setChromeModeDraft] = useState<ChromeDevToolsConnectionMode>('autoConnect');
+  const [chromeUrlDraft, setChromeUrlDraft] = useState('http://127.0.0.1:9222');
+  const [chromeAdvancedOpen, setChromeAdvancedOpen] = useState(false);
   const [github, setGithub] = useState<GithubStatus | null>(null);
   const [githubBusy, setGithubBusy] = useState(false);
   const [githubMessage, setGithubMessage] = useState<string | null>(null);
@@ -66,23 +95,66 @@ export function IntegrationsView() {
   const [guidance, setGuidance] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
-  function openSetup(id:string) {
-    const saved = id === 'playwright' ? connection : id === 'unity-cli' ? unity : isEditor(id) ? editors[id] : null;
+  function openSetup(id:string, autoStart = false) {
+    const saved = id === 'playwright' ? connection : id === 'chrome-devtools' ? chromeConnection : id === 'unity-cli' ? unity : isEditor(id) ? editors[id] : null;
     setSetupId(id); setSetupError(null); setGuidance(saved?.setupGuidance || null); setCopied(false);
+    if (id === 'chrome-devtools') {
+      setChromeModeDraft(chromeConnection?.connectionMode === 'browserUrl' ? 'browserUrl' : 'autoConnect');
+      setChromeUrlDraft(chromeConnection?.browserUrl || 'http://127.0.0.1:9222');
+      setChromeAdvancedOpen(false);
+    }
+    if (autoStart) {
+      void autoSetup(id);
+    }
   }
 
-  async function autoSetup() {
-    if (!setupId) return;
+  async function autoSetup(targetId = setupId) {
+    if (!targetId) return;
     setSetupBusy(true); setSetupError(null);
     try {
-      const result = await apiRequest<{config?:unknown;guidance:string}>(`/integrations/${setupId}/auto-setup`,{method:'POST',timeoutMs:420_000});
-      if (setupId === 'playwright') { setConnection(result.config as PlaywrightConnection); setError(null); }
-      else if (setupId === 'unity-cli') { setUnity(result.config as UnityConnection); setUnityError(null); }
-      else if (isEditor(setupId)) { setEditors(current => ({...current,[setupId]:result.config as EditorConnection})); setEditorError(null); }
-      else if (setupId === 'github') await refreshGithub();
+      const result = await apiRequest<{config?:unknown;guidance:string}>(`/integrations/${targetId}/auto-setup`,{method:'POST',timeoutMs:420_000});
+      if (targetId === 'playwright') { setConnection(result.config as PlaywrightConnection); setError(null); }
+      else if (targetId === 'chrome-devtools') {
+        const next = result.config as ChromeDevToolsConnection;
+        setChromeConnection(next);
+        setChromeModeDraft(next.connectionMode === 'browserUrl' ? 'browserUrl' : 'autoConnect');
+        setChromeUrlDraft(next.browserUrl || 'http://127.0.0.1:9222');
+        setChromeError(null);
+      }
+      else if (targetId === 'unity-cli') { setUnity(result.config as UnityConnection); setUnityError(null); }
+      else if (isEditor(targetId)) { setEditors(current => ({...current,[targetId]:result.config as EditorConnection})); setEditorError(null); }
+      else if (targetId === 'github') await refreshGithub();
       setGuidance(result.guidance);
     } catch (cause) { setSetupError(cause instanceof Error ? cause.message : t('Setup failed.')); }
     finally { setSetupBusy(false); }
+  }
+
+  async function saveChromeMode(mode: ChromeDevToolsConnectionMode, browserUrl?: string) {
+    setChromeBusy(true); setChromeError(null); setSetupError(null);
+    try {
+      const result = await apiRequest<{ connection: ChromeDevToolsConnection }>('/integrations/chrome-devtools', {
+        method: 'PATCH',
+        body: JSON.stringify({ connectionMode: mode, ...(mode === 'browserUrl' ? { browserUrl } : {}) }),
+      });
+      setChromeConnection(result.connection);
+      setChromeModeDraft(result.connection.connectionMode);
+      setChromeUrlDraft(result.connection.browserUrl || 'http://127.0.0.1:9222');
+    } catch (cause) {
+      const msg = cause instanceof Error ? cause.message : t('Could not update Chrome DevTools settings.');
+      setChromeError(msg);
+      setSetupError(msg);
+    } finally {
+      setChromeBusy(false);
+    }
+  }
+
+  function copyChromeDebugUrl() {
+    void navigator.clipboard.writeText(CHROME_REMOTE_DEBUG_URL).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    }).catch(() => {
+      setChromeError(t('Could not copy chrome://inspect/#remote-debugging.'));
+    });
   }
 
   async function refreshGithub() {
@@ -107,6 +179,22 @@ export function IntegrationsView() {
       .then(result => { if (active) setConnection(result.connection); })
       .catch(cause => { if (active) setError(cause instanceof Error ? cause.message : t('Could not load the connection.')); })
       .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    apiRequest<{ connection: ChromeDevToolsConnection | null }>('/integrations/chrome-devtools')
+      .then(result => {
+        if (!active) return;
+        setChromeConnection(result.connection);
+        if (result.connection) {
+          setChromeModeDraft(result.connection.connectionMode === 'browserUrl' ? 'browserUrl' : 'autoConnect');
+          setChromeUrlDraft(result.connection.browserUrl || 'http://127.0.0.1:9222');
+        }
+      })
+      .catch(cause => { if (active) setChromeError(cause instanceof Error ? cause.message : t('Could not load the connection.')); })
+      .finally(() => { if (active) setChromeLoading(false); });
     return () => { active = false; };
   }, []);
 
@@ -146,6 +234,13 @@ export function IntegrationsView() {
     finally { setBusy(false); }
   }
 
+  async function disconnectChrome() {
+    setChromeBusy(true); setChromeError(null);
+    try { await apiRequest('/integrations/chrome-devtools', { method: 'DELETE' }); setChromeConnection(null); }
+    catch (cause) { setChromeError(cause instanceof Error ? cause.message : t('Could not remove the connection.')); }
+    finally { setChromeBusy(false); }
+  }
+
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto w-full max-w-5xl px-5 py-7 sm:px-8">
@@ -172,7 +267,17 @@ export function IntegrationsView() {
                 <div className="flex items-start gap-3">
                   <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-border bg-muted/50 text-foreground"><Icon className="h-5 w-5" aria-hidden="true" /></span>
                   <div className="min-w-0 flex-1"><h3 className="text-sm font-semibold">{name}</h3><p className="mt-0.5 text-xs text-muted-foreground">{t(kind)}</p></div>
-                  <Badge variant="secondary" className="shrink-0">{id === 'playwright' ? loading ? t('Checking') : connection ? t('Verified') : t('Setup available') : id === 'github' ? githubBusy ? t('Checking') : !github ? t('Unavailable') : github.status === 'connected' ? t('Verified') : github.status === 'not_installed' ? t('CLI needed') : t('Not verified') : isEditor(id) ? editorLoading ? t('Checking') : editors[id] ? t('Server verified') : t('Setup available') : unity ? t('Verified') : t('Setup available')}</Badge>
+                  <Badge variant="secondary" className="shrink-0">
+                    {id === 'playwright'
+                      ? (loading ? t('Checking') : connection ? t('Verified') : t('Setup available'))
+                      : id === 'chrome-devtools'
+                        ? (chromeLoading ? t('Checking') : chromeConnection ? t('Verified') : t('Setup available'))
+                        : id === 'github'
+                          ? (githubBusy ? t('Checking') : !github ? t('Unavailable') : github.status === 'connected' ? t('Verified') : github.status === 'not_installed' ? t('CLI needed') : t('Not verified'))
+                          : isEditor(id)
+                            ? (editorLoading ? t('Checking') : editors[id] ? t('Server verified') : t('Setup available'))
+                            : (unity ? t('Verified') : t('Setup available'))}
+                  </Badge>
                 </div>
                 <p className="mt-4 min-h-10 text-sm leading-5 text-muted-foreground">{t(description)}</p>
                 <p className="mt-4 border-t border-border pt-3 text-xs text-muted-foreground">{t('Requires: {requirement}', { requirement: t(requirement) })}</p>
@@ -182,6 +287,31 @@ export function IntegrationsView() {
                   {github?.status === 'unverified' && <p className="text-xs leading-5 text-muted-foreground">{t('Sign in, or check your internet connection and existing GitHub CLI session.')}</p>}
                   {githubMessage && <p role="status" className="text-xs leading-5 text-muted-foreground">{githubMessage}</p>}
                   <div className="flex flex-wrap gap-2">{github?.status === 'not_installed' ? <Button size="sm" variant="outline" onClick={() => openSetup('github')}>{t('Set up')}</Button> : github?.status !== 'connected' && <Button size="sm" variant="outline" disabled={githubBusy || !github} onClick={() => void startGithubLogin()}>{t('Sign in with GitHub CLI')}</Button>}<Button size="sm" variant="ghost" disabled={githubBusy} onClick={() => void refreshGithub()}>{t('Check connection')}</Button></div>
+                </div>}
+                {id === 'chrome-devtools' && <div className="mt-3 space-y-3">
+                  {chromeConnection && (
+                    <p className="text-xs leading-5 text-muted-foreground">
+                      {t('Version {version} · {count} tools discovered', { version: chromeConnection.version, count: chromeConnection.toolCount })}
+                      <br />
+                      {t('Last verified: {date}', { date: new Date(chromeConnection.verifiedAt).toLocaleString(locale) })}
+                    </p>
+                  )}
+                  {chromeError && <p role="alert" className="text-xs text-destructive">{chromeError}</p>}
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={chromeLoading || chromeBusy}
+                      onClick={() => openSetup('chrome-devtools', !chromeConnection)}
+                    >
+                      {chromeConnection ? t('Settings') : t('Set up')}
+                    </Button>
+                    {chromeConnection && (
+                      <Button size="sm" variant="ghost" disabled={chromeBusy} onClick={() => void disconnectChrome()}>
+                        {t('Remove')}
+                      </Button>
+                    )}
+                  </div>
                 </div>}
                 {id === 'playwright' && <div className="mt-3 space-y-3">
                   {connection && <p className="text-xs leading-5 text-muted-foreground">{t('Version {version} · {count} tools discovered', { version: connection.version, count: connection.toolCount })}<br />{t('Last verified: {date}', { date: new Date(connection.verifiedAt).toLocaleString(locale) })}</p>}
@@ -204,16 +334,132 @@ export function IntegrationsView() {
         </section>
         <Dialog open={setupId !== null} onOpenChange={value => { if (!value && !setupBusy) setSetupId(null); }}>
           <DialogContent>
-            <DialogHeader><DialogTitle>{t('Set up {name}', { name: INTEGRATIONS.find(item => item.id === setupId)?.name || '' })}</DialogTitle><DialogDescription>{t('AtrisAgent will find the required tools and install the integration components when needed.')}</DialogDescription></DialogHeader>
-            {!guidance && setupId && <p className="text-sm leading-6 text-muted-foreground">{t(SETUP_DETAILS[setupId])}</p>}
+            <DialogHeader>
+              <DialogTitle>
+                {setupId === 'chrome-devtools' && chromeConnection
+                  ? t('Chrome DevTools MCP')
+                  : t('Set up {name}', { name: INTEGRATIONS.find(item => item.id === setupId)?.name || '' })}
+              </DialogTitle>
+              <DialogDescription>
+                {setupId === 'chrome-devtools'
+                  ? t('Automatic setup — connects to your open Google Chrome when you click Allow.')
+                  : t('AtrisAgent will find the required tools and install the integration components when needed.')}
+              </DialogDescription>
+            </DialogHeader>
+            {setupId !== 'chrome-devtools' && !guidance && setupId && <p className="text-sm leading-6 text-muted-foreground">{t(SETUP_DETAILS[setupId])}</p>}
             {!guidance && (setupId==='playwright' || setupId==='godot') &&
               <p className="text-sm leading-6 text-muted-foreground">{t('On Windows, setup installs missing Node.js LTS and npm through WinGet. Windows may request permission.')}</p>}
             {setupBusy && <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" />{t('Preparing and verifying the integration…')}</p>}
-            {guidance && <p role="status" className="rounded-lg border border-border bg-muted/30 px-3 py-3 text-sm leading-6">{guidance}</p>}
+            {setupId !== 'chrome-devtools' && guidance && <p role="status" className="rounded-lg border border-border bg-muted/30 px-3 py-3 text-sm leading-6">{t(guidance)}</p>}
+            {setupId === 'chrome-devtools' && !setupBusy && (chromeConnection || guidance) && (
+              <div className="space-y-3">
+                <div role="status" className="space-y-2.5 rounded-lg border border-border bg-muted/30 p-3.5 text-sm">
+                  <div className="flex items-center gap-2 font-medium text-foreground">
+                    <Check className="h-4 w-4 text-emerald-500" />
+                    {t('Ready to use')}
+                  </div>
+                  <ol className="list-decimal space-y-1.5 pl-4 text-xs leading-5 text-muted-foreground">
+                    <li>
+                      {t('Open Chrome’s remote debugging page once and turn it on.')}
+                      <div className="mt-1.5 flex items-center gap-2">
+                        <code className="rounded bg-background/80 px-2 py-1 font-mono text-[11px] text-foreground border border-border">
+                          {CHROME_REMOTE_DEBUG_URL}
+                        </code>
+                        <Button variant="outline" size="sm" className="h-7 px-2 text-xs" onClick={copyChromeDebugUrl}>
+                          {copied ? <Check className="mr-1 h-3 w-3 text-emerald-500" /> : <Copy className="mr-1 h-3 w-3" />}
+                          {copied ? t('Copied') : t('Copy')}
+                        </Button>
+                      </div>
+                    </li>
+                    <li>{t('Click Allow in Chrome when an agent asks to connect.')}</li>
+                  </ol>
+                </div>
+
+                {chromeConnection && (
+                  <div className="rounded-lg border border-border">
+                    <button
+                      type="button"
+                      aria-expanded={chromeAdvancedOpen}
+                      onClick={() => setChromeAdvancedOpen((open) => !open)}
+                      className="flex w-full items-center justify-between px-3 py-2 text-xs font-medium text-muted-foreground hover:text-foreground"
+                    >
+                      <span>{t('Advanced')}</span>
+                      <ChevronDown className={`h-3.5 w-3.5 transition-transform ${chromeAdvancedOpen ? 'rotate-180' : ''}`} />
+                    </button>
+                    {chromeAdvancedOpen && (
+                      <div className="space-y-2.5 border-t border-border p-3">
+                        <p className="text-xs font-medium text-foreground">{t('Chrome connection mode')}</p>
+                        <div className="grid gap-2 sm:grid-cols-2">
+                          <button
+                            type="button"
+                            aria-pressed={chromeModeDraft === 'autoConnect'}
+                            onClick={() => {
+                              setChromeModeDraft('autoConnect');
+                              void saveChromeMode('autoConnect');
+                            }}
+                            className={`rounded-lg border p-2.5 text-left text-xs transition-colors ${chromeModeDraft === 'autoConnect' ? 'border-primary bg-primary/10' : 'border-border hover:bg-muted/40'}`}
+                          >
+                            <div className="font-semibold text-foreground">{t('Auto-connect (Recommended)')}</div>
+                            <div className="mt-1 text-[11px] text-muted-foreground">{t('Attaches to your running Chrome after you click Allow.')}</div>
+                          </button>
+                          <button
+                            type="button"
+                            aria-pressed={chromeModeDraft === 'browserUrl'}
+                            onClick={() => setChromeModeDraft('browserUrl')}
+                            className={`rounded-lg border p-2.5 text-left text-xs transition-colors ${chromeModeDraft === 'browserUrl' ? 'border-primary bg-primary/10' : 'border-border hover:bg-muted/40'}`}
+                          >
+                            <div className="font-semibold text-foreground">{t('Local debug URL')}</div>
+                            <div className="mt-1 text-[11px] text-muted-foreground">{t('Connect to a Chrome launched with --remote-debugging-port.')}</div>
+                          </button>
+                        </div>
+                        {chromeModeDraft === 'browserUrl' && (
+                          <div className="flex items-center gap-2 pt-1">
+                            <Input
+                              value={chromeUrlDraft}
+                              onChange={(e) => setChromeUrlDraft(e.target.value)}
+                              placeholder="http://127.0.0.1:9222"
+                              aria-label={t('Chrome remote debugging URL')}
+                              className="h-8 font-mono text-xs"
+                            />
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              disabled={chromeBusy}
+                              onClick={() => void saveChromeMode('browserUrl', chromeUrlDraft)}
+                            >
+                              {t('Save')}
+                            </Button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
             {guidance && setupId === 'unity-mcp' && <Button variant="outline" size="sm" onClick={() => { void navigator.clipboard.writeText(UNITY_PACKAGE_URL).then(() => setCopied(true)).catch(() => setSetupError(t('Could not copy the package URL. Select it from the instructions above.'))); }}>{copied ? t('Copied') : t('Copy Unity package URL')}</Button>}
             {setupError && <p role="alert" className="text-sm text-destructive">{setupError}</p>}
             {setupError && setupId && INSTALL_GUIDES[setupId] && <Button variant="ghost" size="sm" onClick={() => useBrowserStore.getState().open(setupError.includes('Node.js') ? 'https://nodejs.org/' : INSTALL_GUIDES[setupId])}>{t('Open installation guide')}</Button>}
-            <DialogFooter><Button variant="outline" disabled={setupBusy} onClick={() => setSetupId(null)}>{guidance ? t('Done') : t('Cancel')}</Button>{guidance && setupId !== 'github' && <Button variant="outline" disabled={setupBusy} onClick={() => { setGuidance(null); void autoSetup(); }}>{t('Check setup again')}</Button>}{!guidance && <Button disabled={setupBusy} onClick={() => void autoSetup()}>{setupBusy ? t('Setting up…') : setupError ? t('Retry') : t('Start setup')}</Button>}{guidance && setupId === 'github' && <Button disabled={githubBusy} onClick={() => { setSetupId(null); void startGithubLogin(); }}>{t('Continue to sign in')}</Button>}</DialogFooter>
+            <DialogFooter>
+              <Button variant="outline" disabled={setupBusy} onClick={() => setSetupId(null)}>
+                {guidance || (setupId === 'chrome-devtools' && chromeConnection) ? t('Done') : t('Cancel')}
+              </Button>
+              {(guidance || (setupId === 'chrome-devtools' && chromeConnection)) && setupId !== 'github' && (
+                <Button variant="outline" disabled={setupBusy} onClick={() => { setGuidance(null); void autoSetup(); }}>
+                  {t('Check setup again')}
+                </Button>
+              )}
+              {!guidance && !(setupId === 'chrome-devtools' && chromeConnection) && (
+                <Button disabled={setupBusy} onClick={() => void autoSetup()}>
+                  {setupBusy ? t('Setting up…') : setupError ? t('Retry') : t('Start setup')}
+                </Button>
+              )}
+              {guidance && setupId === 'github' && (
+                <Button disabled={githubBusy} onClick={() => { setSetupId(null); void startGithubLogin(); }}>
+                  {t('Continue to sign in')}
+                </Button>
+              )}
+            </DialogFooter>
           </DialogContent>
         </Dialog>
       </div>

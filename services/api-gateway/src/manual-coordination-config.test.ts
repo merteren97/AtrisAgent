@@ -21,6 +21,28 @@ try {
   const open2 = prepareManualCoordination({...agent,runtimeType:'opencode'},root,grant,'2.0.0');
   assert.equal(JSON.parse(open1.env.ATRIS_MANUAL_OPENCODE_MCP).server.enabled,true);
   assert.equal(JSON.parse(open2.env.ATRIS_MANUAL_OPENCODE_MCP).server.disabled,false);
+  // Extra browser MCP servers (e.g. Chrome DevTools MCP) are wired into Claude, OpenCode v1/v2, and Antigravity
+  const extraServers = { atris_chrome_devtools: { command: process.execPath, args: ['chrome-devtools-mcp.js', '--autoConnect'] } };
+  const claudeWithChrome = prepareManualCoordination(agent, root, grant, undefined, extraServers);
+  assert.deepEqual(JSON.parse(fs.readFileSync(claudeWithChrome.args[1], 'utf8')).mcpServers.atris_chrome_devtools, extraServers.atris_chrome_devtools);
+  const open1WithChrome = prepareManualCoordination({ ...agent, runtimeType: 'opencode' }, root, grant, '1.2.3', extraServers);
+  const open2WithChrome = prepareManualCoordination({ ...agent, runtimeType: 'opencode' }, root, grant, '2.0.0', extraServers);
+  assert.deepEqual(JSON.parse(open1WithChrome.env.ATRIS_MANUAL_OPENCODE_MCP).extraServers.atris_chrome_devtools, {
+    type: 'local',
+    command: [process.execPath, 'chrome-devtools-mcp.js', '--autoConnect'],
+    enabled: true,
+  });
+  assert.deepEqual(JSON.parse(open2WithChrome.env.ATRIS_MANUAL_OPENCODE_MCP).extraServers.atris_chrome_devtools, {
+    type: 'local',
+    command: [process.execPath, 'chrome-devtools-mcp.js', '--autoConnect'],
+    disabled: false,
+    codemode: false,
+  });
+  const antiWithChrome = prepareManualCoordination({ ...agent, runtimeType: 'antigravity' }, root, grant, undefined, extraServers);
+  assert.deepEqual(
+    JSON.parse(fs.readFileSync(path.join(antiWithChrome.args[1], '.agents', 'mcp_config.json'), 'utf8')).mcpServers.atris_chrome_devtools,
+    extraServers.atris_chrome_devtools,
+  );
   const anti = prepareManualCoordination({...agent,runtimeType:'antigravity'},root,grant);
   assert.equal(anti.args[0],'--add-dir');
   assert.equal(anti.cwd,undefined,'The CLI remains in the actual project directory');

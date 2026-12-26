@@ -27,6 +27,7 @@ import {
     buildOpenCodeV2ConfigContent(
       JSON.stringify({ theme: 'dark', mcp: { servers: { existing: { type: 'local', command: ['echo'] } } } }),
       { script: '/tmp/bridge.mjs' },
+      { atris_chrome_devtools: { command: process.execPath, args: ['chrome-devtools-mcp.js', '--autoConnect'] } },
     )!,
   );
   assert.equal(merged.theme, 'dark');
@@ -35,6 +36,22 @@ import {
   assert.deepEqual(merged.mcp.servers.atris_workspace.command, [process.execPath, '/tmp/bridge.mjs']);
   assert.equal(merged.mcp.servers.atris_workspace.disabled, false);
   assert.equal(merged.mcp.servers.atris_workspace.codemode, false);
+  assert.deepEqual(merged.mcp.servers.atris_chrome_devtools, {
+    type: 'local',
+    command: [process.execPath, 'chrome-devtools-mcp.js', '--autoConnect'],
+    disabled: false,
+    codemode: false,
+  });
+
+  const browserOnly = JSON.parse(
+    buildOpenCodeV2ConfigContent(
+      undefined,
+      undefined,
+      { atris_chrome_devtools: { command: process.execPath, args: ['chrome-devtools-mcp.js', '--autoConnect'] } },
+    )!,
+  );
+  assert.equal(browserOnly.mcp.servers.atris_workspace, undefined);
+  assert.equal(browserOnly.mcp.servers.atris_chrome_devtools.disabled, false);
 }
 
 // 2. Mock OpenCode v2 HTTP+SSE server script

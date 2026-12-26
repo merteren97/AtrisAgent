@@ -45,7 +45,7 @@ export function ThemePaletteSelector() {
             const preview = option[previewMode];
             const selected = palette === option.id;
             return (
-              <label key={option.id} className={`group cursor-pointer rounded-xl border p-3 transition-colors has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ring ${selected ? 'border-primary/60 bg-primary/[0.035]' : 'border-border hover:border-primary/35'}`}>
+              <label key={option.id} className={`group relative cursor-pointer rounded-xl border p-3 transition-colors has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ring ${selected ? 'border-primary/60 bg-primary/[0.035]' : 'border-border hover:border-primary/35'}`}>
                 <input type="radio" name="color-palette" value={option.id} checked={selected} onChange={() => setPalette(option.id)} className="sr-only" />
                 <span className="flex h-16 overflow-hidden rounded-lg border border-border/60" style={{ backgroundColor: preview.canvas, color: preview.text }} aria-hidden="true">
                   <span className="flex w-5 shrink-0 flex-col gap-1 border-r border-current/10 p-1.5"><span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: preview.accent }} /><span className="h-1.5 w-1.5 rounded-full bg-current opacity-30" /></span>

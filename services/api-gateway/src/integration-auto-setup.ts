@@ -6,11 +6,15 @@ import type { Application } from 'express';
 import { ensureInstalled } from './runtime-installer';
 import { runCommand } from '@atris-agent-code/runtime-host';
 import { verifyEditorServer } from './editor-mcp-connections';
-import { verifyPlaywrightPackage } from './integration-connections';
+import { resolveChromeDevToolsPackage, verifyChromeDevToolsPackage, verifyPlaywrightPackage } from './integration-connections';
 
-type SetupId = 'github' | 'playwright' | 'unity-mcp' | 'unity-cli' | 'blender' | 'godot';
-const IDS: SetupId[] = ['github','playwright','unity-mcp','unity-cli','blender','godot'];
-const PACKAGES = {playwright:'@playwright/mcp@0.0.85',godot:'@coding-solo/godot-mcp@0.1.1'} as const;
+type SetupId = 'github' | 'playwright' | 'chrome-devtools' | 'unity-mcp' | 'unity-cli' | 'blender' | 'godot';
+const IDS: SetupId[] = ['github','playwright','chrome-devtools','unity-mcp','unity-cli','blender','godot'];
+const PACKAGES = {
+  playwright:'@playwright/mcp@0.0.85',
+  'chrome-devtools':'chrome-devtools-mcp@1.17.0',
+  godot:'@coding-solo/godot-mcp@0.1.1',
+} as const;
 
 export function discoverUnityEditors(platform = process.platform, env = process.env, home = os.homedir()): string[] {
   const roots = platform === 'win32' ? [path.join(env.ProgramFiles || 'C:\\Program Files','Unity','Hub','Editor')] : platform === 'darwin' ? ['/Applications/Unity/Hub/Editor'] : [path.join(home,'Unity','Hub','Editor')];
@@ -60,10 +64,10 @@ function managedDirectory(dataDir:string):string {
   return fs.mkdtempSync(path.join(root,'install-'));
 }
 
-export function reusableNodeInstallation(dataDir:string, id:'playwright'|'godot', previous:unknown):string | undefined {
+export function reusableNodeInstallation(dataDir:string, id:'playwright'|'chrome-devtools'|'godot', previous:unknown):string | undefined {
   if (!previous || typeof previous !== 'object') return undefined;
   const config = previous as {packagePath?:unknown;args?:unknown};
-  const candidate = id === 'playwright' ? config.packagePath : Array.isArray(config.args) && typeof config.args[0] === 'string' ? path.resolve(config.args[0],'../..') : undefined;
+  const candidate = (id === 'playwright' || id === 'chrome-devtools') ? config.packagePath : Array.isArray(config.args) && typeof config.args[0] === 'string' ? path.resolve(config.args[0],'../..') : undefined;
   if (typeof candidate !== 'string') return undefined;
   try {
     const packagePath = fs.realpathSync(candidate);
@@ -72,13 +76,17 @@ export function reusableNodeInstallation(dataDir:string, id:'playwright'|'godot'
     if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return undefined;
     const manifest = JSON.parse(fs.readFileSync(path.join(packagePath,'package.json'),'utf8')) as {name:string;version:string};
     if (`${manifest.name}@${manifest.version}` !== PACKAGES[id]) return undefined;
+    if (id === 'chrome-devtools') {
+      resolveChromeDevToolsPackage(packagePath);
+      return path.resolve(packagePath,'../..');
+    }
     const entry = path.join(packagePath,id === 'playwright' ? 'cli.js' : 'build/index.js');
     if (!fs.statSync(entry).isFile()) return undefined;
     return path.resolve(packagePath,'../../..');
   } catch { return undefined; }
 }
 
-async function installNodePackage(dataDir:string, id:'playwright'|'godot', previous?:unknown):Promise<{directory:string;owned:boolean}> {
+async function installNodePackage(dataDir:string, id:'playwright'|'chrome-devtools'|'godot', previous?:unknown):Promise<{directory:string;owned:boolean}> {
   const existing = reusableNodeInstallation(dataDir,id,previous);
   if (existing) return {directory:existing,owned:false};
   const npm = await ensureInstalled('node');
@@ -111,6 +119,20 @@ export async function setupIntegration(id:SetupId, dataDir:string, previous?:unk
     try {
       const config = await verifyPlaywrightPackage(path.join(directory,'node_modules','@playwright','mcp'));
       return {config,guidance:'Playwright MCP is installed and verified.'};
+    } catch (error) { if (owned) fs.rmSync(directory,{recursive:true,force:true}); throw error; }
+  }
+  if (id === 'chrome-devtools') {
+    const {directory,owned} = await installNodePackage(dataDir,id,previous);
+    const prev = (previous && typeof previous === 'object' ? previous : {}) as { connectionMode?: unknown; browserUrl?: unknown };
+    try {
+      const config = await verifyChromeDevToolsPackage(path.join(directory,'node_modules','chrome-devtools-mcp'), {
+        connectionMode: prev.connectionMode === 'browserUrl' ? 'browserUrl' : 'autoConnect',
+        browserUrl: prev.browserUrl,
+      });
+      return {
+        config,
+        guidance: 'Ready. Open chrome://inspect/#remote-debugging in Chrome once, then click Allow when an agent connects.',
+      };
     } catch (error) { if (owned) fs.rmSync(directory,{recursive:true,force:true}); throw error; }
   }
   let command:string; let args:string[]; let guidance:string; let ownedDirectory:string | undefined;

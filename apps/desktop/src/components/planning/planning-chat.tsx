@@ -90,6 +90,55 @@ export function planningComposerStatusText({
   return translateGlobal('Ready · @ for integrations');
 }
 
+export function computePlanningHistoryWindow(
+  messages: ReadonlyArray<Pick<PlanningChatMessage, 'id' | 'role' | 'turnId'>>,
+  anchorId: string | undefined,
+  pageSize = CHAT_HISTORY_PAGE_SIZE,
+): { historyStart: number; hiddenTurns: number; prevPageAnchorId?: string } {
+  if (!messages.length) return { historyStart: 0, hiddenTurns: 0 };
+  const spans: Array<{ start: number; end: number }> = [];
+  let activeStart = -1;
+  let activeTurnId: string | undefined;
+
+  const flush = (end: number) => {
+    if (activeStart >= 0) {
+      spans.push({ start: activeStart, end });
+      activeStart = -1;
+      activeTurnId = undefined;
+    }
+  };
+
+  for (let i = 0; i < messages.length; i += 1) {
+    const msg = messages[i];
+    if (msg.role === 'user') {
+      flush(i);
+      spans.push({ start: i, end: i + 1 });
+      continue;
+    }
+    if (activeStart >= 0 && activeTurnId && msg.turnId && activeTurnId !== msg.turnId) {
+      flush(i);
+    }
+    if (activeStart < 0) {
+      activeStart = i;
+      activeTurnId = msg.turnId;
+    } else if (!activeTurnId && msg.turnId) {
+      activeTurnId = msg.turnId;
+    }
+  }
+  flush(messages.length);
+
+  const tailTurnStart = Math.max(0, spans.length - pageSize);
+  const anchorMsgIdx = anchorId ? messages.findIndex((msg) => msg.id === anchorId) : -1;
+  const anchorTurnIdx = anchorMsgIdx >= 0
+    ? spans.findIndex((span) => anchorMsgIdx >= span.start && anchorMsgIdx < span.end)
+    : -1;
+  const startTurnIdx = anchorTurnIdx < 0 ? tailTurnStart : Math.min(anchorTurnIdx, tailTurnStart);
+  const historyStart = startTurnIdx < spans.length ? spans[startTurnIdx].start : messages.length;
+  const prevTurnIdx = Math.max(0, startTurnIdx - pageSize);
+  const prevPageAnchorId = startTurnIdx > 0 ? messages[spans[prevTurnIdx].start]?.id : undefined;
+  return { historyStart, hiddenTurns: startTurnIdx, prevPageAnchorId };
+}
+
 export function isRejectedPlanUpdateMessage(
   message: Pick<PlanningChatMessage, 'role' | 'turnId' | 'content'>,
   failedUpdateTurnId?: string,
@@ -1021,9 +1070,10 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
   const failedUpdateTurnId = updateFailure ? (chat?.turnId ?? undefined) : undefined;
   const visibleChatError = !dismissed ? chat?.error : undefined;
   const visibleErrorText = [loadError, actionError, visibleChatError].filter(Boolean).join('\n');
-  const tailStart = Math.max(0, (chat?.messages.length ?? 0) - CHAT_HISTORY_PAGE_SIZE);
-  const anchorIndex = historyAnchor ? chat?.messages.findIndex(message => message.id === historyAnchor) ?? -1 : -1;
-  const historyStart = anchorIndex < 0 ? tailStart : Math.min(anchorIndex, tailStart);
+  const { historyStart, hiddenTurns, prevPageAnchorId } = useMemo(
+    () => computePlanningHistoryWindow(chat?.messages ?? [], historyAnchor, CHAT_HISTORY_PAGE_SIZE),
+    [chat?.messages, historyAnchor],
+  );
   const allTools = useMemo(() => chat?.messages.flatMap(item => item.tools || []), [chat?.messages]);
   const proposalsByTurn = useMemo(() => {
     const map = new Map<string, PlanningChatProposal[]>();
@@ -1127,9 +1177,9 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
           <p className="mt-2 text-xs leading-relaxed text-muted-foreground">{t('Explore the project, clarify decisions, and refine this plan. Plan and research documents are included as context.')}</p>
            <div className="mt-4 flex flex-col items-start gap-2">{suggestions.map(suggestion => <button key={suggestion} type="button" onClick={() => { update(key, { draft: t(suggestion) }); root.current?.querySelector<HTMLTextAreaElement>('textarea')?.focus(); }} className="max-w-full rounded-lg border border-border px-3 py-2 text-left text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">{t(suggestion)}</button>)}</div>
         </div>}
-        {chat && historyStart > 0 && <LoadOlderMessages remaining={historyStart} onLoad={() => {
+        {chat && hiddenTurns > 0 && <LoadOlderMessages remaining={hiddenTurns} onLoad={() => {
           scroll.preservePosition();
-          setHistoryAnchor(chat.messages[Math.max(0, historyStart - CHAT_HISTORY_PAGE_SIZE)].id);
+          if (prevPageAnchorId) setHistoryAnchor(prevPageAnchorId);
         }} />}
         {visibleMessages.map((message, index) => (
           <PlanningMessageRow
