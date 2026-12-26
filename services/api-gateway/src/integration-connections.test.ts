@@ -80,12 +80,12 @@ readline.createInterface({input:process.stdin}).on('line', line => {
   assert.equal(chromeVerified.toolCount, 3);
   assert.equal(chromeVerified.connectionMode, 'autoConnect');
 
+  // Persist verified connection as auto-setup does, then exercise GET / PATCH / DELETE routes
+  database.prepare('INSERT INTO integration_connections (id, config) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET config = excluded.config')
+    .run('chrome-devtools', JSON.stringify(chromeVerified));
+
   const chromeBase = `http://127.0.0.1:${address.port}/api/integrations/chrome-devtools`;
-  response = await fetch(`${chromeBase}/verify`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ packagePath: chromeRoot }),
-  });
+  response = await fetch(chromeBase);
   assert.equal(response.status, 200);
   assert.equal((await response.json() as any).connection.connectionMode, 'autoConnect');
   assert.deepEqual(configuredChromeDevToolsCommand(database), {

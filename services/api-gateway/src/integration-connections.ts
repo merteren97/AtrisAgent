@@ -220,21 +220,6 @@ export function installIntegrationConnectionRoutes(app: Application, sqlite: Dat
     const row = sqlite.prepare('SELECT config FROM integration_connections WHERE id = ?').get('chrome-devtools') as { config: string } | undefined;
     res.json({ connection: row ? JSON.parse(row.config) : null });
   });
-  app.post('/api/integrations/chrome-devtools/verify', async (req, res) => {
-    try {
-      const connection = await verifyChromeDevToolsPackage(req.body?.packagePath, {
-        connectionMode: req.body?.connectionMode,
-        browserUrl: req.body?.browserUrl,
-      });
-      sqlite.prepare('INSERT INTO integration_connections (id, config) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET config = excluded.config').run('chrome-devtools', JSON.stringify(connection));
-      res.json({ connection });
-    } catch (error) {
-      const message = error instanceof Error && /^(Select |Enter |Chrome remote |The selected |The Chrome DevTools |The server )/.test(error.message)
-        ? error.message
-        : 'Could not connect to the selected Chrome DevTools MCP server. Check the installation and try again.';
-      res.status(400).json({ error: message });
-    }
-  });
   app.patch('/api/integrations/chrome-devtools', (req, res) => {
     const row = sqlite.prepare('SELECT config FROM integration_connections WHERE id = ?').get('chrome-devtools') as { config: string } | undefined;
     if (!row) return res.status(404).json({ error: 'Chrome DevTools MCP is not set up yet.' });
