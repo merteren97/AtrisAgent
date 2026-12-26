@@ -14,7 +14,39 @@ import { redactSecrets } from './usage-limits-service';
 type Json = Record<string, any>;
 const unavailable = (message: string, status = 409) => Object.assign(new Error(message), {status});
 const MAX_RPC_BYTES = 64 * 1024 * 1024;
+const MAX_HELPER_THREADS = 2048;
 const profileIds = {'ask-for-approval':':workspace', 'approve-for-me':':workspace', 'full-access':':danger-full-access', 'read-only':':read-only'};
+const HELPER_SOURCE_NAMES = new Set([
+  'thread_title', 'helper', 'subagent', 'background', 'title',
+  'review', 'compact', 'memory_consolidation',
+]);
+const MUTATING_OTHER_THREAD_METHODS = new Set([
+  'turn/start',
+  'turn/steer',
+  'thread/settings/update',
+  'thread/shellCommand',
+]);
+
+export function isCodexHelperThread(thread?: Json): boolean {
+  if (!thread || typeof thread !== 'object') return false;
+  if (thread.ephemeral === true) return true;
+  if (typeof thread.agentNickname === 'string' && thread.agentNickname.trim()) return true;
+  if (typeof thread.agentRole === 'string' && thread.agentRole.trim()) return true;
+  const source = thread.source;
+  if (typeof source === 'string') {
+    return HELPER_SOURCE_NAMES.has(source.toLowerCase());
+  }
+  if (source && typeof source === 'object' && !Array.isArray(source)) {
+    const subAgent = source.subAgent ?? source.subagent ?? source.sub_agent;
+    if (subAgent !== undefined && subAgent !== null && subAgent !== false) {
+      return true;
+    }
+    if (typeof source.custom === 'string' && HELPER_SOURCE_NAMES.has(source.custom.toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export function codexChildEnvironment(overrides: Record<string, string>): NodeJS.ProcessEnv {
   // Gateway credentials and lifecycle variables belong to the application, not
@@ -30,7 +62,7 @@ export function effectiveCodexMode(settings?: Json): CodexPermissionMode | undef
   if (approval !== 'on-request') return;
   if (rawType === 'readonly' && reviewer === 'user') return 'read-only';
   if (rawType === 'workspacewrite') {
-    if (reviewer === 'auto_review') return 'approve-for-me';
+    if (reviewer === 'auto_review' || reviewer === 'guardian_subagent') return 'approve-for-me';
     if (reviewer === 'user') return 'ask-for-approval';
   }
 }
@@ -80,7 +112,7 @@ export class ManualCodexSession {
   private diagnostics: string[] = [];
   private lastStderr?: string;
   private approvals = new Set<string>();
-  private requests = new Map<string, {method: string; user: boolean}>();
+  private requests = new Map<string, {method: string; user: boolean; helper?: boolean}>();
   private helperThreads = new Set<string>();
   private pending = new Map<string, Pending>();
   private verification?: {threadId: string; mode: CodexPermissionMode; resolve: () => void; reject: (error: Error) => void};
@@ -228,16 +260,29 @@ export class ManualCodexSession {
             this.activityAt = new Date().toISOString();
           }
         }
-        const target = params.threadId;
+        const target = typeof params.threadId === 'string'
+          ? params.threadId
+          : typeof params.thread_id === 'string'
+            ? params.thread_id
+            : undefined;
+        const isKnownHelper = Boolean(target && this.helperThreads.has(target));
         const isEphemeralStart = method === 'thread/start' && Boolean(params.ephemeral);
-        if (this.threadId && !this.threadClosed && !isEphemeralStart && target && target !== this.threadId && !this.helperThreads.has(target)) {
+        if (
+          this.threadId
+          && !this.threadClosed
+          && !isEphemeralStart
+          && target
+          && target !== this.threadId
+          && !isKnownHelper
+          && MUTATING_OTHER_THREAD_METHODS.has(method)
+        ) {
           this.ambiguous = true;
         }
-        const helperSources = ['thread_title', 'helper', 'subagent', 'background', 'title'];
-        const threadSource = String(params.threadSource ?? '').toLowerCase();
-        const user = ((method === 'thread/resume' || method === 'thread/fork') && !this.helperThreads.has(target)) ||
-          (method === 'thread/start' && !params.ephemeral && (
-            threadSource === 'user' || (!this.threadId && !helperSources.includes(threadSource))
+        const threadSource = String(params.threadSource ?? params.sessionStartSource ?? '').toLowerCase();
+        const isExplicitHelperStart = method === 'thread/start' && (Boolean(params.ephemeral) || HELPER_SOURCE_NAMES.has(threadSource));
+        const user = ((method === 'thread/resume' || method === 'thread/fork') && !isKnownHelper) ||
+          (method === 'thread/start' && !isExplicitHelperStart && (
+            threadSource === 'user' || !this.threadId || this.threadClosed
           ));
         if (this.applying && (user || target === this.threadId) && ['thread/start','thread/resume','thread/fork','turn/start','turn/steer','thread/settings/update'].includes(method)) {
           this.sendClient({id:message.id, error:{code:-32000, message:'Permissions are being updated. Retry this action after the update.'}}); return;
@@ -258,8 +303,15 @@ export class ManualCodexSession {
             if (evictKey === undefined) break;
             this.requests.delete(evictKey);
           }
-          this.requests.set(JSON.stringify(message.id), {method, user});
-          if (user) {
+          this.requests.set(JSON.stringify(message.id), {method, user, helper: isExplicitHelperStart});
+          const shouldInjectLaunchPolicy = user && (
+            method === 'thread/start'
+            || !this.threadId
+            || this.threadClosed
+            || !target
+            || target === this.threadId
+          );
+          if (shouldInjectLaunchPolicy) {
             // Remote TUI may downgrade its local bootstrap config to read-only.
             // The selected launch mode is explicit; ask Codex to enforce and report it.
             const mode = this.options.mode;
@@ -300,7 +352,7 @@ export class ManualCodexSession {
     if (message.id !== undefined && !message.method) {
       const key = JSON.stringify(message.id), request = this.requests.get(key);
       this.requests.delete(key);
-      if (request?.user && message.error) {
+      if (request?.user && message.error && (!this.threadId || this.threadClosed)) {
         const text = String(message.error.message || '');
         const kind = /no rollout found/i.test(text) ? 'the saved conversation was not found' :
           /modelProviderMismatch|provider.*mismatch/i.test(text) ? 'the saved provider does not match' :
@@ -308,22 +360,51 @@ export class ManualCodexSession {
         this.startupFailure = `Codex could not open the conversation: ${kind}. Check Code for details.`;
       }
       if (request?.method === 'initialize' && !message.error) this.initialized = true;
+      if (request?.method === 'thread/read' && message.result?.thread?.id && isCodexHelperThread(message.result.thread)) {
+        this.rememberHelperThread(message.result.thread.id);
+      } else if (request?.method === 'thread/list' && Array.isArray(message.result?.data)) {
+        for (const item of message.result.data) {
+          if (typeof item?.id === 'string' && isCodexHelperThread(item)) this.rememberHelperThread(item.id);
+        }
+      }
       if (request?.user && message.result?.thread?.id) {
-        const id = message.result.thread.id;
-        if (this.threadId && this.threadId !== id && !this.threadClosed) {
+        const thread = message.result.thread;
+        const id = thread.id;
+        if (isCodexHelperThread(thread) || this.helperThreads.has(id)) {
+          // Subagents (e.g. native multi-agent `<- for agents`, Guardian auto-review,
+          // compact/review helpers) must never replace the main conversation thread
+          // or mark the live session ambiguous.
+          this.rememberHelperThread(id);
+        } else {
+          if (this.threadId && this.threadId !== id && !this.threadClosed) {
+            this.ambiguous = true;
+          }
+          this.threadClosed = false;
+          this.threadId = id; this.generation++; this.revision++;
+          this.activeTurnId = undefined;
+          this.active = thread.status?.type === 'active';
+          this.providerRetry = false;
+          this.clearApprovals();
+          this.activityAt = new Date().toISOString();
+          const r = message.result;
+          this.settings = {approvalPolicy:r.approvalPolicy, approvalsReviewer:r.approvalsReviewer, sandboxPolicy:r.sandbox, cwd:r.cwd};
+          if (typeof thread.path === 'string') this.options.onThread(id, thread.path);
+        }
+      } else if (request?.method === 'thread/start' && message.result?.thread?.id) {
+        const startedThread = message.result.thread;
+        if (request.helper || isCodexHelperThread(startedThread)) {
+          this.rememberHelperThread(startedThread.id);
+        } else if (this.threadId && !this.threadClosed && this.threadId !== startedThread.id) {
           this.ambiguous = true;
         }
-        this.threadClosed = false;
-        this.threadId = id; this.generation++; this.revision++;
-        this.activeTurnId = undefined; this.active = false; this.providerRetry = false; this.clearApprovals();
-        const r = message.result;
-        this.settings = {approvalPolicy:r.approvalPolicy, approvalsReviewer:r.approvalsReviewer, sandboxPolicy:r.sandbox, cwd:r.cwd};
-        if (typeof r.thread.path === 'string') this.options.onThread(id, r.thread.path);
-      } else if (request?.method === 'thread/start' && message.result?.thread?.id) {
-        this.helperThreads.add(message.result.thread.id);
       }
     }
     const params = message.params;
+    if (message.method === 'thread/started' && typeof params?.thread?.id === 'string') {
+      if (isCodexHelperThread(params.thread)) {
+        this.rememberHelperThread(params.thread.id);
+      }
+    }
     const eventThreadId = params?.threadId ?? params?.thread_id ?? params?.turn?.threadId;
     if (message.method === 'serverRequest/resolved' && (!eventThreadId || eventThreadId === this.threadId)) {
       const requestId = params?.requestId ?? params?.id;
@@ -331,7 +412,7 @@ export class ManualCodexSession {
         this.activityAt = new Date().toISOString();
       }
     }
-    if (eventThreadId === this.threadId) {
+    if (this.threadId && eventThreadId === this.threadId) {
       if (message.method === 'thread/settings/updated') {
         this.settings = params.threadSettings; this.revision++;
         const verification = this.verification;
@@ -401,6 +482,14 @@ export class ManualCodexSession {
     this.diagnostics.push(`[${source}] ${redacted}`);
     if (this.diagnostics.length > 20) this.diagnostics.shift();
     if (source === 'stderr') this.lastStderr = redacted;
+  }
+  private rememberHelperThread(id: string): void {
+    if (!id || id === this.threadId) return;
+    if (this.helperThreads.size >= MAX_HELPER_THREADS && !this.helperThreads.has(id)) {
+      const oldest = this.helperThreads.values().next().value;
+      if (oldest !== undefined) this.helperThreads.delete(oldest);
+    }
+    this.helperThreads.add(id);
   }
   private clearApprovals(): void {
     if (!this.approvals.size) return;

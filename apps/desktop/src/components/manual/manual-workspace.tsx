@@ -39,6 +39,13 @@ import { ManualSwarmPanel } from './manual-swarm-panel';
 import { ManualSwarmInspector, type SwarmInspectorTab, type SwarmInspectorTarget } from './manual-swarm-inspector';
 import { groupManualMessagesIntoTurns, resolveStableTurnKeys } from './manual-turn-grouping';
 import {
+  canManuallySendCodexQueue,
+  decideCodexQueuedDispatch,
+  decideCodexSendAction,
+  isCodexRpcLive,
+  isCodexRpcReady,
+} from './codex-delivery-policy';
+import {
   codexModeToUnifiedPermissionMode,
   unifiedPermissionModeToCodexMode,
   type CodexPermissionMode,
@@ -52,8 +59,6 @@ const EMPTY_FILES: File[] = [];
 const EMPTY_QUEUED: ManualQueuedPrompt[] = [];
 
 const OPTIMISTIC_BUSY_MS = 4500;
-const isCodexRpcReady = (state?: string) => state === 'ready' || state === 'completed';
-const isCodexRpcLive = (state?: string) => state === 'ready' || state === 'completed' || state === 'working';
 const agentStillExists = (target: Pick<ManualAgent, 'id' | 'conversationId'>) =>
   Object.values(useManualStore.getState().conversations).some(items =>
     items.some(c => c.id === target.conversationId && c.agents.some(item => item.id === target.id)),
@@ -555,7 +560,6 @@ export function ManualWorkspace() {
     } catch (e) { setError(errorText(e)); }
   };
   const steerMode = snapshot?.steerCapabilities?.mode ?? (agent?.runtimeType === 'antigravity' ? 'antigravity_alt_m' : 'none');
-  const canUrgentSteer = steerMode === 'opencode_v2_inbox' || steerMode === 'antigravity_alt_m';
   const observation = agent ? observations[agent.id] : undefined;
   const codexRpcConfirmed = Boolean(agent?.runtimeType === 'codex' && isCodexRpcLive(observation?.state));
   const codexSetupPending = Boolean(live && agent?.runtimeType === 'codex' && inputReady[agent.id] === false && !codexRpcConfirmed);
@@ -566,6 +570,13 @@ export function ManualWorkspace() {
   }, [codexInputReady, observation?.state, refreshCodexLive]);
   const attention = Boolean(live && (observation?.state === 'attention' || questions.length > 0 || Boolean(unresolvedQuestion)));
   attentionRef.current = attention;
+  const canUrgentSteer = steerMode === 'opencode_v2_inbox'
+    || steerMode === 'antigravity_alt_m'
+    || Boolean(agent?.runtimeType === 'codex' && canManuallySendCodexQueue({
+      observationState: observation?.state,
+      attention,
+      inputReady: codexInputReady,
+    }));
 
   const stageAttachment = useCallback(
     async (id: string, file: File) => invoke<string>('manual_stage_attachment', { id, name: file.name, data: Array.from(new Uint8Array(await file.arrayBuffer())) }),
@@ -678,15 +689,24 @@ export function ManualWorkspace() {
       try {
         const fresh = await apiRequest<{ state?: string; steerTurnId?: string }>(`/manual/agents/${targetAgent.id}/activity`).catch(() => ({ state: undefined, steerTurnId: undefined }));
         const liveAttention = attentionRef.current;
-        const liveCodexRpcReady = targetAgent.runtimeType === 'codex' && isCodexRpcReady(fresh.state);
-        if (targetAgent.runtimeType === 'codex' && inputReadyRef.current[targetAgent.id] === false && !isCodexRpcLive(fresh.state)) {
-          setError(t('Codex is still starting. Your draft is kept; check CLI setup in Code.'));
+        const cachedBusy = observations[targetAgent.id]?.state === 'working' || (optimisticBusyUntil.current[targetAgent.id] || 0) > Date.now();
+        const busy = fresh.state === 'working' || (fresh.state === undefined && cachedBusy);
+        const codex = targetAgent.runtimeType === 'codex';
+        const codexDecision = codex
+          ? decideCodexSendAction({
+              freshState: fresh.state,
+              steerTurnId: fresh.steerTurnId,
+              liveAttention,
+              inputReady: inputReadyRef.current[targetAgent.id],
+              cachedBusy,
+            })
+          : null;
+        if (codexDecision?.action === 'status_unavailable' || (!codexDecision && fresh.state === undefined && !busy)) {
+          setError(t('Could not check agent status. Your draft is kept; please retry.'));
           return;
         }
-        const busy = fresh.state === 'working'
-          || (fresh.state === undefined && (observations[targetAgent.id]?.state === 'working' || (optimisticBusyUntil.current[targetAgent.id] || 0) > Date.now()));
-        if (fresh.state === undefined && !busy) {
-          setError(t('Could not check agent status. Your draft is kept; please retry.'));
+        if (codexDecision?.action === 'starting_error') {
+          setError(t('Codex is still starting. Your draft is kept; check CLI setup in Code.'));
           return;
         }
         if (!busy) {
@@ -701,10 +721,7 @@ export function ManualWorkspace() {
           && latestFiles.every((file, index) => file === currentFiles[index]);
         if (!sameDraft || (!latestDraft.trim() && !latestFiles.length)) return;
 
-        const codex = targetAgent.runtimeType === 'codex';
-        const steerTurnId = codex && fresh.state === 'working' && !liveAttention ? fresh.steerTurnId : undefined;
-        const blocked = codex && (liveAttention || !['ready', 'completed', 'working'].includes(fresh.state ?? ''));
-        if (blocked || (busy && !steerTurnId)) {
+        if (codexDecision ? codexDecision.action === 'enqueue' : busy) {
           latest.enqueuePrompt(targetAgent.id, {
             id: crypto.randomUUID(),
             text: currentDraft,
@@ -715,14 +732,15 @@ export function ManualWorkspace() {
           latest.clearSentDraft(targetAgent.id, currentDraft, currentFiles);
           return;
         }
-        if (steerTurnId) {
+        if (codexDecision?.action === 'steer') {
+          const expectedTurnId = codexDecision.steerTurnId;
           await serializeDelivery(targetAgent.id, async () => {
             try {
               await sendManualDraft(targetAgent, {
                 stage: stageAttachment,
                 write: async (id, prompt) => {
                   await apiRequest(`/manual/agents/${id}/prompt`, {
-                    method: 'POST', body: JSON.stringify({ text: prompt, delivery: 'steer', expectedTurnId: steerTurnId }),
+                    method: 'POST', body: JSON.stringify({ text: prompt, delivery: 'steer', expectedTurnId }),
                   });
                 },
               });
@@ -730,6 +748,7 @@ export function ManualWorkspace() {
           });
           return;
         }
+        const sendWithRpcReady = Boolean(codexDecision?.action === 'direct' && codexDecision.rpcReady);
         markOptimisticBusy(targetAgent.id);
         await serializeDelivery(targetAgent.id, async () => {
           try {
@@ -740,7 +759,7 @@ export function ManualWorkspace() {
                   id,
                   data: prompt,
                   paste: true,
-                  ...(liveCodexRpcReady && inputReadyRef.current[id] === false ? { rpcReady: true } : {}),
+                  ...(sendWithRpcReady ? { rpcReady: true } : {}),
                 });
                 void apiRequest(`/manual/agents/${id}/turn-started`, { method: 'POST' }).catch(() => {});
               },
@@ -775,7 +794,11 @@ export function ManualWorkspace() {
       .finally(() => setQueueActionId(current => (current === inboxId ? null : current)));
   };
 
-  const dispatchQueuedItem = (item: ManualQueuedPrompt, allowSteer: boolean) => {
+  const dispatchQueuedItem = (
+    item: ManualQueuedPrompt,
+    allowSteer: boolean,
+    allowUnknownRecovery = allowSteer,
+  ) => {
     const lockKey = `queue:${item.id}`;
     if (!agent || !live || !native || attentionRef.current || item.status === 'sending' || sendCheckInFlight.current.has(lockKey)) return;
     const targetAgent = agent;
@@ -784,26 +807,75 @@ export function ManualWorkspace() {
     setError(null);
     void (async () => {
       try {
-        const fresh = await apiRequest<{ state?: string }>(`/manual/agents/${targetAgent.id}/activity`).catch(() => ({ state: undefined }));
+        const fresh = await apiRequest<{ state?: string; steerTurnId?: string }>(`/manual/agents/${targetAgent.id}/activity`).catch(() => ({ state: undefined, steerTurnId: undefined }));
         const stillQueued = useManualStore.getState().queuedPrompts[targetAgent.id]?.some(entry => entry.id === item.id);
         if (!stillQueued) return;
-        const liveCodexRpcReady = targetAgent.runtimeType === 'codex' && isCodexRpcReady(fresh.state);
-        if (attentionRef.current || (inputReadyRef.current[targetAgent.id] === false && !liveCodexRpcReady)) {
+        const codexDecision = targetAgent.runtimeType === 'codex'
+          ? decideCodexQueuedDispatch({
+              freshState: fresh.state,
+              steerTurnId: fresh.steerTurnId,
+              liveAttention: attentionRef.current,
+              inputReady: inputReadyRef.current[targetAgent.id],
+              allowSteer,
+              allowUnknownRecovery,
+            })
+          : null;
+        if (codexDecision?.action === 'keep_queued') {
           useManualStore.getState().updateQueuedPrompt(targetAgent.id, item.id, { status: 'queued', error: undefined });
+          return;
+        }
+        if (!codexDecision) {
+          if (attentionRef.current || inputReadyRef.current[targetAgent.id] === false) {
+            useManualStore.getState().updateQueuedPrompt(targetAgent.id, item.id, { status: 'queued', error: undefined });
+            return;
+          }
+          const busy = fresh.state === 'working'
+            || (fresh.state === undefined && (observations[targetAgent.id]?.state === 'working' || (optimisticBusyUntil.current[targetAgent.id] || 0) > Date.now()));
+          if (!busy) {
+            delete optimisticBusyUntil.current[targetAgent.id];
+          }
+          if (!allowSteer && busy) {
+            useManualStore.getState().updateQueuedPrompt(targetAgent.id, item.id, { status: 'queued', error: undefined });
+            return;
+          }
+        } else if (fresh.state !== 'working') {
+          delete optimisticBusyUntil.current[targetAgent.id];
+        }
+        if (codexDecision?.action === 'steer') {
+          const expectedTurnId = codexDecision.steerTurnId;
+          await serializeDelivery(targetAgent.id, async () => {
+            try {
+              const sent = await sendManualPayload(targetAgent, { text: item.text, files: item.files }, {
+                stage: stageAttachment,
+                write: async (id, prompt) => {
+                  await apiRequest(`/manual/agents/${id}/prompt`, {
+                    method: 'POST',
+                    body: JSON.stringify({ text: prompt, delivery: 'steer', expectedTurnId }),
+                  });
+                },
+              });
+              if (sent) {
+                useManualStore.getState().removeQueuedPrompt(targetAgent.id, item.id);
+              } else if (!agentStillExists(targetAgent)) {
+                useManualStore.getState().removeQueuedPrompt(targetAgent.id, item.id);
+              } else {
+                useManualStore.getState().updateQueuedPrompt(targetAgent.id, item.id, {
+                  status: 'error',
+                  error: t('Could not send queued message. Check the agent and retry.'),
+                });
+              }
+            } catch (e) {
+              useManualStore.getState().updateQueuedPrompt(targetAgent.id, item.id, { status: 'error', error: errorText(e) });
+            }
+          });
           return;
         }
         const busy = fresh.state === 'working'
           || (fresh.state === undefined && (observations[targetAgent.id]?.state === 'working' || (optimisticBusyUntil.current[targetAgent.id] || 0) > Date.now()));
-        if (!busy) {
-          delete optimisticBusyUntil.current[targetAgent.id];
-        }
-        if ((!allowSteer && busy) || (targetAgent.runtimeType === 'codex' && !liveCodexRpcReady)) {
-          useManualStore.getState().updateQueuedPrompt(targetAgent.id, item.id, { status: 'queued', error: undefined });
-          return;
-        }
         const submitMode = targetAgent.runtimeType === 'antigravity' && busy && snapshot?.steerCapabilities?.queuedMessagesSetting !== 'send-immediately'
           ? 'alt_m'
           : 'enter';
+        const sendWithRpcReady = Boolean(codexDecision?.action === 'direct' && codexDecision.rpcReady);
         markOptimisticBusy(targetAgent.id);
         await serializeDelivery(targetAgent.id, async () => {
           try {
@@ -814,7 +886,7 @@ export function ManualWorkspace() {
                 data: prompt,
                 paste: true,
                 submitMode,
-                ...(liveCodexRpcReady && inputReadyRef.current[id] === false ? { rpcReady: true } : {}),
+                ...(sendWithRpcReady ? { rpcReady: true } : {}),
               }),
             });
             if (sent) {
@@ -1195,8 +1267,8 @@ export function ManualWorkspace() {
                  pendingActionId={queueActionId}
                  onSteerInbox={steerInboxItem}
                  onCancelInbox={cancelInboxItem}
-                 onSteerQueued={item => dispatchQueuedItem(item, true)}
-                 onRetryQueued={item => dispatchQueuedItem(item, canUrgentSteer)}
+                 onSteerQueued={item => dispatchQueuedItem(item, true, true)}
+                 onRetryQueued={item => dispatchQueuedItem(item, agent.runtimeType === 'codex' ? false : canUrgentSteer, true)}
                  onCancelQueued={itemId => useManualStore.getState().removeQueuedPrompt(agent.id, itemId)}
                />
              )}
