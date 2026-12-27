@@ -459,6 +459,61 @@ export function installPlanningShareWorkspaceRoutes(
     const markdown = [{ path: 'plan.md', markdown: plan.markdown }, ...plan.research];
     return res.json([...markdown.map(item => ({ path: item.path, mimeType: 'text/markdown', byteSize: Buffer.byteLength(item.markdown) })), ...(plan.assets ?? [])]);
   }));
+  app.post(root + '/:planId/files/rename', route(async (req, res) => {
+    const { token, plan } = await readLinked(req);
+    const rawFrom = typeof req.body?.fromPath === 'string' ? req.body.fromPath : '';
+    const rawTo = typeof req.body?.toPath === 'string' ? req.body.toPath : '';
+    if (!rawFrom || !rawTo) return problem(400, 'fromPath and toPath are required.');
+    const fromPath = validatePlanningPath(rawFrom);
+    if (fromPath === 'plan.md') return problem(400, 'plan.md cannot be renamed.', 'PLAN_CORE_FILE_PROTECTED');
+    if (!fromPath.startsWith('research/')) {
+      return problem(400, 'Only research notes can be renamed in shared plans.', 'SHARED_ASSET_RENAME_UNSUPPORTED');
+    }
+    const toPath = validatePlanningPath(rawTo, true);
+    if (!toPath.startsWith('research/')) {
+      return problem(400, 'Research notes must stay in the research/ folder.', 'INVALID_RENAME_FOLDER');
+    }
+    const existing = plan.research.find(item => item.path === fromPath);
+    if (!existing) return problem(404, 'Shared document not found.', 'PLANNING_FILE_NOT_FOUND');
+    if (fromPath !== toPath && plan.research.some(item => item.path.toLowerCase() === toPath.toLowerCase() && item.path !== fromPath)) {
+      return problem(409, 'A file with that name already exists.', 'FILE_EXISTS');
+    }
+    const encodedFrom = fromPath.split('/').map(encodeURIComponent).join('/');
+    const encodedTo = toPath.split('/').map(encodeURIComponent).join('/');
+    const rewrite = (content: string) => {
+      let next = content.split(encodedFrom).join(encodedTo);
+      if (encodedFrom !== fromPath) next = next.split(fromPath).join(toPath);
+      return next;
+    };
+    const nextMarkdown = rewrite(plan.markdown);
+    const nextResearch = plan.research.map(item => ({
+      path: item.path === fromPath ? toPath : item.path,
+      markdown: rewrite(item.markdown),
+    }));
+    const expected = req.body?.expectedRevision ?? String(plan.revision);
+    const updated = await save(token, plan, { markdown: nextMarkdown, research: nextResearch }, expected);
+    return res.json({
+      oldPath: fromPath,
+      newPath: toPath,
+      file: { path: toPath, mimeType: 'text/markdown', byteSize: Buffer.byteLength(existing.markdown) },
+      revision: String(updated.revision),
+    });
+  }));
+  app.delete(root + '/:planId/files', route(async (req, res) => {
+    const { token, plan } = await readLinked(req);
+    const targetPath = typeof req.query.path === 'string' ? validatePlanningPath(req.query.path) : problem(400, 'path is required.');
+    if (targetPath === 'plan.md') return problem(400, 'plan.md cannot be deleted.', 'PLAN_CORE_FILE_PROTECTED');
+    if (!targetPath.startsWith('research/')) {
+      return problem(400, 'Only research notes can be deleted in shared plans.', 'SHARED_ASSET_DELETE_UNSUPPORTED');
+    }
+    if (!plan.research.some(item => item.path === targetPath)) {
+      return problem(404, 'Shared document not found.', 'PLANNING_FILE_NOT_FOUND');
+    }
+    const nextResearch = plan.research.filter(item => item.path !== targetPath);
+    const expected = typeof req.query.expectedRevision === 'string' ? req.query.expectedRevision : String(plan.revision);
+    const updated = await save(token, plan, { research: nextResearch }, expected);
+    return res.json({ deleted: true, path: targetPath, revision: String(updated.revision) });
+  }));
 
   const relayAsset = async (res: Response, token: string, id: string, path: string, bytes?: Buffer) => {
     const response = await auth.planningShareAsset(token, id, path, bytes);

@@ -19,7 +19,7 @@ import { cn } from '@/lib/utils';
 import { useI18n, type TranslationVars } from '@/stores/language-store';
 import { browserUrl, useBrowserStore } from '@/stores/browser-store';
 import { useWorkspaceStore } from '@/stores/workspace-store';
-import { isSharedPlanningWorkspace } from '@/stores/planning-store';
+import { isSharedPlanningWorkspace, usePlanningStore } from '@/stores/planning-store';
 import { sharedPlanningMedia } from '@/lib/planning-share-media';
 import { getPlanningMediaGrant, invalidatePlanningMediaGrant } from '@/lib/planning-media-cache';
 import { extractPlanningAssetPath, loadLocalImagePreviewBlob, normalizeImagePath } from './chat-image-preview';
@@ -353,6 +353,9 @@ function LocalMarkdownImage({
   }, [error]);
 
   const retriedOnError = useRef(false);
+  const sharedMediaVersion = usePlanningStore((state) =>
+    planId && isSharedPlanningWorkspace(workspaceId) ? (state.sharedMediaVersion[planId] ?? 0) : 0,
+  );
   useEffect(() => { retriedOnError.current = false; }, [effectiveCwd, normalizedPath, workspaceId, planId]);
 
   useEffect(() => {
@@ -383,11 +386,12 @@ function LocalMarkdownImage({
 
     const planningPath = extractPlanningAssetPath(normalizedPath);
     if (isSharedPlanningWorkspace(workspaceId)) {
-      if (planId && planningPath && /^(?:\.\/)?assets\//i.test(normalizedPath)) {
+      if (planId && planningPath && /^assets\//i.test(planningPath)) {
         void sharedPlanningMedia(planId, planningPath).then(blob => {
           if (!active) return;
           objectUrl = URL.createObjectURL(blob);
           setUrl(objectUrl);
+          setError(false);
         }).catch(() => { if (active) setError(true); });
       } else setError(true);
       return () => { active = false; if (objectUrl) URL.revokeObjectURL(objectUrl); };
@@ -416,7 +420,7 @@ function LocalMarkdownImage({
       active = false;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [effectiveCwd, normalizedPath, workspaceId, planId, attempt]);
+  }, [effectiveCwd, normalizedPath, workspaceId, planId, attempt, sharedMediaVersion]);
 
   const handleClick = () => {
     if (error && !url) {

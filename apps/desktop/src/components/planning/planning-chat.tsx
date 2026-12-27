@@ -5,11 +5,10 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { MarkdownContent } from '@/components/chat/markdown-content';
 import { CHAT_HISTORY_PAGE_SIZE, LatestMessagesButton, LoadOlderMessages, useChatHistoryScroll } from '@/components/chat/chat-history';
 import { RuntimeBrandIcon } from '@/components/runtime/runtime-brand-icon';
-import { PlanningSwarm } from './planning-swarm';
+import { PlanningStatusDock } from './planning-status-dock';
 import { ManualComposer, addManualFiles } from '@/components/manual/manual-composer';
 import { invalidRequest } from '../shared/chat-context';
 import { ChatContextControl } from '@/components/shared/ChatContextControl';
-import { TurnProcessView } from '@/components/shared/TurnProcessView';
 import { ArtifactPreviewDialog, AssistantTurnProcess, findMatchingArtifact } from '@/components/manual/manual-chat-content';
 import type { SharedToolArtifact } from '@/components/shared/ArtifactPreviewDialog';
 import { isMarkdownFilePath, loadLocalMarkdownPreview, markdownPreviewTitle } from '@/lib/markdown-file-preview';
@@ -29,7 +28,7 @@ import { ExternalMcpChat } from '../manual/external-mcp';
 import { McpSetup, useMcpLinks, type McpLink } from '../manual/mcp-connections';
 import { PlanningCliSetup, planningCliName } from './planning-cli-setup';
 import { PlanningDiffView } from './planning-diff-view';
-import { PlanningMedia } from './planning-media';
+import { PlanningMedia, usePlanningMediaUrl } from './planning-media';
 import { flattenBoard } from './planning-board-model';
 import { extractChatImages, extractEmbeddedMarkdownImagePaths, extractPlanningAssetPath, ChatImageGallery, normalizeImagePath } from '@/components/chat/chat-image-preview';
 import { codexModeToUnifiedPermissionMode } from '@atris-agent-code/domain';
@@ -311,18 +310,13 @@ export const PlanningMessageRow = memo(function PlanningMessageRow({
             const isImage = /\.(png|jpe?g|webp|gif|svg)$/i.test(path);
             if (isImage) {
               return (
-                <button
-                  type="button"
+                <SentPlanningImageThumb
                   key={path}
-                  onClick={() => onPreviewAttachment(path)}
-                  aria-label={t('Preview {name}', { name: path.split('/').pop() || path })}
-                  title={path}
-                  className="group relative block max-w-[200px] overflow-hidden rounded-lg border border-border bg-card focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  <div className="max-h-36 overflow-hidden [&_img]:max-h-36 [&_img]:w-auto [&_img]:object-contain">
-                    <PlanningMedia workspaceId={workspaceId} planId={planId} path={path} />
-                  </div>
-                </button>
+                  workspaceId={workspaceId}
+                  planId={planId}
+                  path={path}
+                  onPreview={() => onPreviewAttachment(path)}
+                />
               );
             }
             return (
@@ -353,6 +347,48 @@ export const PlanningMessageRow = memo(function PlanningMessageRow({
     </article>
   );
 });
+
+function SentPlanningImageThumb({
+  workspaceId,
+  planId,
+  path,
+  onPreview,
+}: {
+  workspaceId: string;
+  planId: string;
+  path: string;
+  onPreview: () => void;
+}) {
+  const { t } = useI18n();
+  const { url } = usePlanningMediaUrl(workspaceId, planId, path);
+  const name = path.split('/').pop() || path;
+  return (
+    <button
+      type="button"
+      onClick={onPreview}
+      aria-label={t('Preview {name}', { name })}
+      title={name}
+      className="group relative block overflow-hidden rounded-xl border border-border/80 bg-card/80 transition-colors hover:border-primary/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      {url ? (
+        <img
+          src={url}
+          alt={name}
+          loading="lazy"
+          decoding="async"
+          className="h-24 w-auto max-w-[180px] object-cover transition-transform duration-150 group-hover:scale-[1.02]"
+        />
+      ) : (
+        <span className="flex h-20 w-24 items-center justify-center bg-muted/40 text-muted-foreground">
+          <Loader2 className="h-4 w-4 animate-spin" />
+        </span>
+      )}
+      <span className="pointer-events-none absolute bottom-1.5 right-1.5 rounded-md bg-background/85 p-1 text-foreground opacity-0 shadow-xs transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100">
+        <Maximize2 className="h-3 w-3" />
+      </span>
+    </button>
+  );
+}
 
 function samePlanningChatState(a: PlanningChatState | undefined, b: PlanningChatState): boolean {
   if (!a) return false;
@@ -1227,15 +1263,20 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
         }} />
       </div>
     )}
-    <TurnProcessView pinned="planning" key={key + ':' + activity.turnId} steps={activity.steps}
+    <PlanningStatusDock
+      key={base}
+      base={base}
+      turnKey={key + ':' + activity.turnId}
+      hasMessages={Boolean(chat?.messages.length)}
+      steps={activity.steps}
+      settled={!running}
+      running={running}
+      tools={allTools}
+      workerTarget={workerTarget}
+      onOpenSubagent={openWorker}
       contextControl={chat?.messages.length ? <ChatContextControl entries={chat.messages} error={chat.error ?? undefined}
         disabled={busy || running} prepare={text=>update(key,{draft:preferences.draft ? preferences.draft+'\n\n'+text : text})}/> : undefined}
-      settled={!running} onOpenSubagent={openWorker} />
-    <div className="shrink-0 px-4 py-1 sm:px-6">
-      <div className="atris-chat-composer-column">
-        <PlanningSwarm key={base} base={base} running={running} tools={allTools} target={workerTarget} />
-      </div>
-    </div>
+    />
     <div className="max-h-[45%] shrink-0 overflow-y-auto">
       <div className="px-4 sm:px-6">
       <div className="atris-chat-composer-column">

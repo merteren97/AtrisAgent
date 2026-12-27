@@ -165,26 +165,39 @@ function assertPathWithin(safeRoot: string, candidate: string): string {
 }
 
 function contained(root: string, relative: string, makeParents = false): string {
-  if (fs.lstatSync(root).isSymbolicLink() || fs.realpathSync(root) !== root || !fs.statSync(root).isDirectory()) fail('Unsafe planning root.', 409, 'UNSAFE_PLANNING_PATH');
+  if (fs.lstatSync(root).isSymbolicLink() || fs.realpathSync(root) !== root || !fs.statSync(root).isDirectory()) {
+    throw new PlanningError('Unsafe planning root.', 409, 'UNSAFE_PLANNING_PATH');
+  }
   const safeRoot = path.resolve(root);
   const parts = relative.split('/');
   let current = safeRoot;
-  assertPathWithin(safeRoot, path.resolve(safeRoot, ...parts));
+  const resolvedFinal = path.resolve(safeRoot, ...parts);
+  if (resolvedFinal !== safeRoot && !resolvedFinal.startsWith(safeRoot + path.sep)) {
+    throw new PlanningError('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
+  }
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i];
-    if (!part || part === '.' || part === '..' || /[\\/:\x00-\x1f]/.test(part)) fail('Unsafe planning path.');
-    current = assertPathWithin(safeRoot, path.join(current, part));
+    if (!part || part === '.' || part === '..' || /[\\/:\x00-\x1f]/.test(part)) {
+      throw new PlanningError('Unsafe planning path.', 400);
+    }
+    const next = path.resolve(current, part);
+    if (!next.startsWith(safeRoot + path.sep)) {
+      throw new PlanningError('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
+    }
+    current = next;
     let stat: fs.Stats;
     try { stat = fs.lstatSync(current); }
     catch (error) {
       if (!missing(error)) throw error;
       if (i === parts.length - 1) return current;
-      if (!makeParents) fail('Planning file not found.', 404, 'PLANNING_FILE_NOT_FOUND');
+      if (!makeParents) throw new PlanningError('Planning file not found.', 404, 'PLANNING_FILE_NOT_FOUND');
       fs.mkdirSync(current, { mode: 0o700 });
       stat = fs.lstatSync(current);
     }
     if (stat.isSymbolicLink() || fs.realpathSync(current) !== current || (!stat.isDirectory() && (!stat.isFile() || stat.nlink !== 1))
-      || (i < parts.length - 1 && !stat.isDirectory())) fail('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
+      || (i < parts.length - 1 && !stat.isDirectory())) {
+      throw new PlanningError('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
+    }
   }
   return current;
 }
@@ -1116,6 +1129,217 @@ export class PlanningStore {
     }
     finally { fs.closeSync(fd); }
     return { path: relative, byteSize: stat.size, mimeType, absolutePath };
+  }
+  private rewriteAssetBoardRefs(
+    root: string,
+    mode: { kind: 'rename'; fromPath: string; toPath: string } | { kind: 'delete'; targetPath: string },
+  ): boolean {
+    const manifestPath = contained(root, 'board/board.json');
+    if (!fs.existsSync(manifestPath)) return false;
+    let raw: StoredBoard;
+    try {
+      raw = json<StoredBoard>(root, 'board/board.json', MAX_PLANNING_BOARD_BYTES);
+    } catch {
+      return false;
+    }
+    let changed = false;
+    const rewritePath = (value?: string): string | undefined => {
+      if (!value) return value;
+      if (mode.kind === 'rename') {
+        if (value === mode.fromPath) { changed = true; return mode.toPath; }
+        return value;
+      }
+      if (value === mode.targetPath) { changed = true; return undefined; }
+      return value;
+    };
+    const nextCover = rewritePath(raw.cover);
+    if (nextCover === undefined) delete raw.cover;
+    else raw.cover = nextCover;
+    const walkSections = (sections: StoredBoardSection[]) => {
+      for (const sec of sections) {
+        const secCover = rewritePath(sec.cover);
+        if (secCover === undefined) delete sec.cover;
+        else sec.cover = secCover;
+        for (const item of sec.items ?? []) {
+          if (item.media) {
+            if (mode.kind === 'rename') {
+              for (const m of item.media) {
+                if (m.path === mode.fromPath) { m.path = mode.toPath; changed = true; }
+              }
+            } else {
+              const filtered = item.media.filter(m => m.path !== mode.targetPath);
+              if (filtered.length !== item.media.length) {
+                changed = true;
+                if (filtered.length) item.media = filtered;
+                else delete item.media;
+              }
+            }
+          }
+          if (item.compare) {
+            if (mode.kind === 'rename') {
+              if (item.compare.before === mode.fromPath) { item.compare.before = mode.toPath; changed = true; }
+              if (item.compare.after === mode.fromPath) { item.compare.after = mode.toPath; changed = true; }
+            } else if (item.compare.before === mode.targetPath || item.compare.after === mode.targetPath) {
+              delete item.compare;
+              changed = true;
+            }
+          }
+        }
+        if (sec.children) walkSections(sec.children);
+      }
+    };
+    walkSections(raw.sections);
+    if (changed) {
+      raw.updatedAt = now();
+      writeJson(root, 'board/board.json', raw);
+      this.boardCache.delete(manifestPath);
+    }
+    return changed;
+  }
+  private rewriteDocumentPathRefs(root: string, fromPath: string, toPath: string): string[] {
+    const encodedFrom = fromPath.split('/').map(encodeURIComponent).join('/');
+    const encodedTo = toPath.split('/').map(encodeURIComponent).join('/');
+    const updatedDocs: string[] = [];
+    const docPaths = ['plan.md'];
+    const researchDir = contained(root, 'research');
+    if (fs.existsSync(researchDir) && fs.lstatSync(researchDir).isDirectory()) {
+      const walk = (dirRel: string, depth: number) => {
+        if (depth > 7) return;
+        const abs = contained(root, dirRel);
+        for (const name of fs.readdirSync(abs)) {
+          if (name.startsWith('.')) continue;
+          try { safeName(name); } catch { continue; }
+          const rel = `${dirRel}/${name}`;
+          const st = fs.lstatSync(contained(root, rel));
+          if (st.isDirectory()) walk(rel, depth + 1);
+          else if (st.isFile() && /\.md$/i.test(name)) docPaths.push(rel);
+        }
+      };
+      walk('research', 0);
+    }
+    for (const docPath of docPaths) {
+      try {
+        const abs = contained(root, docPath);
+        if (!fs.existsSync(abs) || !fs.lstatSync(abs).isFile()) continue;
+        const original = text(readBytes(root, docPath, MAX_PLANNING_DOCUMENT_BYTES));
+        let next = original;
+        if (next.includes(encodedFrom)) next = next.split(encodedFrom).join(encodedTo);
+        if (encodedFrom !== fromPath && next.includes(fromPath)) next = next.split(fromPath).join(toPath);
+        if (next !== original) {
+          atomic(root, docPath, next);
+          updatedDocs.push(docPath);
+        }
+      } catch {
+        // Best-effort reference update; never fail rename on unreadable sibling docs.
+      }
+    }
+    return updatedDocs;
+  }
+  renameFile(
+    workspaceId: string,
+    planId: string,
+    input: { fromPath: string; toPath: string },
+  ): { oldPath: string; newPath: string; file: PlanningFile; updatedReferences: { board: boolean; documents: string[] } } {
+    const fromPath = validatePlanningPath(input.fromPath);
+    if (fromPath === 'plan.md') fail('plan.md cannot be renamed.', 400, 'PLAN_CORE_FILE_PROTECTED');
+    const isResearch = fromPath.startsWith('research/');
+    const isAsset = fromPath.startsWith('assets/');
+    const toPath = validatePlanningPath(input.toPath, isResearch);
+    if (toPath === 'plan.md') fail('Cannot rename onto plan.md.', 400, 'PLAN_CORE_FILE_PROTECTED');
+    if ((isResearch && !toPath.startsWith('research/')) || (isAsset && !toPath.startsWith('assets/'))) {
+      fail('Files must stay within their folder (assets/ or research/).', 400, 'INVALID_RENAME_FOLDER');
+    }
+    if (isAsset) {
+      const fromExt = path.extname(fromPath).toLowerCase();
+      const toExt = path.extname(toPath).toLowerCase();
+      if (toExt !== fromExt && planningMime(toPath) === 'application/octet-stream') {
+        fail('Unsupported file extension.', 400, 'UNSUPPORTED_EXTENSION');
+      }
+    }
+    const { root } = this.plan(workspaceId, planId);
+    const safeRoot = path.resolve(root);
+    const sourceAbs = path.resolve(contained(root, fromPath));
+    if (!sourceAbs.startsWith(safeRoot + path.sep)) {
+      throw new PlanningError('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
+    }
+    let sourceStat: fs.Stats;
+    try { sourceStat = fs.lstatSync(sourceAbs); }
+    catch (error) {
+      if (missing(error)) throw new PlanningError('Planning file not found.', 404, 'PLANNING_FILE_NOT_FOUND');
+      throw error;
+    }
+    if (!sourceStat.isFile() || sourceStat.isSymbolicLink() || sourceStat.nlink !== 1) {
+      throw new PlanningError('Expected a planning file.', 409, 'UNSAFE_PLANNING_PATH');
+    }
+    if (fromPath === toPath) {
+      return {
+        oldPath: fromPath,
+        newPath: toPath,
+        file: { path: toPath, byteSize: sourceStat.size, mimeType: planningMime(toPath) },
+        updatedReferences: { board: false, documents: [] },
+      };
+    }
+    const targetAbs = path.resolve(contained(root, toPath, true));
+    if (!targetAbs.startsWith(safeRoot + path.sep)) {
+      throw new PlanningError('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
+    }
+    const caseOnlyRename = fromPath.toLowerCase() === toPath.toLowerCase();
+    if (!caseOnlyRename && fs.existsSync(targetAbs)) {
+      throw new PlanningError('A file with that name already exists.', 409, 'FILE_EXISTS');
+    }
+    if (caseOnlyRename) {
+      const tempAbs = path.resolve(path.dirname(sourceAbs), `.rename-${randomUUID()}`);
+      if (!tempAbs.startsWith(safeRoot + path.sep)) {
+        throw new PlanningError('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
+      }
+      fs.renameSync(sourceAbs, tempAbs);
+      try {
+        fs.renameSync(tempAbs, targetAbs);
+      } catch (error) {
+        try { fs.renameSync(tempAbs, sourceAbs); } catch { /* Best-effort rollback */ }
+        throw error;
+      }
+    } else {
+      fs.renameSync(sourceAbs, targetAbs);
+    }
+    const updatedBoard = isAsset ? this.rewriteAssetBoardRefs(root, { kind: 'rename', fromPath, toPath }) : false;
+    const updatedDocuments = this.rewriteDocumentPathRefs(root, fromPath, toPath);
+    this.update(workspaceId, planId, {});
+    return {
+      oldPath: fromPath,
+      newPath: toPath,
+      file: { path: toPath, byteSize: sourceStat.size, mimeType: planningMime(toPath) },
+      updatedReferences: { board: updatedBoard, documents: updatedDocuments },
+    };
+  }
+  deleteFile(
+    workspaceId: string,
+    planId: string,
+    relative: string,
+  ): { deleted: true; path: string; updatedBoard: boolean } {
+    const safePath = validatePlanningPath(relative);
+    if (safePath === 'plan.md') throw new PlanningError('plan.md cannot be deleted.', 400, 'PLAN_CORE_FILE_PROTECTED');
+    const { root } = this.plan(workspaceId, planId);
+    const safeRoot = path.resolve(root);
+    const targetAbs = path.resolve(contained(root, safePath));
+    if (!targetAbs.startsWith(safeRoot + path.sep)) {
+      throw new PlanningError('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
+    }
+    let stat: fs.Stats;
+    try { stat = fs.lstatSync(targetAbs); }
+    catch (error) {
+      if (missing(error)) throw new PlanningError('Planning file not found.', 404, 'PLANNING_FILE_NOT_FOUND');
+      throw error;
+    }
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) {
+      throw new PlanningError('Expected a planning file.', 409, 'UNSAFE_PLANNING_PATH');
+    }
+    fs.unlinkSync(targetAbs);
+    const updatedBoard = safePath.startsWith('assets/')
+      ? this.rewriteAssetBoardRefs(root, { kind: 'delete', targetPath: safePath })
+      : false;
+    this.update(workspaceId, planId, {});
+    return { deleted: true, path: safePath, updatedBoard };
   }
   readMessages(workspaceId: string, planId: string, options?: { recoverTrailingPartial?: boolean }): PlanningMessage[] {
     const { root } = this.plan(workspaceId, planId);

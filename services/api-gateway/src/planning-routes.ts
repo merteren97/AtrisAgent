@@ -69,6 +69,7 @@ export interface PlanningMediaAccess {
   allowsRequest(req: Request): boolean;
   issue(workspaceId: string, planId: string, path: string): { url: string; expiresAt: string };
   revokePlan(workspaceId: string, planId: string): void;
+  revokePath(workspaceId: string, planId: string, path: string): void;
 }
 /**
  * Mount middleware before runtime bearer auth; it handles ONLY exact content GET/HEADs
@@ -113,6 +114,13 @@ export function createPlanningMediaAccess(store: PlanningStore, options: { fence
     revokePlan: (workspaceId, planId) => {
       for (const [key, grant] of grants) {
         if (grant.workspaceId === workspaceId && grant.planId === planId) {
+          grants.delete(key);
+        }
+      }
+    },
+    revokePath: (workspaceId, planId, relative) => {
+      for (const [key, grant] of grants) {
+        if (grant.workspaceId === workspaceId && grant.planId === planId && grant.path === relative) {
           grants.delete(key);
         }
       }
@@ -220,6 +228,24 @@ export function installPlanningRoutes(
     })));
   }));
   app.get(`${BASE}/:planId/files`, route((_req, res, workspaceId, planId) => res.set('Cache-Control', 'no-store').json(store.listFiles(workspaceId, planId))));
+  app.post(`${BASE}/:planId/files/rename`, route((req, res, workspaceId, planId) =>
+    store.withPlanLock(workspaceId, planId, () => {
+      if (typeof req.body?.fromPath !== 'string' || typeof req.body?.toPath !== 'string') {
+        throw new PlanningError('fromPath and toPath are required.');
+      }
+      const fromPath = validatePlanningPath(req.body.fromPath);
+      const toPath = validatePlanningPath(req.body.toPath);
+      const result = store.renameFile(workspaceId, planId, { fromPath, toPath });
+      media.revokePath(workspaceId, planId, result.oldPath);
+      return res.json(result);
+    })));
+  app.delete(`${BASE}/:planId/files`, route((req, res, workspaceId, planId) =>
+    store.withPlanLock(workspaceId, planId, () => {
+      const relative = queryPath(req);
+      const result = store.deleteFile(workspaceId, planId, relative);
+      media.revokePath(workspaceId, planId, result.path);
+      return res.json(result);
+    })));
   app.post(`${BASE}/:planId/import`, route((req, res, workspaceId, planId) => {
     const filename = req.body?.filename;
     if (typeof filename !== 'string' || filename.includes('/') || filename.includes('\\')) throw new PlanningError('Expected a Markdown filename.');
