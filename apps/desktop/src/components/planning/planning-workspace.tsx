@@ -5,18 +5,19 @@ import {
   ArrowLeft,
   ArrowRight,
   BookOpen,
-  FileImage,
-  FilePlus2,
+  Check,
   FileText,
-  Film,
+  FolderPlus,
   History,
   LayoutGrid,
+  Link2Off,
   List,
   Loader2,
   MoreHorizontal,
   PanelRightOpen,
   Pin,
   Plus,
+  RefreshCw,
   RotateCcw,
   Search,
   Send,
@@ -50,7 +51,6 @@ import {
   planApi,
   planSyncDotClass,
   planSyncLabel,
-  sharedPlanningWorkspace,
   usePlanningStore,
   type DocumentVersion,
   type PlanExecutionRecord,
@@ -63,17 +63,14 @@ import {
 } from '@/stores/planning-store';
 import { PlanningDocumentEditor } from './planning-document';
 import { PlanningBoardView } from './planning-board';
-import { BoardThumbnail } from './planning-board-content';
 import { PlanningChat } from './planning-chat';
+import { PlanningFilesDialog } from './planning-files-dialog';
 import { PlanningHistoryPanel } from './planning-history-panel';
-import { PlanningMedia } from './planning-media';
 import { ShareTriggerButton, UserAvatar, type SharedPlanSummary } from './planning-sharing';
 import { LinkedPlanningEditor } from './linked-planning-editor';
 import { useI18n } from '@/stores/language-store';
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
-const fileSize = (bytes: number) =>
-  bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 const dateLabel = (date: string, locale: string) => new Date(date).toLocaleDateString(locale, { month: 'short', day: 'numeric' });
 const timeLabel = (iso: string, locale: string) => {
   try {
@@ -134,8 +131,8 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
   const [libraryTab, setLibraryTab] = useState<'my' | 'shared' | 'archive'>('my');
   const [listView, setListView] = useState(false);
 
-  // Shared plans state
-  const [linkedPlans, setLinkedPlans] = useState<SharedPlanSummary[]>([]);
+  // Shared plans state (workspace-linked plans live in usePlanningStore so Sidebar stays in sync)
+  const linkedPlans = store.linkedPlans[workspaceId] || [];
   const [remoteShares, setRemoteShares] = useState<SharedPlanSummary[]>([]);
   const [loadingShares, setLoadingShares] = useState(false);
   const [shareActionBusy, setShareActionBusy] = useState<string | null>(null);
@@ -146,7 +143,6 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
   const [assistantUpdatedPath, setAssistantUpdatedPath] = useState<string | null>(null);
   const [filesOpen, setFilesOpen] = useState(false);
   const [documentPath, setDocumentPath] = useState(savedLocation?.documentPath || 'plan.md');
-  const [selectedAsset, setSelectedAsset] = useState<string | null>(null);
   const [files, setFiles] = useState<PlanningFile[]>([]);
   const [refreshKey, setRefreshKey] = useState(0);
   const [saveStatus, setSaveStatus] = useState<PlanSyncState>('saved');
@@ -195,17 +191,16 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
 
   const refreshShared = useCallback(async () => {
     if (!userId) {
-      setLinkedPlans([]);
+      await usePlanningStore.getState().refreshLinked(undefined, workspaceId);
       setRemoteShares([]);
       return;
     }
     setLoadingShares(true);
     try {
-      const [linked, remote] = await Promise.all([
-        apiRequest<SharedPlanSummary[]>(planApi(sharedPlanningWorkspace(userId, workspaceId))).catch(() => []),
+      const [, remote] = await Promise.all([
+        usePlanningStore.getState().refreshLinked(userId, workspaceId),
         apiRequest<{ plans: SharedPlanSummary[] }>('/planning-shares').catch(() => ({ plans: [] })),
       ]);
-      setLinkedPlans(Array.isArray(linked) ? linked : []);
       setRemoteShares(Array.isArray(remote?.plans) ? remote.plans : []);
     } finally {
       setLoadingShares(false);
@@ -341,11 +336,9 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
     (path: string) => {
       if (path === 'board.json') {
         setView('board');
-        setSelectedAsset(null);
         void usePlanningStore.getState().refresh(workspaceId);
       } else {
         setDocumentPath(path);
-        setSelectedAsset(null);
         setView('document');
       }
       setAssistantUpdatedPath(null);
@@ -691,7 +684,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
     setError('');
     try {
       await apiRequest('/planning-shares?' + new URLSearchParams({ id: sharedId, action: 'accept' }), { method: 'POST' });
-      await apiRequest(planApi(sharedPlanningWorkspace(userId, workspaceId), sharedId) + '/link', { method: 'POST' });
+      await usePlanningStore.getState().linkSharedPlan(userId, workspaceId, sharedId);
       await refreshShared();
       openLinkedPlan(sharedId);
     } catch (cause) {
@@ -715,13 +708,18 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
     }
   };
 
-  const openSharedFromLibrary = async (sharedId: string) => {
+  const addSharedToWorkspace = async (sharedId: string, openAfter = false) => {
     if (!userId || shareActionBusy) return;
     setShareActionBusy(sharedId);
     setError('');
     try {
-      await apiRequest(planApi(sharedPlanningWorkspace(userId, workspaceId), sharedId) + '/link', { method: 'POST' });
-      openLinkedPlan(sharedId);
+      await usePlanningStore.getState().linkSharedPlan(userId, workspaceId, sharedId);
+      await refreshShared();
+      if (openAfter) {
+        openLinkedPlan(sharedId);
+      } else {
+        setNotice(t('Added to {workspace}. Changes sync automatically between collaborators.', { workspace: workspace?.name || t('this workspace') }));
+      }
     } catch (cause) {
       setError(message(cause));
     } finally {
@@ -729,13 +727,56 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
     }
   };
 
+  const removeSharedFromWorkspace = async (sharedId: string) => {
+    if (!userId || shareActionBusy) return;
+    setShareActionBusy(sharedId);
+    setError('');
+    try {
+      await usePlanningStore.getState().unlinkSharedPlan(userId, workspaceId, sharedId);
+      await refreshShared();
+      setNotice(t('Removed from {workspace}. You can still access it under Shared with me.', { workspace: workspace?.name || t('this workspace') }));
+    } catch (cause) {
+      setError(message(cause));
+    } finally {
+      setShareActionBusy(null);
+    }
+  };
+
+  const openSharedFromLibrary = async (sharedId: string) => {
+    if (!userId || shareActionBusy) return;
+    if (linkedPlanIds.has(sharedId)) {
+      openLinkedPlan(sharedId);
+      return;
+    }
+    await addSharedToWorkspace(sharedId, true);
+  };
+
+  const linkedPlanIds = useMemo(() => new Set(linkedPlans.map((item) => item.id)), [linkedPlans]);
+
   const linkedByLocalId = useMemo(() => {
     const map = new Map<string, SharedPlanSummary>();
     for (const item of linkedPlans) {
-      if (item.localPlanId) map.set(item.localPlanId, item);
+      if (item.localPlanId) {
+        map.set(item.localPlanId, {
+          ...item,
+          status: item.status ?? 'draft',
+          revision: item.revision ?? 1,
+          pending: Boolean(item.pending),
+        });
+      }
     }
     return map;
   }, [linkedPlans]);
+
+  const standaloneLinkedPlans = useMemo(() => {
+    const localIds = new Set(plans.map((p) => p.id));
+    const lowerQuery = query.toLocaleLowerCase();
+    return linkedPlans.filter(
+      (item) =>
+        (!item.localPlanId || !localIds.has(item.localPlanId)) &&
+        item.title.toLocaleLowerCase().includes(lowerQuery),
+    );
+  }, [linkedPlans, plans, query]);
 
   const linkedForCurrentPlan = plan ? linkedByLocalId.get(plan.id) ?? null : null;
 
@@ -756,7 +797,12 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
       // Skip owner's plans that are already represented in My plans via localPlanId
       if (item.role === 'owner' && item.localPlanId && plans.some((p) => p.id === item.localPlanId)) continue;
       if (!item.title.toLocaleLowerCase().includes(query.toLocaleLowerCase())) continue;
-      combined.push(item);
+      combined.push({
+        ...item,
+        status: item.status ?? 'draft',
+        revision: item.revision ?? 1,
+        pending: Boolean(item.pending),
+      });
     }
     return combined;
   }, [linkedPlans, remoteShares, plans, query]);
@@ -770,9 +816,6 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
         item.title.toLocaleLowerCase().includes(query.toLocaleLowerCase()),
     )
     .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt));
-
-  const research = files.filter((file) => file.path.startsWith('research/') && /\.md$/i.test(file.path));
-  const assets = files.filter((file) => file.path.startsWith('assets/'));
 
   const latestRun = executions[0] ?? null;
   const planUpdatedSinceLastRun = Boolean(
@@ -934,7 +977,9 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                     count:
                       libraryTab === 'shared'
                         ? pendingInvites.length + acceptedSharedPlans.length
-                        : visiblePlans.length,
+                        : libraryTab === 'my'
+                          ? visiblePlans.length + standaloneLinkedPlans.length
+                          : visiblePlans.length,
                   })}
                 </span>
               </div>
@@ -1000,36 +1045,117 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                             : 'grid gap-4 @min-[600px]:grid-cols-2 @min-[1000px]:grid-cols-3'
                         }
                       >
-                        {acceptedSharedPlans.map((item) => (
-                          <button
-                            key={item.id}
-                            disabled={shareActionBusy === item.id}
-                            onClick={() => void openSharedFromLibrary(item.id)}
-                            className={`group min-w-0 rounded-xl border border-border bg-card text-left transition-colors hover:border-primary/40 hover:bg-accent/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-                              listView ? 'flex items-center gap-4 p-4' : 'flex min-h-48 flex-col p-5'
-                            }`}
-                          >
-                            <span className={`flex items-center ${listView ? 'gap-3' : 'mb-6 w-full justify-between'}`}>
-                              <span className="flex h-9 w-9 items-center justify-center rounded-lg border border-border bg-muted/40">
-                                <Users className="h-4 w-4 text-primary" />
-                              </span>
-                              <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
-                                {item.role === 'owner' ? t('Owner') : item.role === 'editor' ? t('Can edit') : t('Can view')}
-                              </span>
-                            </span>
-                            <span className="min-w-0 flex-1">
-                              <span className="block truncate text-sm font-semibold">{item.title}</span>
-                            </span>
-                            <span
-                              className={`flex items-center justify-between gap-3 text-[11px] text-muted-foreground ${
-                                listView ? '' : 'mt-6 w-full border-t border-border/60 pt-3'
-                              }`}
+                        {acceptedSharedPlans.map((item) => {
+                          const isLinkedHere = linkedPlanIds.has(item.id);
+                          const isBusy = shareActionBusy === item.id;
+                          return (
+                            <div
+                              key={item.id}
+                              className={`group min-w-0 rounded-xl border bg-card transition-colors ${
+                                isLinkedHere
+                                  ? 'border-primary/35 bg-primary/[0.02] hover:border-primary/55'
+                                  : 'border-border hover:border-primary/40 hover:bg-accent/15'
+                              } ${listView ? 'flex flex-wrap items-center gap-4 p-4' : 'flex min-h-48 flex-col p-5'}`}
                             >
-                              <span>{t('Shared plan')}</span>
-                              <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
-                            </span>
-                          </button>
-                        ))}
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void openSharedFromLibrary(item.id)}
+                                className={`min-w-0 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                                  listView ? 'flex flex-1 items-center gap-3 rounded-lg' : 'flex flex-1 flex-col rounded-lg'
+                                }`}
+                              >
+                                <span className={`flex items-center ${listView ? 'gap-3' : 'mb-5 w-full justify-between'}`}>
+                                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-border bg-muted/40">
+                                    <Users className="h-4 w-4 text-primary" />
+                                  </span>
+                                  <span className="flex flex-wrap items-center justify-end gap-1.5">
+                                    {isLinkedHere && (
+                                      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+                                        <Check className="h-2.5 w-2.5" />
+                                        {t('In this workspace')}
+                                      </span>
+                                    )}
+                                    <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
+                                      {item.role === 'owner' ? t('Owner') : item.role === 'editor' ? t('Can edit') : t('Can view')}
+                                    </span>
+                                  </span>
+                                </span>
+                                <span className="min-w-0 flex-1">
+                                  <span className="block truncate text-sm font-semibold text-foreground group-hover:text-primary">
+                                    {item.title}
+                                  </span>
+                                  <span className="mt-1 flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                                    <RefreshCw className="h-3 w-3 shrink-0" />
+                                    <span className="truncate">
+                                      {isLinkedHere
+                                        ? t('Synced · Rev {rev}', { rev: item.revision })
+                                        : t('Shared plan · Rev {rev}', { rev: item.revision })}
+                                    </span>
+                                  </span>
+                                </span>
+                              </button>
+
+                              <div
+                                className={`flex flex-wrap items-center justify-between gap-2 text-[11px] ${
+                                  listView ? 'shrink-0' : 'mt-5 w-full border-t border-border/60 pt-3'
+                                }`}
+                              >
+                                {isLinkedHere ? (
+                                  <>
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant="ghost"
+                                      disabled={isBusy}
+                                      className="h-7 gap-1 px-2 text-[11px] text-muted-foreground hover:text-destructive"
+                                      onClick={() => void removeSharedFromWorkspace(item.id)}
+                                    >
+                                      {isBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : <Link2Off className="h-3 w-3" />}
+                                      {t('Remove')}
+                                    </Button>
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant="secondary"
+                                      disabled={isBusy}
+                                      className="h-7 gap-1 px-2.5 text-[11px]"
+                                      onClick={() => openLinkedPlan(item.id)}
+                                    >
+                                      {t('Open')}
+                                      <ArrowRight className="h-3 w-3" />
+                                    </Button>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant="outline"
+                                      disabled={isBusy}
+                                      className="h-7 gap-1.5 px-2.5 text-[11px]"
+                                      onClick={() => void addSharedToWorkspace(item.id, false)}
+                                    >
+                                      {isBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : <FolderPlus className="h-3 w-3 text-primary" />}
+                                      {t('Add to workspace')}
+                                    </Button>
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant="ghost"
+                                      disabled={isBusy}
+                                      className="h-7 gap-1 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                                      onClick={() => void openSharedFromLibrary(item.id)}
+                                    >
+                                      {t('Open')}
+                                      <ArrowRight className="h-3 w-3" />
+                                    </Button>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
                       </div>
                     ) : (
                       !pendingInvites.length && (
@@ -1051,17 +1177,68 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                   </>
                 )}
               </div>
-            ) : store.loading[workspaceId] && !plans.length ? (
+            ) : store.loading[workspaceId] && !plans.length && !standaloneLinkedPlans.length ? (
               <p role="status" className="flex items-center gap-2 py-8 text-sm text-muted-foreground">
                 <Loader2 className="h-4 w-4 animate-spin" />
                 {t('Loading plans…')}
               </p>
-            ) : visiblePlans.length ? (
+            ) : visiblePlans.length || (libraryTab === 'my' && standaloneLinkedPlans.length) ? (
               <div
                 className={
                   listView ? 'space-y-2' : 'grid gap-4 @min-[600px]:grid-cols-2 @min-[1000px]:grid-cols-3'
                 }
               >
+                {libraryTab === 'my' &&
+                  standaloneLinkedPlans.map((shared) => (
+                    <button
+                      key={`linked:${shared.id}`}
+                      type="button"
+                      onClick={() => openLinkedPlan(shared.id)}
+                      className={`group min-w-0 rounded-xl border border-primary/30 bg-card text-left transition-colors hover:border-primary/55 hover:bg-accent/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                        listView ? 'flex items-center gap-4 p-4' : 'flex min-h-48 flex-col p-5'
+                      }`}
+                    >
+                      <span className={`flex items-center ${listView ? 'gap-3' : 'mb-6 w-full justify-between'}`}>
+                        <span className="flex h-9 w-9 items-center justify-center rounded-lg border border-primary/25 bg-primary/10">
+                          <Users className="h-4 w-4 text-primary" />
+                        </span>
+                        <span className="flex items-center gap-1.5">
+                          <span className="inline-flex items-center gap-1 rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-medium text-primary">
+                            {shared.memberPreview && shared.memberPreview.length > 0 ? (
+                              <span className="flex items-center -space-x-1">
+                                {shared.memberPreview.slice(0, 2).map((p) => (
+                                  <UserAvatar
+                                    key={p.email}
+                                    name={p.name}
+                                    email={p.email}
+                                    avatarUrl={p.avatarUrl}
+                                    size="xs"
+                                  />
+                                ))}
+                              </span>
+                            ) : (
+                              <RefreshCw className="h-2.5 w-2.5" />
+                            )}
+                            {t('Synced')}
+                            {shared.revision != null ? ` · v${shared.revision}` : ''}
+                          </span>
+                        </span>
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-sm font-semibold">{shared.title}</span>
+                      </span>
+                      <span
+                        className={`flex items-center justify-between gap-3 text-[11px] text-muted-foreground ${
+                          listView ? '' : 'mt-6 w-full border-t border-border/60 pt-3'
+                        }`}
+                      >
+                        <span className="tabular-nums">
+                          {shared.updatedAt ? dateLabel(shared.updatedAt, locale) : t('Shared plan')}
+                        </span>
+                        <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
+                      </span>
+                    </button>
+                  ))}
                 {visiblePlans.map((item) => {
                   const linked = linkedByLocalId.get(item.id);
                   if (libraryTab === 'archive') {
@@ -1273,10 +1450,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                     size="sm"
                     variant={filesOpen ? 'secondary' : 'ghost'}
                     className="h-7 px-2.5 text-xs"
-                    onClick={() => {
-                      setSelectedAsset(null);
-                      setFilesOpen(true);
-                    }}
+                    onClick={() => setFilesOpen(true)}
                   >
                     {t('Files')}
                   </Button>
@@ -1486,10 +1660,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                     setView('document');
                   }}
                   onOpenHistory={() => setView('history')}
-                  onOpenFiles={() => {
-                    setSelectedAsset(null);
-                    setFilesOpen(true);
-                  }}
+                  onOpenFiles={() => setFilesOpen(true)}
                   onStatus={setBoardStatus}
                   onRenamePlan={async (nextTitle) => {
                     await store.update(workspaceId, plan.id, { title: nextTitle.trim() });
@@ -1624,158 +1795,35 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
         </div>
       )}
 
-      <Dialog
-        open={filesOpen}
-        onOpenChange={(open) => {
-          setFilesOpen(open);
-          if (!open) setSelectedAsset(null);
-        }}
-      >
-        <DialogContent className="flex max-h-[85vh] w-[calc(100vw-3rem)] max-w-2xl flex-col sm:max-w-2xl">
-          <DialogHeader>
-            <DialogTitle>{t('Files & research')}</DialogTitle>
-            <DialogDescription>
-              {t("Upload references, write research notes and preview media. Everything stays in this plan's folder.")}
-            </DialogDescription>
-          </DialogHeader>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button size="sm" variant="outline" onClick={() => uploadInput.current?.click()}>
-              <Upload className="mr-1.5 h-3.5 w-3.5" />
-              {t('Add files')}
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => {
-                setFilesOpen(false);
-                setTitle('');
-                setDialog('note');
-              }}
-            >
-              <FilePlus2 className="mr-1.5 h-3.5 w-3.5" />
-              {t('New research note')}
-            </Button>
-            <span className="ml-auto text-xs tabular-nums text-muted-foreground">
-              {files.length === 1 ? t('{count} file', { count: files.length }) : t('{count} files', { count: files.length })} ·{' '}
-              {research.length === 1 ? t('{count} note', { count: research.length }) : t('{count} notes', { count: research.length })}
-            </span>
-          </div>
-          <div
-            className="min-h-0 flex-1 overflow-y-auto"
-            onDragOver={(event) => {
-              if (event.dataTransfer.types.includes('Files')) event.preventDefault();
-            }}
-            onDrop={(event) => {
-              if (event.dataTransfer.files.length) {
-                event.preventDefault();
-                importFiles(Array.from(event.dataTransfer.files));
-              }
-            }}
-          >
-            {files.map((file) => {
-              const isImageAsset =
-                file.path.startsWith('assets/') &&
-                (file.mimeType.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(file.path));
-              return (
-                <div key={file.path} className="flex min-w-0 flex-wrap items-center gap-3 border-b border-border/60 py-3">
-                  {isImageAsset && plan ? (
-                    <BoardThumbnail
-                      workspaceId={workspaceId}
-                      planId={plan.id}
-                      path={file.path}
-                      className="h-10 w-10 shrink-0 rounded-md border border-border/50"
-                    />
-                  ) : (
-                    <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-muted">
-                      {file.mimeType.startsWith('image/') ? (
-                        <FileImage className="h-4 w-4 text-muted-foreground" />
-                      ) : file.mimeType.startsWith('video/') ? (
-                        <Film className="h-4 w-4 text-muted-foreground" />
-                      ) : (
-                        <FileText className="h-4 w-4 text-muted-foreground" />
-                      )}
-                    </span>
-                  )}
-                  <button
-                    className="min-w-0 flex-1 truncate text-left text-xs font-medium hover:text-primary"
-                    onClick={() => {
-                      if (/\.md$/i.test(file.path) && !file.path.startsWith('assets/')) {
-                        setFilesOpen(false);
-                        openDocument(file.path);
-                      } else {
-                        setSelectedAsset(file.path);
-                      }
-                    }}
-                  >
-                    {file.path}
-                  </button>
-                  <span className="shrink-0 text-[10px] tabular-nums text-muted-foreground">
-                    {fileSize(file.byteSize)}
-                  </span>
-                  {file.path.startsWith('assets/') && (
-                    <div className="flex flex-wrap items-center gap-1">
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        className="h-7 shrink-0 px-2 text-[10px]"
-                        onClick={() => {
-                          void navigator.clipboard?.writeText(file.path);
-                          setNotice(t('Copied {path}', { path: file.path }));
-                        }}
-                      >
-                        {t('Copy path')}
-                      </Button>
-                      {isImageAsset && (
-                        <>
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            className="h-7 shrink-0 px-2 text-[10px]"
-                            disabled={pending}
-                            onClick={() => setBoardBranding(file.path, 'cover')}
-                          >
-                            {t('Set as cover')}
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            className="h-7 shrink-0 px-2 text-[10px]"
-                            disabled={pending}
-                            onClick={() => setBoardBranding(file.path, 'logo')}
-                          >
-                            {t('Set as logo')}
-                          </Button>
-                        </>
-                      )}
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        className="h-7 shrink-0 px-2 text-[10px]"
-                        disabled={pending}
-                        onClick={() => void insertAsset(file)}
-                      >
-                        {t('Insert in document')}
-                      </Button>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-            {!assets.length && (
-              <button
-                onClick={() => uploadInput.current?.click()}
-                className="mt-6 flex w-full flex-col items-center gap-2 rounded-xl border border-dashed border-border px-4 py-8 text-xs text-muted-foreground hover:border-primary/40 hover:text-foreground"
-              >
-                <Upload className="h-6 w-6" />
-                <span>{t('Images, videos, documents and Markdown notes')}</span>
-              </button>
-            )}
-            {selectedAsset && (
-              <PlanningMedia key={selectedAsset} workspaceId={workspaceId} planId={plan?.id || ''} path={selectedAsset} />
-            )}
-          </div>
-        </DialogContent>
-      </Dialog>
+      {plan && (
+        <PlanningFilesDialog
+          open={filesOpen}
+          onOpenChange={setFilesOpen}
+          workspaceId={workspaceId}
+          planId={plan.id}
+          files={files}
+          pending={pending}
+          onUploadFiles={(incoming) => importFiles(incoming)}
+          onNewResearchNote={() => {
+            setTitle('');
+            setDialog('note');
+          }}
+          onOpenDocument={(docPath) => openDocument(docPath)}
+          onInsertAsset={(file) => void insertAsset(file)}
+          onSetBranding={(assetPath, fit) => setBoardBranding(assetPath, fit)}
+          onFilesMutated={(info) => {
+            if (info?.kind === 'rename' && documentPath === info.oldPath && info.newPath) {
+              setDocumentPath(info.newPath);
+            } else if (info?.kind === 'delete' && documentPath === info.oldPath) {
+              setDocumentPath('plan.md');
+            }
+            setRefreshKey((value) => value + 1);
+            void refreshFiles();
+            void loadExecutionsAndRevisions();
+          }}
+          onNotice={setNotice}
+        />
+      )}
 
       {(error || store.errors[workspaceId] || notice) && (
         <div

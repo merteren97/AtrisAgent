@@ -3,17 +3,19 @@ import { invoke } from '@tauri-apps/api/core';
 import {
   ArrowLeft,
   ArrowRight,
-  FileUp,
   Link2Off,
   Loader2,
   LogOut,
   MoreHorizontal,
+  RefreshCw,
   Send,
   TerminalSquare,
   Trash2,
   Workflow,
+  X,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
@@ -43,6 +45,7 @@ import {
 } from '@/stores/planning-store';
 import { PlanningBoardView } from './planning-board';
 import { PlanningDocumentEditor } from './planning-document';
+import { PlanningFilesDialog } from './planning-files-dialog';
 import { PlanningMedia } from './planning-media';
 import { ShareTriggerButton } from './planning-sharing';
 import { useI18n } from '@/stores/language-store';
@@ -112,15 +115,22 @@ function Editor({
   onBack: () => void;
 }) {
   const { t, locale } = useI18n();
+  const userId = useAuthSession().session.user?.id;
   const store = usePlanningStore();
   const [plan, setPlan] = useState<LinkedPlan | null>(null);
   const [path, setPath] = useState('board');
   const [showFiles, setShowFiles] = useState(false);
   const [syncState, setSyncState] = useState<PlanSyncState>('synced');
+  const [syncingNow, setSyncingNow] = useState(false);
+  const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [uploading, setUploading] = useState(false);
+  const [noteDialogOpen, setNoteDialogOpen] = useState(false);
+  const [noteTitle, setNoteTitle] = useState('');
+  const [creatingNote, setCreatingNote] = useState(false);
   const [shareDialogOpen, setShareDialogOpen] = useState(false);
   const [shareConfirmStop, setShareConfirmStop] = useState(false);
+  const lastRevisionRef = useRef<number | null>(null);
 
   // Living plan executions & handoff
   const [executions, setExecutions] = useState<PlanExecutionRecord[]>([]);
@@ -148,33 +158,12 @@ function Editor({
     }
   }, [base]);
 
-  const refresh = useCallback(async (): Promise<LinkedPlan | null> => {
-    const generation = ++request.current;
-    try {
-      const data = await apiRequest<LinkedPlan>(base);
-      if (generation !== request.current) return null;
-      setPlan(data);
-      setError('');
-      return data;
-    } catch (cause) {
-      if (generation !== request.current) return null;
-      if (cause instanceof ApiError && [401, 403, 404].includes(cause.status)) {
-        setPlan(null);
-        if (cause.status === 403 || cause.status === 404) {
-          usePlanningStore.getState().clearWorkspaceDrafts(workspaceId, planId);
-        }
-      }
-      setError(cause instanceof Error ? cause.message : t('The shared plan is unavailable.'));
-      return null;
-    }
-  }, [base, workspaceId, planId, t]);
-
   const mirrorCloudToLocal = useCallback(
-    async (data: LinkedPlan, kind: 'board' | 'document', docPath?: string) => {
+    async (data: LinkedPlan, kind: 'board' | 'document' | 'all', docPath?: string) => {
       if (!localPlanId || data.role === 'viewer') return;
       try {
         const localBase = planApi(rawWorkspaceId, localPlanId);
-        if (kind === 'board' && data.board) {
+        if ((kind === 'board' || kind === 'all') && data.board) {
           const localBoardVer = await apiRequest<PlanningBoardVersion | null>(
             boardApi(rawWorkspaceId, localPlanId),
           ).catch(() => null);
@@ -189,20 +178,26 @@ function Editor({
               expectedRevision: localBoardVer?.revision ?? null,
             }),
           });
-        } else if (kind === 'document') {
-          const targetPath = docPath || 'plan.md';
-          const content =
-            targetPath === 'plan.md'
-              ? data.markdown
-              : data.research.find((note) => note.path === targetPath)?.markdown;
-          if (content === undefined) return;
-          const query = new URLSearchParams({ path: targetPath }).toString();
-          const localDoc = await apiRequest<DocumentVersion>(`${localBase}/document?${query}`).catch(() => null);
-          if (localDoc?.content === content) return;
-          await apiRequest(`${localBase}/document?${query}`, {
-            method: 'PUT',
-            body: JSON.stringify({ content, expectedRevision: localDoc?.revision ?? null }),
-          });
+        }
+        if (kind === 'document' || kind === 'all') {
+          const targetPaths =
+            kind === 'all'
+              ? ['plan.md', ...(data.research ?? []).map((note) => note.path)]
+              : [docPath || 'plan.md'];
+          for (const targetPath of targetPaths) {
+            const content =
+              targetPath === 'plan.md'
+                ? data.markdown
+                : data.research.find((note) => note.path === targetPath)?.markdown;
+            if (content === undefined) continue;
+            const query = new URLSearchParams({ path: targetPath }).toString();
+            const localDoc = await apiRequest<DocumentVersion>(`${localBase}/document?${query}`).catch(() => null);
+            if (localDoc?.content === content) continue;
+            await apiRequest(`${localBase}/document?${query}`, {
+              method: 'PUT',
+              body: JSON.stringify({ content, expectedRevision: localDoc?.revision ?? null }),
+            });
+          }
         }
       } catch {
         // Best-effort mirror to local plan so cloud saves never fail on local disk issues
@@ -211,9 +206,43 @@ function Editor({
     [localPlanId, rawWorkspaceId],
   );
 
+  const refresh = useCallback(async (options?: { manual?: boolean; suppressNotice?: boolean }): Promise<LinkedPlan | null> => {
+    const generation = ++request.current;
+    if (options?.manual) setSyncingNow(true);
+    try {
+      const data = await apiRequest<LinkedPlan>(base);
+      if (generation !== request.current) return null;
+      const previousRev = lastRevisionRef.current;
+      lastRevisionRef.current = data.revision;
+      setPlan(data);
+      setError('');
+      if (previousRev !== null && data.revision !== previousRev) {
+        void mirrorCloudToLocal(data, 'all');
+        if (!options?.suppressNotice) {
+          setNotice(t('Synced to latest revision (v{rev}).', { rev: data.revision }));
+        }
+      } else if (options?.manual) {
+        setNotice(t('Already up to date (v{rev}).', { rev: data.revision }));
+      }
+      return data;
+    } catch (cause) {
+      if (generation !== request.current) return null;
+      if (cause instanceof ApiError && [401, 403, 404].includes(cause.status)) {
+        setPlan(null);
+        if (cause.status === 403 || cause.status === 404) {
+          usePlanningStore.getState().clearWorkspaceDrafts(workspaceId, planId);
+        }
+      }
+      setError(cause instanceof Error ? cause.message : t('The shared plan is unavailable.'));
+      return null;
+    } finally {
+      if (options?.manual) setSyncingNow(false);
+    }
+  }, [base, workspaceId, planId, mirrorCloudToLocal, t]);
+
   const handleCloudSaved = useCallback(
     async (kind: 'board' | 'document', docPath?: string) => {
-      const data = await refresh();
+      const data = await refresh({ suppressNotice: true });
       if (data) {
         await mirrorCloudToLocal(data, kind, docPath);
       }
@@ -242,28 +271,37 @@ function Editor({
   }, [refresh, loadExecutions]);
 
   const assets = plan?.assets ?? [];
-  const files: PlanningFile[] = [
-    ...(plan?.research ?? []).map((note) => ({
-      path: note.path,
-      byteSize: note.markdown.length,
-      mimeType: 'text/markdown',
-    })),
-    ...assets,
-  ];
+  const files: PlanningFile[] = plan
+    ? [
+        { path: 'plan.md', byteSize: plan.markdown.length, mimeType: 'text/markdown' },
+        ...(plan.research ?? []).map((note) => ({
+          path: note.path,
+          byteSize: note.markdown.length,
+          mimeType: 'text/markdown',
+        })),
+        ...assets,
+      ]
+    : [];
   const readOnly = plan?.role === 'viewer';
   const planStatus = plan?.status ?? 'draft';
   const open = (next: string) => {
     setPath(next);
   };
 
-  const upload = async (file?: File) => {
-    if (!file || uploading || readOnly) return;
+  const uploadMany = async (incoming: File[]) => {
+    if (!incoming.length || uploading || readOnly) return;
     setUploading(true);
     setError('');
     try {
-      const added = await uploadPlanningMedia(base + '/assets?' + new URLSearchParams({ filename: file.name }), file);
-      await refresh();
-      open(added.path);
+      for (const file of incoming) {
+        await uploadPlanningMedia(base + '/assets?' + new URLSearchParams({ filename: file.name }), file);
+      }
+      await refresh({ suppressNotice: true });
+      setNotice(
+        incoming.length === 1
+          ? t('{count} file saved in this plan.', { count: incoming.length })
+          : t('{count} files saved in this plan.', { count: incoming.length }),
+      );
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : t('The file could not be uploaded.'));
     } finally {
@@ -271,10 +309,43 @@ function Editor({
     }
   };
 
+  const createResearchNote = async () => {
+    if (!noteTitle.trim() || creatingNote || readOnly || !plan) return;
+    setCreatingNote(true);
+    setError('');
+    try {
+      const slug =
+        noteTitle
+          .normalize('NFKD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '')
+          .slice(0, 60) || 'note';
+      const notePath = `research/${slug}-${crypto.randomUUID().slice(0, 8)}.md`;
+      await apiRequest(`${base}/document?path=${encodeURIComponent(notePath)}`, {
+        method: 'PUT',
+        body: JSON.stringify({ content: `# ${noteTitle.trim()}\n\n`, expectedRevision: null }),
+      });
+      setNoteDialogOpen(false);
+      setNoteTitle('');
+      await handleCloudSaved('document', notePath);
+      open(notePath);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : t('Could not create research note.'));
+    } finally {
+      setCreatingNote(false);
+    }
+  };
+
   const leavePlan = async () => {
     try {
       await apiRequest('/planning-shares?' + new URLSearchParams({ id: planId, action: 'leave' }), { method: 'POST' });
-      await apiRequest(base + '/link', { method: 'DELETE' }).catch(() => undefined);
+      if (userId) {
+        await usePlanningStore.getState().unlinkSharedPlan(userId, rawWorkspaceId, planId).catch(() => undefined);
+      } else {
+        await apiRequest(base + '/link', { method: 'DELETE' }).catch(() => undefined);
+      }
       onBack();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : t('Could not leave this plan.'));
@@ -423,9 +494,9 @@ function Editor({
           <div className="min-w-0">
             <h1 className="truncate text-sm font-semibold">{plan?.title ?? t('Shared plan')}</h1>
             {plan && (
-              <span className="mt-0.5 flex items-center gap-1.5 text-[10px] text-muted-foreground">
+              <span className="mt-0.5 flex items-center gap-1.5 text-[10px] tabular-nums text-muted-foreground">
                 <span className={`h-1.5 w-1.5 rounded-full ${planSyncDotClass(syncState)}`} />
-                {t(planSyncLabel(syncState))} · {readOnly ? t('Can view') : plan.role === 'owner' ? t('Owner') : t('Can edit')}
+                {t(planSyncLabel(syncState))} · v{plan.revision} · {readOnly ? t('Can view') : plan.role === 'owner' ? t('Owner') : t('Can edit')}
               </span>
             )}
           </div>
@@ -460,6 +531,23 @@ function Editor({
                 {t('Files')}
               </Button>
             </nav>
+
+            {/* Manual sync button */}
+            <Tooltip delayDuration={300}>
+              <TooltipTrigger asChild>
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  className="h-7 w-7"
+                  disabled={syncingNow}
+                  aria-label={t('Sync now')}
+                  onClick={() => void refresh({ manual: true })}
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${syncingNow ? 'animate-spin' : ''}`} />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">{t('Sync now')}</TooltipContent>
+            </Tooltip>
 
             {/* Share avatar stack / button */}
             <ShareTriggerButton
@@ -512,7 +600,10 @@ function Editor({
                   <>
                     <DropdownMenuItem
                       onSelect={() => {
-                        void apiRequest(base + '/link', { method: 'DELETE' })
+                        const action = userId
+                          ? usePlanningStore.getState().unlinkSharedPlan(userId, rawWorkspaceId, planId)
+                          : apiRequest(base + '/link', { method: 'DELETE' });
+                        void action
                           .then(onBack)
                           .catch((cause) => setError(cause instanceof Error ? cause.message : t('Could not unlink this plan.')));
                       }}
@@ -599,6 +690,14 @@ function Editor({
         </div>
       )}
 
+      {notice && !error && (
+        <div role="status" className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-primary/5 px-5 py-1.5 text-xs text-foreground">
+          <span className="truncate">{notice}</span>
+          <button type="button" aria-label={t('Dismiss message')} className="rounded p-0.5 text-muted-foreground hover:text-foreground" onClick={() => setNotice('')}>
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
       {error && (
         <p role="alert" className="border-b px-5 py-2 text-xs text-destructive">
           {error}
@@ -612,36 +711,6 @@ function Editor({
       )}
       {plan && (
         <div className="flex min-h-0 flex-1">
-          {showFiles && (
-            <aside className="w-64 shrink-0 space-y-2 overflow-y-auto border-r p-3" aria-label={t('Shared files')}>
-              {!readOnly && (
-                <label className="relative flex cursor-pointer items-center gap-2 rounded-md border p-2 text-xs">
-                  <FileUp className="size-4" />
-                  {uploading ? t('Uploading…') : t('Upload attachment')}
-                  <input
-                    aria-label={t('Upload shared attachment')}
-                    type="file"
-                    disabled={uploading}
-                    className="absolute inset-0 cursor-pointer opacity-0"
-                    onChange={(event) => {
-                      void upload(event.target.files?.[0]);
-                      event.target.value = '';
-                    }}
-                  />
-                </label>
-              )}
-              {files.map((file) => (
-                <button
-                  key={file.path}
-                  className="block w-full break-all rounded p-2 text-left text-xs hover:bg-muted"
-                  aria-pressed={path === file.path}
-                  onClick={() => open(file.path)}
-                >
-                  {file.path}
-                </button>
-              ))}
-            </aside>
-          )}
           {path === 'board' ? (
             <PlanningBoardView
               key={plan.role}
@@ -676,6 +745,76 @@ function Editor({
           )}
         </div>
       )}
+
+      {plan && (
+        <PlanningFilesDialog
+          open={showFiles}
+          onOpenChange={setShowFiles}
+          workspaceId={workspaceId}
+          planId={planId}
+          files={files}
+          readOnly={readOnly}
+          pending={uploading}
+          sharedRevision={plan.revision}
+          onUploadFiles={(incoming) => void uploadMany(incoming)}
+          onNewResearchNote={
+            !readOnly
+              ? () => {
+                  setNoteTitle('');
+                  setNoteDialogOpen(true);
+                }
+              : undefined
+          }
+          onOpenDocument={(docPath) => open(docPath)}
+          onFilesMutated={(info) => {
+            if (info?.kind === 'rename' && path === info.oldPath && info.newPath) {
+              setPath(info.newPath);
+            } else if (info?.kind === 'delete' && path === info.oldPath) {
+              setPath('plan.md');
+            }
+            void refresh({ suppressNotice: true });
+          }}
+          onNotice={setNotice}
+        />
+      )}
+
+      <Dialog open={noteDialogOpen} onOpenChange={(next) => !creatingNote && setNoteDialogOpen(next)}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>{t('New research note')}</DialogTitle>
+            <DialogDescription>
+              {t('A Markdown document for sources, comparisons and discoveries.')}
+            </DialogDescription>
+          </DialogHeader>
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              void createResearchNote();
+            }}
+          >
+            <label className="mb-2 block text-xs font-medium" htmlFor="shared-note-title">
+              {t('Title')}
+            </label>
+            <Input
+              id="shared-note-title"
+              autoFocus
+              value={noteTitle}
+              maxLength={200}
+              onChange={(event) => setNoteTitle(event.target.value)}
+              placeholder={t('e.g. Authentication options')}
+            />
+            <DialogFooter className="mt-5">
+              <Button type="button" variant="outline" disabled={creatingNote} onClick={() => setNoteDialogOpen(false)}>
+                {t('Cancel')}
+              </Button>
+              <Button type="submit" disabled={!noteTitle.trim() || creatingNote}>
+                {creatingNote && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+                {t('Create note')}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
 
       {/* Put plan to work dialog */}
       <Dialog open={executionOpen} onOpenChange={(isOpen) => !handoffPending && setExecutionOpen(isOpen)}>

@@ -52,6 +52,18 @@ export interface PlanningDocument {
   createdAt: string; updatedAt: string; pinned: boolean; archivedAt: string | null;
 }
 export interface PlanningFile { path: string; byteSize: number; mimeType: string }
+export interface LinkedSharedPlanSummary {
+  id: string;
+  title: string;
+  status?: 'draft' | 'ready';
+  role: 'owner' | 'editor' | 'viewer';
+  revision?: number;
+  updatedAt?: string;
+  pending?: boolean;
+  localPlanId?: string | null;
+  memberCount?: number;
+  memberPreview?: Array<{ email: string; name?: string | null; avatarUrl?: string | null }>;
+}
 export interface DocumentVersion { path: string; content: string; revision: string }
 export interface PlanningDraft { content: string; baseContent: string; baseRevision: string }
 export interface PlanningSource { workspaceId: string; planId: string; executionId: string; snapshotPath: string }
@@ -192,9 +204,32 @@ export async function patchPlanBoard(
     body: JSON.stringify(payload),
   });
 }
+export async function renamePlanFile(
+  workspaceId: string,
+  planId: string,
+  payload: { fromPath: string; toPath: string; expectedRevision?: string | null },
+): Promise<{ oldPath: string; newPath: string; file: PlanningFile; updatedReferences?: { board: boolean; documents: string[] }; revision?: string }> {
+  return apiRequest(`${planApi(workspaceId, planId)}/files/rename`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+export async function deletePlanFile(
+  workspaceId: string,
+  planId: string,
+  filePath: string,
+  expectedRevision?: string | null,
+): Promise<{ deleted: true; path: string; updatedBoard?: boolean; revision?: string }> {
+  const query = new URLSearchParams({ path: filePath });
+  if (expectedRevision) query.set('expectedRevision', expectedRevision);
+  return apiRequest(`${planApi(workspaceId, planId)}/files?${query.toString()}`, {
+    method: 'DELETE',
+  });
+}
 export const documentKey = (workspaceId: string, planId: string, path: string) => JSON.stringify([workspaceId, planId, path]);
 interface PlanningState {
   plans: Record<string, PlanningDocument[]>;
+  linkedPlans: Record<string, LinkedSharedPlanSummary[]>;
   activeByWorkspace: Record<string, string | null>;
   linkedPlanByWorkspace: Record<string, string | null>;
   groups: Record<string, boolean>;
@@ -223,6 +258,9 @@ interface PlanningState {
   prepareHandoff(fingerprint: string): string;
   acknowledgeHandoff(fingerprint: string, id: string): void;
   refresh(workspaceId: string): Promise<void>;
+  refreshLinked(userId: string | undefined, workspaceId: string): Promise<LinkedSharedPlanSummary[]>;
+  linkSharedPlan(userId: string, workspaceId: string, sharedPlanId: string, localPlanId?: string | null): Promise<void>;
+  unlinkSharedPlan(userId: string, workspaceId: string, sharedPlanId: string): Promise<void>;
   create(workspaceId: string, title: string, content?: string): Promise<PlanningDocument>;
   update(workspaceId: string, planId: string, patch: Partial<PlanningDocument>): Promise<void>;
   remove(workspaceId: string, planId: string): Promise<void>;
@@ -277,14 +315,16 @@ function createDebouncedPlanningStorage(): StateStorage {
 }
 
 const generations = new Map<string, number>();
+const linkedGenerations = new Map<string, number>();
 export const usePlanningStore = create<PlanningState>()(persist((set, get) => ({
-  plans: {}, activeByWorkspace: {}, linkedPlanByWorkspace: {}, groups: {}, widths: {}, navWidths: {}, chatHidden: {}, drafts: {}, sources: {}, handoffIds: {}, locations: {}, errors: {}, loading: {}, creating: false,
+  plans: {}, linkedPlans: {}, activeByWorkspace: {}, linkedPlanByWorkspace: {}, groups: {}, widths: {}, navWidths: {}, chatHidden: {}, drafts: {}, sources: {}, handoffIds: {}, locations: {}, errors: {}, loading: {}, creating: false,
   setCreating: creating => set({ creating }),
   select: (workspaceId, planId) => set(state => ({
     activeByWorkspace: { ...state.activeByWorkspace, [workspaceId]: planId },
     linkedPlanByWorkspace: { ...state.linkedPlanByWorkspace, [workspaceId]: null },
   })),
   selectLinkedPlan: (workspaceId, sharedPlanId) => set(state => ({
+    activeByWorkspace: sharedPlanId ? { ...state.activeByWorkspace, [workspaceId]: null } : state.activeByWorkspace,
     linkedPlanByWorkspace: { ...state.linkedPlanByWorkspace, [workspaceId]: sharedPlanId },
   })),
   toggleGroup: (workspaceId, group) => set(state => { const key = `${workspaceId}:${group}`; return { groups: { ...state.groups, [key]: !state.groups[key] } }; }),
@@ -325,6 +365,44 @@ export const usePlanningStore = create<PlanningState>()(persist((set, get) => ({
     } catch (error) {
       if (generations.get(workspaceId) === generation) set(state => ({ errors: { ...state.errors, [workspaceId]: error instanceof Error ? error.message : 'Could not load plans.' }, loading: { ...state.loading, [workspaceId]: false } }));
     }
+  },
+  refreshLinked: async (userId, workspaceId) => {
+    const generation = (linkedGenerations.get(workspaceId) || 0) + 1;
+    linkedGenerations.set(workspaceId, generation);
+    if (!userId) {
+      set(state => ({ linkedPlans: { ...state.linkedPlans, [workspaceId]: [] } }));
+      return [];
+    }
+    try {
+      const linked = await apiRequest<LinkedSharedPlanSummary[]>(planApi(sharedPlanningWorkspace(userId, workspaceId)));
+      if (linkedGenerations.get(workspaceId) !== generation) return get().linkedPlans[workspaceId] || [];
+      const list = Array.isArray(linked) ? linked : [];
+      set(state => ({ linkedPlans: { ...state.linkedPlans, [workspaceId]: list } }));
+      return list;
+    } catch {
+      return get().linkedPlans[workspaceId] || [];
+    }
+  },
+  linkSharedPlan: async (userId, workspaceId, sharedPlanId, localPlanId) => {
+    await apiRequest(planApi(sharedPlanningWorkspace(userId, workspaceId), sharedPlanId) + '/link', {
+      method: 'POST',
+      ...(localPlanId ? { body: JSON.stringify({ localPlanId }) } : {}),
+    });
+    await get().refreshLinked(userId, workspaceId);
+  },
+  unlinkSharedPlan: async (userId, workspaceId, sharedPlanId) => {
+    await apiRequest(planApi(sharedPlanningWorkspace(userId, workspaceId), sharedPlanId) + '/link', {
+      method: 'DELETE',
+    });
+    set(state => ({
+      linkedPlans: {
+        ...state.linkedPlans,
+        [workspaceId]: (state.linkedPlans[workspaceId] || []).filter(item => item.id !== sharedPlanId),
+      },
+      linkedPlanByWorkspace: state.linkedPlanByWorkspace[workspaceId] === sharedPlanId
+        ? { ...state.linkedPlanByWorkspace, [workspaceId]: null }
+        : state.linkedPlanByWorkspace,
+    }));
   },
   create: async (workspaceId, title, content) => {
     const plan = await apiRequest<PlanningDocument>(`${planApi(workspaceId)}${content === undefined ? '' : '/import'}`, { method: 'POST', body: JSON.stringify({ id: crypto.randomUUID(), title, ...(content === undefined ? {} : { content }) }) });

@@ -329,3 +329,104 @@ test('DELETE /plans/:planId requires archivedAt, cancels chat, removes files, an
   assert.equal((await request(base)).status, 404);
   assert.equal((await fetch(`${origin}${grant.url}`)).status, 401);
 });
+
+test('POST /files/rename and DELETE /files update board/doc references, revoke grants, and protect plan.md', async (t) => {
+  const { store, origin, base, request } = await fixture(t, 4096);
+  const pngBytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82]);
+  const asset = await store.importAsset('one', 'plan-one', {
+    filename: 'hero-old.png',
+    mimeType: 'image/png',
+    stream: Readable.from([pngBytes]),
+  });
+  store.writeDocument('one', 'plan-one', {
+    path: 'research/notes-old.md',
+    content: '# Notes\n\n![hero](assets/hero-old.png)\n',
+    expectedRevision: null,
+  });
+  const doc0 = store.readDocument('one', 'plan-one', 'plan.md');
+  store.writeDocument('one', 'plan-one', {
+    path: 'plan.md',
+    content: '# Plan\n\n![hero](assets/hero-old.png)\n[notes](research/notes-old.md)\n',
+    expectedRevision: doc0.revision,
+  });
+  const board0 = store.readBoard('one', 'plan-one')!;
+  store.writeBoard('one', 'plan-one', {
+    expectedRevision: board0.revision,
+    board: {
+      schemaVersion: 1,
+      planId: 'plan-one',
+      updatedAt: '',
+      cover: asset.path,
+      sections: [{
+        id: 's1',
+        title: 'S1',
+        kind: 'gallery',
+        cover: asset.path,
+        items: [{ id: 'i1', title: 'Item', media: [{ path: asset.path }] }],
+      }],
+    },
+  });
+
+  // Issue media grant before rename
+  const grantRes = await request(`${base}/media-grant`, jsonBody({ path: asset.path }));
+  assert.equal(grantRes.status, 200);
+  const grant = await grantRes.json() as { url: string };
+
+  // Protecting plan.md from rename/delete
+  assert.equal((await request(`${base}/files/rename`, jsonBody({ fromPath: 'plan.md', toPath: 'research/plan.md' }))).status, 400);
+  assert.equal((await request(`${base}/files?path=plan.md`, { method: 'DELETE' })).status, 400);
+
+  // Cross-folder rename rejected
+  assert.equal((await request(`${base}/files/rename`, jsonBody({ fromPath: 'assets/hero-old.png', toPath: 'research/hero.md' }))).status, 400);
+
+  // Rename asset -> updates board cover/media, updates plan.md & research doc links, revokes old grant
+  const renameAssetRes = await request(`${base}/files/rename`, jsonBody({
+    fromPath: 'assets/hero-old.png',
+    toPath: 'assets/hero-renamed.png',
+  }));
+  assert.equal(renameAssetRes.status, 200);
+  const renameAssetBody = await renameAssetRes.json() as any;
+  assert.equal(renameAssetBody.newPath, 'assets/hero-renamed.png');
+  assert.equal(renameAssetBody.updatedReferences.board, true);
+  assert(renameAssetBody.updatedReferences.documents.includes('plan.md'));
+  assert(renameAssetBody.updatedReferences.documents.includes('research/notes-old.md'));
+  assert.equal((await fetch(`${origin}${grant.url}`)).status, 401);
+
+  const boardAfterRename = store.readBoard('one', 'plan-one')!.board;
+  assert.equal(boardAfterRename.cover, 'assets/hero-renamed.png');
+  assert.equal(boardAfterRename.sections[0].cover, 'assets/hero-renamed.png');
+  assert.equal(boardAfterRename.sections[0].items?.[0].media?.[0].path, 'assets/hero-renamed.png');
+
+  // Rename research note
+  const renameNoteRes = await request(`${base}/files/rename`, jsonBody({
+    fromPath: 'research/notes-old.md',
+    toPath: 'research/notes-new.md',
+  }));
+  assert.equal(renameNoteRes.status, 200);
+  assert.match(store.readDocument('one', 'plan-one', 'plan.md').content, /research\/notes-new\.md/);
+
+  // Collision check
+  store.writeDocument('one', 'plan-one', { path: 'research/other.md', content: '# Other', expectedRevision: null });
+  assert.equal((await request(`${base}/files/rename`, jsonBody({
+    fromPath: 'research/notes-new.md',
+    toPath: 'research/other.md',
+  }))).status, 409);
+
+  // Delete renamed asset -> removes file and cleans board cover/media
+  const deleteAssetRes = await request(`${base}/files?path=${encodeURIComponent('assets/hero-renamed.png')}`, { method: 'DELETE' });
+  assert.equal(deleteAssetRes.status, 200);
+  const deleteAssetBody = await deleteAssetRes.json() as any;
+  assert.equal(deleteAssetBody.deleted, true);
+  assert.equal(deleteAssetBody.updatedBoard, true);
+  const boardAfterDelete = store.readBoard('one', 'plan-one')!.board;
+  assert.equal(boardAfterDelete.cover, undefined);
+  assert.equal(boardAfterDelete.sections[0].items?.[0].media, undefined);
+
+  // Delete research note
+  const deleteNoteRes = await request(`${base}/files?path=${encodeURIComponent('research/notes-new.md')}`, { method: 'DELETE' });
+  assert.equal(deleteNoteRes.status, 200);
+  const remaining = store.listFiles('one', 'plan-one').map((f) => f.path);
+  assert(!remaining.includes('assets/hero-renamed.png'));
+  assert(!remaining.includes('research/notes-new.md'));
+  assert(remaining.includes('plan.md'));
+});

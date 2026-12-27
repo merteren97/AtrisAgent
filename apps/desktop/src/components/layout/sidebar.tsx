@@ -223,12 +223,16 @@ export function Sidebar() {
   const planning = usePlanningStore(useShallow((state) => ({
     groups: state.groups,
     plans: state.plans,
+    linkedPlans: state.linkedPlans,
     activeByWorkspace: state.activeByWorkspace,
+    linkedPlanByWorkspace: state.linkedPlanByWorkspace,
     errors: state.errors,
     toggleGroup: state.toggleGroup,
     select: state.select,
+    selectLinkedPlan: state.selectLinkedPlan,
     setCreating: state.setCreating,
     refresh: state.refresh,
+    refreshLinked: state.refreshLinked,
   })));
   const manualActivity = useManualActivity(state => state.agents);
   const { theme, resolvedTheme, setTheme } = useTheme();
@@ -344,7 +348,8 @@ export function Sidebar() {
   useEffect(() => {
     if (activeWorkspaceId) void useManualStore.getState().refresh(activeWorkspaceId);
     if (activeWorkspaceId) void usePlanningStore.getState().refresh(activeWorkspaceId);
-  }, [activeWorkspaceId]);
+    if (activeWorkspaceId) void usePlanningStore.getState().refreshLinked(session.user?.id, activeWorkspaceId);
+  }, [activeWorkspaceId, session.user?.id]);
 
   useEffect(() => {
     if (!activeWorkspaceId) {
@@ -1141,15 +1146,95 @@ export function Sidebar() {
                     );
                   })}
                   </div>
-                  <div className="mb-1 mt-3 flex h-7 items-center justify-between px-2">
-                    <div className="flex min-w-0 items-center gap-1"><button type="button" aria-label={t('Toggle planning group')} aria-expanded={!planning.groups[`${workspace.id}:planning`]} aria-controls={`planning-group-${workspace.id}`} className="rounded p-0.5 text-sidebar-muted focus-visible:ring-2 focus-visible:ring-ring" onClick={() => planning.toggleGroup(workspace.id, 'planning')}><ChevronRight className={`h-3 w-3 transition-transform ${planning.groups[`${workspace.id}:planning`] ? '' : 'rotate-90'}`} /></button><button type="button" className="navigation-section-title rounded focus-visible:ring-2 focus-visible:ring-ring" onClick={() => { planning.select(workspace.id, null); manual.setMode('planning'); setActiveView('chat'); }}><BookOpen className="h-3.5 w-3.5 text-primary" />{t('Planning')} <span className="font-normal tabular-nums">{(planning.plans[workspace.id] || []).filter(plan => !plan.archivedAt).length}</span></button></div>
-                    <button type="button" aria-label={t('New plan')} className="rounded p-1 text-sidebar-muted hover:bg-sidebar-accent hover:text-sidebar-foreground" onClick={() => { manual.setMode('planning'); planning.setCreating(true); setActiveView('chat'); }}><Plus className="h-3 w-3" /></button>
-                  </div>
-                  <div id={`planning-group-${workspace.id}`} hidden={Boolean(planning.groups[`${workspace.id}:planning`])}>
-                    {(planning.plans[workspace.id] || []).filter(plan => !plan.archivedAt).sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt)).slice(0, 8).map(plan => <button type="button" key={plan.id} aria-current={manual.mode === 'planning' && planning.activeByWorkspace[workspace.id] === plan.id ? 'page' : undefined} className={`mb-0.5 flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-xs transition-colors hover:bg-sidebar-accent ${manual.mode === 'planning' && planning.activeByWorkspace[workspace.id] === plan.id ? 'bg-primary/10 text-sidebar-foreground' : 'text-sidebar-muted'}`} onClick={() => { planning.select(workspace.id, plan.id); manual.setMode('planning'); setActiveView('chat'); }}><FileText className="h-3.5 w-3.5 shrink-0" /><span className="min-w-0 flex-1 truncate text-left">{plan.title}</span>{plan.status === 'ready' && <Check className="h-3 w-3 shrink-0 text-primary" />}</button>)}
-                    <button type="button" className="w-full rounded-md px-3 py-2 text-left text-[11px] text-sidebar-muted hover:text-sidebar-foreground" onClick={() => { planning.select(workspace.id, null); manual.setMode('planning'); setActiveView('chat'); }}>{t('All plans…')}</button>
-                    {planning.errors[workspace.id] && <button className="px-3 py-1 text-left text-[11px] text-destructive" onClick={() => void planning.refresh(workspace.id)}>{t('Plans unavailable · Retry')}</button>}
-                  </div>
+                  {(() => {
+                    const localPlans = (planning.plans[workspace.id] || [])
+                      .filter(plan => !plan.archivedAt)
+                      .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt));
+                    const wsLinked = planning.linkedPlans[workspace.id] || [];
+                    const linkedByLocal = new Map(
+                      wsLinked.filter(item => item.localPlanId).map(item => [item.localPlanId!, item]),
+                    );
+                    const localIds = new Set(localPlans.map(plan => plan.id));
+                    const standaloneLinked = wsLinked.filter(item => !item.localPlanId || !localIds.has(item.localPlanId));
+                    const totalPlanCount = localPlans.length + standaloneLinked.length;
+                    const activeLinkedId = planning.linkedPlanByWorkspace[workspace.id];
+                    const activeLocalId = planning.activeByWorkspace[workspace.id];
+                    return (
+                      <>
+                        <div className="mb-1 mt-3 flex h-7 items-center justify-between px-2">
+                          <div className="flex min-w-0 items-center gap-1">
+                            <button type="button" aria-label={t('Toggle planning group')} aria-expanded={!planning.groups[`${workspace.id}:planning`]} aria-controls={`planning-group-${workspace.id}`} className="rounded p-0.5 text-sidebar-muted focus-visible:ring-2 focus-visible:ring-ring" onClick={() => planning.toggleGroup(workspace.id, 'planning')}>
+                              <ChevronRight className={`h-3 w-3 transition-transform ${planning.groups[`${workspace.id}:planning`] ? '' : 'rotate-90'}`} />
+                            </button>
+                            <button type="button" className="navigation-section-title rounded focus-visible:ring-2 focus-visible:ring-ring" onClick={() => { planning.select(workspace.id, null); manual.setMode('planning'); setActiveView('chat'); }}>
+                              <BookOpen className="h-3.5 w-3.5 text-primary" />
+                              {t('Planning')} <span className="font-normal tabular-nums">{totalPlanCount}</span>
+                            </button>
+                          </div>
+                          <button type="button" aria-label={t('New plan')} className="rounded p-1 text-sidebar-muted hover:bg-sidebar-accent hover:text-sidebar-foreground" onClick={() => { manual.setMode('planning'); planning.setCreating(true); setActiveView('chat'); }}>
+                            <Plus className="h-3 w-3" />
+                          </button>
+                        </div>
+                        <div id={`planning-group-${workspace.id}`} hidden={Boolean(planning.groups[`${workspace.id}:planning`])}>
+                          {standaloneLinked.slice(0, 6).map(shared => {
+                            const isActive = manual.mode === 'planning' && activeLinkedId === shared.id;
+                            return (
+                              <button
+                                type="button"
+                                key={`shared:${shared.id}`}
+                                aria-current={isActive ? 'page' : undefined}
+                                title={`${shared.title} · ${t('Shared plan')}${shared.revision ? ` (v${shared.revision})` : ''}`}
+                                className={`mb-0.5 flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-xs transition-colors hover:bg-sidebar-accent ${isActive ? 'bg-primary/10 text-sidebar-foreground' : 'text-sidebar-muted'}`}
+                                onClick={() => {
+                                  planning.selectLinkedPlan(workspace.id, shared.id);
+                                  manual.setMode('planning');
+                                  setActiveView('chat');
+                                }}
+                              >
+                                <UsersRound className="h-3.5 w-3.5 shrink-0 text-primary" />
+                                <span className="min-w-0 flex-1 truncate text-left">{shared.title}</span>
+                                {shared.revision != null && (
+                                  <span className="shrink-0 rounded bg-primary/10 px-1 py-px text-[9px] font-medium tabular-nums text-primary">
+                                    v{shared.revision}
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                          {localPlans.slice(0, Math.max(2, 8 - Math.min(standaloneLinked.length, 6))).map(plan => {
+                            const linked = linkedByLocal.get(plan.id);
+                            const isActive = manual.mode === 'planning' && (linked ? activeLinkedId === linked.id : (!activeLinkedId && activeLocalId === plan.id));
+                            return (
+                              <button
+                                type="button"
+                                key={plan.id}
+                                aria-current={isActive ? 'page' : undefined}
+                                className={`mb-0.5 flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-xs transition-colors hover:bg-sidebar-accent ${isActive ? 'bg-primary/10 text-sidebar-foreground' : 'text-sidebar-muted'}`}
+                                onClick={() => {
+                                  if (linked) planning.selectLinkedPlan(workspace.id, linked.id);
+                                  else planning.select(workspace.id, plan.id);
+                                  manual.setMode('planning');
+                                  setActiveView('chat');
+                                }}
+                              >
+                                {linked ? <UsersRound className="h-3.5 w-3.5 shrink-0 text-primary" /> : <FileText className="h-3.5 w-3.5 shrink-0" />}
+                                <span className="min-w-0 flex-1 truncate text-left">{plan.title}</span>
+                                {linked?.revision != null ? (
+                                  <span className="shrink-0 rounded bg-primary/10 px-1 py-px text-[9px] font-medium tabular-nums text-primary">
+                                    v{linked.revision}
+                                  </span>
+                                ) : plan.status === 'ready' ? (
+                                  <Check className="h-3 w-3 shrink-0 text-primary" />
+                                ) : null}
+                              </button>
+                            );
+                          })}
+                          <button type="button" className="w-full rounded-md px-3 py-2 text-left text-[11px] text-sidebar-muted hover:text-sidebar-foreground" onClick={() => { planning.select(workspace.id, null); manual.setMode('planning'); setActiveView('chat'); }}>{t('All plans…')}</button>
+                          {planning.errors[workspace.id] && <button className="px-3 py-1 text-left text-[11px] text-destructive" onClick={() => void planning.refresh(workspace.id)}>{t('Plans unavailable · Retry')}</button>}
+                        </div>
+                      </>
+                    );
+                  })()}
                 </div>
               )}
             </div>
