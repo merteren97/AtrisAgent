@@ -7,6 +7,8 @@ import { useI18n } from '@/stores/language-store';
 import { apiRequest } from '@/lib/api-client';
 import { isTauriRuntime } from '@/lib/secure-storage';
 import { getPlanningMediaGrant, invalidatePlanningMediaGrant } from '@/lib/planning-media-cache';
+import { sharedPlanningMedia } from '@/lib/planning-share-media';
+import { isSharedPlanningWorkspace, usePlanningStore } from '@/stores/planning-store';
 
 export interface ChatImageItem {
   name: string;
@@ -182,6 +184,9 @@ export function ChatImageThumbnail({
   const [open, setOpen] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
   const retriedOnError = useRef(false);
+  const sharedMediaVersion = usePlanningStore((state) =>
+    planId && isSharedPlanningWorkspace(workspaceId) ? (state.sharedMediaVersion[planId] ?? 0) : 0,
+  );
   const activeWorkspace = useWorkspaceStore((s) => s.workspaces.find((w) => w.id === s.activeWorkspaceId));
   const effectiveCwd = cwd || activeWorkspace?.path || '';
 
@@ -213,8 +218,29 @@ export function ChatImageThumbnail({
         });
     };
 
-    // If it's a planning asset and planning credentials are provided, use shared planning media-grant cache
+    // If it's a planning asset and planning credentials are provided, use shared planning media or media-grant cache
     const planningPath = extractPlanningAssetPath(image.path);
+
+    if (workspaceId && planId && planningPath && isSharedPlanningWorkspace(workspaceId)) {
+      if (/^assets\//i.test(planningPath)) {
+        void sharedPlanningMedia(planId, planningPath)
+          .then((blob) => {
+            if (!active) return;
+            objectUrl = URL.createObjectURL(blob);
+            setUrl(objectUrl);
+            setError(false);
+          })
+          .catch(() => {
+            if (active) setError(true);
+          });
+      } else {
+        setError(true);
+      }
+      return () => {
+        active = false;
+        if (objectUrl) URL.revokeObjectURL(objectUrl);
+      };
+    }
 
     if (workspaceId && planId && planningPath) {
       void getPlanningMediaGrant(workspaceId, planId, planningPath, retryCount > 0)
@@ -240,7 +266,7 @@ export function ChatImageThumbnail({
       active = false;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [effectiveCwd, image.path, workspaceId, planId, retryCount]);
+  }, [effectiveCwd, image.path, workspaceId, planId, retryCount, sharedMediaVersion]);
 
   return (
     <>

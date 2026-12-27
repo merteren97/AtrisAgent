@@ -12,12 +12,19 @@ import {
   boardApi,
   planApi,
   sharedPlanningWorkspace,
+  usePlanningStore,
   type DocumentVersion,
   type PlanningBoard,
   type PlanningBoardVersion,
   type PlanningFile,
 } from '@/stores/planning-store';
-import { flattenBoard } from './planning-board-model';
+import {
+  boardAttachments,
+  collectPlanReferencedAssets,
+  extractMarkdownResearchPaths,
+  matchLocalAssets,
+  selectAssetsWithinSharedQuota,
+} from './planning-asset-refs';
 import { t as translateGlobal, useI18n } from '@/stores/language-store';
 
 export type ShareAccess = 'viewer' | 'editor';
@@ -96,21 +103,6 @@ function shareRequest<T>(query: Record<string, string> = {}, method = 'GET', bod
     method,
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
-}
-
-function boardAttachments(board: PlanningBoard | null): string[] {
-  if (!board) return [];
-  const refs = new Set<string>();
-  if (board.cover) refs.add(board.cover);
-  for (const { section, item } of flattenBoard(board.sections)) {
-    if (section.cover) refs.add(section.cover);
-    for (const media of item?.media ?? []) refs.add(media.path);
-    if (item?.compare) {
-      refs.add(item.compare.before);
-      refs.add(item.compare.after);
-    }
-  }
-  return [...refs];
 }
 
 function portableBoard(board: PlanningBoard) {
@@ -464,7 +456,7 @@ export function PlanShareDialog({
       apiRequest<PlanningFile[]>(endpoint + '/files'),
       apiRequest<PlanningBoardVersion | null>(boardApi(source.workspaceId, source.id)),
     ])
-      .then(([doc, files, boardVersion]) => {
+      .then(async ([doc, files, boardVersion]) => {
         if (cancelled) return;
         setLocalMarkdown(doc.content);
         const board = boardVersion?.board ?? null;
@@ -474,8 +466,35 @@ export function PlanShareDialog({
         const notes = files.filter((f) => f.path.startsWith('research/') && /\.md$/i.test(f.path));
         setLocalAssets(assets);
         setLocalResearch(notes);
-        setSelectedAssets(boardAttachments(board));
-        setSelectedNotePaths([]);
+
+        // Pre-select research notes referenced in plan.md (within the 1 MiB text budget)
+        const referencedNoteSet = new Set(extractMarkdownResearchPaths('plan.md', doc.content));
+        const preselectedNotes: ResearchNote[] = [];
+        const preselectedNotePaths: string[] = [];
+        for (const note of notes.slice(0, 32)) {
+          if (!referencedNoteSet.has(note.path)) continue;
+          try {
+            const loaded = await apiRequest<DocumentVersion>(
+              endpoint + '/document?' + new URLSearchParams({ path: note.path }),
+            );
+            if (cancelled) return;
+            const candidate = [...preselectedNotes, { path: note.path, markdown: loaded.content }];
+            if (textBytes(doc.content, candidate) <= MAX_TEXT_BYTES) {
+              preselectedNotes.push({ path: note.path, markdown: loaded.content });
+              preselectedNotePaths.push(note.path);
+            }
+          } catch {
+            // Skip unreadable local notes
+          }
+        }
+        if (cancelled) return;
+
+        // Pre-select all referenced assets from board, plan.md, and pre-selected research notes
+        const referencedAssetPaths = collectPlanReferencedAssets(board, doc.content, preselectedNotes);
+        const matchedAssets = matchLocalAssets(referencedAssetPaths, assets);
+        const { eligible } = selectAssetsWithinSharedQuota(matchedAssets);
+        setSelectedAssets(eligible.map((f) => f.path));
+        setSelectedNotePaths(preselectedNotePaths);
       })
       .catch((cause) => {
         if (!cancelled) setError(errorMessage(cause));
@@ -610,14 +629,15 @@ export function PlanShareDialog({
       throw new Error(t('Shared Markdown is limited to 1 MiB per plan.'));
     }
 
-    // Upload any missing board-referenced assets
+    // Upload any missing assets referenced by board, plan.md, or research notes
     const remoteAssets = remote.assets ?? [];
     const existingRemotePaths = new Set(remoteAssets.map((a) => a.path));
-    const missingAssets = boardAttachments(board).filter(
-      (assetPath) => !existingRemotePaths.has(assetPath) && assets.some((f) => f.path === assetPath),
-    );
-    if (missingAssets.length > 0) {
-      const missingMeta = assets.filter((f) => missingAssets.includes(f.path));
+    const referencedAssets = collectPlanReferencedAssets(board, markdown, notes);
+    const missingMeta = matchLocalAssets(
+      referencedAssets.filter((assetPath) => !existingRemotePaths.has(assetPath)),
+      assets,
+    ).filter((file) => !existingRemotePaths.has(file.path));
+    if (missingMeta.length > 0) {
       if (missingMeta.some((f) => f.byteSize > 8 * 1024 * 1024)) {
         throw new Error(t('Each shared attachment can be up to 8 MiB.'));
       }
@@ -627,9 +647,10 @@ export function PlanShareDialog({
       if (totalCount > 64 || totalBytes > 32 * 1024 * 1024) {
         throw new Error(t('A shared plan can have up to 64 attachments and 32 MiB of files.'));
       }
-      for (const assetPath of missingAssets) {
-        await publishPlanningMedia(targetPlanId, assetPath, endpoint, token);
+      for (const file of missingMeta) {
+        await publishPlanningMedia(targetPlanId, file.path, endpoint, token);
       }
+      usePlanningStore.getState().bumpSharedMediaVersion(targetPlanId);
       remote = await shareRequest<SharedDoc>({ id: targetPlanId });
     }
 
@@ -648,12 +669,51 @@ export function PlanShareDialog({
     onSynced?.();
   };
 
+  const syncMissingLocalAssets = async (targetPlanId: string): Promise<void> => {
+    if (!source || !userId) return;
+    if (getAuthToken() !== token) throw new Error(t('Your AtrisHub session changed.'));
+    const endpoint = planApi(source.workspaceId, source.id);
+    const [remote, files] = await Promise.all([
+      shareRequest<SharedDoc>({ id: targetPlanId }),
+      apiRequest<PlanningFile[]>(endpoint + '/files'),
+    ]);
+    const localAssetFiles = files.filter((f) => f.path.startsWith('assets/'));
+    const remoteAssets = remote.assets ?? [];
+    const existingRemotePaths = new Set(remoteAssets.map((a) => a.path));
+    const referencedAssets = collectPlanReferencedAssets(remote.board, remote.markdown, remote.research ?? []);
+    const missingMeta = matchLocalAssets(
+      referencedAssets.filter((assetPath) => !existingRemotePaths.has(assetPath)),
+      localAssetFiles,
+    ).filter((file) => !existingRemotePaths.has(file.path));
+
+    if (missingMeta.length > 0) {
+      const { eligible, skippedOversize, skippedQuota } = selectAssetsWithinSharedQuota(missingMeta, remoteAssets);
+      for (const file of eligible) {
+        await publishPlanningMedia(targetPlanId, file.path, endpoint, token);
+      }
+      if (eligible.length > 0) {
+        usePlanningStore.getState().bumpSharedMediaVersion(targetPlanId);
+      }
+      if (skippedOversize.length > 0 && eligible.length === 0) {
+        throw new Error(t('Each shared attachment can be up to 8 MiB.'));
+      }
+      if (skippedQuota.length > 0 && eligible.length === 0) {
+        throw new Error(t('A shared plan can have up to 64 attachments and 32 MiB of files.'));
+      }
+    }
+    onSynced?.();
+  };
+
   const handleManualSync = async () => {
     if (!sharedPlanId || !source || busy || syncState === 'syncing') return;
     setSyncState('syncing');
     setError('');
     try {
-      await syncLocalToShared(sharedPlanId);
+      if (origin === 'shared') {
+        await syncMissingLocalAssets(sharedPlanId);
+      } else {
+        await syncLocalToShared(sharedPlanId);
+      }
       setSyncState('synced');
     } catch (cause) {
       setSyncState('error');
@@ -939,15 +999,21 @@ export function PlanShareDialog({
           </span>
         </div>
 
-        {/* Manual sync bar for owners viewing an already-linked local plan */}
-        {isOwner && sharedPlanId && source && origin === 'local' && (
+        {/* Manual sync bar for owners viewing an already-linked local or shared plan */}
+        {isOwner && sharedPlanId && source && (
           <div className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-background px-3 py-2 text-xs">
             <span className="min-w-0 text-muted-foreground">
               {syncState === 'syncing'
-                ? t('Syncing local changes…')
+                ? origin === 'shared'
+                  ? t('Syncing local attachments…')
+                  : t('Syncing local changes…')
                 : syncState === 'synced'
-                  ? t('Local changes synced to AtrisHub.')
-                  : t('Local edits are not pushed automatically to the shared copy.')}
+                  ? origin === 'shared'
+                    ? t('Local attachments synced to AtrisHub.')
+                    : t('Local changes synced to AtrisHub.')
+                  : origin === 'shared'
+                    ? t('Upload any missing local images referenced in this plan.')
+                    : t('Local edits are not pushed automatically to the shared copy.')}
             </span>
             <Button
               type="button"
@@ -964,7 +1030,7 @@ export function PlanShareDialog({
               ) : (
                 <RefreshCw className="h-3 w-3" />
               )}
-              {t('Sync local changes now')}
+              {origin === 'shared' ? t('Sync local media') : t('Sync local changes now')}
             </Button>
           </div>
         )}

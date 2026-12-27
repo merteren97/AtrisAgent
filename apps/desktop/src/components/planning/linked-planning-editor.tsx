@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
   ArrowLeft,
@@ -21,7 +21,8 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { ApiError, apiRequest } from '@/lib/api-client';
 import { useAuthSession } from '@/lib/auth-session';
-import { uploadPlanningMedia } from '@/lib/planning-share-media';
+import { publishPlanningMedia, uploadPlanningMedia } from '@/lib/planning-share-media';
+import { getAuthToken } from '@/lib/token-provider';
 import { isTauriRuntime } from '@/lib/secure-storage';
 import { useAccountStore } from '@/stores/account-store';
 import { supportsChat, useManualStore, type ManualAgent, type ManualConversation } from '@/stores/manual-store';
@@ -44,6 +45,7 @@ import {
   type PlanningSource,
 } from '@/stores/planning-store';
 import { PlanningBoardView } from './planning-board';
+import { collectPlanReferencedAssets, matchLocalAssets, selectAssetsWithinSharedQuota } from './planning-asset-refs';
 import { PlanningDocumentEditor } from './planning-document';
 import { PlanningFilesDialog } from './planning-files-dialog';
 import { PlanningMedia } from './planning-media';
@@ -131,6 +133,8 @@ function Editor({
   const [shareDialogOpen, setShareDialogOpen] = useState(false);
   const [shareConfirmStop, setShareConfirmStop] = useState(false);
   const lastRevisionRef = useRef<number | null>(null);
+  const syncedMissingAssetsKeyRef = useRef('');
+  const syncingMissingAssetsRef = useRef(false);
 
   // Living plan executions & handoff
   const [executions, setExecutions] = useState<PlanExecutionRecord[]>([]);
@@ -271,6 +275,70 @@ function Editor({
   }, [refresh, loadExecutions]);
 
   const assets = plan?.assets ?? [];
+  const missingReferencedAssets = useMemo(() => {
+    if (!plan) return [];
+    const existing = new Set((plan.assets ?? []).map((item) => item.path));
+    return collectPlanReferencedAssets(plan.board, plan.markdown, plan.research ?? []).filter(
+      (assetPath) => !existing.has(assetPath),
+    );
+  }, [plan]);
+
+  const syncMissingLocalAssets = useCallback(
+    async (targetPlan: LinkedPlan, missingPaths: string[], options?: { manual?: boolean }): Promise<number> => {
+      if (!localPlanId || targetPlan.role !== 'owner' || !missingPaths.length || syncingMissingAssetsRef.current) {
+        return 0;
+      }
+      const token = getAuthToken();
+      if (!token) return 0;
+      syncingMissingAssetsRef.current = true;
+      try {
+        const localEndpoint = planApi(rawWorkspaceId, localPlanId);
+        const localFiles = await apiRequest<PlanningFile[]>(localEndpoint + '/files');
+        const localAssets = localFiles.filter((file) => file.path.startsWith('assets/'));
+        const matched = matchLocalAssets(missingPaths, localAssets);
+        if (!matched.length) return 0;
+        const { eligible } = selectAssetsWithinSharedQuota(matched, targetPlan.assets ?? []);
+        if (!eligible.length) return 0;
+        let uploaded = 0;
+        for (const file of eligible) {
+          try {
+            await publishPlanningMedia(planId, file.path, localEndpoint, token);
+            uploaded += 1;
+          } catch {
+            // Continue uploading remaining eligible images
+          }
+        }
+        if (uploaded > 0) {
+          usePlanningStore.getState().bumpSharedMediaVersion(planId);
+          await refresh({ suppressNotice: true });
+          setNotice(
+            uploaded === 1
+              ? t('{count} missing plan image synced to the shared plan.', { count: uploaded })
+              : t('{count} missing plan images synced to the shared plan.', { count: uploaded }),
+          );
+        }
+        return uploaded;
+      } catch (cause) {
+        if (options?.manual) {
+          setError(cause instanceof Error ? cause.message : t('The file could not be uploaded.'));
+        }
+        return 0;
+      } finally {
+        syncingMissingAssetsRef.current = false;
+      }
+    },
+    [localPlanId, rawWorkspaceId, planId, refresh, t],
+  );
+
+  // Auto-upload missing local images referenced in plan.md/board/research when the owner opens an already-shared plan
+  useEffect(() => {
+    if (!plan || plan.role !== 'owner' || !localPlanId || missingReferencedAssets.length === 0) return;
+    const syncKey = `${planId}:${plan.revision}:${missingReferencedAssets.join('|')}`;
+    if (syncedMissingAssetsKeyRef.current === syncKey) return;
+    syncedMissingAssetsKeyRef.current = syncKey;
+    void syncMissingLocalAssets(plan, missingReferencedAssets);
+  }, [plan, localPlanId, planId, missingReferencedAssets, syncMissingLocalAssets]);
+
   const files: PlanningFile[] = plan
     ? [
         { path: 'plan.md', byteSize: plan.markdown.length, mimeType: 'text/markdown' },
@@ -296,6 +364,7 @@ function Editor({
       for (const file of incoming) {
         await uploadPlanningMedia(base + '/assets?' + new URLSearchParams({ filename: file.name }), file);
       }
+      usePlanningStore.getState().bumpSharedMediaVersion(planId);
       await refresh({ suppressNotice: true });
       setNotice(
         incoming.length === 1
@@ -541,7 +610,20 @@ function Editor({
                   className="h-7 w-7"
                   disabled={syncingNow}
                   aria-label={t('Sync now')}
-                  onClick={() => void refresh({ manual: true })}
+                  onClick={() => {
+                    void (async () => {
+                      const latest = await refresh({ manual: true });
+                      if (latest && latest.role === 'owner' && localPlanId) {
+                        const existing = new Set((latest.assets ?? []).map((item) => item.path));
+                        const missing = collectPlanReferencedAssets(latest.board, latest.markdown, latest.research ?? []).filter(
+                          (assetPath) => !existing.has(assetPath),
+                        );
+                        if (missing.length > 0) {
+                          await syncMissingLocalAssets(latest, missing, { manual: true });
+                        }
+                      }
+                    })();
+                  }}
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${syncingNow ? 'animate-spin' : ''}`} />
                 </Button>
@@ -568,6 +650,7 @@ function Editor({
               initialConfirmStop={shareConfirmStop}
               memberPreview={plan.memberPreview}
               memberCount={plan.memberCount}
+              onSynced={() => void refresh({ suppressNotice: true })}
               onStoppedSharing={onBack}
               onLeftPlan={onBack}
             />

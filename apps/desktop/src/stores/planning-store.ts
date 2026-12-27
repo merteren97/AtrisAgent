@@ -240,10 +240,12 @@ interface PlanningState {
   sources: Record<string, PlanningSource>;
   handoffIds: Record<string, string>;
   locations: Record<string, PlanningLocation>;
+  sharedMediaVersion: Record<string, number>;
   errors: Record<string, string>;
   loading: Record<string, boolean>;
   creating: boolean;
   setCreating(value: boolean): void;
+  bumpSharedMediaVersion(planId: string): void;
   select(workspaceId: string, planId: string | null): void;
   selectLinkedPlan(workspaceId: string, sharedPlanId: string | null): void;
   toggleGroup(workspaceId: string, group: string): void;
@@ -317,8 +319,11 @@ function createDebouncedPlanningStorage(): StateStorage {
 const generations = new Map<string, number>();
 const linkedGenerations = new Map<string, number>();
 export const usePlanningStore = create<PlanningState>()(persist((set, get) => ({
-  plans: {}, linkedPlans: {}, activeByWorkspace: {}, linkedPlanByWorkspace: {}, groups: {}, widths: {}, navWidths: {}, chatHidden: {}, drafts: {}, sources: {}, handoffIds: {}, locations: {}, errors: {}, loading: {}, creating: false,
+  plans: {}, linkedPlans: {}, activeByWorkspace: {}, linkedPlanByWorkspace: {}, groups: {}, widths: {}, navWidths: {}, chatHidden: {}, drafts: {}, sources: {}, handoffIds: {}, locations: {}, sharedMediaVersion: {}, errors: {}, loading: {}, creating: false,
   setCreating: creating => set({ creating }),
+  bumpSharedMediaVersion: (planId) => set((state) => ({
+    sharedMediaVersion: { ...state.sharedMediaVersion, [planId]: (state.sharedMediaVersion[planId] ?? 0) + 1 },
+  })),
   select: (workspaceId, planId) => set(state => ({
     activeByWorkspace: { ...state.activeByWorkspace, [workspaceId]: planId },
     linkedPlanByWorkspace: { ...state.linkedPlanByWorkspace, [workspaceId]: null },

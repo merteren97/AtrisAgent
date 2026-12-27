@@ -1,13 +1,17 @@
 import { getApiBaseUrl, runtimeHeaders } from '@/lib/api-client';
 import { getAuthToken } from '@/lib/token-provider';
+import { t as translateGlobal } from '@/stores/language-store';
 import type { PlanningFile } from '@/stores/planning-store';
 
-async function mediaRequest(endpoint: string, init?: RequestInit) {
+async function mediaRequest(endpoint: string, init?: RequestInit, options?: { notFoundMessage?: string }) {
   const headers = runtimeHeaders(init?.headers);
   const token = getAuthToken();
   if (token) headers.set('Authorization', 'Bearer ' + token);
   const response = await fetch(getApiBaseUrl() + endpoint, { ...init, headers });
   if (!response.ok) {
+    if (response.status === 404 && options?.notFoundMessage) {
+      throw new Error(options.notFoundMessage);
+    }
     const error = await response.json().catch(() => null) as { error?: string } | null;
     throw new Error(error?.error || 'Attachment unavailable (' + response.status + ').');
   }
@@ -23,7 +27,9 @@ export function sharedPlanningMedia(planId: string, path: string) {
   const token = getAuthToken();
   const current = inFlightMedia.get(endpoint);
   if (current && current.token === token) return current.request;
-  const request = mediaRequest(endpoint).then(response => response.blob()).finally(() => {
+  const request = mediaRequest(endpoint, undefined, {
+    notFoundMessage: translateGlobal('This image has not been synced to the shared plan yet.'),
+  }).then(response => response.blob()).finally(() => {
     if (inFlightMedia.get(endpoint)?.request === request) inFlightMedia.delete(endpoint);
   });
   inFlightMedia.set(endpoint, { token, request });

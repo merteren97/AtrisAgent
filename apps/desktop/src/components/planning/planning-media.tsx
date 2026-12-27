@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Download, FileText, ImageIcon, Loader2, Maximize2, RotateCcw } from 'lucide-react';
-import { isSharedPlanningWorkspace } from '@/stores/planning-store';
+import { isSharedPlanningWorkspace, usePlanningStore } from '@/stores/planning-store';
 import { sharedPlanningMedia } from '@/lib/planning-share-media';
 import { getPlanningMediaGrant, invalidatePlanningMediaGrant } from '@/lib/planning-media-cache';
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
@@ -17,6 +17,9 @@ export function usePlanningMediaUrl(
   const { t } = useI18n();
   const [url, setUrl] = useState(''); const [error, setError] = useState('');
   const [retry, setRetry] = useState(0);
+  const sharedMediaVersion = usePlanningStore((state) =>
+    isSharedPlanningWorkspace(workspaceId) ? (state.sharedMediaVersion[planId] ?? 0) : 0,
+  );
   const autoRefresh = options?.autoRefresh ?? false;
   const refreshCallback = useRef(onRefresh); refreshCallback.current = onRefresh;
   useEffect(() => {
@@ -42,7 +45,7 @@ export function usePlanningMediaUrl(
     };
     void refresh(retry > 0);
     return () => { disposed = true; clearTimeout(timer); if (objectUrl) URL.revokeObjectURL(objectUrl); };
-  }, [workspaceId, planId, path, retry, autoRefresh]);
+  }, [workspaceId, planId, path, retry, autoRefresh, sharedMediaVersion]);
   const triggerRetry = () => {
     invalidatePlanningMediaGrant(workspaceId, planId, path);
     setRetry(value => value + 1);

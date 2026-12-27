@@ -643,4 +643,11 @@ export const planningTr: TranslationDictionary = {
   'This file will be permanently removed from this plan. This action cannot be undone.': 'Bu dosya plandan kalıcı olarak kaldırılacaktır. Bu işlem geri alınamaz.',
   'Could not delete this file.': 'Dosya silinemedi.',
   'Deleted {name}': '{name} silindi',
+  'This image has not been synced to the shared plan yet.': 'Bu görsel henüz paylaşılan plana eşitlenmedi.',
+  'Sync local media': 'Yerel medyayı eşitle',
+  'Syncing local attachments…': 'Yerel ekler eşitleniyor…',
+  'Local attachments synced to AtrisHub.': 'Yerel ekler AtrisHub ile eşitlendi.',
+  'Upload any missing local images referenced in this plan.': 'Bu planda referans verilen eksik yerel görselleri yükleyin.',
+  '{count} missing plan image synced to the shared plan.': '{count} eksik plan görseli paylaşılan plana eşitlendi.',
+  '{count} missing plan images synced to the shared plan.': '{count} eksik plan görseli paylaşılan plana eşitlendi.',
 };
