@@ -165,32 +165,39 @@ function assertPathWithin(safeRoot: string, candidate: string): string {
 }
 
 function contained(root: string, relative: string, makeParents = false): string {
-  if (fs.lstatSync(root).isSymbolicLink() || fs.realpathSync(root) !== root || !fs.statSync(root).isDirectory()) fail('Unsafe planning root.', 409, 'UNSAFE_PLANNING_PATH');
+  if (fs.lstatSync(root).isSymbolicLink() || fs.realpathSync(root) !== root || !fs.statSync(root).isDirectory()) {
+    throw new PlanningError('Unsafe planning root.', 409, 'UNSAFE_PLANNING_PATH');
+  }
   const safeRoot = path.resolve(root);
-  const rootPrefix = `${safeRoot}${path.sep}`;
   const parts = relative.split('/');
   let current = safeRoot;
   const resolvedFinal = path.resolve(safeRoot, ...parts);
-  if (resolvedFinal !== safeRoot && !resolvedFinal.startsWith(rootPrefix)) {
-    fail('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
+  if (resolvedFinal !== safeRoot && !resolvedFinal.startsWith(safeRoot + path.sep)) {
+    throw new PlanningError('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
   }
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i];
-    if (!part || part === '.' || part === '..' || /[\\/:\x00-\x1f]/.test(part)) fail('Unsafe planning path.');
+    if (!part || part === '.' || part === '..' || /[\\/:\x00-\x1f]/.test(part)) {
+      throw new PlanningError('Unsafe planning path.', 400);
+    }
     const next = path.resolve(current, part);
-    if (!next.startsWith(rootPrefix)) fail('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
+    if (!next.startsWith(safeRoot + path.sep)) {
+      throw new PlanningError('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
+    }
     current = next;
     let stat: fs.Stats;
     try { stat = fs.lstatSync(current); }
     catch (error) {
       if (!missing(error)) throw error;
       if (i === parts.length - 1) return current;
-      if (!makeParents) fail('Planning file not found.', 404, 'PLANNING_FILE_NOT_FOUND');
+      if (!makeParents) throw new PlanningError('Planning file not found.', 404, 'PLANNING_FILE_NOT_FOUND');
       fs.mkdirSync(current, { mode: 0o700 });
       stat = fs.lstatSync(current);
     }
     if (stat.isSymbolicLink() || fs.realpathSync(current) !== current || (!stat.isDirectory() && (!stat.isFile() || stat.nlink !== 1))
-      || (i < parts.length - 1 && !stat.isDirectory())) fail('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
+      || (i < parts.length - 1 && !stat.isDirectory())) {
+      throw new PlanningError('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
+    }
   }
   return current;
 }
@@ -1251,14 +1258,18 @@ export class PlanningStore {
     }
     const { root } = this.plan(workspaceId, planId);
     const safeRoot = path.resolve(root);
-    const rootPrefix = `${safeRoot}${path.sep}`;
     const sourceAbs = path.resolve(contained(root, fromPath));
-    if (!sourceAbs.startsWith(rootPrefix)) fail('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
+    if (!sourceAbs.startsWith(safeRoot + path.sep)) {
+      throw new PlanningError('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
+    }
     let sourceStat: fs.Stats;
     try { sourceStat = fs.lstatSync(sourceAbs); }
-    catch (error) { if (missing(error)) fail('Planning file not found.', 404, 'PLANNING_FILE_NOT_FOUND'); throw error; }
+    catch (error) {
+      if (missing(error)) throw new PlanningError('Planning file not found.', 404, 'PLANNING_FILE_NOT_FOUND');
+      throw error;
+    }
     if (!sourceStat.isFile() || sourceStat.isSymbolicLink() || sourceStat.nlink !== 1) {
-      fail('Expected a planning file.', 409, 'UNSAFE_PLANNING_PATH');
+      throw new PlanningError('Expected a planning file.', 409, 'UNSAFE_PLANNING_PATH');
     }
     if (fromPath === toPath) {
       return {
@@ -1269,14 +1280,18 @@ export class PlanningStore {
       };
     }
     const targetAbs = path.resolve(contained(root, toPath, true));
-    if (!targetAbs.startsWith(rootPrefix)) fail('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
+    if (!targetAbs.startsWith(safeRoot + path.sep)) {
+      throw new PlanningError('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
+    }
     const caseOnlyRename = fromPath.toLowerCase() === toPath.toLowerCase();
     if (!caseOnlyRename && fs.existsSync(targetAbs)) {
-      fail('A file with that name already exists.', 409, 'FILE_EXISTS');
+      throw new PlanningError('A file with that name already exists.', 409, 'FILE_EXISTS');
     }
     if (caseOnlyRename) {
       const tempAbs = path.resolve(path.dirname(sourceAbs), `.rename-${randomUUID()}`);
-      if (!tempAbs.startsWith(rootPrefix)) fail('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
+      if (!tempAbs.startsWith(safeRoot + path.sep)) {
+        throw new PlanningError('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
+      }
       fs.renameSync(sourceAbs, tempAbs);
       try {
         fs.renameSync(tempAbs, targetAbs);
@@ -1303,17 +1318,21 @@ export class PlanningStore {
     relative: string,
   ): { deleted: true; path: string; updatedBoard: boolean } {
     const safePath = validatePlanningPath(relative);
-    if (safePath === 'plan.md') fail('plan.md cannot be deleted.', 400, 'PLAN_CORE_FILE_PROTECTED');
+    if (safePath === 'plan.md') throw new PlanningError('plan.md cannot be deleted.', 400, 'PLAN_CORE_FILE_PROTECTED');
     const { root } = this.plan(workspaceId, planId);
     const safeRoot = path.resolve(root);
-    const rootPrefix = `${safeRoot}${path.sep}`;
     const targetAbs = path.resolve(contained(root, safePath));
-    if (!targetAbs.startsWith(rootPrefix)) fail('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
+    if (!targetAbs.startsWith(safeRoot + path.sep)) {
+      throw new PlanningError('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
+    }
     let stat: fs.Stats;
     try { stat = fs.lstatSync(targetAbs); }
-    catch (error) { if (missing(error)) fail('Planning file not found.', 404, 'PLANNING_FILE_NOT_FOUND'); throw error; }
+    catch (error) {
+      if (missing(error)) throw new PlanningError('Planning file not found.', 404, 'PLANNING_FILE_NOT_FOUND');
+      throw error;
+    }
     if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) {
-      fail('Expected a planning file.', 409, 'UNSAFE_PLANNING_PATH');
+      throw new PlanningError('Expected a planning file.', 409, 'UNSAFE_PLANNING_PATH');
     }
     fs.unlinkSync(targetAbs);
     const updatedBoard = safePath.startsWith('assets/')
