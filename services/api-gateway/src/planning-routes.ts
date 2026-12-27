@@ -230,9 +230,11 @@ export function installPlanningRoutes(
   app.get(`${BASE}/:planId/files`, route((_req, res, workspaceId, planId) => res.set('Cache-Control', 'no-store').json(store.listFiles(workspaceId, planId))));
   app.post(`${BASE}/:planId/files/rename`, route((req, res, workspaceId, planId) =>
     store.withPlanLock(workspaceId, planId, () => {
-      const fromPath = typeof req.body?.fromPath === 'string' ? req.body.fromPath : '';
-      const toPath = typeof req.body?.toPath === 'string' ? req.body.toPath : '';
-      if (!fromPath || !toPath) throw new PlanningError('fromPath and toPath are required.');
+      if (typeof req.body?.fromPath !== 'string' || typeof req.body?.toPath !== 'string') {
+        throw new PlanningError('fromPath and toPath are required.');
+      }
+      const fromPath = validatePlanningPath(req.body.fromPath);
+      const toPath = validatePlanningPath(req.body.toPath);
       const result = store.renameFile(workspaceId, planId, { fromPath, toPath });
       media.revokePath(workspaceId, planId, result.oldPath);
       return res.json(result);

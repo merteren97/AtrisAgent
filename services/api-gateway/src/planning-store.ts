@@ -167,13 +167,19 @@ function assertPathWithin(safeRoot: string, candidate: string): string {
 function contained(root: string, relative: string, makeParents = false): string {
   if (fs.lstatSync(root).isSymbolicLink() || fs.realpathSync(root) !== root || !fs.statSync(root).isDirectory()) fail('Unsafe planning root.', 409, 'UNSAFE_PLANNING_PATH');
   const safeRoot = path.resolve(root);
+  const rootPrefix = `${safeRoot}${path.sep}`;
   const parts = relative.split('/');
   let current = safeRoot;
-  assertPathWithin(safeRoot, path.resolve(safeRoot, ...parts));
+  const resolvedFinal = path.resolve(safeRoot, ...parts);
+  if (resolvedFinal !== safeRoot && !resolvedFinal.startsWith(rootPrefix)) {
+    fail('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
+  }
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i];
     if (!part || part === '.' || part === '..' || /[\\/:\x00-\x1f]/.test(part)) fail('Unsafe planning path.');
-    current = assertPathWithin(safeRoot, path.join(current, part));
+    const next = path.resolve(current, part);
+    if (!next.startsWith(rootPrefix)) fail('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
+    current = next;
     let stat: fs.Stats;
     try { stat = fs.lstatSync(current); }
     catch (error) {
@@ -1244,7 +1250,10 @@ export class PlanningStore {
       }
     }
     const { root } = this.plan(workspaceId, planId);
-    const sourceAbs = assertPathWithin(root, contained(root, fromPath));
+    const safeRoot = path.resolve(root);
+    const rootPrefix = `${safeRoot}${path.sep}`;
+    const sourceAbs = path.resolve(contained(root, fromPath));
+    if (!sourceAbs.startsWith(rootPrefix)) fail('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
     let sourceStat: fs.Stats;
     try { sourceStat = fs.lstatSync(sourceAbs); }
     catch (error) { if (missing(error)) fail('Planning file not found.', 404, 'PLANNING_FILE_NOT_FOUND'); throw error; }
@@ -1259,13 +1268,15 @@ export class PlanningStore {
         updatedReferences: { board: false, documents: [] },
       };
     }
-    const targetAbs = assertPathWithin(root, contained(root, toPath, true));
+    const targetAbs = path.resolve(contained(root, toPath, true));
+    if (!targetAbs.startsWith(rootPrefix)) fail('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
     const caseOnlyRename = fromPath.toLowerCase() === toPath.toLowerCase();
     if (!caseOnlyRename && fs.existsSync(targetAbs)) {
       fail('A file with that name already exists.', 409, 'FILE_EXISTS');
     }
     if (caseOnlyRename) {
-      const tempAbs = assertPathWithin(root, path.join(path.dirname(sourceAbs), `.rename-${randomUUID()}`));
+      const tempAbs = path.resolve(path.dirname(sourceAbs), `.rename-${randomUUID()}`);
+      if (!tempAbs.startsWith(rootPrefix)) fail('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
       fs.renameSync(sourceAbs, tempAbs);
       try {
         fs.renameSync(tempAbs, targetAbs);
@@ -1294,7 +1305,10 @@ export class PlanningStore {
     const safePath = validatePlanningPath(relative);
     if (safePath === 'plan.md') fail('plan.md cannot be deleted.', 400, 'PLAN_CORE_FILE_PROTECTED');
     const { root } = this.plan(workspaceId, planId);
-    const targetAbs = assertPathWithin(root, contained(root, safePath));
+    const safeRoot = path.resolve(root);
+    const rootPrefix = `${safeRoot}${path.sep}`;
+    const targetAbs = path.resolve(contained(root, safePath));
+    if (!targetAbs.startsWith(rootPrefix)) fail('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
     let stat: fs.Stats;
     try { stat = fs.lstatSync(targetAbs); }
     catch (error) { if (missing(error)) fail('Planning file not found.', 404, 'PLANNING_FILE_NOT_FOUND'); throw error; }
