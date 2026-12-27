@@ -29,7 +29,6 @@ import { RuntimeBrandIcon } from '@/components/runtime/runtime-brand-icon';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
-import { ScrollArea } from '@/components/ui/scroll-area';
 import { UsageLimitsSection } from './UsageLimitsSection';
 
 export const PROVIDER_ORDER: readonly CliProviderId[] = [
@@ -337,30 +336,74 @@ function LoadingSkeleton() {
   const { t } = useI18n();
   return (
     <div className="space-y-4 animate-pulse motion-reduce:animate-none" aria-busy="true" aria-label={t('Loading insights')}>
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+      <div className="atris-insights-kpi-grid">
         {Array.from({ length: 4 }).map((_, index) => (
-          <Card key={index} className="gap-3 border-border/80 bg-card/75 p-4">
+          <Card key={index} className="min-w-0 gap-3 border-border/80 bg-card/75 p-4">
             <div className="h-3 w-24 rounded bg-muted" />
             <div className="h-7 w-28 rounded bg-muted" />
             <div className="h-3 w-full rounded bg-muted/70" />
           </Card>
         ))}
       </div>
-      <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
+      <div className="atris-insights-cli-grid">
         {Array.from({ length: 4 }).map((_, index) => (
-          <Card key={index} className="gap-3 border-border/80 bg-card/75 p-4">
+          <Card key={index} className="min-w-0 gap-3 border-border/80 bg-card/75 p-4">
             <div className="h-4 w-32 rounded bg-muted" />
             <div className="h-2 w-full rounded bg-muted/70" />
             <div className="h-10 w-full rounded bg-muted/60" />
           </Card>
         ))}
       </div>
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-        <Card className="h-52 border-border/80 bg-card/75 p-4 lg:col-span-5" />
-        <Card className="h-52 border-border/80 bg-card/75 p-4 lg:col-span-7" />
+      <div className="atris-insights-split-grid">
+        <Card className="h-52 min-w-0 border-border/80 bg-card/75 p-4" />
+        <Card className="h-52 min-w-0 border-border/80 bg-card/75 p-4" />
       </div>
     </div>
   );
+}
+
+const INSIGHTS_USAGE_CACHE_LIMIT = 16;
+const INSIGHTS_USAGE_STORAGE_KEY = 'atris.insights.usage.default.v1';
+const INSIGHTS_USAGE_STORAGE_MAX_AGE_MS = 24 * 60 * 60_000;
+const DEFAULT_INSIGHTS_USAGE_URL = buildInsightsUsageUrl('7d', null, { sourceScope: 'all', provider: 'all' });
+const insightsUsageCache = new Map<string, InsightsUsageResponse>();
+
+function setInsightsUsageCache(key: string, value: InsightsUsageResponse, persistAsDefault = false): void {
+  insightsUsageCache.delete(key);
+  insightsUsageCache.set(key, value);
+  if (insightsUsageCache.size > INSIGHTS_USAGE_CACHE_LIMIT) {
+    const oldest = insightsUsageCache.keys().next().value;
+    if (oldest) insightsUsageCache.delete(oldest);
+  }
+  if (persistAsDefault && typeof window !== 'undefined' && window.localStorage) {
+    try {
+      window.localStorage.setItem(INSIGHTS_USAGE_STORAGE_KEY, JSON.stringify(value));
+    } catch {
+      // Ignore storage quota / privacy mode failures.
+    }
+  }
+}
+
+function readDefaultInsightsUsageCache(defaultKey: string): InsightsUsageResponse | null {
+  const fromMem = insightsUsageCache.get(defaultKey);
+  if (fromMem) return fromMem;
+  if (typeof window === 'undefined' || !window.localStorage) return null;
+  try {
+    const raw = window.localStorage.getItem(INSIGHTS_USAGE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as InsightsUsageResponse;
+    if (!parsed || !parsed.totals || !Array.isArray(parsed.byProvider) || typeof parsed.generatedAt !== 'string') {
+      return null;
+    }
+    const ageMs = Date.now() - Date.parse(parsed.generatedAt);
+    if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > INSIGHTS_USAGE_STORAGE_MAX_AGE_MS) {
+      return null;
+    }
+    insightsUsageCache.set(defaultKey, parsed);
+    return parsed;
+  } catch {
+    return null;
+  }
 }
 
 export function AnalyticsDashboard() {
@@ -370,8 +413,12 @@ export function AnalyticsDashboard() {
   const [sourceScope, setSourceScope] = useState<InsightsSourceScope>('all');
   const [workspaceId, setWorkspaceId] = useState<string | null>(null);
   const [selectedProvider, setSelectedProvider] = useState<CliProviderId | 'all'>('all');
-  const [data, setData] = useState<InsightsUsageResponse | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [data, setData] = useState<InsightsUsageResponse | null>(
+    () => readDefaultInsightsUsageCache(DEFAULT_INSIGHTS_USAGE_URL),
+  );
+  const [loading, setLoading] = useState<boolean>(
+    () => readDefaultInsightsUsageCache(DEFAULT_INSIGHTS_USAGE_URL) === null,
+  );
   const [error, setError] = useState<string | null>(null);
   const requestSeqRef = useRef(0);
 
@@ -385,17 +432,20 @@ export function AnalyticsDashboard() {
   const loadUsage = useCallback(
     async (signal?: AbortSignal) => {
       const requestId = ++requestSeqRef.current;
+      const url = buildInsightsUsageUrl(range, workspaceId, {
+        sourceScope,
+        provider: selectedProvider,
+      });
+      const cached = insightsUsageCache.get(url);
+      if (cached) {
+        setData(cached);
+      }
       setLoading(true);
       setError(null);
       try {
-        const response = await apiRequest<InsightsUsageResponse>(
-          buildInsightsUsageUrl(range, workspaceId, {
-            sourceScope,
-            provider: selectedProvider,
-          }),
-          { signal },
-        );
+        const response = await apiRequest<InsightsUsageResponse>(url, { signal });
         if (requestSeqRef.current !== requestId) return;
+        setInsightsUsageCache(url, response, url === DEFAULT_INSIGHTS_USAGE_URL);
         setData(response);
       } catch (cause: unknown) {
         if (cause instanceof Error && cause.name === 'AbortError') return;
@@ -411,7 +461,7 @@ export function AnalyticsDashboard() {
         }
       }
     },
-    [range, workspaceId, sourceScope, selectedProvider],
+    [range, workspaceId, sourceScope, selectedProvider, t],
   );
 
   useEffect(() => {
@@ -463,7 +513,7 @@ export function AnalyticsDashboard() {
     (data?.topSessions.length ?? 0) === 0 &&
     (totals?.totalTokens ?? 0) === 0;
 
-  const handleSessionKeyDown = (event: KeyboardEvent<HTMLTableRowElement>, session: InsightsTopSession) => {
+  const handleSessionKeyDown = (event: KeyboardEvent<HTMLElement>, session: InsightsTopSession) => {
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
       void navigateToActivityTarget(session.target);
@@ -471,23 +521,23 @@ export function AnalyticsDashboard() {
   };
 
   return (
-    <ScrollArea className="min-h-0 flex-1 bg-background">
-      <main className="mx-auto w-full max-w-[1440px] space-y-5 p-5 pb-10">
+    <div className="atris-insights-shell min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden bg-background">
+      <div className="atris-insights-inner mx-auto w-full max-w-[1440px] space-y-6">
         {/* Header Bar */}
-        <header className="flex flex-wrap items-start justify-between gap-4">
+        <header className="atris-insights-header border-b border-border/70 pb-4">
           <div className="min-w-0">
             <h1 className="text-2xl font-semibold tracking-tight text-foreground">{t('Insights')}</h1>
-            <p className="mt-0.5 text-sm text-muted-foreground">
+            <p className="mt-1 text-sm text-muted-foreground">
               {t('Token usage, CLI distribution, and runtime activity across your projects.')}
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
             <select
               aria-label={t('Workspace scope')}
               value={workspaceId ?? ''}
               onChange={(event) => setWorkspaceId(event.target.value || null)}
-              className="h-8 max-w-[220px] rounded-md border border-input bg-background px-2.5 text-xs font-medium text-foreground shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className="h-8 min-w-[116px] max-w-full flex-1 rounded-lg border border-input bg-background px-2 text-xs font-medium text-foreground shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring sm:flex-none sm:max-w-[200px]"
             >
               <option value="">{t('All projects')}</option>
               {workspaces.map((workspace) => (
@@ -500,7 +550,7 @@ export function AnalyticsDashboard() {
             <div
               role="group"
               aria-label={t('Source scope')}
-              className="inline-flex h-8 items-center rounded-md border border-border/80 bg-muted/60 p-0.5"
+              className="inline-flex h-8 max-w-full items-center rounded-lg border border-border/80 bg-muted/50 p-0.5"
             >
               {SOURCE_SCOPE_OPTIONS.map((option) => {
                 const active = sourceScope === option.value;
@@ -511,7 +561,7 @@ export function AnalyticsDashboard() {
                     aria-pressed={active}
                     onClick={() => setSourceScope(option.value)}
                     className={cn(
-                      'rounded-[5px] px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+                      'whitespace-nowrap rounded-md px-2 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
                       active
                         ? 'bg-background text-foreground shadow-xs'
                         : 'text-muted-foreground hover:text-foreground',
@@ -523,46 +573,48 @@ export function AnalyticsDashboard() {
               })}
             </div>
 
-            <div
-              role="group"
-              aria-label={t('Time range')}
-              className="inline-flex h-8 items-center rounded-md border border-border/80 bg-muted/60 p-0.5"
-            >
-              {TIME_RANGE_OPTIONS.map((option) => {
-                const active = range === option.value;
-                return (
-                  <button
-                    key={option.value}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => setRange(option.value)}
-                    className={cn(
-                      'rounded-[5px] px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
-                      active
-                        ? 'bg-background text-foreground shadow-xs'
-                        : 'text-muted-foreground hover:text-foreground',
-                    )}
-                  >
-                    {t(option.label)}
-                  </button>
-                );
-              })}
-            </div>
+            <div className="inline-flex max-w-full items-center gap-1.5">
+              <div
+                role="group"
+                aria-label={t('Time range')}
+                className="inline-flex h-8 max-w-full items-center rounded-lg border border-border/80 bg-muted/50 p-0.5"
+              >
+                {TIME_RANGE_OPTIONS.map((option) => {
+                  const active = range === option.value;
+                  return (
+                    <button
+                      key={option.value}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setRange(option.value)}
+                      className={cn(
+                        'whitespace-nowrap rounded-md px-2 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+                        active
+                          ? 'bg-background text-foreground shadow-xs'
+                          : 'text-muted-foreground hover:text-foreground',
+                      )}
+                    >
+                      {t(option.label)}
+                    </button>
+                  );
+                })}
+              </div>
 
-            <Button
-              variant="outline"
-              size="icon"
-              className="h-8 w-8"
-              onClick={() => void loadUsage()}
-              disabled={loading}
-              aria-label={t('Refresh insights')}
-              title={t('Refresh insights')}
-            >
-              <RefreshCw
-                className={cn('h-3.5 w-3.5', loading && 'animate-spin motion-reduce:animate-none')}
-                aria-hidden="true"
-              />
-            </Button>
+              <Button
+                variant="outline"
+                size="icon"
+                className="h-8 w-8 shrink-0 rounded-lg"
+                onClick={() => void loadUsage()}
+                disabled={loading}
+                aria-label={t('Refresh insights')}
+                title={t('Refresh insights')}
+              >
+                <RefreshCw
+                  className={cn('h-3.5 w-3.5', loading && 'animate-spin motion-reduce:animate-none')}
+                  aria-hidden="true"
+                />
+              </Button>
+            </div>
           </div>
         </header>
 
@@ -626,24 +678,24 @@ export function AnalyticsDashboard() {
         ) : data ? (
           <>
             {/* Top KPI Row (4 balanced cards) */}
-            <section aria-label={t('Key usage metrics')} className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+            <section aria-label={t('Key usage metrics')} className="atris-insights-kpi-grid">
               {/* 1. Total Tokens */}
-              <Card className="justify-between gap-2.5 border-border/80 bg-card/80 p-4 shadow-xs">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+              <Card className="min-w-0 justify-between gap-2.5 overflow-hidden border-border/80 bg-card/85 p-4 shadow-xs">
+                <div className="flex min-w-0 items-center justify-between gap-2">
+                  <span className="truncate text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
                     {t('Total Tokens')}
                   </span>
-                  <span className="text-[11px] tabular-nums text-muted-foreground">
+                  <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
                     {formatExactNumber(totals?.totalTokens)}
                   </span>
                 </div>
                 <p
-                  className="text-2xl font-semibold tracking-tight tabular-nums text-foreground"
+                  className="truncate text-2xl font-semibold tracking-tight tabular-nums text-foreground"
                   title={t('{count} total tokens', { count: formatExactNumber(totals?.totalTokens) })}
                 >
                   {formatTokenCount(totals?.totalTokens)}
                 </p>
-                <p className="text-xs tabular-nums text-muted-foreground">
+                <p className="text-xs leading-relaxed tabular-nums text-muted-foreground">
                   {t('Input {input} · Output {output} · Cached / Thinking {cached}', {
                     input: formatTokenCount(totals?.inputTokens),
                     output: formatTokenCount(totals?.outputTokens),
@@ -653,25 +705,25 @@ export function AnalyticsDashboard() {
               </Card>
 
               {/* 2. CLI Share */}
-              <Card className="justify-between gap-2.5 border-border/80 bg-card/80 p-4 shadow-xs">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+              <Card className="min-w-0 justify-between gap-2.5 overflow-hidden border-border/80 bg-card/85 p-4 shadow-xs">
+                <div className="flex min-w-0 items-center justify-between gap-2">
+                  <span className="truncate text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
                     {t('CLI Share')}
                   </span>
                   {shares.basis !== 'tokens' && shares.basis !== 'none' && (
-                    <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-medium">
+                    <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-[10px] font-medium">
                       {t('by {basis}', { basis: t(shares.basis) })}
                     </Badge>
                   )}
                 </div>
 
                 {topShareProvider ? (
-                  <div className="flex items-baseline gap-2">
-                    <span className="inline-flex items-center gap-1.5 text-lg font-semibold tracking-tight text-foreground">
+                  <div className="flex min-w-0 items-baseline gap-2">
+                    <span className="inline-flex min-w-0 items-center gap-1.5 text-lg font-semibold tracking-tight text-foreground">
                       <RuntimeBrandIcon runtimeId={topShareProvider.provider} className="h-4 w-4 shrink-0" />
-                      {topShareProvider.label}
+                      <span className="truncate">{topShareProvider.label}</span>
                     </span>
-                    <span className="text-sm font-medium tabular-nums text-muted-foreground">
+                    <span className="shrink-0 text-sm font-medium tabular-nums text-muted-foreground">
                       {Math.round(topShareProvider.percent)}%
                     </span>
                   </div>
@@ -709,7 +761,7 @@ export function AnalyticsDashboard() {
                       .map((item) => (
                         <span key={item.provider} className="inline-flex items-center gap-1 tabular-nums">
                           <span
-                            className="h-1.5 w-1.5 rounded-full"
+                            className="h-1.5 w-1.5 shrink-0 rounded-full"
                             style={{ backgroundColor: PROVIDER_META[item.provider].color }}
                             aria-hidden="true"
                           />
@@ -721,14 +773,14 @@ export function AnalyticsDashboard() {
               </Card>
 
               {/* 3. Total Runtime */}
-              <Card className="justify-between gap-2.5 border-border/80 bg-card/80 p-4 shadow-xs">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+              <Card className="min-w-0 justify-between gap-2.5 overflow-hidden border-border/80 bg-card/85 p-4 shadow-xs">
+                <div className="flex min-w-0 items-center justify-between gap-2">
+                  <span className="truncate text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
                     {t('Total Runtime')}
                   </span>
-                  <Clock3 className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
+                  <Clock3 className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
                 </div>
-                <p className="text-2xl font-semibold tracking-tight tabular-nums text-foreground">
+                <p className="truncate text-2xl font-semibold tracking-tight tabular-nums text-foreground">
                   {formatDurationCompact(totals?.totalDurationMs)}
                 </p>
                 <p className="text-xs tabular-nums text-muted-foreground">
@@ -742,20 +794,20 @@ export function AnalyticsDashboard() {
               </Card>
 
               {/* 4. Telemetry Coverage & Cost */}
-              <Card className="justify-between gap-2.5 border-border/80 bg-card/80 p-4 shadow-xs">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+              <Card className="min-w-0 justify-between gap-2.5 overflow-hidden border-border/80 bg-card/85 p-4 shadow-xs">
+                <div className="flex min-w-0 items-center justify-between gap-2">
+                  <span className="truncate text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
                     {t('Telemetry & Cost')}
                   </span>
                   {formattedCost ? (
-                    <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-medium">
+                    <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-[10px] font-medium">
                       {t('Reported spend')}
                     </Badge>
                   ) : (
-                    <span className="text-[11px] tabular-nums text-muted-foreground">{t('{percent}% coverage', { percent: coveragePercent })}</span>
+                    <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">{t('{percent}% coverage', { percent: coveragePercent })}</span>
                   )}
                 </div>
-                <p className="text-2xl font-semibold tracking-tight tabular-nums text-foreground">
+                <p className="truncate text-2xl font-semibold tracking-tight tabular-nums text-foreground">
                   {formattedCost ?? `${coveragePercent}%`}
                 </p>
                 <div className="space-y-1.5">
@@ -776,9 +828,9 @@ export function AnalyticsDashboard() {
             </section>
 
             {/* Usage by CLI Section */}
-            <section aria-label={t('Usage by CLI')} className="space-y-2.5">
+            <section aria-label={t('Usage by CLI')} className="min-w-0 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
+                <div className="min-w-0">
                   <h2 className="text-sm font-semibold text-foreground">{t('Usage by CLI')}</h2>
                   <p className="text-xs text-muted-foreground">
                     {t('Select a provider to filter the sessions table below.')}
@@ -788,7 +840,7 @@ export function AnalyticsDashboard() {
                   <Button
                     variant="ghost"
                     size="sm"
-                    className="h-7 gap-1 px-2 text-xs"
+                    className="h-7 shrink-0 gap-1 px-2 text-xs"
                     onClick={() => setSelectedProvider('all')}
                   >
                     <X className="h-3 w-3" aria-hidden="true" />
@@ -797,7 +849,7 @@ export function AnalyticsDashboard() {
                 )}
               </div>
 
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
+              <div className="atris-insights-cli-grid">
                 {shares.items.map((item) => {
                   const meta = PROVIDER_META[item.provider];
                   const isSelected = selectedProvider === item.provider;
@@ -814,7 +866,7 @@ export function AnalyticsDashboard() {
                         setSelectedProvider((prev) => (prev === item.provider ? 'all' : item.provider))
                       }
                       className={cn(
-                        'group flex flex-col justify-between gap-3 rounded-xl border bg-card/80 p-4 text-left shadow-xs transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                        'group flex min-w-0 flex-col justify-between gap-3 overflow-hidden rounded-xl border bg-card/85 p-4 text-left shadow-xs transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                         isSelected
                           ? 'border-primary bg-primary/[0.04] ring-1 ring-primary/30'
                           : 'border-border/80 hover:border-border hover:bg-card',
@@ -916,10 +968,10 @@ export function AnalyticsDashboard() {
             </section>
 
             {/* Workflow Mode Split + Daily Activity Trend */}
-            <section className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+            <section className="atris-insights-split-grid">
               {/* By Mode */}
-              <Card className="gap-0 overflow-hidden border-border/80 bg-card/80 py-0 shadow-xs lg:col-span-5">
-                <div className="flex items-center justify-between border-b border-border/70 px-4 py-3">
+              <Card className="min-w-0 gap-0 overflow-hidden border-border/80 bg-card/85 py-0 shadow-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 px-4 py-3">
                   <h2 className="text-sm font-semibold text-foreground">{t('By Mode')}</h2>
                   <span className="text-[11px] text-muted-foreground">{t('Manual · Orchestrator · Planning')}</span>
                 </div>
@@ -965,7 +1017,7 @@ export function AnalyticsDashboard() {
               </Card>
 
               {/* Daily Token Trend */}
-              <Card className="gap-0 overflow-hidden border-border/80 bg-card/80 py-0 shadow-xs lg:col-span-7">
+              <Card className="min-w-0 gap-0 overflow-hidden border-border/80 bg-card/85 py-0 shadow-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 px-4 py-3">
                   <h2 className="text-sm font-semibold text-foreground">{t('Daily Token Trend')}</h2>
                   <div className="flex flex-wrap items-center gap-3 text-[11px] text-muted-foreground">
@@ -1079,12 +1131,12 @@ export function AnalyticsDashboard() {
               </Card>
             </section>
 
-            {/* Recent & Highest-Usage Sessions Table */}
-            <Card className="gap-0 overflow-hidden border-border/80 bg-card/80 py-0 shadow-xs">
+            {/* Recent & Highest-Usage Sessions Table / Narrow Card List */}
+            <Card className="min-w-0 gap-0 overflow-hidden border-border/80 bg-card/85 py-0 shadow-xs">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 px-4 py-3">
-                <div className="flex items-center gap-2">
-                  <h2 className="text-sm font-semibold text-foreground">{t('Recent & Highest-Usage Sessions')}</h2>
-                  <Badge variant="secondary" className="min-w-6 justify-center text-[10px] tabular-nums">
+                <div className="flex min-w-0 items-center gap-2">
+                  <h2 className="truncate text-sm font-semibold text-foreground">{t('Recent & Highest-Usage Sessions')}</h2>
+                  <Badge variant="secondary" className="min-w-6 shrink-0 justify-center text-[10px] tabular-nums">
                     {filteredSessions.length}
                   </Badge>
                 </div>
@@ -1093,7 +1145,7 @@ export function AnalyticsDashboard() {
                   <Button
                     variant="outline"
                     size="sm"
-                    className="h-7 gap-1.5 px-2.5 text-xs"
+                    className="h-7 shrink-0 gap-1.5 px-2.5 text-xs"
                     onClick={() => setSelectedProvider('all')}
                   >
                     <span>{PROVIDER_META[selectedProvider].label}</span>
@@ -1122,99 +1174,184 @@ export function AnalyticsDashboard() {
                   )}
                 </div>
               ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full min-w-[660px] border-collapse text-left text-xs">
-                    <thead>
-                      <tr className="border-b border-border/60 bg-muted/30 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                        <th className="px-4 py-2.5">{t('Session')}</th>
-                        <th className="px-3 py-2.5">{t('Mode')}</th>
-                        <th className="px-3 py-2.5 text-right">{t('Input')}</th>
-                        <th className="px-3 py-2.5 text-right">{t('Output')}</th>
-                        <th className="px-3 py-2.5 text-right">{t('Total Tokens')}</th>
-                        <th className="px-3 py-2.5 text-right">{t('Duration')}</th>
-                        <th className="px-4 py-2.5 text-right">{t('When')}</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-border/50">
-                      {filteredSessions.map((session) => {
-                        const modeMeta = MODE_META[session.mode];
-                        const providerMeta = session.provider === 'mixed' ? null : PROVIDER_META[session.provider];
-                        const providerColor = providerMeta?.color;
-                        const providerLabel = providerMeta?.label ?? t('Mixed CLIs');
-                        const isExternal = Boolean(session.external);
+                <>
+                  {/* Wide pane: structured table */}
+                  <div className="atris-insights-sessions-table-wrap overflow-x-auto">
+                    <table className="w-full min-w-[660px] border-collapse text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-border/60 bg-muted/30 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                          <th className="px-4 py-2.5">{t('Session')}</th>
+                          <th className="px-3 py-2.5">{t('Mode')}</th>
+                          <th className="px-3 py-2.5 text-right">{t('Input')}</th>
+                          <th className="px-3 py-2.5 text-right">{t('Output')}</th>
+                          <th className="px-3 py-2.5 text-right">{t('Total Tokens')}</th>
+                          <th className="px-3 py-2.5 text-right">{t('Duration')}</th>
+                          <th className="px-4 py-2.5 text-right">{t('When')}</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-border/50">
+                        {filteredSessions.map((session) => {
+                          const modeMeta = MODE_META[session.mode];
+                          const providerMeta = session.provider === 'mixed' ? null : PROVIDER_META[session.provider];
+                          const providerColor = providerMeta?.color;
+                          const providerLabel = providerMeta?.label ?? t('Mixed CLIs');
+                          const isExternal = Boolean(session.external);
 
-                        return (
-                          <tr
-                            key={session.itemKey}
-                            tabIndex={isExternal ? undefined : 0}
-                            role={isExternal ? undefined : 'button'}
-                            aria-label={
-                              isExternal
-                                ? undefined
-                                : t('Open {title} in {workspace}', {
-                                    title: session.title || t('Untitled session'),
-                                    workspace: session.workspaceName,
-                                  })
-                            }
-                            onClick={isExternal ? undefined : () => void navigateToActivityTarget(session.target)}
-                            onKeyDown={isExternal ? undefined : (event) => handleSessionKeyDown(event, session)}
-                            className={cn(
-                              'transition-colors',
-                              isExternal
-                                ? 'hover:bg-muted/20'
-                                : 'cursor-pointer hover:bg-muted/40 focus-visible:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring',
-                            )}
-                          >
-                            <td className="max-w-[320px] px-4 py-2.5">
-                              <div className="flex items-center gap-2.5">
-                                <span
-                                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-muted/70 text-foreground"
-                                  style={providerColor ? { color: providerColor } : undefined}
-                                  title={providerLabel}
-                                >
-                                  {session.provider === 'mixed' ? (
-                                    <Layers className="h-3.5 w-3.5" aria-hidden="true" />
-                                  ) : (
-                                    <RuntimeBrandIcon
-                                      runtimeId={session.provider}
-                                      className="h-3.5 w-3.5"
-                                    />
-                                  )}
-                                </span>
-                                <div className="min-w-0">
-                                  <p className="truncate font-medium text-foreground">
-                                    {session.title || t('Untitled session')}
-                                  </p>
-                                  <p className="truncate text-[11px] text-muted-foreground">
-                                    {session.workspaceName}
-                                    {session.model ? ` · ${session.model}` : ''}
-                                    {!session.usageAvailable && session.turnCount > 0
-                                      ? ` · ${session.turnCount === 1 ? t('{count} turn', { count: session.turnCount }) : t('{count} turns', { count: session.turnCount })}`
-                                      : ''}
-                                  </p>
+                          return (
+                            <tr
+                              key={session.itemKey}
+                              tabIndex={isExternal ? undefined : 0}
+                              role={isExternal ? undefined : 'button'}
+                              aria-label={
+                                isExternal
+                                  ? undefined
+                                  : t('Open {title} in {workspace}', {
+                                      title: session.title || t('Untitled session'),
+                                      workspace: session.workspaceName,
+                                    })
+                              }
+                              onClick={isExternal ? undefined : () => void navigateToActivityTarget(session.target)}
+                              onKeyDown={isExternal ? undefined : (event) => handleSessionKeyDown(event, session)}
+                              className={cn(
+                                'transition-colors',
+                                isExternal
+                                  ? 'hover:bg-muted/20'
+                                  : 'cursor-pointer hover:bg-muted/40 focus-visible:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring',
+                              )}
+                            >
+                              <td className="max-w-[320px] px-4 py-2.5">
+                                <div className="flex items-center gap-2.5">
+                                  <span
+                                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-muted/70 text-foreground"
+                                    style={providerColor ? { color: providerColor } : undefined}
+                                    title={providerLabel}
+                                  >
+                                    {session.provider === 'mixed' ? (
+                                      <Layers className="h-3.5 w-3.5" aria-hidden="true" />
+                                    ) : (
+                                      <RuntimeBrandIcon
+                                        runtimeId={session.provider}
+                                        className="h-3.5 w-3.5"
+                                      />
+                                    )}
+                                  </span>
+                                  <div className="min-w-0">
+                                    <p className="truncate font-medium text-foreground">
+                                      {session.title || t('Untitled session')}
+                                    </p>
+                                    <p className="truncate text-[11px] text-muted-foreground">
+                                      {session.workspaceName}
+                                      {session.model ? ` · ${session.model}` : ''}
+                                      {!session.usageAvailable && session.turnCount > 0
+                                        ? ` · ${session.turnCount === 1 ? t('{count} turn', { count: session.turnCount }) : t('{count} turns', { count: session.turnCount })}`
+                                        : ''}
+                                    </p>
+                                  </div>
                                 </div>
-                              </div>
-                            </td>
-                            <td className="px-3 py-2.5 whitespace-nowrap">
-                              <div className="flex items-center gap-1.5">
-                                <Badge variant="outline" className="text-[10px] font-medium">
-                                  {t(modeMeta.label)}
-                                </Badge>
-                                {isExternal && (
-                                  <Badge variant="secondary" className="text-[10px] font-medium">
-                                    {t('Local CLI')}
+                              </td>
+                              <td className="px-3 py-2.5 whitespace-nowrap">
+                                <div className="flex items-center gap-1.5">
+                                  <Badge variant="outline" className="text-[10px] font-medium">
+                                    {t(modeMeta.label)}
                                   </Badge>
+                                  {isExternal && (
+                                    <Badge variant="secondary" className="text-[10px] font-medium">
+                                      {t('Local CLI')}
+                                    </Badge>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="px-3 py-2.5 text-right tabular-nums text-muted-foreground">
+                                {session.usageAvailable ? formatTokenCount(session.inputTokens) : '—'}
+                              </td>
+                              <td className="px-3 py-2.5 text-right tabular-nums text-muted-foreground">
+                                {session.usageAvailable ? formatTokenCount(session.outputTokens) : '—'}
+                              </td>
+                              <td
+                                className="px-3 py-2.5 text-right font-semibold tabular-nums text-foreground"
+                                title={
+                                  session.usageAvailable
+                                    ? t('{count} tokens', { count: formatExactNumber(session.totalTokens) })
+                                    : t('Token telemetry unavailable for this session')
+                                }
+                              >
+                                {session.usageAvailable ? formatTokenCount(session.totalTokens) : '—'}
+                              </td>
+                              <td className="px-3 py-2.5 text-right tabular-nums text-muted-foreground">
+                                {formatDurationCompact(session.durationMs)}
+                              </td>
+                              <td
+                                className="px-4 py-2.5 text-right whitespace-nowrap tabular-nums text-muted-foreground"
+                                title={session.recordedAt}
+                              >
+                                {formatRelativeWhen(session.recordedAt, Date.now(), t, locale)}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {/* Narrow pane: compact stacked cards (zero horizontal scroll) */}
+                  <div className="atris-insights-sessions-cards divide-y divide-border/50">
+                    {filteredSessions.map((session) => {
+                      const modeMeta = MODE_META[session.mode];
+                      const providerMeta = session.provider === 'mixed' ? null : PROVIDER_META[session.provider];
+                      const providerColor = providerMeta?.color;
+                      const providerLabel = providerMeta?.label ?? t('Mixed CLIs');
+                      const isExternal = Boolean(session.external);
+
+                      return (
+                        <div
+                          key={session.itemKey}
+                          tabIndex={isExternal ? undefined : 0}
+                          role={isExternal ? undefined : 'button'}
+                          aria-label={
+                            isExternal
+                              ? undefined
+                              : t('Open {title} in {workspace}', {
+                                  title: session.title || t('Untitled session'),
+                                  workspace: session.workspaceName,
+                                })
+                          }
+                          onClick={isExternal ? undefined : () => void navigateToActivityTarget(session.target)}
+                          onKeyDown={isExternal ? undefined : (event) => handleSessionKeyDown(event, session)}
+                          className={cn(
+                            'flex min-w-0 flex-col gap-2 px-4 py-3 text-xs transition-colors',
+                            isExternal
+                              ? 'hover:bg-muted/20'
+                              : 'cursor-pointer hover:bg-muted/40 focus-visible:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring',
+                          )}
+                        >
+                          <div className="flex min-w-0 items-start justify-between gap-2.5">
+                            <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                              <span
+                                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-muted/70 text-foreground"
+                                style={providerColor ? { color: providerColor } : undefined}
+                                title={providerLabel}
+                              >
+                                {session.provider === 'mixed' ? (
+                                  <Layers className="h-3.5 w-3.5" aria-hidden="true" />
+                                ) : (
+                                  <RuntimeBrandIcon
+                                    runtimeId={session.provider}
+                                    className="h-3.5 w-3.5"
+                                  />
                                 )}
+                              </span>
+                              <div className="min-w-0 flex-1">
+                                <p className="truncate font-medium text-foreground">
+                                  {session.title || t('Untitled session')}
+                                </p>
+                                <p className="truncate text-[11px] text-muted-foreground">
+                                  {session.workspaceName}
+                                  {session.model ? ` · ${session.model}` : ''}
+                                </p>
                               </div>
-                            </td>
-                            <td className="px-3 py-2.5 text-right tabular-nums text-muted-foreground">
-                              {session.usageAvailable ? formatTokenCount(session.inputTokens) : '—'}
-                            </td>
-                            <td className="px-3 py-2.5 text-right tabular-nums text-muted-foreground">
-                              {session.usageAvailable ? formatTokenCount(session.outputTokens) : '—'}
-                            </td>
-                            <td
-                              className="px-3 py-2.5 text-right font-semibold tabular-nums text-foreground"
+                            </div>
+                            <span
+                              className="shrink-0 font-semibold tabular-nums text-foreground"
                               title={
                                 session.usageAvailable
                                   ? t('{count} tokens', { count: formatExactNumber(session.totalTokens) })
@@ -1222,27 +1359,39 @@ export function AnalyticsDashboard() {
                               }
                             >
                               {session.usageAvailable ? formatTokenCount(session.totalTokens) : '—'}
-                            </td>
-                            <td className="px-3 py-2.5 text-right tabular-nums text-muted-foreground">
-                              {formatDurationCompact(session.durationMs)}
-                            </td>
-                            <td
-                              className="px-4 py-2.5 text-right whitespace-nowrap tabular-nums text-muted-foreground"
-                              title={session.recordedAt}
-                            >
-                              {formatRelativeWhen(session.recordedAt, Date.now(), t, locale)}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
+                            </span>
+                          </div>
+
+                          <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <Badge variant="outline" className="px-1.5 py-0 text-[10px] font-medium">
+                                {t(modeMeta.label)}
+                              </Badge>
+                              {isExternal && (
+                                <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-medium">
+                                  {t('Local CLI')}
+                                </Badge>
+                              )}
+                              {session.usageAvailable && (
+                                <span className="tabular-nums">
+                                  {formatTokenCount(session.inputTokens)} / {formatTokenCount(session.outputTokens)}
+                                </span>
+                              )}
+                            </div>
+                            <span className="shrink-0 tabular-nums" title={session.recordedAt}>
+                              {formatDurationCompact(session.durationMs)} · {formatRelativeWhen(session.recordedAt, Date.now(), t, locale)}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
               )}
             </Card>
           </>
         ) : null}
-      </main>
-    </ScrollArea>
+      </div>
+    </div>
   );
 }

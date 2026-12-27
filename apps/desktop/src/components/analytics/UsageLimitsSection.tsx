@@ -16,7 +16,7 @@ import { Card } from '@/components/ui/card';
 import { useI18n, type TranslationVars } from '@/stores/language-store';
 
 const QUOTA_PROVIDER_ORDER: readonly QuotaProviderId[] = ['antigravity', 'codex', 'claude_code'];
-const REFRESH_INTERVAL_MS = 60_000;
+const REFRESH_INTERVAL_MS = 120_000;
 
 const QUOTA_PROVIDER_META: Record<
   QuotaProviderId,
@@ -183,9 +183,9 @@ function getToneClasses(tone: QuotaTone): { text: string; bar: string } {
 function UsageLimitsSkeleton() {
   const { t } = useI18n();
   return (
-    <div className="grid grid-cols-1 gap-3 lg:grid-cols-3 animate-pulse motion-reduce:animate-none" aria-busy="true" aria-label={t('Loading plan usage limits')}>
+    <div className="atris-insights-limits-grid animate-pulse motion-reduce:animate-none" aria-busy="true" aria-label={t('Loading plan usage limits')}>
       {Array.from({ length: 3 }).map((_, index) => (
-        <Card key={index} className="gap-3 border-border/80 bg-card/75 p-4">
+        <Card key={index} className="min-w-0 gap-3 border-border/80 bg-card/75 p-4">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <div className="h-7 w-7 rounded-lg bg-muted" />
@@ -215,18 +215,65 @@ function UsageLimitsSkeleton() {
   );
 }
 
+const USAGE_LIMITS_STORAGE_KEY = 'atris.insights.usageLimits.v1';
+const USAGE_LIMITS_STORAGE_MAX_AGE_MS = 24 * 60 * 60_000;
+const SWR_FOLLOWUP_DELAY_MS = 2_500;
+
+let cachedUsageLimitsMemory: UsageLimitsResponse | null = null;
+
+function readCachedUsageLimits(): UsageLimitsResponse | null {
+  if (cachedUsageLimitsMemory) return cachedUsageLimitsMemory;
+  if (typeof window === 'undefined' || !window.localStorage) return null;
+  try {
+    const raw = window.localStorage.getItem(USAGE_LIMITS_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as UsageLimitsResponse;
+    if (!parsed || !Array.isArray(parsed.providers) || typeof parsed.generatedAt !== 'string') {
+      return null;
+    }
+    const ageMs = Date.now() - Date.parse(parsed.generatedAt);
+    if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > USAGE_LIMITS_STORAGE_MAX_AGE_MS) {
+      return null;
+    }
+    cachedUsageLimitsMemory = parsed;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedUsageLimits(response: UsageLimitsResponse): void {
+  cachedUsageLimitsMemory = response;
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(USAGE_LIMITS_STORAGE_KEY, JSON.stringify(response));
+  } catch {
+    // Ignore storage quota / privacy mode failures.
+  }
+}
+
 export function UsageLimitsSection() {
   const { t, locale } = useI18n();
-  const [data, setData] = useState<UsageLimitsResponse | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
+  const initialCached = useRef<UsageLimitsResponse | null>(readCachedUsageLimits());
+  const [data, setData] = useState<UsageLimitsResponse | null>(() => initialCached.current);
+  const [loading, setLoading] = useState<boolean>(() => initialCached.current === null);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const mountedRef = useRef<boolean>(true);
   const requestSeqRef = useRef<number>(0);
+  const swrFollowupTimerRef = useRef<number | null>(null);
 
-  const loadLimits = useCallback(async (options?: { refresh?: boolean; signal?: AbortSignal }) => {
+  const clearSwrFollowup = useCallback(() => {
+    if (swrFollowupTimerRef.current !== null) {
+      window.clearTimeout(swrFollowupTimerRef.current);
+      swrFollowupTimerRef.current = null;
+    }
+  }, []);
+
+  const loadLimits = useCallback(async (options?: { refresh?: boolean; signal?: AbortSignal; followupAttempt?: number }) => {
+    clearSwrFollowup();
     const requestId = ++requestSeqRef.current;
-    if (options?.refresh) {
+    if (options?.refresh || cachedUsageLimitsMemory !== null) {
       setRefreshing(true);
     }
     setError(null);
@@ -235,7 +282,15 @@ export function UsageLimitsSection() {
       const endpoint = options?.refresh ? '/insights/usage-limits?refresh=1' : '/insights/usage-limits';
       const response = await apiRequest<UsageLimitsResponse>(endpoint, { signal: options?.signal });
       if (!mountedRef.current || requestSeqRef.current !== requestId) return;
+      writeCachedUsageLimits(response);
       setData(response);
+      const attempt = options?.followupAttempt ?? 0;
+      if (response.refreshing && attempt < 2 && (typeof document === 'undefined' || document.visibilityState !== 'hidden')) {
+        swrFollowupTimerRef.current = window.setTimeout(() => {
+          if (!mountedRef.current) return;
+          void loadLimits({ followupAttempt: attempt + 1 });
+        }, SWR_FOLLOWUP_DELAY_MS);
+      }
     } catch (cause: unknown) {
       if (cause instanceof Error && cause.name === 'AbortError') return;
       if (!mountedRef.current || requestSeqRef.current !== requestId) return;
@@ -250,28 +305,58 @@ export function UsageLimitsSection() {
         setRefreshing(false);
       }
     }
-  }, []);
+  }, [clearSwrFollowup, t]);
 
   useEffect(() => {
     mountedRef.current = true;
     const initialController = new AbortController();
     let intervalController: AbortController | null = null;
+    let timerId: number | null = null;
 
-    void loadLimits({ signal: initialController.signal });
-
-    const timerId = window.setInterval(() => {
+    const triggerPoll = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       intervalController?.abort();
       intervalController = new AbortController();
       void loadLimits({ signal: intervalController.signal });
-    }, REFRESH_INTERVAL_MS);
+    };
+
+    const startTimer = () => {
+      if (timerId !== null) window.clearInterval(timerId);
+      timerId = window.setInterval(triggerPoll, REFRESH_INTERVAL_MS);
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        clearSwrFollowup();
+        if (timerId !== null) {
+          window.clearInterval(timerId);
+          timerId = null;
+        }
+      } else {
+        triggerPoll();
+        startTimer();
+      }
+    };
+
+    void loadLimits({ signal: initialController.signal });
+    if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+      startTimer();
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
 
     return () => {
       mountedRef.current = false;
+      clearSwrFollowup();
       initialController.abort();
       intervalController?.abort();
-      window.clearInterval(timerId);
+      if (timerId !== null) window.clearInterval(timerId);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
     };
-  }, [loadLimits]);
+  }, [clearSwrFollowup, loadLimits]);
 
   const providersById = new Map<QuotaProviderId, ProviderUsageLimit>();
   for (const item of data?.providers ?? []) {
@@ -294,16 +379,16 @@ export function UsageLimitsSection() {
   const updatedLabel = formatUpdatedAgo(data?.generatedAt, t);
 
   return (
-    <section aria-label={t('Plan Usage Limits')} className="space-y-2.5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
+    <section aria-label={t('Plan Usage Limits')} className="min-w-0 space-y-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+        <div className="min-w-0">
           <h2 className="text-sm font-semibold text-foreground">{t('Plan Usage Limits')}</h2>
           <p className="text-xs text-muted-foreground">
             {t('Remaining 5-hour and weekly quota across connected CLIs.')}
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
           {data?.cached && (
             <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-medium">
               {t('Cached')}
@@ -317,14 +402,17 @@ export function UsageLimitsSection() {
           <Button
             variant="outline"
             size="icon"
-            className="h-7 w-7"
+            className="h-7 w-7 shrink-0"
             onClick={() => void loadLimits({ refresh: true })}
             disabled={loading || refreshing}
             aria-label={t('Refresh plan usage limits')}
             title={t('Refresh plan usage limits')}
           >
             <RefreshCw
-              className={cn('h-3.5 w-3.5', (loading || refreshing) && 'animate-spin motion-reduce:animate-none')}
+              className={cn(
+                'h-3.5 w-3.5',
+                (loading || refreshing || Boolean(data?.refreshing)) && 'animate-spin motion-reduce:animate-none',
+              )}
               aria-hidden="true"
             />
           </Button>
@@ -334,16 +422,16 @@ export function UsageLimitsSection() {
       {error && data && (
         <div
           role="alert"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/5 px-3.5 py-2.5 text-xs text-destructive"
+          className="flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-xl border border-destructive/30 bg-destructive/5 px-3.5 py-2.5 text-xs text-destructive"
         >
-          <span className="flex items-center gap-2">
-            <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>{error}</span>
+          <span className="flex min-w-0 flex-1 items-start gap-2 break-words [overflow-wrap:anywhere]">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            <span className="min-w-0">{error}</span>
           </span>
           <Button
             variant="outline"
             size="sm"
-            className="h-7 text-xs"
+            className="h-7 shrink-0 text-xs"
             onClick={() => void loadLimits({ refresh: true })}
             disabled={loading || refreshing}
           >
@@ -355,18 +443,18 @@ export function UsageLimitsSection() {
       {loading && !data ? (
         <UsageLimitsSkeleton />
       ) : error && !data ? (
-        <Card className="flex-row items-center justify-between gap-3 border-destructive/30 bg-destructive/5 px-4 py-3 text-xs text-destructive" role="alert">
-          <span className="flex items-center gap-2">
-            <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>{error}</span>
+        <Card className="min-w-0 flex-row flex-wrap items-center justify-between gap-3 border-destructive/30 bg-destructive/5 px-4 py-3 text-xs text-destructive" role="alert">
+          <span className="flex min-w-0 flex-1 items-start gap-2 break-words [overflow-wrap:anywhere]">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            <span className="min-w-0">{error}</span>
           </span>
-          <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => void loadLimits({ refresh: true })}>
+          <Button variant="outline" size="sm" className="h-7 shrink-0 text-xs" onClick={() => void loadLimits({ refresh: true })}>
             {t('Retry')}
           </Button>
         </Card>
       ) : (
         <>
-          <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
+          <div className="atris-insights-limits-grid">
             {orderedProviders.map((provider) => {
               const meta = QUOTA_PROVIDER_META[provider.provider];
               const badge = getStatusBadge(provider);
@@ -375,13 +463,13 @@ export function UsageLimitsSection() {
               return (
                 <Card
                   key={provider.provider}
-                  className="justify-between gap-3 border-border/80 bg-card/80 p-4 shadow-xs"
+                  className="min-w-0 gap-3.5 overflow-hidden border-border/80 bg-card/85 p-4 shadow-xs transition-colors hover:border-border"
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-2">
+                  <div className="flex min-w-0 items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2.5">
                       <span
                         className={cn(
-                          'flex h-7 w-7 shrink-0 items-center justify-center rounded-lg',
+                          'flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-border/40',
                           meta.tintBg,
                           meta.tintText,
                         )}
@@ -408,12 +496,12 @@ export function UsageLimitsSection() {
                   </div>
 
                   {provider.status === 'ok' && provider.windows.length > 0 ? (
-                    <div className="space-y-3">
+                    <div className="min-w-0 space-y-3.5">
                       {grouped.map((group) => (
-                        <div key={group.group ?? '__default'} className="space-y-2">
+                        <div key={group.group ?? '__default'} className="min-w-0 space-y-2">
                           {group.group && (
                             <p
-                              className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground"
+                              className="truncate text-[10px] font-semibold uppercase tracking-wider text-muted-foreground"
                               title={group.description}
                             >
                               {group.group}
@@ -431,8 +519,8 @@ export function UsageLimitsSection() {
                                 : undefined;
 
                               return (
-                                <div key={win.id} className="space-y-1">
-                                  <div className="flex items-baseline justify-between gap-2">
+                                <div key={win.id} className="min-w-0 space-y-1.5">
+                                  <div className="flex min-w-0 items-baseline justify-between gap-2">
                                     <span className="truncate text-xs font-medium text-foreground" title={win.description ?? undefined}>
                                       {win.label}
                                     </span>
@@ -442,19 +530,19 @@ export function UsageLimitsSection() {
                                   </div>
 
                                   <div
-                                    className="h-1.5 w-full overflow-hidden rounded-full bg-muted"
+                                    className="h-2 w-full overflow-hidden rounded-full bg-muted/90"
                                     title={t('{remaining}% remaining · {used}% used', { remaining: Math.round(remaining), used: Math.round(used) })}
                                   >
                                     <div
-                                      className={cn('h-full rounded-full transition-all', tone.bar)}
+                                      className={cn('h-full rounded-full transition-all duration-300', tone.bar)}
                                       style={{ width: `${remaining}%` }}
                                     />
                                   </div>
 
-                                  <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums text-muted-foreground">
+                                  <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[11px] tabular-nums text-muted-foreground">
                                     <span>{t('{percent}% used', { percent: Math.round(used) })}</span>
                                     {resetText && (
-                                      <span title={resetTitle}>{resetText}</span>
+                                      <span className="truncate" title={resetTitle}>{resetText}</span>
                                     )}
                                   </div>
                                 </div>
@@ -467,7 +555,7 @@ export function UsageLimitsSection() {
                   ) : (
                     <div
                       className={cn(
-                        'rounded-lg border px-3 py-3 text-xs leading-relaxed',
+                        'min-w-0 rounded-lg border px-3 py-2.5 text-xs leading-relaxed break-words [overflow-wrap:anywhere]',
                         provider.status === 'ok'
                           ? 'border-border/60 bg-muted/35 text-muted-foreground'
                           : getEmptyStateClasses(provider.status),
@@ -481,11 +569,11 @@ export function UsageLimitsSection() {
             })}
           </div>
 
-          <div className="flex items-center gap-2 rounded-lg border border-border/70 bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
-            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-sky-500/12 text-sky-600 dark:text-sky-400">
+          <div className="flex min-w-0 items-start gap-2.5 rounded-xl border border-border/70 bg-muted/25 px-3.5 py-2.5 text-xs leading-relaxed text-muted-foreground">
+            <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-sky-500/12 text-sky-600 dark:text-sky-400">
               <RuntimeBrandIcon runtimeId="opencode" className="h-3.5 w-3.5" />
             </span>
-            <span>
+            <span className="min-w-0 break-words">
               {data?.opencodeNote || t('OpenCode uses provider API keys and has no 5-hour or weekly plan limits.')}
             </span>
           </div>

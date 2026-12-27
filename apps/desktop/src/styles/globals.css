@@ -531,3 +531,101 @@ a,
     box-shadow: inset 2px 0 0 var(--color-primary);
   }
 }
+
+/* Insights container-query responsive layout (adapts to actual pane width, not viewport). */
+.atris-insights-shell {
+  container-type: inline-size;
+  container-name: insights;
+}
+
+.atris-insights-inner {
+  padding: 16px 16px 40px;
+}
+
+.atris-insights-header {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.atris-insights-limits-grid,
+.atris-insights-kpi-grid,
+.atris-insights-cli-grid,
+.atris-insights-split-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+
+.atris-insights-sessions-table-wrap {
+  display: none;
+}
+
+.atris-insights-sessions-cards {
+  display: block;
+}
+
+@container insights (min-width: 480px) {
+  .atris-insights-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container insights (min-width: 520px) {
+  .atris-insights-cli-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container insights (min-width: 640px) {
+  .atris-insights-inner {
+    padding: 20px 24px 44px;
+  }
+
+  .atris-insights-limits-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .atris-insights-limits-grid > :last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+  }
+}
+
+@container insights (min-width: 700px) {
+  .atris-insights-sessions-table-wrap {
+    display: block;
+  }
+
+  .atris-insights-sessions-cards {
+    display: none;
+  }
+}
+
+@container insights (min-width: 820px) {
+  .atris-insights-header {
+    flex-direction: row;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+  }
+
+  .atris-insights-split-grid {
+    grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+    gap: 16px;
+  }
+}
+
+@container insights (min-width: 980px) {
+  .atris-insights-limits-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .atris-insights-limits-grid > :last-child:nth-child(odd) {
+    grid-column: auto;
+  }
+
+  .atris-insights-kpi-grid,
+  .atris-insights-cli-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}

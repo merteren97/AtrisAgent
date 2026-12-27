@@ -76,6 +76,38 @@ async function runTests() {
   );
   assert((supported as any).lastVerification?.activeModel === 'gemini-3.7-flash-high', 'structured print metadata preserves the active model route');
 
+  // Zero-token auth verification via `agy usage --json` when advertised by CLI help
+  const zeroTokenCalls: string[][] = [];
+  const zeroTokenAdapter = new AntigravityAdapter(undefined, {
+    getHelpText: async () => 'Options:\n  --print, -p\n  --output-format json\n  --sandbox\nAvailable subcommands:\n  models  List available models\n  usage   Show account quota usage\n',
+    runCommand: async (_command, args = []) => {
+      zeroTokenCalls.push([...args]);
+      return {
+        stdout: JSON.stringify({
+          status: 'SUCCESS',
+          num_turns: 0,
+          usage: { total_tokens: 0 },
+          command: { name: 'usage', data: { groups: [] } },
+        }),
+        stderr: '',
+        exitCode: 0,
+      };
+    },
+  });
+  zeroTokenAdapter.discoverInstallation = async () => ({ installed: true, path: 'agy.exe' });
+  assert(await zeroTokenAdapter.verifyAuthentication() === 'connected', 'verifies Antigravity auth with zero-token `agy usage --json`');
+  assert(
+    JSON.stringify(zeroTokenCalls) === JSON.stringify([['usage', '--json']]),
+    'zero-token auth never falls back to a token-burning `--print` LLM prompt',
+  );
+
+  const zeroTokenLoggedOut = new AntigravityAdapter(undefined, {
+    getHelpText: async () => 'Options:\n  --print, -p\n  --output-format json\n  --sandbox\nAvailable subcommands:\n  usage   Show account quota usage\n',
+    runCommand: async () => ({ stdout: '{"error":"Not signed in. Login required."}', stderr: '', exitCode: 1 }),
+  });
+  zeroTokenLoggedOut.discoverInstallation = async () => ({ installed: true, path: 'agy.exe' });
+  assert(await zeroTokenLoggedOut.verifyAuthentication() === 'login_required', 'classifies unauthenticated `agy usage --json` response as login_required');
+
   const capabilityProbe = new AntigravityAdapter(undefined, {
     getHelpText: async () => 'Options:\n  --print, -p\n  --output-format stream-json\n  --sandbox\n  --mode\n  --print-timeout',
     runCommand: async () => ({ stdout: '', stderr: '', exitCode: 0 }),

@@ -1525,6 +1525,165 @@ function parseLogActivity(logText: string, fallbackAt?: string, sessionId?: stri
   return { pendingQuestionSteps, readyForInput, latestAt, lastCancelAtMs, lastUserSendAtMs };
 }
 
+interface LightweightAntigravityUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  reasoningTokens: number;
+  turnCount: number;
+  durationMs: number;
+  usageAvailable: boolean;
+  maxTs: number | null;
+  mtimeIso?: string;
+}
+
+const LIGHTWEIGHT_USAGE_CACHE = new Map<string, { signature: string; value: LightweightAntigravityUsage }>();
+const LIGHTWEIGHT_USAGE_CACHE_LIMIT = 512;
+
+function readLightweightAntigravityUsage(filename: string): LightweightAntigravityUsage {
+  const empty: LightweightAntigravityUsage = {
+    inputTokens: 0,
+    outputTokens: 0,
+    cachedTokens: 0,
+    reasoningTokens: 0,
+    turnCount: 0,
+    durationMs: 0,
+    usageAvailable: false,
+    maxTs: null,
+  };
+
+  let fd: number | null = null;
+  let stat: fs.Stats;
+  let raw = '';
+  try {
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+    fd = fs.openSync(filename, flags);
+    stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
+      return empty;
+    }
+    const signature = `${stat.mtimeMs}:${stat.size}`;
+    const cached = LIGHTWEIGHT_USAGE_CACHE.get(filename);
+    if (cached && cached.signature === signature) {
+      return cached.value;
+    }
+    raw = fs.readFileSync(fd, 'utf8');
+  } catch {
+    return empty;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error.
+      }
+    }
+  }
+
+  const signature = `${stat.mtimeMs}:${stat.size}`;
+  const mtimeIso = Number.isFinite(stat.mtimeMs) ? new Date(stat.mtimeMs).toISOString() : undefined;
+  const steps = new Map<number, any>();
+  let fallbackStepKey = 0;
+  let minTs: number | null = null;
+  let maxTs: number | null = null;
+
+  try {
+    const lines = raw.split('\n');
+    let firstNonEmpty = -1;
+    let lastNonEmpty = -1;
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].trim()) {
+        if (firstNonEmpty === -1) firstNonEmpty = i;
+        lastNonEmpty = i;
+      }
+    }
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!line.trim()) continue;
+      const isBoundary = i === firstNonEmpty || i === lastNonEmpty;
+      const isPlanner = line.includes('"PLANNER_RESPONSE"');
+      if (!isBoundary && !isPlanner) continue;
+      let step: any;
+      try {
+        step = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      const tsStr = stepTimestamp(step);
+      const ts = tsStr ? Date.parse(tsStr) : NaN;
+      if (Number.isFinite(ts)) {
+        minTs = minTs === null ? ts : Math.min(minTs, ts);
+        maxTs = maxTs === null ? ts : Math.max(maxTs, ts);
+      }
+      if (isPlanner && step && typeof step === 'object') {
+        const key = typeof step.step_index === 'number' ? step.step_index : --fallbackStepKey;
+        steps.set(key, step);
+      }
+    }
+  } catch {
+    // Non-fatal read error.
+  }
+
+  const nonNeg = (v: unknown): number =>
+    typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.round(v) : 0;
+
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cachedTokens = 0;
+  let reasoningTokens = 0;
+  let turnCount = 0;
+
+  for (const step of steps.values()) {
+    const tsStr = stepTimestamp(step);
+    const ts = tsStr ? Date.parse(tsStr) : NaN;
+    if (Number.isFinite(ts)) {
+      minTs = minTs === null ? ts : Math.min(minTs, ts);
+      maxTs = maxTs === null ? ts : Math.max(maxTs, ts);
+    }
+    if (step.type !== 'PLANNER_RESPONSE' || step.source !== 'MODEL') continue;
+    turnCount += 1;
+    const input = nonNeg(step.input_tokens);
+    const output = nonNeg(step.output_tokens);
+    const cachedTok = nonNeg(step.cache_read_tokens);
+    const thinking = nonNeg(step.thinking_tokens);
+    inputTokens += input;
+    cachedTokens += cachedTok;
+    if (step.thinking_tokens !== undefined) {
+      reasoningTokens += thinking;
+      outputTokens += output;
+    } else if (
+      step.input_tokens === undefined
+      && step.cache_read_tokens === undefined
+      && typeof step.thinking === 'string'
+      && step.thinking.trim()
+    ) {
+      reasoningTokens += output;
+    } else {
+      outputTokens += output;
+    }
+  }
+
+  const value: LightweightAntigravityUsage = {
+    inputTokens,
+    outputTokens,
+    cachedTokens,
+    reasoningTokens,
+    turnCount,
+    durationMs: minTs !== null && maxTs !== null ? Math.max(0, maxTs - minTs) : 0,
+    usageAvailable: inputTokens > 0 || outputTokens > 0 || cachedTokens > 0 || reasoningTokens > 0,
+    maxTs,
+    mtimeIso,
+  };
+
+  LIGHTWEIGHT_USAGE_CACHE.delete(filename);
+  LIGHTWEIGHT_USAGE_CACHE.set(filename, { signature, value });
+  if (LIGHTWEIGHT_USAGE_CACHE.size > LIGHTWEIGHT_USAGE_CACHE_LIMIT) {
+    const oldest = LIGHTWEIGHT_USAGE_CACHE.keys().next().value;
+    if (oldest) LIGHTWEIGHT_USAGE_CACHE.delete(oldest);
+  }
+  return value;
+}
+
 /** Bind only through the log assigned to this specific CLI launch. Never use
  * the shared cli.log, last_conversations.json, cwd matching or the newest file. */
 export class ManualAntigravityBridge {
@@ -1566,15 +1725,14 @@ export class ManualAntigravityBridge {
   boundSessionId(agent: ManualAgent): string | undefined {
     return this.session(agent);
   }
-  private resolveTranscriptFile(sessionId: string): string | undefined {
+  private resolveTranscriptFile(sessionId: string, preferCompact = false): string | undefined {
     let root: string;
     try {
       root = fs.realpathSync(this.transcriptRoot);
     } catch { return undefined; }
-    const candidates = [
-      path.join('brain', sessionId, '.system_generated', 'logs', 'transcript_full.jsonl'),
-      path.join('brain', sessionId, '.system_generated', 'logs', 'transcript.jsonl'),
-    ];
+    const fullRel = path.join('brain', sessionId, '.system_generated', 'logs', 'transcript_full.jsonl');
+    const compactRel = path.join('brain', sessionId, '.system_generated', 'logs', 'transcript.jsonl');
+    const candidates = preferCompact ? [compactRel, fullRel] : [fullRel, compactRel];
     for (const relative of candidates) {
       const candidate = path.join(this.transcriptRoot, relative);
       try {
@@ -1708,65 +1866,21 @@ export class ManualAntigravityBridge {
     };
     const sessionId = this.session(agent);
     if (!sessionId) return empty;
-    const filename = this.resolveTranscriptFile(sessionId);
+    const filename = this.resolveTranscriptFile(sessionId, true);
     if (!filename) return empty;
-    const { parsed, mtimeIso } = readParsedTranscript(filename, sessionId);
-    let inputTokens = 0;
-    let outputTokens = 0;
-    let cachedTokens = 0;
-    let reasoningTokens = 0;
-    let turnCount = 0;
-    let minTs: number | null = null;
-    let maxTs: number | null = null;
-
-    const nonNeg = (v: unknown): number =>
-      typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.round(v) : 0;
-
-    for (const [, step] of parsed.sortedSteps) {
-      const tsStr = stepTimestamp(step);
-      const ts = tsStr ? Date.parse(tsStr) : NaN;
-      if (Number.isFinite(ts)) {
-        minTs = minTs === null ? ts : Math.min(minTs, ts);
-        maxTs = maxTs === null ? ts : Math.max(maxTs, ts);
-      }
-      if (step.type !== 'PLANNER_RESPONSE' || step.source !== 'MODEL') continue;
-      turnCount += 1;
-      const input = nonNeg(step.input_tokens);
-      const output = nonNeg(step.output_tokens);
-      const cached = nonNeg(step.cache_read_tokens);
-      const thinking = nonNeg(step.thinking_tokens);
-      inputTokens += input;
-      cachedTokens += cached;
-      if (step.thinking_tokens !== undefined) {
-        reasoningTokens += thinking;
-        outputTokens += output;
-      } else if (
-        step.input_tokens === undefined
-        && step.cache_read_tokens === undefined
-        && typeof step.thinking === 'string'
-        && step.thinking.trim()
-      ) {
-        // Legacy transcript format where output_tokens held thinking tokens.
-        reasoningTokens += output;
-      } else {
-        outputTokens += output;
-      }
-    }
-
-    const usageAvailable = inputTokens > 0 || outputTokens > 0 || cachedTokens > 0 || reasoningTokens > 0;
-    const durationMs = minTs !== null && maxTs !== null ? Math.max(0, maxTs - minTs) : 0;
-    const lastRecordedAt = maxTs !== null
-      ? new Date(maxTs).toISOString()
-      : this.activity(agent).at || mtimeIso || null;
+    const summary = readLightweightAntigravityUsage(filename);
+    const lastRecordedAt = summary.maxTs !== null
+      ? new Date(summary.maxTs).toISOString()
+      : summary.mtimeIso || this.activity(agent).at || null;
 
     return {
-      inputTokens,
-      outputTokens,
-      cachedTokens,
-      reasoningTokens,
-      turnCount,
-      durationMs,
-      usageAvailable,
+      inputTokens: summary.inputTokens,
+      outputTokens: summary.outputTokens,
+      cachedTokens: summary.cachedTokens,
+      reasoningTokens: summary.reasoningTokens,
+      turnCount: summary.turnCount,
+      durationMs: summary.durationMs,
+      usageAvailable: summary.usageAvailable,
       lastRecordedAt,
     };
   }
