@@ -1060,10 +1060,13 @@ export class UsageLimitsService {
 
   private loadDiskCache(): void {
     if (!this.cacheFilePath) return;
+    let fd: number | null = null;
     try {
-      const stat = fs.lstatSync(this.cacheFilePath);
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 512 * 1024) return;
-      const raw = JSON.parse(fs.readFileSync(this.cacheFilePath, 'utf8')) as {
+      const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+      fd = fs.openSync(this.cacheFilePath, flags);
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.size <= 0 || stat.size > 512 * 1024) return;
+      const raw = JSON.parse(fs.readFileSync(fd, 'utf8')) as {
         version?: number;
         providers?: Partial<Record<QuotaProviderId, ProviderUsageLimit>>;
       };
@@ -1086,8 +1089,18 @@ export class UsageLimitsService {
       }
     } catch {
       // Missing or unreadable cache file is non-fatal.
+    } finally {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // Ignore close error.
+        }
+      }
     }
   }
+
+  private diskCacheWriteSeq = 0;
 
   private saveDiskCache(): void {
     if (!this.cacheFilePath) return;
@@ -1097,12 +1110,9 @@ export class UsageLimitsService {
         const entry = this.cache.get(provider);
         if (entry) providers[provider] = entry.result;
       }
-      const dir = path.dirname(this.cacheFilePath);
-      if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
-      }
-      const tmpPath = `${this.cacheFilePath}.${process.pid}.${Date.now()}.tmp`;
-      fs.writeFileSync(tmpPath, JSON.stringify({ version: 1, providers }), { mode: 0o600 });
+      fs.mkdirSync(path.dirname(this.cacheFilePath), { recursive: true });
+      const tmpPath = `${this.cacheFilePath}.${process.pid}.${Date.now()}.${++this.diskCacheWriteSeq}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify({ version: 1, providers }), { mode: 0o600, flag: 'wx' });
       try {
         fs.renameSync(tmpPath, this.cacheFilePath);
       } catch {

@@ -57,10 +57,13 @@ function setFileCache<T>(key: string, signature: string, value: T): void {
 function loadFileSummaryDiskCache(cacheFilePath: string): void {
   if (loadedCacheFiles.has(cacheFilePath)) return;
   loadedCacheFiles.add(cacheFilePath);
+  let fd: number | null = null;
   try {
-    const stat = fs.lstatSync(cacheFilePath);
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4 * 1024 * 1024) return;
-    const parsed = JSON.parse(fs.readFileSync(cacheFilePath, 'utf8')) as {
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+    fd = fs.openSync(cacheFilePath, flags);
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size <= 0 || stat.size > 4 * 1024 * 1024) return;
+    const parsed = JSON.parse(fs.readFileSync(fd, 'utf8')) as {
       version?: number;
       entries?: Array<[string, CachedFileSummary<any>]>;
     };
@@ -76,20 +79,27 @@ function loadFileSummaryDiskCache(cacheFilePath: string): void {
     }
   } catch {
     // Missing or unreadable cache file is non-fatal.
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error.
+      }
+    }
   }
 }
+
+let fileSummaryWriteSeq = 0;
 
 function saveFileSummaryDiskCache(cacheFilePath: string): void {
   if (!fileSummaryCacheDirty) return;
   fileSummaryCacheDirty = false;
   try {
-    const dir = path.dirname(cacheFilePath);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
-    }
+    fs.mkdirSync(path.dirname(cacheFilePath), { recursive: true });
     const entries = [...FILE_SUMMARY_CACHE.entries()].slice(-FILE_SUMMARY_CACHE_LIMIT);
-    const tmpPath = `${cacheFilePath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify({ version: 1, entries }), { mode: 0o600 });
+    const tmpPath = `${cacheFilePath}.${process.pid}.${Date.now()}.${++fileSummaryWriteSeq}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify({ version: 1, entries }), { mode: 0o600, flag: 'wx' });
     try {
       fs.renameSync(tmpPath, cacheFilePath);
     } catch {

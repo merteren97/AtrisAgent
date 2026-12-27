@@ -1541,40 +1541,46 @@ const LIGHTWEIGHT_USAGE_CACHE = new Map<string, { signature: string; value: Ligh
 const LIGHTWEIGHT_USAGE_CACHE_LIMIT = 512;
 
 function readLightweightAntigravityUsage(filename: string): LightweightAntigravityUsage {
+  const empty: LightweightAntigravityUsage = {
+    inputTokens: 0,
+    outputTokens: 0,
+    cachedTokens: 0,
+    reasoningTokens: 0,
+    turnCount: 0,
+    durationMs: 0,
+    usageAvailable: false,
+    maxTs: null,
+  };
+
+  let fd: number | null = null;
   let stat: fs.Stats;
+  let raw = '';
   try {
-    stat = fs.lstatSync(filename);
-    if (!stat.isFile() || stat.isSymbolicLink()) {
-      return {
-        inputTokens: 0,
-        outputTokens: 0,
-        cachedTokens: 0,
-        reasoningTokens: 0,
-        turnCount: 0,
-        durationMs: 0,
-        usageAvailable: false,
-        maxTs: null,
-      };
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+    fd = fs.openSync(filename, flags);
+    stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
+      return empty;
     }
+    const signature = `${stat.mtimeMs}:${stat.size}`;
+    const cached = LIGHTWEIGHT_USAGE_CACHE.get(filename);
+    if (cached && cached.signature === signature) {
+      return cached.value;
+    }
+    raw = fs.readFileSync(fd, 'utf8');
   } catch {
-    return {
-      inputTokens: 0,
-      outputTokens: 0,
-      cachedTokens: 0,
-      reasoningTokens: 0,
-      turnCount: 0,
-      durationMs: 0,
-      usageAvailable: false,
-      maxTs: null,
-    };
+    return empty;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error.
+      }
+    }
   }
 
   const signature = `${stat.mtimeMs}:${stat.size}`;
-  const cached = LIGHTWEIGHT_USAGE_CACHE.get(filename);
-  if (cached && cached.signature === signature) {
-    return cached.value;
-  }
-
   const mtimeIso = Number.isFinite(stat.mtimeMs) ? new Date(stat.mtimeMs).toISOString() : undefined;
   const steps = new Map<number, any>();
   let fallbackStepKey = 0;
@@ -1582,7 +1588,6 @@ function readLightweightAntigravityUsage(filename: string): LightweightAntigravi
   let maxTs: number | null = null;
 
   try {
-    const raw = fs.readFileSync(filename, 'utf8');
     const lines = raw.split('\n');
     let firstNonEmpty = -1;
     let lastNonEmpty = -1;
