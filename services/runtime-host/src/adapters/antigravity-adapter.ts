@@ -186,7 +186,9 @@ const FINAL_RESPONSE_QUIET_GRACE_MS = 8_000;
 const TERMINAL_RELEASE_GRACE_MS = TERMINAL_EXIT_GRACE_MS + TERMINAL_FORCE_KILL_MS + 500;
 const ANTIGRAVITY_AUTH_PROBE_MARKER = 'ATRIS_AUTH_OK';
 const AGY_VERSION_TIMEOUT_MS = 8_000;
+const AGY_USAGE_AUTH_TIMEOUT_MS = 18_000;
 const AGY_AUTH_PROBE_TIMEOUT_MS = 75_000;
+const AGY_AUTH_CACHE_TTL_MS = 10 * 60_000;
 const AGY_MODEL_DISCOVERY_TIMEOUT_MS = 12_000;
 const AGY_PROBE_OUTPUT_LIMIT_BYTES = 64 * 1024;
 const MAX_COMMAND_DIAGNOSTIC_CHARS = 1_500;
@@ -695,9 +697,50 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
     };
   }
 
+  private parseZeroTokenUsageAuth(rawStdout: string, rawStderr: string, exitCode: number): AccountProfileStatus | null {
+    const raw = `${rawStdout}\n${rawStderr}`;
+    const trimmed = rawStdout.trim();
+    let parsed: Record<string, any> | null = null;
+    if (trimmed) {
+      try {
+        parsed = JSON.parse(trimmed) as Record<string, any>;
+      } catch {
+        const start = trimmed.indexOf('{');
+        const end = trimmed.lastIndexOf('}');
+        if (start >= 0 && end > start) {
+          try { parsed = JSON.parse(trimmed.slice(start, end + 1)) as Record<string, any>; } catch { parsed = null; }
+        }
+      }
+    }
+    if (parsed) {
+      const errText =
+        (typeof parsed.error === 'string' ? parsed.error : parsed.error?.message)
+        || (typeof parsed.command?.error === 'string' ? parsed.command.error : parsed.command?.error?.message)
+        || '';
+      if (errText) {
+        if (/rate.?limit|too many requests|quota exceeded|resource exhausted/i.test(errText)) return 'rate_limited';
+        if (classifyAntigravityAuthStatus(errText) === 'login_required') return 'login_required';
+        return 'error';
+      }
+      if (
+        exitCode === 0
+        && (String(parsed.status || '').toUpperCase() === 'SUCCESS' || Array.isArray(parsed.command?.data?.groups))
+      ) {
+        return 'connected';
+      }
+    }
+    const lower = raw.toLowerCase();
+    if (/unknown (?:command|subcommand|flag)|unrecognized (?:command|subcommand|flag)|flag provided but not defined/.test(lower)) {
+      return null;
+    }
+    if (classifyAntigravityAuthStatus(raw) === 'login_required') return 'login_required';
+    if (/rate.?limit|too many requests|resource exhausted/.test(lower)) return 'rate_limited';
+    return exitCode === 0 && /weekly limit|five hour limit|5-hour limit/i.test(rawStdout) ? 'connected' : 'error';
+  }
+
   async verifyAuthentication(profileIdOrForce?: string | boolean, force = false): Promise<AccountProfileStatus> {
     const shouldForce = typeof profileIdOrForce === 'boolean' ? profileIdOrForce : force;
-    if (!shouldForce && this.lastVerification && Date.now() - this.lastVerification.checkedAt < 120_000 && this.lastVerification.status === 'connected') {
+    if (!shouldForce && this.lastVerification && Date.now() - this.lastVerification.checkedAt < AGY_AUTH_CACHE_TTL_MS && this.lastVerification.status === 'connected') {
       return this.lastVerification.status;
     }
 
@@ -720,6 +763,50 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
         message: 'Antigravity structured authentication probe requires the CLI sandbox option. Update the installed CLI before connecting it.',
       };
       return 'error';
+    }
+
+    // Prefer the zero-token `agy usage --json` subcommand when advertised by the CLI.
+    // Unlike `--print`, it verifies the live Google/Antigravity session with 0 LLM tokens
+    // and creates no orphan conversation on disk.
+    const supportsUsageSubcommand = /(?:^|\r?\n)\s+usage\s+\S/i.test(help);
+    if (supportsUsageSubcommand) {
+      try {
+        const usageResult = await this.passiveAuthCommands.runCommand(install.path, ['usage', '--json'], {
+          timeoutMs: AGY_USAGE_AUTH_TIMEOUT_MS,
+          cwd: os.homedir(),
+          maxOutputBytes: AGY_PROBE_OUTPUT_LIMIT_BYTES,
+        });
+        const usageStatus = this.parseZeroTokenUsageAuth(usageResult.stdout, usageResult.stderr, usageResult.exitCode);
+        if (usageStatus !== null) {
+          this.lastVerification = {
+            status: usageStatus,
+            checkedAt: Date.now(),
+            message: usageStatus === 'login_required'
+              ? 'Antigravity requires sign-in through the official CLI. Complete that setup, then retry the background connection check.'
+              : usageStatus === 'error'
+                ? 'The background connection check was inconclusive. Confirm the official CLI session is ready, then retry verification.'
+                : undefined,
+          };
+          return usageStatus;
+        }
+      } catch (error: any) {
+        const raw = `${error?.stdout || ''}\n${error?.stderr || ''}\n${error?.message || ''}`;
+        if (!/unknown (?:command|subcommand|flag)|unrecognized (?:command|subcommand|flag)|flag provided but not defined/i.test(raw)) {
+          const message = redactSecrets(raw).trim().slice(-1_500);
+          const classified = classifyAntigravityAuthStatus(raw);
+          const status: AccountProfileStatus = /rate.?limit|too many requests|resource exhausted/i.test(raw)
+            ? 'rate_limited'
+            : classified === 'login_required' ? 'login_required' : 'error';
+          this.lastVerification = {
+            status,
+            checkedAt: Date.now(),
+            message: status === 'login_required'
+              ? 'Antigravity requires sign-in through the official CLI. Complete that setup, then retry the background connection check.'
+              : message || 'Antigravity authentication status could not be determined from the CLI.',
+          };
+          return status;
+        }
+      }
     }
 
     try {

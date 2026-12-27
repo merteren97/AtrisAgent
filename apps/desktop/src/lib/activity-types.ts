@@ -180,5 +180,6 @@ export interface UsageLimitsResponse {
   providers: ProviderUsageLimit[];
   opencodeNote: string;
   cached: boolean;
+  refreshing?: boolean;
   generatedAt: string;
 }

@@ -11,6 +11,7 @@ export interface LocalCliScannerRoots {
   codexHome?: string;
   antigravityRoot?: string;
   claudeConfigDir?: string;
+  cacheFilePath?: string;
 }
 
 export interface ExternalCliSession {
@@ -36,14 +37,70 @@ interface CachedFileSummary<T> {
 }
 
 const FILE_SUMMARY_CACHE = new Map<string, CachedFileSummary<any>>();
-const FILE_SUMMARY_CACHE_LIMIT = 512;
+const FILE_SUMMARY_CACHE_LIMIT = 2048;
+let fileSummaryCacheDirty = false;
+const loadedCacheFiles = new Set<string>();
 
 function setFileCache<T>(key: string, signature: string, value: T): void {
+  const prev = FILE_SUMMARY_CACHE.get(key);
+  if (!prev || prev.signature !== signature) {
+    fileSummaryCacheDirty = true;
+  }
   FILE_SUMMARY_CACHE.delete(key);
   FILE_SUMMARY_CACHE.set(key, { signature, value });
   if (FILE_SUMMARY_CACHE.size > FILE_SUMMARY_CACHE_LIMIT) {
     const oldest = FILE_SUMMARY_CACHE.keys().next().value;
     if (oldest) FILE_SUMMARY_CACHE.delete(oldest);
+  }
+}
+
+function loadFileSummaryDiskCache(cacheFilePath: string): void {
+  if (loadedCacheFiles.has(cacheFilePath)) return;
+  loadedCacheFiles.add(cacheFilePath);
+  try {
+    const stat = fs.lstatSync(cacheFilePath);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4 * 1024 * 1024) return;
+    const parsed = JSON.parse(fs.readFileSync(cacheFilePath, 'utf8')) as {
+      version?: number;
+      entries?: Array<[string, CachedFileSummary<any>]>;
+    };
+    if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.entries)) return;
+    for (const item of parsed.entries) {
+      if (!Array.isArray(item) || item.length !== 2) continue;
+      const [key, entry] = item;
+      if (typeof key !== 'string' || !entry || typeof entry.signature !== 'string') continue;
+      if (!FILE_SUMMARY_CACHE.has(key)) {
+        FILE_SUMMARY_CACHE.set(key, entry);
+      }
+      if (FILE_SUMMARY_CACHE.size >= FILE_SUMMARY_CACHE_LIMIT) break;
+    }
+  } catch {
+    // Missing or unreadable cache file is non-fatal.
+  }
+}
+
+function saveFileSummaryDiskCache(cacheFilePath: string): void {
+  if (!fileSummaryCacheDirty) return;
+  fileSummaryCacheDirty = false;
+  try {
+    const dir = path.dirname(cacheFilePath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    const entries = [...FILE_SUMMARY_CACHE.entries()].slice(-FILE_SUMMARY_CACHE_LIMIT);
+    const tmpPath = `${cacheFilePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify({ version: 1, entries }), { mode: 0o600 });
+    try {
+      fs.renameSync(tmpPath, cacheFilePath);
+    } catch {
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {
+        // Ignore cleanup failure.
+      }
+    }
+  } catch {
+    // Non-fatal persistence failure.
   }
 }
 
@@ -153,8 +210,35 @@ function parseCodexRolloutFile(file: string, mtimeMs: number, size: number): Ext
 
   try {
     const source = readTextBounded(file);
-    for (const line of source.split('\n')) {
+    const lines = source.split('\n');
+    let firstNonEmpty = -1;
+    let lastNonEmpty = -1;
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].trim()) {
+        if (firstNonEmpty === -1) firstNonEmpty = i;
+        lastNonEmpty = i;
+      }
+    }
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
       if (!line.trim()) continue;
+      // Fast substring pre-filter: skip bulky tool output/context lines that carry
+      // neither metadata nor usage/turn markers, while always inspecting boundary lines
+      // so session duration (minTs..maxTs) stays exact.
+      const isBoundary = i === firstNonEmpty || i === lastNonEmpty;
+      if (
+        !isBoundary
+        && !line.includes('"token_count"')
+        && !line.includes('"session_meta"')
+        && !line.includes('"turn_context"')
+        && !line.includes('"task_complete"')
+        && !line.includes('"agent_message"')
+        && !line.includes('"AgentMessage"')
+        && !(!title && line.includes('"user_message"'))
+        && !(line.includes('"response_item"') && line.includes('"assistant"'))
+      ) {
+        continue;
+      }
       let record: any;
       try {
         record = JSON.parse(line);
@@ -381,20 +465,44 @@ function parseAntigravityTranscriptSummary(
 
   const steps = new Map<number, any>();
   let fallbackTitle = '';
+  let boundaryMinTs: number | null = null;
+  let boundaryMaxTs: number | null = null;
   try {
     const source = readTextBounded(transcriptPath);
-    for (const line of source.split('\n')) {
+    const lines = source.split('\n');
+    let firstNonEmpty = -1;
+    let lastNonEmpty = -1;
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].trim()) {
+        if (firstNonEmpty === -1) firstNonEmpty = i;
+        lastNonEmpty = i;
+      }
+    }
+    const needTitle = !meta?.title;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
       if (!line.trim()) continue;
+      const isBoundary = i === firstNonEmpty || i === lastNonEmpty;
+      const isPlanner = line.includes('"PLANNER_RESPONSE"');
+      const isUserTitle = needTitle && !fallbackTitle && line.includes('"USER_INPUT"');
+      if (!isBoundary && !isPlanner && !isUserTitle) continue;
       let step: any;
       try {
         step = JSON.parse(line);
       } catch {
         continue;
       }
-      if (typeof step.step_index === 'number') {
+      if (isBoundary) {
+        const ts = parseTsMs(step.created_at ?? step.createdAt ?? step.timestamp);
+        if (ts !== null) {
+          boundaryMinTs = boundaryMinTs === null ? ts : Math.min(boundaryMinTs, ts);
+          boundaryMaxTs = boundaryMaxTs === null ? ts : Math.max(boundaryMaxTs, ts);
+        }
+      }
+      if (isPlanner && typeof step.step_index === 'number') {
         steps.set(step.step_index, step);
       }
-      if (!fallbackTitle && step.type === 'USER_INPUT' && typeof step.content === 'string') {
+      if (needTitle && !fallbackTitle && step.type === 'USER_INPUT' && typeof step.content === 'string') {
         const cleaned = step.content.replace(/<\/?USER_REQUEST>/g, '').trim();
         if (cleaned) fallbackTitle = cleaned.slice(0, 80);
       }
@@ -409,8 +517,8 @@ function parseAntigravityTranscriptSummary(
   let cachedTokens = 0;
   let reasoningTokens = 0;
   let turnCount = 0;
-  let minTs: number | null = null;
-  let maxTs: number | null = null;
+  let minTs: number | null = boundaryMinTs;
+  let maxTs: number | null = boundaryMaxTs;
 
   for (const step of steps.values()) {
     const ts = parseTsMs(step.created_at ?? step.createdAt ?? step.timestamp);
@@ -469,7 +577,7 @@ function parseAntigravityTranscriptSummary(
 export class LocalCliInsightsScanner {
   constructor(private roots: LocalCliScannerRoots = {}) {}
 
-  private resolveRoots(): Required<LocalCliScannerRoots> {
+  private resolveRoots(): Required<Omit<LocalCliScannerRoots, 'cacheFilePath'>> {
     return {
       xdgDataHome: this.roots.xdgDataHome || process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'),
       codexHome: this.roots.codexHome || process.env.CODEX_HOME || path.join(os.homedir(), '.codex'),
@@ -482,6 +590,9 @@ export class LocalCliInsightsScanner {
     cutoffIso: string | null;
     excludeSessionIds?: Partial<Record<CliProviderId, Set<string>>>;
   }): ExternalCliSession[] {
+    if (this.roots.cacheFilePath) {
+      loadFileSummaryDiskCache(this.roots.cacheFilePath);
+    }
     const roots = this.resolveRoots();
     const cutoffMs = options.cutoffIso ? Date.parse(options.cutoffIso) : null;
     const validCutoffMs = cutoffMs !== null && Number.isFinite(cutoffMs) ? cutoffMs : null;
@@ -547,6 +658,10 @@ export class LocalCliInsightsScanner {
               for (const row of rows) {
                 const sid = typeof row.id === 'string' ? row.id.trim() : '';
                 if (!sid || codexExcluded.has(sid) || seenCodex.has(sid)) continue;
+                const rowUpdatedMs = parseTsMs(row.updated_at) ?? parseTsMs(row.created_at);
+                if (validCutoffMs !== null && rowUpdatedMs !== null && rowUpdatedMs < validCutoffMs - 86_400_000) {
+                  continue;
+                }
                 const rolloutPath = typeof row.rollout_path === 'string' ? row.rollout_path.trim() : '';
                 let parsed: ExternalCliSession | null = null;
                 if (rolloutPath) {
@@ -663,9 +778,12 @@ export class LocalCliInsightsScanner {
                     // Ignore malformed workspace_uris.
                   }
                 }
-                const fullPath = path.join(roots.antigravityRoot, 'brain', cid, '.system_generated', 'logs', 'transcript_full.jsonl');
+                // Prefer compact transcript.jsonl over transcript_full.jsonl: both carry
+                // identical PLANNER_RESPONSE token fields, while transcript.jsonl is ~2x smaller
+                // and avoids truncating early turns on large image/tool conversations.
                 const compactPath = path.join(roots.antigravityRoot, 'brain', cid, '.system_generated', 'logs', 'transcript.jsonl');
-                const transcriptPath = fs.existsSync(fullPath) ? fullPath : compactPath;
+                const fullPath = path.join(roots.antigravityRoot, 'brain', cid, '.system_generated', 'logs', 'transcript_full.jsonl');
+                const transcriptPath = fs.existsSync(compactPath) ? compactPath : fullPath;
                 const parsed = parseAntigravityTranscriptSummary(transcriptPath, cid, {
                   title: typeof row.title === 'string' ? row.title.trim() : undefined,
                   directory,
@@ -705,6 +823,10 @@ export class LocalCliInsightsScanner {
       }
     } catch {
       // Best-effort scan.
+    }
+
+    if (this.roots.cacheFilePath) {
+      saveFileSummaryDiskCache(this.roots.cacheFilePath);
     }
 
     return results;

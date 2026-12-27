@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import express, { type Request } from 'express';
 import type { AddressInfo } from 'node:net';
 import type { UsageLimitsResponse } from './activity-types';
@@ -153,6 +156,22 @@ async function runTests(): Promise<void> {
     const apiKeyCodex = parseCodexRateLimits({ rateLimits: null });
     assert.equal(apiKeyCodex.status, 'unavailable');
     assert.match(apiKeyCodex.message || '', /API key mode/i);
+
+    const deactivatedCodex = parseCodexRateLimits({
+      error: {
+        message: 'failed to fetch codex rate limits: GET https://chatgpt.com/backend-api/wham/usage failed: 402 Payment Required body={ "error": { "message": "Payment Required", "code": "deactivated_workspace" } }',
+      },
+    });
+    assert.equal(deactivatedCodex.status, 'error');
+    assert.match(deactivatedCodex.message || '', /deactivated.*402/i);
+    assert.equal((deactivatedCodex.message || '').includes('body={'), false, 'raw JSON body is omitted from UI error summary');
+
+    const rateLimitedCodex = parseCodexRateLimits({
+      error: {
+        message: 'failed to fetch codex rate limits: GET https://chatgpt.com/backend-api/wham/usage failed: 429 Too Many Requests',
+      },
+    });
+    assert.equal(rateLimitedCodex.status, 'rate_limited');
   }
 
   // 4. Claude Code parsing + logged out + OAuth + 429 cooldown + secret redaction
@@ -253,6 +272,7 @@ async function runTests(): Promise<void> {
   {
     let nowMs = 5_000_000;
     let agyCalls = 0;
+    const agyArgsHistory: string[][] = [];
     const svc = new UsageLimitsService({
       now: () => nowMs,
       cacheTtlMs: 60_000,
@@ -261,8 +281,9 @@ async function runTests(): Promise<void> {
       findAntigravityExecutable: () => '/usr/bin/agy',
       findCodexExecutable: () => '/usr/bin/codex',
       findClaudeExecutable: () => null,
-      runCli: async () => {
+      runCli: async (_exec, args) => {
         agyCalls++;
+        agyArgsHistory.push([...args]);
         return {
           stdout: JSON.stringify({
             command: {
@@ -286,9 +307,34 @@ async function runTests(): Promise<void> {
     const r1 = await svc.getUsageLimits();
     assert.equal(r1.cached, false);
     assert.equal(r1.providers[0].status, 'ok');
+    assert.deepEqual(agyArgsHistory[0], ['usage', '--json'], 'uses dedicated zero-LLM `agy usage --json` subcommand');
     assert.equal(r1.providers[1].status, 'error');
     assert.match(r1.providers[1].message || '', /timed out/i);
     assert.equal(agyCalls, 1);
+
+    // Fallback to legacy `--print=/usage` when an older CLI does not recognize `usage`
+    const legacyCalls: string[][] = [];
+    const legacySvc = new UsageLimitsService({
+      findAntigravityExecutable: () => '/usr/bin/agy',
+      findCodexExecutable: () => null,
+      findClaudeExecutable: () => null,
+      runCli: async (_exec, args) => {
+        legacyCalls.push([...args]);
+        if (args[0] === 'usage') {
+          return { stdout: '', stderr: 'unknown command "usage"', exitCode: 2 };
+        }
+        return {
+          stdout: 'Gemini Models\t5h Limit\t88%\t2026-11-24T18:00:00Z\n',
+          stderr: '',
+          exitCode: 0,
+        };
+      },
+    });
+    const legacyRes = await legacySvc.getUsageLimits();
+    assert.equal(legacyRes.providers[0].status, 'ok');
+    assert.equal(legacyCalls.length, 2);
+    assert.deepEqual(legacyCalls[0], ['usage', '--json']);
+    assert.equal(legacyCalls[1].includes('--print=/usage'), true);
 
     // Within 60s TTL -> cached: true, no new CLI call
     nowMs += 10_000;
@@ -335,6 +381,103 @@ async function runTests(): Promise<void> {
       await new Promise<void>((resolve, reject) =>
         server.close((err) => (err ? reject(err) : resolve())),
       );
+    }
+  }
+
+  // 7. Disk snapshot persistence + Stale-While-Revalidate + warmUp()
+  {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atris-usage-limits-cache-'));
+    const cacheFilePath = path.join(tmpDir, 'usage-limits-cache.json');
+    try {
+      let nowMs = 10_000_000;
+      let calls = 0;
+      let remaining = 0.8;
+
+      const makeSvc = () =>
+        new UsageLimitsService({
+          now: () => nowMs,
+          cacheTtlMs: 60_000,
+          refreshDebounceMs: 5_000,
+          swrMaxAgeMs: 24 * 60 * 60_000,
+          cacheFilePath,
+          findAntigravityExecutable: () => '/usr/bin/agy',
+          findCodexExecutable: () => null,
+          findClaudeExecutable: () => null,
+          runCli: async () => {
+            calls++;
+            return {
+              stdout: JSON.stringify({
+                command: {
+                  data: {
+                    groups: [
+                      {
+                        name: 'Gemini',
+                        buckets: [{ id: 'g5h', name: '5h', window: '5h', remaining_fraction: remaining }],
+                      },
+                    ],
+                  },
+                },
+              }),
+              stderr: '',
+              exitCode: 0,
+            };
+          },
+        });
+
+      const svc1 = makeSvc();
+      const first = await svc1.getUsageLimits();
+      assert.equal(first.cached, false);
+      assert.equal(first.providers[0].windows[0].remainingPercent, 80);
+      assert.equal(fs.existsSync(cacheFilePath), true, 'persists snapshot to disk cache');
+      assert.equal(calls, 1);
+
+      // Simulate restart after TTL expired (180s later): new instance hydrates from disk
+      // and serves instantly via SWR while refreshing in the background.
+      nowMs += 180_000;
+      remaining = 0.55;
+      const svc2 = makeSvc();
+      const swrRes = await svc2.getUsageLimits();
+      assert.equal(swrRes.cached, true);
+      assert.equal(swrRes.refreshing, true);
+      assert.equal(swrRes.providers[0].windows[0].remainingPercent, 80, 'returns disk snapshot immediately');
+
+      // Wait a tick for the background revalidation to settle; next read gets updated value.
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      const updatedRes = await svc2.getUsageLimits();
+      assert.equal(updatedRes.cached, true);
+      assert.equal(updatedRes.refreshing, undefined);
+      assert.equal(updatedRes.providers[0].windows[0].remainingPercent, 55, 'background SWR refreshed cache');
+      assert.equal(calls, 2);
+
+      // warmUp() on a fresh cold instance populates cache before the first request
+      const coldSvc = new UsageLimitsService({
+        now: () => nowMs,
+        cacheTtlMs: 60_000,
+        findAntigravityExecutable: () => '/usr/bin/agy',
+        findCodexExecutable: () => null,
+        findClaudeExecutable: () => null,
+        runCli: async () => {
+          calls++;
+          return {
+            stdout: JSON.stringify({
+              command: {
+                data: {
+                  groups: [{ name: 'Gemini', buckets: [{ id: 'g5h', name: '5h', window: '5h', remaining_fraction: 0.9 }] }],
+                },
+              },
+            }),
+            stderr: '',
+            exitCode: 0,
+          };
+        },
+      });
+      coldSvc.warmUp();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      const warmed = await coldSvc.getUsageLimits();
+      assert.equal(warmed.cached, true, 'warmUp populated cache before first getUsageLimits()');
+      assert.equal(warmed.providers[0].windows[0].remainingPercent, 90);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }
 

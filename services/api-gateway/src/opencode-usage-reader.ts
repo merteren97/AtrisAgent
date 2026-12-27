@@ -40,7 +40,18 @@ interface CachedEntry<T> {
 
 const SESSION_CACHE = new Map<string, CachedEntry<OpenCodeSessionUsage | null>>();
 const LIST_CACHE = new Map<string, CachedEntry<OpenCodeSessionUsage[]>>();
+const SESSION_ROW_CACHE = new Map<string, OpenCodeSessionUsage | null>();
 const CACHE_LIMIT = 128;
+const SESSION_ROW_CACHE_LIMIT = 2048;
+
+function setSessionRowCache(key: string, value: OpenCodeSessionUsage | null): void {
+  SESSION_ROW_CACHE.delete(key);
+  SESSION_ROW_CACHE.set(key, value);
+  if (SESSION_ROW_CACHE.size > SESSION_ROW_CACHE_LIMIT) {
+    const oldest = SESSION_ROW_CACHE.keys().next().value;
+    if (oldest) SESSION_ROW_CACHE.delete(oldest);
+  }
+}
 
 function setBoundedCache<T>(cache: Map<string, CachedEntry<T>>, key: string, signature: string, value: T): void {
   cache.delete(key);
@@ -142,6 +153,7 @@ function readSessionUsageFromTables(
 
 function listSessionsFromTables(
   db: Database.Database,
+  dbPath: string,
   sessionTable: 'session' | 'session_v2',
   messageTable: 'message' | 'session_message',
   cutoffMs: number | null,
@@ -169,13 +181,33 @@ function listSessionsFromTables(
     .prepare(`SELECT ${selectSessCols.join(', ')} FROM ${sessionTable} ${whereClause} ORDER BY ${orderCol} DESC LIMIT ?`)
     .all(...params) as Array<Record<string, any>>;
 
+  // Reuse per-session aggregated usage when a session's updated timestamp and
+  // summary columns have not changed, so we only scan message JSON blobs for
+  // newly seen or updated sessions.
+  const rowCacheKeys = new Map<string, string>();
+  const cachedUsages = new Map<string, OpenCodeSessionUsage | null>();
+  const uncachedIds: string[] = [];
+
+  for (const sRow of sessionRows) {
+    const sid = String(sRow.id);
+    const hasUpdated = sRow.time_updated !== undefined && sRow.time_updated !== null;
+    if (hasUpdated) {
+      const rowKey = `${dbPath}\u0000${sessionTable}\u0000${sid}\u0000${sRow.time_updated}\u0000${sRow.time_created ?? ''}\u0000${sRow.tokens_output ?? ''}\u0000${sRow.cost ?? ''}`;
+      rowCacheKeys.set(sid, rowKey);
+      if (SESSION_ROW_CACHE.has(rowKey)) {
+        cachedUsages.set(sid, SESSION_ROW_CACHE.get(rowKey) ?? null);
+        continue;
+      }
+    }
+    uncachedIds.push(sid);
+  }
+
   const messagesBySession = new Map<string, Array<{ data?: string | null; time_created?: number | string | null; time_updated?: number | string | null }>>();
-  if (sessionRows.length && msgCols.has('session_id') && msgCols.has('data')) {
+  if (uncachedIds.length && msgCols.has('session_id') && msgCols.has('data')) {
     const selectMsgCols = ['session_id', 'data', 'time_created', 'time_updated'].filter((col) => msgCols.has(col));
-    const ids = sessionRows.map((r) => String(r.id));
     const chunkSize = 100;
-    for (let i = 0; i < ids.length; i += chunkSize) {
-      const chunk = ids.slice(i, i + chunkSize);
+    for (let i = 0; i < uncachedIds.length; i += chunkSize) {
+      const chunk = uncachedIds.slice(i, i + chunkSize);
       const placeholders = chunk.map(() => '?').join(', ');
       const rows = db
         .prepare(`SELECT ${selectMsgCols.join(', ')} FROM ${messageTable} WHERE session_id IN (${placeholders})`)
@@ -194,8 +226,17 @@ function listSessionsFromTables(
   const results: OpenCodeSessionUsage[] = [];
   for (const sRow of sessionRows) {
     const sid = String(sRow.id);
-    const msgRows = messagesBySession.get(sid) || [];
-    const usage = buildSessionUsageFromParts(sid, sRow, aggregateMessageRows(msgRows));
+    let usage: OpenCodeSessionUsage | null;
+    if (cachedUsages.has(sid)) {
+      usage = cachedUsages.get(sid) ?? null;
+    } else {
+      const msgRows = messagesBySession.get(sid) || [];
+      usage = buildSessionUsageFromParts(sid, sRow, aggregateMessageRows(msgRows));
+      const rowKey = rowCacheKeys.get(sid);
+      if (rowKey) {
+        setSessionRowCache(rowKey, usage);
+      }
+    }
     if (!usage) continue;
     if (cutoffMs !== null && usage.lastRecordedAt) {
       const recMs = Date.parse(usage.lastRecordedAt);
@@ -401,6 +442,25 @@ export function listRecentOpenCodeSessions(
     const sig = dbSignature(dbPath);
     if (!sig) continue;
 
+    const allCacheKey = `${dbPath}\u0000all\u0000${limit}`;
+    const allCached = LIST_CACHE.get(allCacheKey);
+    if (allCached && allCached.signature === sig) {
+      if (cutoffMs === null) {
+        return allCached.value;
+      }
+      const list = allCached.value;
+      const oldestTs = list.length && list[list.length - 1].lastRecordedAt
+        ? Date.parse(list[list.length - 1].lastRecordedAt!)
+        : null;
+      if (list.length < limit || (oldestTs !== null && Number.isFinite(oldestTs) && oldestTs <= cutoffMs)) {
+        return list.filter((item) => {
+          if (!item.lastRecordedAt) return true;
+          const ts = Date.parse(item.lastRecordedAt);
+          return !Number.isFinite(ts) || ts >= cutoffMs;
+        });
+      }
+    }
+
     const cacheKey = `${dbPath}\u0000${cutoffMs ?? 'all'}\u0000${limit}`;
     const cached = LIST_CACHE.get(cacheKey);
     if (cached && cached.signature === sig) {
@@ -410,8 +470,8 @@ export function listRecentOpenCodeSessions(
     let db: Database.Database | undefined;
     try {
       db = new Database(dbPath, { readonly: true, fileMustExist: true });
-      const v2 = listSessionsFromTables(db, 'session_v2', 'session_message', cutoffMs, limit);
-      const v1 = listSessionsFromTables(db, 'session', 'message', cutoffMs, limit);
+      const v2 = listSessionsFromTables(db, dbPath, 'session_v2', 'session_message', cutoffMs, limit);
+      const v1 = listSessionsFromTables(db, dbPath, 'session', 'message', cutoffMs, limit);
       const merged = new Map<string, OpenCodeSessionUsage>();
       for (const item of v1) merged.set(item.sessionId, item);
       for (const item of v2) merged.set(item.sessionId, item);

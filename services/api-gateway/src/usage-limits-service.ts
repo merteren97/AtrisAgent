@@ -12,10 +12,11 @@ import type {
 export const OPENCODE_USAGE_LIMITS_NOTE =
   'OpenCode uses provider API keys and has no 5-hour or weekly plan limits.';
 
-const DEFAULT_CACHE_TTL_MS = 60_000;
+const DEFAULT_CACHE_TTL_MS = 120_000;
 const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 120_000;
 const DEFAULT_REFRESH_DEBOUNCE_MS = 5_000;
 const DEFAULT_STALE_MAX_AGE_MS = 15 * 60_000;
+const DEFAULT_SWR_MAX_AGE_MS = 24 * 60 * 60_000;
 
 const DEFAULT_TIMEOUTS_MS: Record<QuotaProviderId, number> = {
   antigravity: 18_000,
@@ -55,6 +56,8 @@ export interface UsageLimitsServiceDeps {
   rateLimitCooldownMs?: number;
   refreshDebounceMs?: number;
   staleMaxAgeMs?: number;
+  swrMaxAgeMs?: number;
+  cacheFilePath?: string;
   timeoutsMs?: Partial<Record<QuotaProviderId, number>>;
   findAntigravityExecutable?: () => string | null;
   findCodexExecutable?: () => string | null;
@@ -417,7 +420,10 @@ function isAuthErrorText(text: string): boolean {
 }
 
 function isRateLimitErrorText(text: string): boolean {
-  return /\b429\b|rate.?limit|too many requests|quota exceeded/i.test(text);
+  const withoutMethodPrefix = text.replace(/\b(?:failed to )?fetch codex rate limits\b/gi, '');
+  return /\b429\b|rate.?limit(?:ed|ing|_exceeded| exceeded| reached| hit| error)|too many requests|quota exceeded/i.test(
+    withoutMethodPrefix,
+  );
 }
 
 export function parseAntigravityUsageOutput(
@@ -637,6 +643,19 @@ function capitalizePlanType(planType: unknown): string | null {
   return trimmed.charAt(0).toUpperCase() + trimmed.slice(1).toLowerCase();
 }
 
+function summarizeCodexErrorMessage(raw: string): string {
+  const cleaned = redactSecrets(raw).replace(/\s+/g, ' ').trim();
+  if (/deactivated_workspace/i.test(cleaned)) {
+    return 'Codex workspace is deactivated (HTTP 402). Check your workspace billing or sign in with an active account.';
+  }
+  if (/\b402\b|payment required/i.test(cleaned)) {
+    return 'Codex subscription requires attention (HTTP 402 Payment Required). Check billing or sign in again.';
+  }
+  const bodyIdx = cleaned.indexOf('body={');
+  const concise = bodyIdx > 0 ? cleaned.slice(0, bodyIdx).trim().replace(/[,:;-]+$/, '') : cleaned;
+  return concise.length > 220 ? `${concise.slice(0, 217)}…` : concise;
+}
+
 export function parseCodexRateLimits(
   payload: {
     rateLimits?: CodexRateLimitsPayload | null;
@@ -666,14 +685,14 @@ export function parseCodexRateLimits(
         ...base,
         status: 'rate_limited',
         windows: [],
-        message: redactSecrets(msg),
+        message: summarizeCodexErrorMessage(msg),
       };
     }
     return {
       ...base,
       status: 'error',
       windows: [],
-      message: redactSecrets(msg),
+      message: summarizeCodexErrorMessage(msg),
     };
   }
 
@@ -690,7 +709,7 @@ export function parseCodexRateLimits(
       ...base,
       status: 'error',
       windows: [],
-      message: redactSecrets(payload.rawErrorText),
+      message: summarizeCodexErrorMessage(payload.rawErrorText),
     };
   }
 
@@ -854,6 +873,8 @@ export class UsageLimitsService {
   private readonly rateLimitCooldownMs: number;
   private readonly refreshDebounceMs: number;
   private readonly staleMaxAgeMs: number;
+  private readonly swrMaxAgeMs: number;
+  private readonly cacheFilePath: string | null;
   private readonly timeoutsMs: Record<QuotaProviderId, number>;
   private readonly findAntigravityExecutableFn: () => string | null;
   private readonly findCodexExecutableFn: () => string | null;
@@ -886,6 +907,8 @@ export class UsageLimitsService {
     this.rateLimitCooldownMs = deps.rateLimitCooldownMs ?? DEFAULT_RATE_LIMIT_COOLDOWN_MS;
     this.refreshDebounceMs = deps.refreshDebounceMs ?? DEFAULT_REFRESH_DEBOUNCE_MS;
     this.staleMaxAgeMs = deps.staleMaxAgeMs ?? DEFAULT_STALE_MAX_AGE_MS;
+    this.swrMaxAgeMs = deps.swrMaxAgeMs ?? DEFAULT_SWR_MAX_AGE_MS;
+    this.cacheFilePath = deps.cacheFilePath ?? null;
     this.timeoutsMs = {
       ...DEFAULT_TIMEOUTS_MS,
       ...deps.timeoutsMs,
@@ -897,16 +920,38 @@ export class UsageLimitsService {
     this.queryCodexRateLimitsFn = deps.queryCodexRateLimits ?? defaultQueryCodexRateLimits;
     this.readClaudeCredentialsFn = deps.readClaudeCredentials ?? defaultReadClaudeCredentials;
     this.fetchFn = deps.fetchImpl ?? fetch;
+
+    if (this.cacheFilePath) {
+      this.loadDiskCache();
+    }
+  }
+
+  /**
+   * Triggers a non-blocking background refresh for any provider whose cache is
+   * missing or expired. Safe to call during gateway startup (zero LLM tokens).
+   */
+  warmUp(): void {
+    const nowMs = this.now();
+    for (const provider of PROVIDER_ORDER) {
+      const cooldownUntil = this.rateLimitedUntil.get(provider);
+      if (cooldownUntil !== undefined && nowMs < cooldownUntil) continue;
+      const cached = this.cache.get(provider);
+      if (cached && nowMs - cached.fetchedAtMs < this.cacheTtlMs) continue;
+      if (this.inFlight.has(provider)) continue;
+      void this.startProviderFetch(provider).catch(() => {});
+    }
   }
 
   async getUsageLimits(options: { refresh?: boolean } = {}): Promise<UsageLimitsResponse> {
     const refresh = Boolean(options.refresh);
     let anyFreshFetch = false;
+    let anyRevalidating = false;
 
     const settled = await Promise.allSettled(
       PROVIDER_ORDER.map(async (provider) => {
         const res = await this.getProviderLimit(provider, refresh);
         if (res.fresh) anyFreshFetch = true;
+        if (res.revalidating) anyRevalidating = true;
         return res.limit;
       }),
     );
@@ -928,6 +973,7 @@ export class UsageLimitsService {
       providers,
       opencodeNote: OPENCODE_USAGE_LIMITS_NOTE,
       cached: !anyFreshFetch,
+      ...(anyRevalidating ? { refreshing: true } : {}),
       generatedAt: new Date(this.now()).toISOString(),
     };
   }
@@ -935,7 +981,7 @@ export class UsageLimitsService {
   private async getProviderLimit(
     provider: QuotaProviderId,
     refresh: boolean,
-  ): Promise<{ limit: ProviderUsageLimit; fresh: boolean }> {
+  ): Promise<{ limit: ProviderUsageLimit; fresh: boolean; revalidating: boolean }> {
     const nowMs = this.now();
 
     // Active 429 cooldown is always respected, even with refresh=true.
@@ -943,7 +989,7 @@ export class UsageLimitsService {
     if (cooldownUntil !== undefined && nowMs < cooldownUntil) {
       const cached = this.cache.get(provider);
       if (cached) {
-        return { limit: cached.result, fresh: false };
+        return { limit: cached.result, fresh: false, revalidating: false };
       }
       return {
         limit: {
@@ -955,19 +1001,35 @@ export class UsageLimitsService {
           fetchedAt: new Date(nowMs).toISOString(),
         },
         fresh: false,
+        revalidating: false,
       };
     }
 
     const cached = this.cache.get(provider);
     if (!refresh && cached && nowMs - cached.fetchedAtMs < this.cacheTtlMs) {
-      return { limit: cached.result, fresh: false };
+      return { limit: cached.result, fresh: false, revalidating: false };
+    }
+
+    // Stale-While-Revalidate: when a cached snapshot (from memory or disk) exists
+    // within swrMaxAgeMs and this isn't an explicit refresh, return it immediately
+    // while refreshing in the background so Insights never blocks on slow CLIs.
+    if (!refresh && cached && nowMs - cached.fetchedAtMs < this.swrMaxAgeMs) {
+      let revalidating = this.inFlight.has(provider);
+      const lastAttempt = this.lastRefreshAttemptAt.get(provider);
+      const debounced =
+        lastAttempt !== undefined && nowMs - lastAttempt < this.refreshDebounceMs;
+      if (!revalidating && !debounced) {
+        void this.startProviderFetch(provider).catch(() => {});
+        revalidating = true;
+      }
+      return { limit: cached.result, fresh: false, revalidating };
     }
 
     // Coalesce concurrent in-flight requests for the same provider.
     const existingFlight = this.inFlight.get(provider);
     if (existingFlight) {
       const limit = await existingFlight;
-      return { limit, fresh: true };
+      return { limit, fresh: true, revalidating: false };
     }
 
     // Per-provider 5s debounce for repeated refresh=true calls.
@@ -978,16 +1040,81 @@ export class UsageLimitsService {
       lastAttempt !== undefined &&
       nowMs - lastAttempt < this.refreshDebounceMs
     ) {
-      return { limit: cached.result, fresh: false };
+      return { limit: cached.result, fresh: false, revalidating: false };
     }
 
-    this.lastRefreshAttemptAt.set(provider, nowMs);
+    const limit = await this.startProviderFetch(provider);
+    return { limit, fresh: true, revalidating: false };
+  }
+
+  private startProviderFetch(provider: QuotaProviderId): Promise<ProviderUsageLimit> {
+    const existing = this.inFlight.get(provider);
+    if (existing) return existing;
+    this.lastRefreshAttemptAt.set(provider, this.now());
     const promise = this.fetchAndCacheProvider(provider).finally(() => {
       this.inFlight.delete(provider);
     });
     this.inFlight.set(provider, promise);
-    const limit = await promise;
-    return { limit, fresh: true };
+    return promise;
+  }
+
+  private loadDiskCache(): void {
+    if (!this.cacheFilePath) return;
+    try {
+      const stat = fs.lstatSync(this.cacheFilePath);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 512 * 1024) return;
+      const raw = JSON.parse(fs.readFileSync(this.cacheFilePath, 'utf8')) as {
+        version?: number;
+        providers?: Partial<Record<QuotaProviderId, ProviderUsageLimit>>;
+      };
+      if (!raw || raw.version !== 1 || !raw.providers || typeof raw.providers !== 'object') return;
+      const nowMs = this.now();
+      for (const provider of PROVIDER_ORDER) {
+        const entry = raw.providers[provider];
+        if (!entry || entry.provider !== provider || !Array.isArray(entry.windows)) continue;
+        const fetchedMs = Date.parse(entry.fetchedAt);
+        if (!Number.isFinite(fetchedMs) || nowMs - fetchedMs >= this.swrMaxAgeMs) continue;
+        const normalized: ProviderUsageLimit = {
+          ...entry,
+          label: entry.label || PROVIDER_LABELS[provider],
+          ...(entry.message ? { message: redactSecrets(entry.message) } : {}),
+        };
+        this.cache.set(provider, { result: normalized, fetchedAtMs: fetchedMs });
+        if (normalized.status === 'ok') {
+          this.lastOk.set(provider, { result: normalized, fetchedAtMs: fetchedMs });
+        }
+      }
+    } catch {
+      // Missing or unreadable cache file is non-fatal.
+    }
+  }
+
+  private saveDiskCache(): void {
+    if (!this.cacheFilePath) return;
+    try {
+      const providers: Partial<Record<QuotaProviderId, ProviderUsageLimit>> = {};
+      for (const provider of PROVIDER_ORDER) {
+        const entry = this.cache.get(provider);
+        if (entry) providers[provider] = entry.result;
+      }
+      const dir = path.dirname(this.cacheFilePath);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      const tmpPath = `${this.cacheFilePath}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify({ version: 1, providers }), { mode: 0o600 });
+      try {
+        fs.renameSync(tmpPath, this.cacheFilePath);
+      } catch {
+        try {
+          fs.rmSync(tmpPath, { force: true });
+        } catch {
+          // Ignore cleanup failure.
+        }
+      }
+    } catch {
+      // Non-fatal persistence failure.
+    }
   }
 
   private async fetchAndCacheProvider(provider: QuotaProviderId): Promise<ProviderUsageLimit> {
@@ -1016,6 +1143,7 @@ export class UsageLimitsService {
     if (result.status === 'rate_limited') {
       this.rateLimitedUntil.set(provider, nowMs + this.rateLimitCooldownMs);
       this.cache.set(provider, { result, fetchedAtMs: nowMs });
+      this.saveDiskCache();
       return result;
     }
 
@@ -1023,6 +1151,7 @@ export class UsageLimitsService {
       this.rateLimitedUntil.delete(provider);
       this.lastOk.set(provider, { result, fetchedAtMs: nowMs });
       this.cache.set(provider, { result, fetchedAtMs: nowMs });
+      this.saveDiskCache();
       return result;
     }
 
@@ -1035,11 +1164,13 @@ export class UsageLimitsService {
           message: `Showing cached data · ${result.message || 'Refresh failed'}`,
         };
         this.cache.set(provider, { result: staleResult, fetchedAtMs: nowMs });
+        this.saveDiskCache();
         return staleResult;
       }
     }
 
     this.cache.set(provider, { result, fetchedAtMs: nowMs });
+    this.saveDiskCache();
     return result;
   }
 
@@ -1087,11 +1218,23 @@ export class UsageLimitsService {
     }
 
     try {
-      const res = await this.runCliFn(
-        executable,
-        ['--print-timeout', '15s', '--output-format', 'json', '--print=/usage'],
-        { timeoutMs },
-      );
+      // Prefer the dedicated zero-LLM `agy usage --json` subcommand so a CLI
+      // version or slash-command setting can never route `/usage` to a model.
+      const res = await this.runCliFn(executable, ['usage', '--json'], { timeoutMs });
+      const combined = `${res.stdout}\n${res.stderr}`;
+      const unsupportedSubcommand =
+        res.exitCode !== 0
+        && /unknown (?:command|subcommand|flag)|unrecognized (?:command|subcommand|flag)|flag provided but not defined/i.test(
+          combined,
+        );
+      if (unsupportedSubcommand) {
+        const legacy = await this.runCliFn(
+          executable,
+          ['--print-timeout', '15s', '--output-format', 'json', '--print=/usage'],
+          { timeoutMs },
+        );
+        return parseAntigravityUsageOutput(legacy.stdout, legacy.stderr, legacy.exitCode, fetchedAt);
+      }
       return parseAntigravityUsageOutput(res.stdout, res.stderr, res.exitCode, fetchedAt);
     } catch (err: any) {
       if (err?.code === 'ENOENT') {

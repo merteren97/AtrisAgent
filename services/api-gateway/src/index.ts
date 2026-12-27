@@ -79,6 +79,7 @@ import { installActivityRoutes } from './activity-routes';
 import { installInsightsRoutes, recordPlanningTurnTelemetry } from './insights-routes';
 import { LocalCliInsightsScanner } from './local-cli-insights-scanner';
 import { installUsageLimitsRoutes } from './usage-limits-routes';
+import { UsageLimitsService } from './usage-limits-service';
 import { installPermissionRoutes } from './permission-routes';
 import { installExecutionHandoffRoutes } from './execution-handoff-routes';
 import { LiveCoordinatorV4, isLiveCoordinatorV4Enabled } from './live-coordinator-v4';
@@ -604,9 +605,18 @@ installActivityRoutes(app, {
 installInsightsRoutes(app, {
   sqlite,
   manualConversationStore,
-  localCliScanner: new LocalCliInsightsScanner(),
+  localCliScanner: new LocalCliInsightsScanner(
+    process.env.NODE_ENV !== 'test'
+      ? { cacheFilePath: path.join(gatewayDataPath.dataDir, 'insights-file-cache.json') }
+      : {},
+  ),
 });
-installUsageLimitsRoutes(app);
+const usageLimitsService = new UsageLimitsService({
+  ...(process.env.NODE_ENV !== 'test'
+    ? { cacheFilePath: path.join(gatewayDataPath.dataDir, 'usage-limits-cache.json') }
+    : {}),
+});
+installUsageLimitsRoutes(app, usageLimitsService);
 installPermissionRoutes(app, {
   executionStore,
   getRuntimeCapabilities: safeGetRuntimeCapabilities,
@@ -4203,6 +4213,10 @@ if (isMain && process.env.NODE_ENV !== 'test' && !server.listening) {
       console.log(`[API-Gateway] WebSocket stream ready at ${origin.replace(/^http:/, 'ws:')}/ws/events`);
       console.log(`[API-Gateway] SSE event stream ready at ${origin}/api/events/stream`);
       void startBackgroundStartupRecovery();
+      const usageLimitsWarmTimer = setTimeout(() => {
+        usageLimitsService.warmUp();
+      }, 1500);
+      usageLimitsWarmTimer.unref?.();
     });
   }
 }
