@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {once} from 'node:events';
 import {WebSocket} from 'ws';
-import {ManualCodexSessions, effectiveCodexMode, codexChildEnvironment} from './manual-codex-session';
+import {ManualCodexSessions, effectiveCodexMode, codexChildEnvironment, isCodexHelperThread} from './manual-codex-session';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'atris-live-policy-'));
 const isolatedEnv = codexChildEnvironment({ATRIS_RUNTIME_TOKEN:'private-sentinel',ATRIS_PARENT_PID:'123',ATRIS_CODEX_REMOTE_TOKEN:'private-control',PORT:'0',CODEX_HOME:'selected-home',OPENAI_API_KEY:'provider-sentinel'});
@@ -19,7 +19,14 @@ const settings=()=>({cwd:process.cwd(),approvalPolicy:mode===':danger-full-acces
 readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line);const p=m.params||{};
 if(m.method==='initialize')return send({id:m.id,result:{}});
 if(m.method==='fixture/startup')return send({id:m.id,result:{args:process.argv.slice(2),url:process.env.ATRIS_CONTROL_PLANE_URL,token:process.env.ATRIS_CONTROL_PLANE_TOKEN,manual:process.env.ATRIS_MANUAL_COORDINATION,runtimeToken:process.env.ATRIS_RUNTIME_TOKEN}});
-if(m.method==='thread/start'||m.method==='thread/resume') {if(!p.ephemeral)thread=p.threadId||'root';return send({id:m.id,result:{thread:{id:p.ephemeral?'title':thread},cwd:process.cwd(),approvalPolicy:'on-request',approvalsReviewer:'user',sandbox:{type:'workspaceWrite'}}});}
+if(m.method==='thread/start'||m.method==='thread/resume') {
+  if(p.threadId==='sub-1'||p.threadId==='sub-old')return send({id:m.id,result:{thread:{id:p.threadId,source:{subAgent:{thread_spawn:{parent_thread_id:thread,depth:1,agent_nickname:'scout',agent_role:'explorer'}}},agentNickname:'scout',agentRole:'explorer',path:'/tmp/subagent.jsonl',status:{type:'idle'}},cwd:process.cwd(),approvalPolicy:'on-request',approvalsReviewer:'user',sandbox:{type:'workspaceWrite'}}});
+  if(p.threadId==='sub-error')return send({id:m.id,error:{message:'no rollout found',code:-32000}});
+  if(!p.ephemeral)thread=p.threadId||'root';
+  return send({id:m.id,result:{thread:{id:p.ephemeral?'title':thread,source:'cli',status:{type:'idle'}},cwd:process.cwd(),approvalPolicy:'on-request',approvalsReviewer:'user',sandbox:{type:'workspaceWrite'}}});
+}
+if(m.method==='thread/read')return send({id:m.id,result:{thread:{id:p.threadId||'root',source:p.threadId==='sub-read'?{subAgent:'review'}:'cli',status:{type:'idle'}}}});
+if(m.method==='thread/items/list'||m.method==='thread/turns/list'||m.method==='thread/unsubscribe')return send({id:m.id,result:{data:[]}});
 if(m.method==='turn/steer')return send({id:m.id,result:{turnId:p.threadId==='root'&&p.input[0].text==='follow up'?p.expectedTurnId:null}});
 if(m.method==='fixture/event'){send(p.event);return send({id:m.id,result:{}});}
 if(m.method==='fixture/raw'){process.stdout.write(p.raw);return send({id:m.id,result:{}});}
@@ -199,8 +206,91 @@ try {
   assert.equal(effectiveCodexMode({approvalPolicy:'never',approvalsReviewer:'user',sandboxPolicy:{type:'danger_full_access'}}),'full-access');
   assert.equal(effectiveCodexMode({approvalPolicy:'on-request',approvalsReviewer:'user',sandboxPolicy:{type:'workspace-write'}}),'ask-for-approval');
   assert.equal(effectiveCodexMode({approvalPolicy:'on-request',approvalsReviewer:'auto_review',sandboxPolicy:{type:'workspace_write'}}),'approve-for-me');
+  assert.equal(effectiveCodexMode({approvalPolicy:'on-request',approvalsReviewer:'guardian_subagent',sandboxPolicy:{type:'workspaceWrite'}}),'approve-for-me');
   assert.equal(effectiveCodexMode({approvalPolicy:'on-request',approvalsReviewer:'user',sandboxPolicy:{type:'read-only'}}),'read-only');
   assert.equal(effectiveCodexMode({approvalPolicy:'on-request',approvalsReviewer:'user',sandboxPolicy:{type:'read_only'}}),'read-only');
+
+  // Helper / subagent thread classification covers native multi-agent & Guardian subagents.
+  assert.equal(isCodexHelperThread({ id: 'u1', source: 'cli', ephemeral: false }), false);
+  assert.equal(isCodexHelperThread({ id: 'u2', source: 'vscode' }), false);
+  assert.equal(isCodexHelperThread({ id: 'u3', source: { subAgent: null } }), false);
+  assert.equal(isCodexHelperThread({ id: 'u4', source: { custom: 'my_custom_client' } }), false);
+  assert.equal(isCodexHelperThread({ id: 'h1', ephemeral: true }), true);
+  assert.equal(isCodexHelperThread({ id: 'h2', agentNickname: 'scout' }), true);
+  assert.equal(isCodexHelperThread({ id: 'h3', agentRole: 'explorer' }), true);
+  assert.equal(isCodexHelperThread({ id: 'h4', source: { subAgent: { thread_spawn: { parent_thread_id: 'root', depth: 1 } } } }), true);
+  assert.equal(isCodexHelperThread({ id: 'h5', source: { subAgent: 'review' } }), true);
+  assert.equal(isCodexHelperThread({ id: 'h6', source: { custom: 'thread_title' } }), true);
+  assert.equal(isCodexHelperThread({ id: 'h7', source: 'compact' }), true);
+
+  // Regression: Codex native subagents (`<- for agents`) and read-only thread inspection
+  // must NEVER mark the main session ambiguous, overwrite threadId, drop turn/completed,
+  // or fall back to activity state 'unknown'.
+  const boundThreads: string[] = [];
+  const subEndpoint = await sessions.create('subagent-safe', {
+    executable: process.execPath,
+    cwd: root,
+    env: {},
+    mode: 'ask-for-approval',
+    onThread: (tid) => { boundThreads.push(tid); },
+  });
+  const subSocket = new WebSocket(subEndpoint.url, { headers: { Authorization: `Bearer ${subEndpoint.token}` } });
+  sockets.push(subSocket);
+  await once(subSocket, 'open');
+  const subPending = new Map<number, (m: any) => void>();
+  subSocket.on('message', bytes => { const m = JSON.parse(bytes.toString()); subPending.get(m.id)?.(m); });
+  const subRpc = (method: string, params: any = {}) => new Promise<any>((resolve, reject) => {
+    const id = ++next; subPending.set(id, m => { subPending.delete(id); m.error ? reject(new Error(m.error.message)) : resolve(m.result); });
+    subSocket.send(JSON.stringify({ method, id, params }));
+  });
+  const subSession = sessions.get('subagent-safe')!;
+  await subRpc('initialize', { clientInfo: { name: 'test', version: '1' } });
+  const beforeBindMs = Date.now() - 5;
+  await subRpc('thread/start', { threadSource: 'user' });
+  assert.equal(subSession.status().available, true);
+  assert.equal(subSession.status().threadId, 'root');
+  assert.equal(subSession.activity().state, 'ready');
+  assert.ok(Date.parse(subSession.activity().at) >= beforeBindMs, 'activityAt refreshes when user thread binds');
+
+  // Main turn starts and server spawns a subagent (`thread/started`)
+  await subRpc('fixture/event', { event: { method: 'turn/started', params: { threadId: 'root', turn: { id: 'turn-main' } } } });
+  await subRpc('fixture/event', {
+    event: {
+      method: 'thread/started',
+      params: {
+        thread: {
+          id: 'sub-1',
+          source: { subAgent: { thread_spawn: { parent_thread_id: 'root', depth: 1, agent_nickname: 'scout', agent_role: 'explorer' } } },
+          agentNickname: 'scout',
+          agentRole: 'explorer',
+        },
+      },
+    },
+  });
+  // TUI reads, lists items, unsubscribes, and even resumes subagent threads (`<- for agents`)
+  await subRpc('thread/read', { threadId: 'sub-1' });
+  await subRpc('thread/items/list', { threadId: 'sub-1' });
+  await subRpc('thread/turns/list', { threadId: 'sub-1' });
+  await subRpc('thread/resume', { threadId: 'sub-1' });
+  await subRpc('thread/unsubscribe', { threadId: 'sub-1' });
+  // Pre-existing subagent resumed before any `thread/started` notification was seen
+  await subRpc('thread/resume', { threadId: 'sub-old' });
+  // Read-only inspection of another thread must not poison ambiguity
+  await subRpc('thread/read', { threadId: 'sub-read' });
+  // Error resuming a secondary/missing thread must not poison startupFailure
+  await assert.rejects(subRpc('thread/resume', { threadId: 'sub-error' }), /no rollout found/);
+
+  assert.equal(subSession.status().threadId, 'root', 'subagent inspection/resume must never overwrite main threadId');
+  assert.equal(subSession.status().mode, 'ask-for-approval', 'subagents must never clear verified permission mode');
+  assert.equal(subSession.activity().state, 'working', 'main turn stays working');
+  assert.equal(boundThreads.includes('sub-1'), false, 'subagent rollout must not bind as main thread');
+  assert.equal(boundThreads.includes('sub-old'), false, 'resumed subagent rollout must not bind as main thread');
+
+  // Main turn completes -> must transition cleanly to completed & available (never stuck in unknown!)
+  await subRpc('fixture/event', { event: { method: 'turn/completed', params: { threadId: 'root', turn: { id: 'turn-main' } } } });
+  assert.equal(subSession.activity().state, 'completed');
+  assert.equal(subSession.status().available, true);
+  assert.equal(subSession.status().mode, 'ask-for-approval');
 
   // Resilient stdout JSONL reader: non-JSON banners, blank lines, BOM/CRLF, arrays/primitives do not kill session.
   const f = await open('resilient');
