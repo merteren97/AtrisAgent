@@ -576,6 +576,21 @@ claude-opus-4-6-thinking   Claude Opus 4.6 (Thinking)
     assert(spawnedFlags[3][spawnedFlags[3].indexOf('--mode') + 1] === 'plan', 'reviewer stays clamped to --mode plan even when full_access is requested');
     assert(!spawnedFlags[4].includes('--dangerously-skip-permissions') && spawnedFlags[4][spawnedFlags[4].indexOf('--mode') + 1] === 'accept-edits', 'Antigravity full_access without expectedFullAccessScope clamps to accept-edits');
     assert(spawnedFlags[5].includes('--dangerously-skip-permissions'), 'Antigravity full_access with matching expectedFullAccessScope emits --dangerously-skip-permissions');
+
+    // Trusted workspace session settings (--settings)
+    probeHelp = '--print --output-format stream-json --sandbox --mode auto --settings --model';
+    await p1bAdapter.probeCapabilities();
+    assert(p1bAdapter.supportsSettingsFlag(), 'Antigravity probeCapabilities detects --settings');
+    await p1bAdapter.spawnAgent({
+      missionId: 'm-p1b', taskId: 't-7', prompt: 'Trusted workspace run',
+      role: 'builder', permissionMode: 'auto_safe', enableCoordinationMcp: false,
+      trustedDirs: [process.cwd()],
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const settingsIdx = spawnedFlags[6].indexOf('--settings');
+    assert(settingsIdx >= 0, 'Antigravity passes --settings when trustedDirs and --settings capability are present');
+    const settingsPayload = JSON.parse(spawnedFlags[6][settingsIdx + 1]);
+    assert(Array.isArray(settingsPayload.trustedWorkspaces) && settingsPayload.trustedWorkspaces.includes(path.resolve(process.cwd())), 'Antigravity --settings includes resolved trusted workspace');
   }
 
   // Phase P6: Persistent NDJSON transport, per-profile probe, getSessionTransport, reuse isolation, and print fallback

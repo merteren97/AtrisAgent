@@ -52,6 +52,19 @@ import {
   );
   assert.equal(browserOnly.mcp.servers.atris_workspace, undefined);
   assert.equal(browserOnly.mcp.servers.atris_chrome_devtools.disabled, false);
+
+  const withPermission = JSON.parse(
+    buildOpenCodeV2ConfigContent(
+      undefined,
+      { script: '/tmp/bridge.mjs' },
+      undefined,
+      { '*': 'allow', bash: { '*': 'allow', 'sudo *': 'deny' }, external_directory: 'deny' },
+    )!,
+  );
+  assert.equal(withPermission.permission['*'], 'allow');
+  assert.equal(withPermission.permission.bash['sudo *'], 'deny');
+  assert.equal(withPermission.permission.external_directory, 'deny');
+  assert.equal(withPermission.mcp.servers.atris_workspace.disabled, false);
 }
 
 // 2. Mock OpenCode v2 HTTP+SSE server script

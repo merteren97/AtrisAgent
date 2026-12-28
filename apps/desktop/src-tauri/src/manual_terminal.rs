@@ -10,9 +10,9 @@ struct Geometry { columns: u16, rows: u16 }
 const INITIAL_GEOMETRY: Geometry = Geometry { columns: 120, rows: 30 };
 #[derive(Serialize, Debug, PartialEq)]
 struct ReplayResize { offset: usize, columns: u16, rows: u16 }
-struct Replay { chunks: VecDeque<(u64, String, Geometry)>, sequence: u64, last_output: Option<(u64, std::time::Instant)>, bytes: usize, ended: bool, geometry: Geometry, input_ready: Option<bool>, signal_tail: String, codex: bool, explicit_modal: bool, bracketed_paste: Option<bool>, paste_mode_tail: String, agy_input: Option<AntigravityInput> }
+struct Replay { chunks: VecDeque<(u64, String, Geometry)>, sequence: u64, last_output: Option<(u64, std::time::Instant)>, bytes: usize, ended: bool, geometry: Geometry, input_ready: Option<bool>, signal_tail: String, codex: bool, codex_tail: String, explicit_modal: bool, prompt_kind: Option<String>, trust_folder: Option<String>, bracketed_paste: Option<bool>, paste_mode_tail: String, agy_input: Option<AntigravityInput> }
 impl Replay {
-    fn new() -> Self { Self { chunks: VecDeque::new(), sequence: 0, last_output: None, bytes: 0, ended: false, geometry: INITIAL_GEOMETRY, input_ready: None, signal_tail: String::new(), codex: false, explicit_modal: false, bracketed_paste: None, paste_mode_tail: String::new(), agy_input: None } }
+    fn new() -> Self { Self { chunks: VecDeque::new(), sequence: 0, last_output: None, bytes: 0, ended: false, geometry: INITIAL_GEOMETRY, input_ready: None, signal_tail: String::new(), codex: false, codex_tail: String::new(), explicit_modal: false, prompt_kind: None, trust_folder: None, bracketed_paste: None, paste_mode_tail: String::new(), agy_input: None } }
     fn push(&mut self, text: String) {
         if !text.is_empty() {
             self.paste_mode_tail.push_str(&text);
@@ -30,6 +30,8 @@ impl Replay {
         if let Some(input) = &mut self.agy_input {
             if !text.is_empty() { input.update(&text); }
             self.input_ready = Some(input.bracketed && input.composer);
+            self.prompt_kind = if input.trust_prompt { Some("trust".into()) } else { None };
+            self.trust_folder = input.trust_folder.clone();
         } else if self.codex && !text.is_empty() {
             self.signal_tail.push_str(&text);
             let mut cursor = 0;
@@ -51,6 +53,17 @@ impl Replay {
                 if let Some(ready) = parse_osc_7501_readiness(payload) {
                     self.input_ready = Some(ready);
                     self.explicit_modal = !ready;
+                    if ready {
+                        self.prompt_kind = None;
+                        self.trust_folder = None;
+                        self.codex_tail.clear();
+                    } else if parse_osc_7501_is_trust(payload) {
+                        self.prompt_kind = Some("trust".into());
+                    } else {
+                        self.prompt_kind = None;
+                        self.trust_folder = None;
+                        self.codex_tail.clear();
+                    }
                 }
                 cursor = payload_start + rel_end + term_len;
                 consumed_end = cursor;
@@ -62,6 +75,39 @@ impl Replay {
                 let mut start = self.signal_tail.len() - 256;
                 while !self.signal_tail.is_char_boundary(start) { start += 1; }
                 self.signal_tail.drain(..start);
+            }
+            self.codex_tail.push_str(&text);
+            if self.codex_tail.len() > 4096 {
+                let mut start = self.codex_tail.len() - 4096;
+                while !self.codex_tail.is_char_boundary(start) { start += 1; }
+                self.codex_tail.drain(..start);
+            }
+            if self.input_ready == Some(true) {
+                self.prompt_kind = None;
+                self.trust_folder = None;
+                self.codex_tail.clear();
+            } else if !self.explicit_modal || self.prompt_kind.as_deref() == Some("trust") {
+                let plain = terminal_text(&self.codex_tail);
+                let lower = plain.to_ascii_lowercase();
+                let has_trust_question = [
+                    "do you trust the contents of this directory",
+                    "do you trust the contents of this project",
+                    "trust the contents of this project",
+                ]
+                    .iter()
+                    .any(|needle| lower.contains(needle));
+                let has_trust_option = [
+                    "yes, continue",
+                    "yes, i trust this folder",
+                    "trust this directory",
+                ]
+                    .iter()
+                    .any(|needle| lower.contains(needle));
+                if has_trust_question && has_trust_option {
+                    self.prompt_kind = Some("trust".into());
+                    self.explicit_modal = true;
+                    self.trust_folder = extract_trust_folder(&plain);
+                }
             }
         }
         self.sequence += 1;
@@ -141,6 +187,49 @@ fn parse_osc_7501_readiness(payload: &str) -> Option<bool> {
         "setup" | "trust" | "modal" | "approval" | "prompt" => Some(false),
         _ => None,
     }
+}
+
+fn parse_osc_7501_is_trust(payload: &str) -> bool {
+    let mut state: Option<&str> = None;
+    let mut app: Option<&str> = None;
+    for part in payload.split(|c: char| matches!(c, ':' | ';' | ',' | ' ' | '\t')) {
+        if let Some((key, value)) = part.split_once('=') {
+            if key.eq_ignore_ascii_case("state") { state = Some(value); }
+            else if key.eq_ignore_ascii_case("app") { app = Some(value); }
+        }
+    }
+    if app.is_some_and(|a| !a.eq_ignore_ascii_case("codex")) { return false; }
+    state.is_some_and(|s| s.eq_ignore_ascii_case("trust"))
+}
+
+fn looks_like_absolute_folder_path(candidate: &str) -> bool {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 { return false; }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") { return false; }
+    let bytes = trimmed.as_bytes();
+    let is_win_drive = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/');
+    let is_unc = trimmed.starts_with("\\\\");
+    let is_unix_abs = trimmed.starts_with('/') && trimmed.len() > 1 && !trimmed.starts_with("//");
+    is_win_drive || is_unc || is_unix_abs
+}
+
+fn extract_trust_folder(plain: &str) -> Option<String> {
+    let lines: Vec<&str> = plain.lines().map(|l| l.trim()).collect();
+    for (idx, line) in lines.iter().enumerate() {
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("accessing workspace:") || lower.starts_with("you are in") {
+            for next in lines.iter().skip(idx + 1).take(3) {
+                let cleaned = next.trim_matches(|ch: char| {
+                    ch.is_ascii_whitespace() || matches!(ch, '│' | '┃' | '║' | '╭' | '╰' | '╮' | '╯' | '─' | '━' | '>')
+                });
+                if looks_like_absolute_folder_path(cleaned) {
+                    return Some(cleaned.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn codex_paste_acknowledged(output: &str, data: &str) -> bool {
@@ -269,33 +358,62 @@ fn collapse_horizontal_whitespace(text: &str) -> String {
 }
 
 #[derive(Default)]
-struct AntigravityInput { tail: String, bracketed: bool, composer: bool, ready_since: Option<std::time::Instant> }
+struct AntigravityInput { tail: String, bracketed: bool, composer: bool, ever_ready: bool, trust_prompt: bool, trust_folder: Option<String>, ready_since: Option<std::time::Instant> }
 impl AntigravityInput {
     fn update(&mut self, text: &str) {
         self.tail.push_str(text);
         let on = self.tail.rfind("\x1b[?2004h");
         let off = self.tail.rfind("\x1b[?2004l");
         if on.is_some() || off.is_some() { self.bracketed = on > off; }
-        let shown = terminal_text(&self.tail).to_ascii_lowercase();
+        let plain = terminal_text(&self.tail);
+        let shown = plain.to_ascii_lowercase();
         let ready = shown.rfind("? for shortcuts");
-        let protected = [
+        let trust_pos = [
             "trust the contents of this project",
             "yes, i trust this folder",
             "trust this folder?",
+        ]
+            .iter().filter_map(|text| shown.rfind(text)).max();
+        let review_pos = [
             "esc skip · ctrl+r review",
             "ctrl+r review",
         ]
             .iter().filter_map(|text| shown.rfind(text)).max();
+        let protected = match (trust_pos, review_pos) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
         let recent_protected = protected.filter(|&pos| {
             !self.bracketed || shown.len().saturating_sub(pos) <= 1500
         });
+        let recent_trust = if self.ever_ready {
+            None
+        } else {
+            trust_pos.filter(|&pos| {
+                !self.bracketed || shown.len().saturating_sub(pos) <= 1500
+            })
+        };
         if let Some(ready_pos) = ready {
             self.composer = recent_protected.is_none_or(|prot_pos| ready_pos > prot_pos);
+            self.trust_prompt = !self.ever_ready && recent_trust.is_some_and(|t_pos| t_pos > ready_pos);
         } else if recent_protected.is_some() {
             self.composer = false;
+            self.trust_prompt = !self.ever_ready && recent_trust.is_some();
+        } else {
+            self.trust_prompt = false;
         }
-        if self.bracketed && self.composer { self.ready_since.get_or_insert_with(std::time::Instant::now); }
-        else { self.ready_since = None; }
+        if self.bracketed && self.composer {
+            self.ever_ready = true;
+            self.trust_prompt = false;
+            self.ready_since.get_or_insert_with(std::time::Instant::now);
+        } else {
+            self.ready_since = None;
+        }
+        if self.trust_prompt {
+            self.trust_folder = extract_trust_folder(&plain).or_else(|| self.trust_folder.clone());
+        } else {
+            self.trust_folder = None;
+        }
         let mut start = self.tail.len().saturating_sub(8192);
         while !self.tail.is_char_boundary(start) { start += 1; }
         self.tail.drain(..start);
@@ -580,7 +698,21 @@ impl ManualTerminals {
 pub struct Launch { id: String, executable: String, args: Vec<String>, cwd: String, #[serde(default)] env: HashMap<String, String>, #[serde(default)] runtime_type: String }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Snapshot { id: String, status: String, sequence: u64, output: String, reset: bool, columns: u16, rows: u16, resizes: Vec<ReplayResize>, input_ready: Option<bool> }
+pub struct Snapshot {
+    id: String,
+    status: String,
+    sequence: u64,
+    output: String,
+    reset: bool,
+    columns: u16,
+    rows: u16,
+    resizes: Vec<ReplayResize>,
+    input_ready: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trust_folder: Option<String>,
+}
 
 fn close(terminal: &mut Terminal) -> Result<(), String> {
     if terminal.closed { return Ok(()); }
@@ -746,7 +878,7 @@ pub async fn manual_terminal_snapshot(state: State<'_, ManualTerminals>, id: Str
 }
 fn snapshot(manager: &ManualTerminals, id: String, after: u64, status_only: bool) -> Result<Snapshot, String> {
     let disconnected = || Snapshot { id: id.clone(), status: "disconnected".into(), sequence: 0, output: String::new(), reset: true,
-        columns: INITIAL_GEOMETRY.columns, rows: INITIAL_GEOMETRY.rows, resizes: Vec::new(), input_ready: None };
+        columns: INITIAL_GEOMETRY.columns, rows: INITIAL_GEOMETRY.rows, resizes: Vec::new(), input_ready: None, prompt_kind: None, trust_folder: None };
     let Some(slot) = manager.slot(&id)? else { return Ok(disconnected()); };
     let mut terminal_slot = slot.terminal.lock().map_err(|_| "Agent state is unavailable")?;
     let Some(terminal) = terminal_slot.as_mut() else { return Ok(disconnected()); };
@@ -757,7 +889,8 @@ fn snapshot(manager: &ManualTerminals, id: String, after: u64, status_only: bool
     let reset = after > replay.sequence || replay.chunks.front().map(|(seq, _, _)| after.saturating_add(1) < *seq).unwrap_or(false);
     let (output, resizes) = if status_only { (String::new(), Vec::new()) } else { replay.output_after(after, reset) };
     let snapshot = Snapshot { id, status: status.into(), sequence: replay.sequence, output, reset,
-        columns: replay.geometry.columns, rows: replay.geometry.rows, resizes, input_ready: replay.input_ready };
+        columns: replay.geometry.columns, rows: replay.geometry.rows, resizes, input_ready: replay.input_ready,
+        prompt_kind: replay.prompt_kind.clone(), trust_folder: replay.trust_folder.clone() };
     drop(replay);
     // Snapshot is observational. Status-only polling can race with the full
     // output poll, so only an explicit close may release the terminal slot.
@@ -2290,5 +2423,50 @@ mod tests {
         assert_eq!(paste_readiness_error(false, false, None, false, None, None), None);
         // Antigravity is never unlocked by rpc_ready.
         assert!(paste_readiness_error(true, false, Some(false), false, Some(true), Some(true)).is_some());
+    }
+
+    #[test]
+    fn trust_prompt_detection_works_for_antigravity_and_codex() {
+        let mut agy = Replay::new();
+        agy.agy_input = Some(AntigravityInput::default());
+        agy.push(
+            "Accessing workspace:\r\nE:\\SideProjects\\Games\\Grill Issue\r\nDo you trust the contents of this project?\r\n> Yes, I trust this folder\r\n  No, exit\r\n".into()
+        );
+        assert_eq!(agy.input_ready, Some(false));
+        assert_eq!(agy.prompt_kind.as_deref(), Some("trust"));
+        assert_eq!(agy.trust_folder.as_deref(), Some("E:\\SideProjects\\Games\\Grill Issue"));
+
+        // After user trusts the folder and composer paints, trust prompt clears cleanly
+        // and subsequent streamed chat mentioning trust phrases must NOT surface prompt_kind="trust".
+        agy.push("\x1b[?2004h? for shortcuts".into());
+        assert_eq!(agy.input_ready, Some(true));
+        assert_eq!(agy.prompt_kind, None);
+        assert_eq!(agy.trust_folder, None);
+        agy.push("Assistant reply quoting: \"Do you trust the contents of this project? Yes, I trust this folder\"".into());
+        assert_eq!(agy.prompt_kind, None);
+
+        // Codex OSC 7501 trust state sets prompt_kind = "trust", and transitioning to approval modal clears it.
+        let mut codex = Replay::new();
+        codex.codex = true;
+        codex.input_ready = Some(false);
+        codex.push("You are in\r\nE:\\SideProjects\\Games\\Grill Issue\r\nDo you trust the contents of this directory?\r\n> Yes, continue\r\n\x1b]7501;app=codex;state=trust\x07".into());
+        assert_eq!(codex.input_ready, Some(false));
+        assert_eq!(codex.prompt_kind.as_deref(), Some("trust"));
+        codex.push("\x1b]7501;app=codex;state=approval\x07".into());
+        assert_eq!(codex.input_ready, Some(false));
+        assert_eq!(codex.prompt_kind, None);
+        codex.push("\x1b]7501;app=codex;state=ready\x07".into());
+        assert_eq!(codex.input_ready, Some(true));
+        assert_eq!(codex.prompt_kind, None);
+
+        // Codex text fallback trust screen also sets prompt_kind = "trust" with validated absolute path.
+        let mut codex_text = Replay::new();
+        codex_text.codex = true;
+        codex_text.input_ready = Some(false);
+        codex_text.push("You are in\r\nE:\\SideProjects\\Games\\Grill Issue\r\nDo you trust the contents of this directory?\r\n> Yes, continue\r\n".into());
+        assert_eq!(codex_text.prompt_kind.as_deref(), Some("trust"));
+        assert_eq!(codex_text.trust_folder.as_deref(), Some("E:\\SideProjects\\Games\\Grill Issue"));
+        // Non-path prose after "You are in" is never misparsed as a folder path.
+        assert_eq!(extract_trust_folder("You are in\r\nbranch feat/trust-fix\r\n"), None);
     }
 }

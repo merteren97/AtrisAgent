@@ -15,6 +15,7 @@ import {
   type PermissionPreferenceRecord,
   type PermissionPreferenceScopeType,
 } from './execution-store';
+import { manualCoordination } from './manual-coordination';
 
 const VALID_SCOPE_TYPES = new Set<PermissionPreferenceScopeType>([
   'workspace',
@@ -319,6 +320,13 @@ export function installPermissionRoutes(app: Application, deps: PermissionRoutes
     });
 
     if (boundWorkspaceId && userId) executionStore.saveWorkspacePermission(boundWorkspaceId, userId, requestedMode);
+    if (scopeType === 'manual_agent' && sessionId) {
+      manualCoordination.updateAgentPolicyContext(sessionId, {
+        ...(boundWorkspaceId ? { workspaceId: boundWorkspaceId } : {}),
+        maxAccessMode: requestedMode === 'read_only' ? 'read-only' : 'workspace-write',
+        permissionMode: requestedMode,
+      });
+    }
     const translationRuntime: RuntimeType = rawRuntime ?? 'openai_compatible';
     const capabilities = getRuntimeCapabilities?.()?.[translationRuntime];
     const accessMode = body.accessMode === 'read-only' || body.accessMode === 'workspace-write'

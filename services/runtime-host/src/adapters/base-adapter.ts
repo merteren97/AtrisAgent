@@ -56,6 +56,10 @@ export interface SpawnAgentOptions {
   worktreePath?: string;
   cwd?: string;
   readableRoots?: string[];
+  /** Explicitly user-trusted workspace directories to scope into CLI session settings. */
+  trustedDirs?: string[];
+  /** Marks a spawned run as a child worker so full_access cannot be inherited (SEC-03). */
+  isChildWorker?: boolean;
   trustProfile?: 'ask' | 'review' | 'auto';
   command?: string;
   args?: string[];

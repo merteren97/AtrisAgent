@@ -31,6 +31,7 @@ import { findMatchingArtifact, ManualChatContent } from './manual-chat-content';
 import { LatestMessagesButton, LoadOlderMessages, useChatHistoryScroll } from '@/components/chat/chat-history';
 import { ChatContextControl } from '@/components/shared/ChatContextControl';
 import { ManualStatusDock } from './manual-status-dock';
+import { WorkspaceTrustCard } from '@/components/shared/workspace-trust-card';
 import { useManualChatHistory } from './use-manual-chat-history';
 import { ManualQuestionCard, buildAntigravityQuestionKeystrokes } from './manual-question';
 import { type CodexLivePermissions } from './codex-permissions';
@@ -251,6 +252,11 @@ export function ManualWorkspace() {
   const actionPending = useRef(false);
   const [statuses, setStatuses] = useState<Record<string, TerminalSnapshot['status']>>({});
   const [inputReady, setInputReady] = useState<Record<string, boolean | null | undefined>>({});
+  const [promptKinds, setPromptKinds] = useState<Record<string, string | null | undefined>>({});
+  const [trustFolders, setTrustFolders] = useState<Record<string, string | null | undefined>>({});
+  const [trustBusyByAgent, setTrustBusyByAgent] = useState<Record<string, boolean>>({});
+  const [trustErrorByAgent, setTrustErrorByAgent] = useState<Record<string, string | undefined>>({});
+  const trustSuppressedUntil = useRef<Record<string, number>>({});
   const [memory, setMemory] = useState<{message?:ManualMessage} | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ManualAgent | null>(null);
   const [codexLive, setCodexLive] = useState<CodexLivePermissions | undefined>(undefined);
@@ -337,7 +343,7 @@ export function ManualWorkspace() {
       const results = await Promise.allSettled(ids.map(async id => {
         const snapshot = await invoke<TerminalSnapshot>('manual_terminal_snapshot', { id, after: 0, statusOnly: true });
         if (!disposed && snapshot.status === 'open') ensureManualTerminal(id);
-        return [id, snapshot.status, snapshot.inputReady] as const;
+        return [id, snapshot.status, snapshot.inputReady, snapshot.promptKind ?? null, snapshot.trustFolder ?? null] as const;
       }));
       if (disposed) return;
       if (epoch !== lifecycleEpoch.current) { timer = setTimeout(poll, 1500); return; }
@@ -362,6 +368,27 @@ export function ManualWorkspace() {
         let next = previous;
         results.forEach((result, index) => {
           const value = result.status === 'fulfilled' ? result.value[2] : undefined;
+          if (previous[ids[index]] !== value) { if (next === previous) next = { ...previous }; next[ids[index]] = value; }
+        });
+        return next;
+      });
+      setPromptKinds(previous => {
+        let next = previous;
+        const now = Date.now();
+        results.forEach((result, index) => {
+          const id = ids[index];
+          let value = result.status === 'fulfilled' ? result.value[3] : undefined;
+          if (value === 'trust' && (trustSuppressedUntil.current[id] || 0) > now) {
+            value = null;
+          }
+          if (previous[id] !== value) { if (next === previous) next = { ...previous }; next[id] = value; }
+        });
+        return next;
+      });
+      setTrustFolders(previous => {
+        let next = previous;
+        results.forEach((result, index) => {
+          const value = result.status === 'fulfilled' ? result.value[4] : undefined;
           if (previous[ids[index]] !== value) { if (next === previous) next = { ...previous }; next[ids[index]] = value; }
         });
         return next;
@@ -436,13 +463,28 @@ export function ManualWorkspace() {
   };
   const closeDialog = () => { if (creating) useManualStore.getState().setMode('choose'); setCreating(false); setAdding(false); };
   const interrupt = (target: ManualAgent) => {
-    const run = () => invoke('manual_terminal_write', { id: target.id, data: target.runtimeType === 'claude_code' ? '\u001b' : '\u0003', paste: false });
+    // Esc interrupts only the active turn/stream without triggering Ctrl+C CLI exit.
+    const run = () => invoke('manual_terminal_write', { id: target.id, data: '\u001b', paste: false });
     if (pending === 'send') {
       void run().catch(e => setError(errorText(e)));
       return;
     }
     void action('interrupt', run);
   };
+  const closeCli = (target: ManualAgent) => void action('stop', async () => {
+    if (!native) return;
+    await invoke('manual_terminal_close', { id: target.id });
+    lifecycleEpoch.current += 1;
+    markManualClosed(target.id);
+    if (target.runtimeType === 'opencode') {
+      await apiRequest(`/manual/agents/${target.id}/opencode-runtime`, { method: 'DELETE' }).catch(() => {});
+    }
+    await apiRequest(`/manual/agents/${target.id}/coordination`, { method: 'DELETE' }).catch(() => {});
+    setStatuses(previous => ({ ...previous, [target.id]: 'closed' }));
+    setInputReady(previous => ({ ...previous, [target.id]: undefined }));
+    setPromptKinds(previous => ({ ...previous, [target.id]: null }));
+    disposeManualTerminal(target.id);
+  });
   const close = (target: ManualAgent) => void action('close', async () => {
     if (native) {
       try { await invoke('manual_terminal_close', { id: target.id }); }
@@ -1287,8 +1329,10 @@ export function ManualWorkspace() {
                  onOpenCode={() => setSurface(conversation.id, 'code')}
                  onOpenAgent={() => void action('open', () => launch(agent))}
                  onInterrupt={() => interrupt(agent)}
+                 onCloseAgent={() => closeCli(agent)}
                  openAgentDisabled={!native || Boolean(pending)}
                  interruptDisabled={Boolean(pending) && pending !== 'send'}
+                 closeAgentDisabled={!native || Boolean(pending)}
                  permissionControl={
                    <PermissionModeSelector
                      key={`perm:${agent.id}`}
@@ -1406,7 +1450,73 @@ export function ManualWorkspace() {
                  onApply={applyModel}
                />
              )}
-             {Boolean(live) && agent.runtimeType === 'antigravity' && inputReady[agent.id] === false && !questions.length && !unresolvedQuestion && <p role="status" className="mx-auto mb-2 max-w-4xl px-6 text-xs text-muted-foreground xl:max-w-5xl 2xl:max-w-6xl">{t('Antigravity is starting or waiting for input in Code. Your draft is kept until the CLI is ready.')}{' '}<button type="button" className="font-medium text-foreground underline underline-offset-4" onClick={() => setSurface(conversation.id, 'code')}>{t('View CLI setup')}</button></p>}
+             {Boolean(live) && (agent.runtimeType === 'antigravity' || agent.runtimeType === 'codex') && promptKinds[agent.id] === 'trust' && (
+               <div className="px-5 sm:px-8">
+                 <div className="atris-chat-composer-column">
+                   <WorkspaceTrustCard
+                     runtimeType={agent.runtimeType}
+                     folderPath={trustFolders[agent.id] || agent.cwd}
+                     busy={Boolean(trustBusyByAgent[agent.id])}
+                     error={trustErrorByAgent[agent.id]}
+                     onTrust={async () => {
+                       const targetId = agent.id;
+                       const targetRuntime = agent.runtimeType;
+                       const targetWorkspaceId = conversation.workspaceId;
+                       const targetConversationId = conversation.id;
+                       if (trustBusyByAgent[targetId]) return;
+                       setTrustBusyByAgent(prev => ({ ...prev, [targetId]: true }));
+                       setTrustErrorByAgent(prev => ({ ...prev, [targetId]: undefined }));
+                       try {
+                         const liveSnap = await invoke<TerminalSnapshot>('manual_terminal_snapshot', { id: targetId, after: 0, statusOnly: true });
+                         await apiRequest(`/workspaces/${encodeURIComponent(targetWorkspaceId)}/trust`, {
+                           method: 'POST',
+                           body: JSON.stringify({
+                             runtimeType: targetRuntime,
+                             conversationId: targetConversationId,
+                           }),
+                         });
+                         if (liveSnap.status === 'open' && liveSnap.promptKind === 'trust') {
+                           await invoke('manual_terminal_write', { id: targetId, data: '\r', paste: false });
+                         }
+                         trustSuppressedUntil.current[targetId] = Date.now() + 3000;
+                         setPromptKinds(previous => ({ ...previous, [targetId]: null }));
+                         setError(current => (current && /not ready|still starting/i.test(current) ? null : current));
+                       } catch (cause) {
+                         setTrustErrorByAgent(prev => ({
+                           ...prev,
+                           [targetId]: cause instanceof Error ? cause.message : t('Could not confirm folder trust. Try in Code.'),
+                         }));
+                       } finally {
+                         setTrustBusyByAgent(prev => ({ ...prev, [targetId]: false }));
+                       }
+                     }}
+                     onDecline={async () => {
+                       const targetId = agent.id;
+                       if (trustBusyByAgent[targetId]) return;
+                       setTrustBusyByAgent(prev => ({ ...prev, [targetId]: true }));
+                       setTrustErrorByAgent(prev => ({ ...prev, [targetId]: undefined }));
+                       try {
+                         const liveSnap = await invoke<TerminalSnapshot>('manual_terminal_snapshot', { id: targetId, after: 0, statusOnly: true });
+                         if (liveSnap.status === 'open' && liveSnap.promptKind === 'trust') {
+                           await invoke('manual_terminal_write', { id: targetId, data: '\x1b[B\r', paste: false });
+                         }
+                         trustSuppressedUntil.current[targetId] = Date.now() + 3000;
+                         setPromptKinds(previous => ({ ...previous, [targetId]: null }));
+                       } catch (cause) {
+                         setTrustErrorByAgent(prev => ({
+                           ...prev,
+                           [targetId]: cause instanceof Error ? cause.message : t('Could not decline folder trust. Try in Code.'),
+                         }));
+                       } finally {
+                         setTrustBusyByAgent(prev => ({ ...prev, [targetId]: false }));
+                       }
+                     }}
+                     onViewCode={() => setSurface(conversation.id, 'code')}
+                   />
+                 </div>
+               </div>
+             )}
+             {Boolean(live) && agent.runtimeType === 'antigravity' && inputReady[agent.id] === false && promptKinds[agent.id] !== 'trust' && !questions.length && !unresolvedQuestion && <p role="status" className="mx-auto mb-2 max-w-4xl px-6 text-xs text-muted-foreground xl:max-w-5xl 2xl:max-w-6xl">{t('Antigravity is starting or waiting for input in Code. Your draft is kept until the CLI is ready.')}{' '}<button type="button" className="font-medium text-foreground underline underline-offset-4" onClick={() => setSurface(conversation.id, 'code')}>{t('View CLI setup')}</button></p>}
           </div>
         </div>
       )}

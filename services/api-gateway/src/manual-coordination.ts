@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { Express, Request, Response } from 'express';
+import type { UnifiedPermissionMode } from '@atris-agent-code/domain';
 import { LiveWorkspaceCoordination } from './live-workspace-coordination';
 import type { ManualConversationStore } from './manual-conversations';
 import type { ManualIntegrationGateway, ManualIntegrationIdentity } from './manual-integration-gateway';
@@ -33,6 +34,7 @@ type Grant = {
   workspaceId?: string;
   policyRevision?: number;
   maxAccessMode: 'read-only' | 'workspace-write';
+  permissionMode?: UnifiedPermissionMode;
   allowDelegation: boolean;
   planId?: string;
   operations?: TurnOperations;
@@ -44,6 +46,7 @@ export type ParentContextSnapshot = {
   workspaceId?: string;
   policyRevision?: number;
   maxAccessMode?: 'read-only' | 'workspace-write';
+  permissionMode?: UnifiedPermissionMode;
 };
 type Configuration = { endpoint: string; script: string };
 const hash = (token: string) => createHash('sha256').update(token).digest('hex');
@@ -86,6 +89,7 @@ export class ManualCoordination {
     workspaceId?: string;
     policyRevision?: number;
     maxAccessMode?: 'read-only' | 'workspace-write';
+    permissionMode?: UnifiedPermissionMode;
     allowDelegation?: boolean;
     planId?: string;
   operations?: TurnOperations;
@@ -106,6 +110,7 @@ export class ManualCoordination {
     const resolved = agent.planId ? undefined : this.resolveParentContext?.(agent.id);
     const workspaceId = agent.workspaceId ?? resolved?.workspaceId;
     const policyRevision = typeof agent.policyRevision === 'number' ? agent.policyRevision : resolved?.policyRevision;
+    const permissionMode = agent.permissionMode ?? resolved?.permissionMode;
     this.grants.set(hash(token), {
       agentId: agent.id,
       planId: agent.planId,
@@ -116,6 +121,7 @@ export class ManualCoordination {
       ...(workspaceId ? { workspaceId } : {}),
       ...(typeof policyRevision === 'number' ? { policyRevision } : {}),
       maxAccessMode,
+      ...(permissionMode ? { permissionMode } : {}),
       allowDelegation,
       expiresAt: now + 8 * 60 * 60 * 1000,
       windowStart: now,
@@ -142,6 +148,7 @@ export class ManualCoordination {
         if (update.maxAccessMode) grant.maxAccessMode = update.maxAccessMode;
         if (update.workspaceId) grant.workspaceId = update.workspaceId;
         if (typeof update.policyRevision === 'number') grant.policyRevision = update.policyRevision;
+        if (update.permissionMode) grant.permissionMode = update.permissionMode;
       }
     }
   }
@@ -202,12 +209,14 @@ export class ManualCoordination {
     const resolved = grant.planId ? undefined : this.resolveParentContext?.(grant.agentId);
     const workspaceId = resolved?.workspaceId ?? grant.workspaceId;
     const policyRevision = resolved?.policyRevision ?? grant.policyRevision;
+    const permissionMode = resolved?.permissionMode ?? grant.permissionMode;
     return {
       agentId: grant.agentId,
       cwd: grant.cwd,
       name: grant.name,
       runtimeType: grant.provider,
       maxAccessMode: resolved?.maxAccessMode ?? grant.maxAccessMode,
+      ...(permissionMode ? { permissionMode } : {}),
       allowDelegation: grant.allowDelegation,
       ...(workspaceId ? { workspaceId } : {}),
       ...(typeof policyRevision === 'number' ? { policyRevision } : {}),

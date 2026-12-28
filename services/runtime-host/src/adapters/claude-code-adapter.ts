@@ -545,6 +545,7 @@ export class ClaudeCodeAdapter extends BaseRuntimeAdapter {
       },
       profileCapabilities: options.profileCapabilities,
       enableCoordinationMcp: options.enableCoordinationMcp,
+      isChildWorker: options.isChildWorker,
     });
     const readOnly = translated.effectivePolicy.effectiveMode === 'read_only';
     const profileId = options.profileId || 'default';
@@ -889,7 +890,7 @@ function correlationFields(message: Record<string, any>): { runId?: string; atte
 }
 
 export function buildClaudeSpawnArgs(
-  options: Pick<SpawnAgentOptions, 'model' | 'reasoningLevel' | 'role' | 'accessMode' | 'planningScope' | 'explicitWriteGrant' | 'providerSessionId' | 'profileCapabilities' | 'readableRoots' | 'permissionMode' | 'fullAccessConfirmation' | 'expectedFullAccessScope' | 'policyRevision' | 'isolated' | 'worktreePath' | 'cwd' | 'trustProfile' | 'sessionId' | 'enableCoordinationMcp' | 'planningControls'>,
+  options: Pick<SpawnAgentOptions, 'model' | 'reasoningLevel' | 'role' | 'accessMode' | 'planningScope' | 'explicitWriteGrant' | 'providerSessionId' | 'profileCapabilities' | 'readableRoots' | 'permissionMode' | 'fullAccessConfirmation' | 'expectedFullAccessScope' | 'policyRevision' | 'isolated' | 'worktreePath' | 'cwd' | 'trustProfile' | 'sessionId' | 'enableCoordinationMcp' | 'planningControls' | 'isChildWorker'>,
   prompt: string,
   capabilities: Pick<CapabilitySnapshot, 'reasoningControl'> & { supportsClaudeAutoMode?: boolean },
   mcpConfigPath?: string,
@@ -934,6 +935,7 @@ export function buildClaudeSpawnArgs(
     },
     profileCapabilities: options.profileCapabilities,
     enableCoordinationMcp: options.enableCoordinationMcp,
+    isChildWorker: options.isChildWorker,
   });
   args.push('--permission-mode', translated.claudeCode!.permissionMode);
 

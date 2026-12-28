@@ -106,6 +106,7 @@ interface AntigravityCliOptions {
   supportsAutoMode: boolean;
   supportsDangerouslySkipPermissions: boolean;
   supportsInputStreamJson: boolean;
+  supportsSettings: boolean;
 }
 
 export type AntigravitySpawnOptions = SpawnAgentOptions & {
@@ -386,6 +387,7 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
     supportsAutoMode: false,
     supportsDangerouslySkipPermissions: false,
     supportsInputStreamJson: false,
+    supportsSettings: false,
   };
   private lastVerification?: { status: AccountProfileStatus; checkedAt: number; activeModel?: string; message?: string };
 
@@ -593,6 +595,10 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
     };
   }
 
+  supportsSettingsFlag(profileId = 'default'): boolean {
+    return (this.cliOptionsByProfile.get(profileId || 'default') ?? this.cliOptions).supportsSettings;
+  }
+
   async probeCapabilities(profileId = 'default'): Promise<CapabilitySnapshot> {
     const install = await this.discoverInstallation();
     if (!install.installed) return this.emptyCapabilities();
@@ -609,6 +615,7 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
       supportsAutoMode: /(?:--mode[^\r\n]*\bauto\b|choices:[^\r\n]*\bauto\b|accept-edits[^\r\n]*\bauto\b|\bauto\b[^\r\n]*accept-edits)/i.test(help),
       supportsDangerouslySkipPermissions: /(?:^|\s)--dangerously-skip-permissions(?:\s|=|,|$)/.test(help),
       supportsInputStreamJson: /(?:^|\r?\n)[^\r\n]*--input-format(?:\s|=|,|$)[^\r\n]*stream-json/i.test(help),
+      supportsSettings: /(?:^|\s)--settings(?:\s|=|,|$)/.test(help),
     };
     this.cliOptionsByProfile.set(profileId || 'default', this.cliOptions);
     return {
@@ -1178,6 +1185,7 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
         nativeSubAgent: capabilities.nativeSubAgent,
       },
       enableCoordinationMcp: options.enableCoordinationMcp,
+      isChildWorker: options.isChildWorker,
     });
     const isReadOnly = translated.effectivePolicy.effectiveMode === 'read_only';
     const stagedAttachments = stageWorkspaceAttachments(workspaceCwd, options.attachments, {
@@ -1201,6 +1209,16 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
       ...translated.antigravity!.cliArgs,
     ];
     if (this.cliOptions.supportsPrintTimeout) args.push('--print-timeout', printTimeout);
+    const activeCliOpts = this.cliOptionsByProfile.get(options.profileId || 'default') ?? this.cliOptions;
+    if (activeCliOpts.supportsSettings) {
+      const trustedWorkspaces = [...new Set([
+        ...(overlay?.cwd ? [path.resolve(overlay.cwd)] : []),
+        ...(options.trustedDirs || []).filter(Boolean).map((dir) => path.resolve(dir)),
+      ])];
+      if (trustedWorkspaces.length > 0) {
+        args.push('--settings', JSON.stringify({ trustedWorkspaces }));
+      }
+    }
     const addedDirs = new Set<string>();
     if (overlay) {
       args.push(...overlay.extraArgs);
@@ -1445,6 +1463,7 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
         nativeSubAgent: capabilities.nativeSubAgent,
       },
       enableCoordinationMcp: options.enableCoordinationMcp,
+      isChildWorker: options.isChildWorker,
     });
     const isReadOnly = translated.effectivePolicy.effectiveMode === 'read_only';
     const stagedAttachments = stageWorkspaceAttachments(workspaceCwd, options.attachments, {
@@ -1509,6 +1528,15 @@ export class AntigravityAdapter extends BaseRuntimeAdapter {
       overlayCwd = overlay?.cwd;
 
       const args = [...translated.antigravity!.cliArgs];
+      if (cliOpts.supportsSettings) {
+        const trustedWorkspaces = [...new Set([
+          ...(overlay?.cwd ? [path.resolve(overlay.cwd)] : []),
+          ...(options.trustedDirs || []).filter(Boolean).map((dir) => path.resolve(dir)),
+        ])];
+        if (trustedWorkspaces.length > 0) {
+          args.push('--settings', JSON.stringify({ trustedWorkspaces }));
+        }
+      }
       const addedDirs = new Set<string>();
       if (overlay) {
         args.push(...overlay.extraArgs);

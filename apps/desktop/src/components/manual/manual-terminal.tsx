@@ -13,6 +13,8 @@ export interface TerminalSnapshot {
   columns?: number; rows?: number;
   resizes?: { offset: number; columns: number; rows: number }[];
   inputReady?: boolean | null;
+  promptKind?: 'trust' | string | null;
+  trustFolder?: string | null;
 }
 
 // The emulator, including device/cursor replies, lives beyond any React view.

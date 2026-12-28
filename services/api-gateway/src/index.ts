@@ -85,6 +85,11 @@ import { installExecutionHandoffRoutes } from './execution-handoff-routes';
 import { LiveCoordinatorV4, isLiveCoordinatorV4Enabled } from './live-coordinator-v4';
 import { ExecutionStore } from './execution-store';
 import {
+  WorkspaceTrustStore,
+  canonicalizeTrustPath,
+  isTrustableCliRuntime,
+} from './workspace-trust';
+import {
   getOrchestratorRoutingDefaults,
   installOrchestratorGraphRoutes,
   normalizeFallbackCatalogIds,
@@ -558,7 +563,8 @@ installUnityCliRoutes(app, sqlite);
 installGithubConnectionRoutes(app);
 installRuntimeSetupRoutes(app);
 installAutoSetupRoutes(app, sqlite, gatewayDataPath.dataDir);
-export const manualConversationStore = installManualConversations(app, sqlite, runtimeHost, gatewayDataPath.dataDir, liveProjectChanges, planningFence);
+export const workspaceTrustStore = new WorkspaceTrustStore(sqlite);
+export const manualConversationStore = installManualConversations(app, sqlite, runtimeHost, gatewayDataPath.dataDir, liveProjectChanges, planningFence, workspaceTrustStore);
 let cancelPlanningChat: ((workspaceId: string, planId: string) => void) | undefined;
 installPlanningRoutes(app, planningStore, {
   fenced: planningFence,
@@ -568,6 +574,7 @@ installPlanningRoutes(app, planningStore, {
 });
 export const planningChat = installPlanningChatRoutes(app, {
   permissions: executionStore,
+  workspaceTrust: workspaceTrustStore,
   store: planningStore,
   runtimeHost,
   onTurnTelemetry: (entry) => {
@@ -1959,6 +1966,88 @@ app.get('/api/workspaces/:id', async (req: Request, res: Response) => {
     res.json(workspace);
   } catch (error: any) {
     res.status(500).json({ error: error?.message || 'Failed to get workspace' });
+  }
+});
+
+app.get('/api/workspaces/:id/trust', async (req: Request, res: Response) => {
+  try {
+    const workspaceId = routeParam(req.params.id);
+    const workspace = await workspaceManager.getWorkspace(workspaceId);
+    if (!workspace) return void res.status(404).json({ error: 'Workspace not found' });
+    const rawRuntime = typeof req.query.runtimeType === 'string' ? req.query.runtimeType.trim() : '';
+    if (!isTrustableCliRuntime(rawRuntime)) {
+      return void res.status(400).json({ error: 'runtimeType must be antigravity or codex.' });
+    }
+    let safeTarget = canonicalizeTrustPath(workspace.path);
+    const rawConversationId = typeof req.query.conversationId === 'string' ? req.query.conversationId.trim() : '';
+    if (rawConversationId) {
+      if (!/^[a-f0-9-]{36}$/i.test(rawConversationId)) {
+        return void res.status(400).json({ error: 'Invalid conversationId.' });
+      }
+      try {
+        const conv = manualConversationStore.conversation(rawConversationId);
+        if (conv.workspaceId !== workspaceId) {
+          return void res.status(400).json({ error: 'Conversation does not belong to this workspace.' });
+        }
+        if (manualConversationStore.hasChangeReview(conv.id)) {
+          const scopedWork = manualConversationStore.changeReview.scope(conv.id, workspace.path).work;
+          const managedRoot = path.resolve(gatewayDataPath.dataDir, 'manual-change-workspaces');
+          const resolvedWork = path.resolve(scopedWork);
+          if (!resolvedWork.startsWith(managedRoot + path.sep)) {
+            return void res.status(400).json({ error: 'Invalid isolated conversation directory.' });
+          }
+          safeTarget = canonicalizeTrustPath(resolvedWork);
+        }
+      } catch {
+        return void res.status(404).json({ error: 'Conversation not found.' });
+      }
+    }
+    res.set('Cache-Control', 'no-store');
+    res.json(workspaceTrustStore.isTrusted(workspaceId, rawRuntime, safeTarget));
+  } catch (error: any) {
+    res.status(500).json({ error: error?.message || 'Failed to check workspace trust' });
+  }
+});
+
+app.post('/api/workspaces/:id/trust', async (req: Request, res: Response) => {
+  try {
+    const workspaceId = routeParam(req.params.id);
+    const workspace = await workspaceManager.getWorkspace(workspaceId);
+    if (!workspace) return void res.status(404).json({ error: 'Workspace not found' });
+    const rawRuntime = typeof req.body?.runtimeType === 'string' ? req.body.runtimeType.trim() : 'all';
+    if (rawRuntime !== 'all' && !isTrustableCliRuntime(rawRuntime)) {
+      return void res.status(400).json({ error: 'runtimeType must be antigravity, codex, or all.' });
+    }
+    let safeTarget = canonicalizeTrustPath(workspace.path);
+    const rawConversationId = typeof req.body?.conversationId === 'string' ? req.body.conversationId.trim() : '';
+    if (rawConversationId) {
+      if (!/^[a-f0-9-]{36}$/i.test(rawConversationId)) {
+        return void res.status(400).json({ error: 'Invalid conversationId.' });
+      }
+      try {
+        const conv = manualConversationStore.conversation(rawConversationId);
+        if (conv.workspaceId !== workspaceId) {
+          return void res.status(400).json({ error: 'Conversation does not belong to this workspace.' });
+        }
+        if (manualConversationStore.hasChangeReview(conv.id)) {
+          const scopedWork = manualConversationStore.changeReview.scope(conv.id, workspace.path).work;
+          const managedRoot = path.resolve(gatewayDataPath.dataDir, 'manual-change-workspaces');
+          const resolvedWork = path.resolve(scopedWork);
+          if (!resolvedWork.startsWith(managedRoot + path.sep)) {
+            return void res.status(400).json({ error: 'Invalid isolated conversation directory.' });
+          }
+          safeTarget = canonicalizeTrustPath(resolvedWork);
+        }
+      } catch {
+        return void res.status(404).json({ error: 'Conversation not found.' });
+      }
+    }
+    if (!fs.existsSync(safeTarget) || !fs.statSync(safeTarget).isDirectory()) {
+      return void res.status(400).json({ error: 'Workspace directory is unavailable.' });
+    }
+    res.json(workspaceTrustStore.grantTrust(workspaceId, rawRuntime, safeTarget));
+  } catch (error: any) {
+    res.status(500).json({ error: error?.message || 'Failed to save workspace trust' });
   }
 });
 
