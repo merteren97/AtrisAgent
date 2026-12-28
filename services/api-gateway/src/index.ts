@@ -1989,8 +1989,14 @@ app.get('/api/workspaces/:id/trust', async (req: Request, res: Response) => {
         if (conv.workspaceId !== workspaceId) {
           return void res.status(400).json({ error: 'Conversation does not belong to this workspace.' });
         }
-        if (manualConversationStore.hasChangeReview(rawConversationId)) {
-          safeTarget = canonicalizeTrustPath(manualConversationStore.changeReview.scope(rawConversationId, workspace.path).work);
+        if (manualConversationStore.hasChangeReview(conv.id)) {
+          const scopedWork = manualConversationStore.changeReview.scope(conv.id, workspace.path).work;
+          const managedRoot = path.resolve(gatewayDataPath.dataDir, 'manual-change-workspaces');
+          const resolvedWork = path.resolve(scopedWork);
+          if (!resolvedWork.startsWith(managedRoot + path.sep)) {
+            return void res.status(400).json({ error: 'Invalid isolated conversation directory.' });
+          }
+          safeTarget = canonicalizeTrustPath(resolvedWork);
         }
       } catch {
         return void res.status(404).json({ error: 'Conversation not found.' });
@@ -2023,8 +2029,14 @@ app.post('/api/workspaces/:id/trust', async (req: Request, res: Response) => {
         if (conv.workspaceId !== workspaceId) {
           return void res.status(400).json({ error: 'Conversation does not belong to this workspace.' });
         }
-        if (manualConversationStore.hasChangeReview(rawConversationId)) {
-          safeTarget = canonicalizeTrustPath(manualConversationStore.changeReview.scope(rawConversationId, workspace.path).work);
+        if (manualConversationStore.hasChangeReview(conv.id)) {
+          const scopedWork = manualConversationStore.changeReview.scope(conv.id, workspace.path).work;
+          const managedRoot = path.resolve(gatewayDataPath.dataDir, 'manual-change-workspaces');
+          const resolvedWork = path.resolve(scopedWork);
+          if (!resolvedWork.startsWith(managedRoot + path.sep)) {
+            return void res.status(400).json({ error: 'Invalid isolated conversation directory.' });
+          }
+          safeTarget = canonicalizeTrustPath(resolvedWork);
         }
       } catch {
         return void res.status(404).json({ error: 'Conversation not found.' });

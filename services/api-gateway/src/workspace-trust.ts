@@ -38,8 +38,8 @@ export function canonicalizeTrustPath(rawPath: string): string {
     canonical = resolved;
   }
   const parsedRoot = path.parse(canonical).root;
-  if (canonical.length > parsedRoot.length) {
-    canonical = canonical.replace(/[\\/]+$/, '');
+  while (canonical.length > parsedRoot.length && (canonical.endsWith('/') || canonical.endsWith('\\'))) {
+    canonical = canonical.slice(0, -1);
   }
   return canonical;
 }
