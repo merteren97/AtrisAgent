@@ -136,6 +136,7 @@ export interface PlanningChatAdapter extends Pick<BaseRuntimeAdapter,
   'configureProfile' | 'probeCapabilities' | 'spawnAgent' | 'cancel' | 'shutdown'>, Partial<Pick<BaseRuntimeAdapter, 'respondToApproval'>> {}
 export interface PlanningChatOptions {
   permissions?: Pick<import('./execution-store').ExecutionStore, 'workspacePermission' | 'saveWorkspacePermission'>;
+  workspaceTrust?: Pick<import('./workspace-trust').WorkspaceTrustStore, 'isTrusted'>;
   store: PlanningChatStorage;
   runtimeHost: Pick<RuntimeHost, 'getModelCatalogService' | 'getAccountProfileManager'>;
   /** A new adapter on the supplied PRIVATE bus; never return RuntimeHost's shared adapter. */
@@ -2179,11 +2180,32 @@ export class PlanningChatController {
         : rawCodexMode;
       const mode = requested==='full_access' && !hasValidFullAccess ? 'supervised' : requested;
       active.permissionMode=mode;
+      const verifiedWorkspaceTrust = Boolean(
+        (profile.runtimeType === 'antigravity' || profile.runtimeType === 'codex')
+        && this.options.workspaceTrust
+        && this.options.workspaceTrust.isTrusted(w, profile.runtimeType, cwd).trusted,
+      );
+      if (
+        (profile.runtimeType === 'antigravity' || profile.runtimeType === 'codex')
+        && this.options.workspaceTrust
+        && !verifiedWorkspaceTrust
+      ) {
+        const cliLabel = profile.runtimeType === 'antigravity' ? 'Antigravity CLI' : 'Codex CLI';
+        this.finish(
+          w,
+          p,
+          active,
+          'failed',
+          `Folder trust is required for ${cliLabel} in this workspace.`,
+        );
+        return;
+      }
       const options: SpawnAgentOptions = {
         sessionId: active.sessionId, taskId: `planning-turn-${active.turnId}`, missionId: `planning-only-${active.turnId}`,
         role: 'researcher',
         accessMode: mode==='read_only'?'read-only':'workspace-write', permissionMode:mode, prompt, model: descriptor.runtimeModelId,
         reasoningLevel: reasoning, profileId: profile.id, cwd, isolated: false,
+        ...(verifiedWorkspaceTrust ? { trustedDirs: [cwd] } : {}),
         enableCoordinationMcp: usePlanningMcp,
         ...(usePlanningMcp ? { planningScope: { workspaceId: w, planId: p, mode: 'planning_only' as const } } : {}),
         policyRevision: this.policyRevision,
@@ -2247,6 +2269,7 @@ export class PlanningChatController {
             }),
           },
           maxAccessMode:mode==='read_only'?'read-only':'workspace-write',
+          permissionMode: mode,
         });
         active.releaseCoordination = () => { abort.abort(); manualCoordination.revokeToken(grant.token); };
         Object.assign(options,{planningCoordinator:()=>grant.token});

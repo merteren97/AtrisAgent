@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type Database from 'better-sqlite3';
 import type { Application, Request, Response } from 'express';
-import type { AntigravityAdapter, RuntimeHost } from '@atris-agent-code/runtime-host';
+import { translatePermissionForRuntime, type AntigravityAdapter, type RuntimeHost } from '@atris-agent-code/runtime-host';
 import {
   ManualProviderBridge,
   readTail,
@@ -31,6 +31,7 @@ import {
   unifiedPermissionModeToCodexMode,
   type CodexPermissionMode,
   type FullAccessConfirmationScope,
+  type UnifiedPermissionMode,
 } from '@atris-agent-code/domain';
 import type { AuthenticatedRequest } from './auth';
 import { ExecutionStore } from './execution-store';
@@ -43,6 +44,8 @@ import { verifyManualCodexCompatibility } from './manual-codex-compatibility';
 import { manualCoordination } from './manual-coordination';
 import { prepareManualCoordination } from './manual-coordination-config';
 import { configuredBrowserMcpServers, configuredChromeDevToolsCommand, configuredPlaywrightCommand } from './integration-connections';
+import { canonicalizeTrustPath, type WorkspaceTrustStore } from './workspace-trust';
+import type { OpenCodePermissionRuleMap } from '../../runtime-host/src/permission-translator';
 import { ManualChangeReview } from './manual-change-review';
 import { liveUndoSelection, type LiveProjectChanges } from './live-project-changes';
 import { DirectProjectReview } from './direct-project-review';
@@ -510,20 +513,54 @@ export class ManualConversationStore {
     }
     return 'workspace-write';
   }
+  resolveAgentPermissionMode(agent: ManualAgent, workspaceId?: string, userId?: string): UnifiedPermissionMode {
+    if (agent.runtimeType === 'codex') {
+      const liveCodexMode = this.codexSessions.get(agent.id)?.status?.()?.mode;
+      if (liveCodexMode && isCodexPermissionMode(liveCodexMode)) {
+        return codexModeToUnifiedPermissionMode(liveCodexMode);
+      }
+      if (agent.codexPermissionMode && isCodexPermissionMode(agent.codexPermissionMode)) {
+        return codexModeToUnifiedPermissionMode(agent.codexPermissionMode);
+      }
+    }
+    if (userId) {
+      if (this.executionStore) {
+        const agentPref = this.executionStore.getPermissionPreference('manual:' + agent.id, userId)?.requestedMode;
+        if (agentPref) return agentPref;
+        if (workspaceId) {
+          const wsPref = this.executionStore.workspacePermission(workspaceId, userId);
+          if (wsPref) return wsPref;
+        }
+      }
+      if (agent.runtimeType === 'opencode' && this.openCodeSessions.get(agent.id)?.autoApprove().enabled) {
+        return 'auto_safe';
+      }
+      return 'supervised';
+    }
+    const latestStored = this.executionStore?.latestManualAgentPermission(agent.id, workspaceId);
+    if (latestStored) return latestStored;
+    if (agent.runtimeType === 'opencode' && this.openCodeSessions.get(agent.id)?.autoApprove().enabled) {
+      return 'auto_safe';
+    }
+    return 'supervised';
+  }
   resolveParentAuthoritativeContextById(agentId: string): {
     maxAccessMode?: 'read-only' | 'workspace-write';
     workspaceId?: string;
     policyRevision?: number;
+    permissionMode?: UnifiedPermissionMode;
   } | undefined {
     const row = this.sqlite.prepare('SELECT record FROM manual_agent_sessions WHERE id = ?').get(agentId) as { record: string } | undefined;
     if (!row) return undefined;
     const agent = JSON.parse(row.record) as ManualAgent;
     const conv = this.sqlite.prepare('SELECT workspace_id AS workspaceId FROM manual_conversations WHERE id = ?').get(agent.conversationId) as { workspaceId: string } | undefined;
     const maxAccessMode = this.resolveParentAccessModeById(agentId);
+    const permissionMode = this.resolveAgentPermissionMode(agent, conv?.workspaceId);
     return {
       ...(maxAccessMode ? { maxAccessMode } : {}),
       ...(conv?.workspaceId ? { workspaceId: conv.workspaceId } : {}),
       policyRevision: typeof agent.policyRevision === 'number' && agent.policyRevision >= 1 ? agent.policyRevision : 1,
+      permissionMode: maxAccessMode === 'read-only' ? 'read_only' : permissionMode,
     };
   }
   save(agent: ManualAgent): void {
@@ -1754,7 +1791,7 @@ export function sendPaginatedChatSnapshot(
   return res.type('json').send(`{"revision":"${revision}",${serialized.slice(1)}`);
 }
 
-export function installManualConversations(app: Application, sqlite: Database.Database, runtime: RuntimeHost, dataDir = path.dirname(sqlite.name), live?: LiveProjectChanges, fenced?: (id: string) => boolean): ManualConversationStore {
+export function installManualConversations(app: Application, sqlite: Database.Database, runtime: RuntimeHost, dataDir = path.dirname(sqlite.name), live?: LiveProjectChanges, fenced?: (id: string) => boolean, workspaceTrust?: WorkspaceTrustStore): ManualConversationStore {
   const store = new ManualConversationStore(sqlite, dataDir, live, fenced, runtime);
   manualCoordination.setSubagentManager(store.subagents);
   manualCoordination.setParentContextResolver((agentId) => store.resolveParentAuthoritativeContextById(agentId));
@@ -1953,9 +1990,18 @@ export function installManualConversations(app: Application, sqlite: Database.Da
     if (agent.runtimeType === 'antigravity') {
       // Older active-route records may contain a reasoning preference that the
       // CLI never applied. Concrete catalog routes encode their own reasoning.
-      const selection = await (adapter as AntigravityAdapter).resolveModelCliRoute(agent.model,
+      const agyAdapter = adapter as AntigravityAdapter;
+      const selection = await agyAdapter.resolveModelCliRoute(agent.model,
         agent.model === 'antigravity-active-route' ? undefined : agent.reasoning);
       args = [...selection.args];
+      if (workspaceTrust?.isTrusted(workspace.id, 'antigravity', agent.cwd).trusted) {
+        if (!agyAdapter.supportsSettingsFlag?.(profile.id)) {
+          await agyAdapter.probeCapabilities(profile.id).catch(() => undefined);
+        }
+        if (agyAdapter.supportsSettingsFlag?.(profile.id)) {
+          args.push('--settings', JSON.stringify({ trustedWorkspaces: [canonicalizeTrustPath(agent.cwd)] }));
+        }
+      }
     }
     if (agent.runtimeType === 'codex') {
       await verifyManualCodexCompatibility(installation.path);
@@ -1975,6 +2021,7 @@ export function installManualConversations(app: Application, sqlite: Database.Da
             workspaceId: conversation.workspaceId,
             policyRevision: effectivePolicyRevision,
             maxAccessMode,
+            permissionMode: codexModeToUnifiedPermissionMode(launchMode),
             mcpAccess,
           })
         : undefined;
@@ -2006,10 +2053,85 @@ export function installManualConversations(app: Application, sqlite: Database.Da
     if (agent.runtimeType === 'opencode') {
       if (isOpenCodeV2(installation.version)) {
         if (store.openCodeSessions.get(agent.id)) return fail('An OpenCode terminal is already open or starting for this agent.', 409);
-        const { maxAccessMode, mcpAccess } = resolveParentAccess(agent, resolveAuthenticatedUserId(req));
+        const userId = resolveAuthenticatedUserId(req);
+        const { maxAccessMode, mcpAccess } = resolveParentAccess(agent, userId);
         const policyRevision = typeof agent.policyRevision === 'number' && agent.policyRevision >= 1 ? agent.policyRevision : 1;
+        const persistedPref = userId ? store.executionStore?.getPermissionPreference('manual:' + agent.id, userId) : null;
+        const requestedPermissionMode = store.resolveAgentPermissionMode(agent, conversation.workspaceId, userId);
+        const translatedOpenCode = translatePermissionForRuntime({
+          runtimeType: 'opencode',
+          transport: 'http-session',
+          role: 'builder',
+          permissionMode: requestedPermissionMode,
+          accessMode: maxAccessMode,
+          userId: userId ?? undefined,
+          workspaceId: conversation.workspaceId,
+          sessionId: agent.id,
+          policyRevision,
+          scope: 'manual',
+          fullAccessConfirmation: persistedPref?.fullAccessConfirmation ?? undefined,
+          ...(userId
+            ? {
+                expectedFullAccessScope: {
+                  userId,
+                  workspaceId: conversation.workspaceId,
+                  sessionId: agent.id,
+                  runtimeType: 'opencode',
+                  policyRevision,
+                  scope: 'manual',
+                },
+              }
+            : {}),
+        });
+        const effectiveOpenCodeMode = translatedOpenCode.effectivePolicy.effectiveMode;
+        // P1-05: For manual OpenCode v2 under auto_safe, keep edit & bash at 'ask' in OPENCODE_CONFIG_CONTENT
+        // so runtime permission.asked events still pass through isSafeAutoApprovePermission (auto-approving safe
+        // workspace file actions while holding shell commands & sensitive files for explicit user approval).
+        const manualV2PermissionConfig: OpenCodePermissionRuleMap | undefined =
+          effectiveOpenCodeMode === 'auto_safe'
+            ? {
+                read: {
+                  '*': 'allow',
+                  '.env': 'deny',
+                  '.env.*': 'deny',
+                  '*.env': 'deny',
+                  '*.pem': 'deny',
+                  '*.key': 'deny',
+                  '*.p12': 'deny',
+                  '*.pfx': 'deny',
+                  '**/secrets/**': 'deny',
+                  '**/.ssh/**': 'deny',
+                  '**/.aws/**': 'deny',
+                  '**/.git/config': 'deny',
+                  '**/.git/hooks/**': 'deny',
+                  '**/.npmrc': 'deny',
+                  '**/.pypirc': 'deny',
+                  '**/.netrc': 'deny',
+                  '**/id_rsa*': 'deny',
+                  '**/authorized_keys': 'deny',
+                },
+                glob: 'allow',
+                grep: 'allow',
+                list: 'allow',
+                edit: 'ask',
+                write: 'ask',
+                patch: 'ask',
+                multiedit: 'ask',
+                bash: 'ask',
+                webfetch: 'ask',
+                external_directory: 'deny',
+                doom_loop: 'deny',
+              }
+            : translatedOpenCode.openCode?.configPermission;
         const grant = manualCoordination.isConfigured()
-          ? manualCoordination.issue({ ...agent, workspaceId: conversation.workspaceId, policyRevision, maxAccessMode, mcpAccess })
+          ? manualCoordination.issue({
+              ...agent,
+              workspaceId: conversation.workspaceId,
+              policyRevision,
+              maxAccessMode: effectiveOpenCodeMode === 'read_only' ? 'read-only' : maxAccessMode,
+              permissionMode: effectiveOpenCodeMode,
+              mcpAccess,
+            })
           : undefined;
         let endpoint: Awaited<ReturnType<typeof store.openCodeSessions.create>>;
         try {
@@ -2023,23 +2145,21 @@ export function installManualConversations(app: Application, sqlite: Database.Da
             reasoning: agent.reasoning,
             coordination: grant ? { endpoint: grant.endpoint, script: grant.script, token: grant.token } : undefined,
             extraMcpServers: configuredBrowserMcpServers(sqlite),
+            permissionConfig: manualV2PermissionConfig,
+            agentMode: translatedOpenCode.openCode?.agent,
             onClosed: () => { if (grant) manualCoordination.revokeToken(grant.token); },
           });
         } catch (error) {
           if (grant) manualCoordination.revokeToken(grant.token);
           throw error;
         }
-        const userId = resolveAuthenticatedUserId(req);
-        if (userId) {
-          const mode = store.executionStore?.getPermissionPreference('manual:' + agent.id, userId)?.requestedMode;
-          if (mode === 'auto_safe') {
-            try {
-              store.openCodeSessions.get(agent.id)?.setAutoApprove(true);
-            } catch (error) {
-              await store.openCodeSessions.get(agent.id)?.close().catch(() => {});
-              if (grant) manualCoordination.revokeToken(grant.token);
-              throw error;
-            }
+        if (effectiveOpenCodeMode === 'auto_safe' || effectiveOpenCodeMode === 'full_access') {
+          try {
+            store.openCodeSessions.get(agent.id)?.setAutoApprove(true);
+          } catch (error) {
+            await store.openCodeSessions.get(agent.id)?.close().catch(() => {});
+            if (grant) manualCoordination.revokeToken(grant.token);
+            throw error;
           }
         }
         res.json({
@@ -2057,12 +2177,21 @@ export function installManualConversations(app: Application, sqlite: Database.Da
     }
     const { maxAccessMode: defaultMaxAccessMode, mcpAccess: defaultMcpAccess } = resolveParentAccess(agent, resolveAuthenticatedUserId(req));
     const defaultPolicyRevision = typeof agent.policyRevision === 'number' && agent.policyRevision >= 1 ? agent.policyRevision : 1;
+    const defaultUserId = resolveAuthenticatedUserId(req);
+    const rawDefaultPermission = store.resolveAgentPermissionMode(agent, conversation.workspaceId, defaultUserId);
+    const safeDefaultPermission: UnifiedPermissionMode =
+      defaultMaxAccessMode === 'read-only'
+        ? 'read_only'
+        : rawDefaultPermission === 'full_access'
+          ? 'supervised'
+          : rawDefaultPermission;
     const grant = agent.runtimeType !== 'codex' && manualCoordination.isConfigured()
       ? manualCoordination.issue({
           ...agent,
           workspaceId: conversation.workspaceId,
           policyRevision: defaultPolicyRevision,
           maxAccessMode: defaultMaxAccessMode,
+          permissionMode: safeDefaultPermission,
           mcpAccess: defaultMcpAccess,
         })
       : undefined;
@@ -2289,6 +2418,7 @@ export function installManualConversations(app: Application, sqlite: Database.Da
       maxAccessMode: resolveParentAccess(updated).maxAccessMode,
       workspaceId: conversation.workspaceId,
       policyRevision: updated.policyRevision ?? 1,
+      permissionMode: codexModeToUnifiedPermissionMode(updated.codexPermissionMode || 'ask-for-approval'),
     });
     res.json(updated);
   }));
@@ -2346,6 +2476,7 @@ export function installManualConversations(app: Application, sqlite: Database.Da
       maxAccessMode: effectiveMode,
       workspaceId: conversation.workspaceId,
       policyRevision: serverPolicyRevision,
+      permissionMode: codexModeToUnifiedPermissionMode(applied.mode),
     });
     res.json(applied);
   }));
@@ -2369,6 +2500,9 @@ export function installManualConversations(app: Application, sqlite: Database.Da
     const openCodeSession = store.openCodeSessions.get(agent.id);
     if (openCodeSession) openCodeSession.setAutoApprove(enabled);
     else bridge.setAutoApprove(agent, enabled);
+    manualCoordination.updateAgentPolicyContext(agent.id, {
+      permissionMode: enabled ? 'auto_safe' : 'supervised',
+    });
     res.status(202).json({accepted:true});
   }));
   app.post('/api/manual/agents/:id/questions/:questionId/reply', route(async (req, res) => {

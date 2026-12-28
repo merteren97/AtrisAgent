@@ -1,5 +1,7 @@
 import { useEffect, useId, useState, type ReactNode } from 'react';
-import { ArrowUpRight, FileDiff } from 'lucide-react';
+import { ArrowUpRight, FileDiff, ShieldAlert } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { apiRequest } from '@/lib/api-client';
 import { useChatChangeSummary } from '@/components/chat/chat-change-summary';
 import {
   hasTurnProcessContent,
@@ -10,6 +12,22 @@ import { ManualSwarmPanel } from './manual-swarm-panel';
 import { useI18n } from '@/stores/language-store';
 import { useRightDockStore } from '@/stores/right-dock-store';
 import type { ManualSwarmSummary, ManualToolArtifact } from '@/stores/manual-store';
+
+interface WorkerApprovalRecord {
+  approvalId: string;
+  workspaceId: string;
+  parentAgentId: string;
+  workerRunId: string;
+  attemptId: string;
+  providerSessionId: string;
+  providerApprovalId: string;
+  policyRevision: number;
+  operationFingerprint: string;
+  expiresAt: string;
+  summary: string;
+  status: string;
+  createdAt: string;
+}
 
 export interface ManualStatusDockProps {
   agentId: string;
@@ -41,6 +59,9 @@ export function ManualStatusDock({
   const { t } = useI18n();
   const dockOpen = useRightDockStore((state) => state.open);
   const [openDrawer, setOpenDrawer] = useState<'activity' | 'swarm' | null>(null);
+  const [workerApprovals, setWorkerApprovals] = useState<WorkerApprovalRecord[]>([]);
+  const [approvalBusyId, setApprovalBusyId] = useState<string | null>(null);
+  const [approvalError, setApprovalError] = useState<string | null>(null);
   const activityPanelId = useId();
   const swarmPanelId = useId();
 
@@ -49,8 +70,71 @@ export function ManualStatusDock({
 
   const hasActivity = hasMessages && hasTurnProcessContent(steps);
   const hasSwarm = Boolean(swarm && (swarm.members.length > 0 || swarm.subagents.length > 0));
+  const hasWorkingSwarm = Boolean(swarm?.members.some((m) => m.state === 'working'));
   const hasChanges = !dockOpen && changedFiles.length > 0;
   const hasAnySegment = hasActivity || hasSwarm || hasChanges;
+  const hasPendingApprovals = workerApprovals.length > 0;
+  const shouldPollApprovals = Boolean(agentId && (hasWorkingSwarm || !settled || hasPendingApprovals));
+
+  useEffect(() => {
+    setWorkerApprovals([]);
+    setApprovalError(null);
+    setApprovalBusyId(null);
+  }, [agentId]);
+
+  useEffect(() => {
+    if (!agentId || (!hasSwarm && settled && !hasPendingApprovals)) {
+      return;
+    }
+    const abort = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      try {
+        const res = await apiRequest<{ approvals?: WorkerApprovalRecord[] }>(
+          `/manual/agents/${encodeURIComponent(agentId)}/subagents/approvals`,
+          { signal: abort.signal, cache: 'no-store' },
+        );
+        if (!abort.signal.aborted) {
+          setWorkerApprovals(Array.isArray(res?.approvals) ? res.approvals : []);
+        }
+      } catch {
+        // Best-effort polling; transient offline errors are retried on the next tick.
+      }
+      if (!abort.signal.aborted && shouldPollApprovals) {
+        timer = setTimeout(poll, hasWorkingSwarm || !settled ? 1500 : 5000);
+      }
+    };
+    void poll();
+    return () => {
+      abort.abort();
+      clearTimeout(timer);
+    };
+  }, [agentId, hasSwarm, hasWorkingSwarm, settled, hasPendingApprovals, shouldPollApprovals]);
+
+  const decideWorkerApproval = async (approval: WorkerApprovalRecord, decision: 'approved' | 'rejected') => {
+    if (approvalBusyId) return;
+    setApprovalBusyId(approval.approvalId);
+    setApprovalError(null);
+    try {
+      await apiRequest(
+        `/manual/agents/${encodeURIComponent(agentId)}/subagents/approvals/${encodeURIComponent(approval.approvalId)}/decide`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ decision, binding: approval }),
+        },
+      );
+      setWorkerApprovals((prev) => prev.filter((item) => item.approvalId !== approval.approvalId));
+    } catch (cause) {
+      const status = (cause as { status?: number } | null)?.status;
+      if (status === 404 || status === 409) {
+        setWorkerApprovals((prev) => prev.filter((item) => item.approvalId !== approval.approvalId));
+      } else {
+        setApprovalError(cause instanceof Error ? cause.message : t('Could not submit worker approval decision.'));
+      }
+    } finally {
+      setApprovalBusyId(null);
+    }
+  };
 
   useEffect(() => {
     setOpenDrawer(null);
@@ -73,7 +157,12 @@ export function ManualStatusDock({
     return () => document.removeEventListener('keydown', onKeyDown);
   }, [openDrawer]);
 
-  if (!hasAnySegment && !contextControl) return null;
+  const activeApproval = workerApprovals[0];
+  const approvalWorkerName = activeApproval
+    ? swarm?.members.find((m) => m.conversationId === activeApproval.workerRunId)?.name || t('Subagent')
+    : undefined;
+
+  if (!hasAnySegment && !contextControl && !activeApproval) return null;
 
   if (!hasAnySegment && contextControl) {
     return (
@@ -98,6 +187,48 @@ export function ManualStatusDock({
   return (
     <div data-manual-status-dock className="shrink-0 px-5 pt-1 sm:px-8">
       <div className="atris-chat-composer-column">
+        {activeApproval && (
+          <div
+            role="region"
+            aria-label={t('Subagent approval required')}
+            data-worker-approval-card
+            className="mb-2 rounded-xl border border-primary/30 bg-primary/5 px-3.5 py-2.5 text-xs"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex min-w-0 items-start gap-2">
+                <ShieldAlert aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+                <div className="min-w-0">
+                  <p className="font-semibold text-foreground">
+                    {t('{name} needs your approval', { name: approvalWorkerName || t('Subagent') })}
+                  </p>
+                  <p className="mt-0.5 break-words text-muted-foreground">{activeApproval.summary}</p>
+                  {approvalError && <p role="alert" className="mt-1 text-[11px] text-destructive">{approvalError}</p>}
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={approvalBusyId === activeApproval.approvalId}
+                  onClick={() => void decideWorkerApproval(activeApproval, 'rejected')}
+                  className="h-7 px-2.5 text-xs"
+                >
+                  {t('Deny')}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={approvalBusyId === activeApproval.approvalId}
+                  onClick={() => void decideWorkerApproval(activeApproval, 'approved')}
+                  className="h-7 px-2.5 text-xs"
+                >
+                  {t('Approve')}
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
         {hasActivity && (
           <TurnProcessView
             key={`drawer:${turnKey}`}

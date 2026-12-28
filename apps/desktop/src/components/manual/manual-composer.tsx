@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
-import { ArrowRightLeft, Brain, FileText, ImagePlus, Loader2, MoreHorizontal, RotateCcw, Send, Shield, ShieldCheck, Square, Unplug, X } from 'lucide-react';
+import { ArrowRightLeft, Brain, FileText, ImagePlus, Loader2, MoreHorizontal, Power, RotateCcw, Send, Shield, ShieldCheck, Square, Unplug, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
@@ -55,12 +55,12 @@ function FilePreview({ file, onOpen, onRemove }: { file: File; onOpen: () => voi
   </div>;
 }
 
-export function ManualComposer({ agent, agents, live, native, pending, draft, files, autoApprove, routeStatus, permissionControl, webAgentControl: _webAgentControl, manualWorkspace, setupPending, onOpenCode, onOpenAgent, onInterrupt, openAgentDisabled, interruptDisabled, onAutoApprove, onDraft, onAddFiles, onRemoveFile, onSend, onMemory, onHandOffToOrchestrator, handoffPending = false, onApply, surface = 'manual', sendDisabled = false, statusText: _statusText }: {
+export function ManualComposer({ agent, agents, live, native, pending, draft, files, autoApprove, routeStatus, permissionControl, webAgentControl: _webAgentControl, manualWorkspace, setupPending, onOpenCode, onOpenAgent, onInterrupt, onCloseAgent, openAgentDisabled, interruptDisabled, closeAgentDisabled, onAutoApprove, onDraft, onAddFiles, onRemoveFile, onSend, onMemory, onHandOffToOrchestrator, handoffPending = false, onApply, surface = 'manual', sendDisabled = false, statusText: _statusText }: {
   agent: ChatControlAgent & { name: string }; agents: readonly unknown[]; live: boolean; native: boolean; pending: boolean;
   autoApprove?: OpenCodeAutoApprove; onAutoApprove?: (enabled: boolean) => Promise<void>;
   routeStatus?: {pending: boolean; error?: string};
   permissionControl?: ReactNode; webAgentControl?: ReactNode; manualWorkspace?: string; setupPending?: boolean; onOpenCode?: () => void;
-  onOpenAgent?: () => void; onInterrupt?: () => void; openAgentDisabled?: boolean; interruptDisabled?: boolean;
+  onOpenAgent?: () => void; onInterrupt?: () => void; onCloseAgent?: () => void; openAgentDisabled?: boolean; interruptDisabled?: boolean; closeAgentDisabled?: boolean;
   draft: string; files: File[]; onDraft: (value: string) => void; onAddFiles: (files: File[]) => void; onRemoveFile: (file: File) => void;
   onSend: () => void; onMemory?: () => void; onHandOffToOrchestrator?: () => void; handoffPending?: boolean; onApply: (model: DiscoveredModel, independent: boolean, reasoning?: string) => Promise<boolean>;
   surface?: 'manual' | 'planning'; sendDisabled?: boolean; statusText?: string;
@@ -117,7 +117,7 @@ export function ManualComposer({ agent, agents, live, native, pending, draft, fi
   const submit = () => { if (!slash.intercept() && canSendMessage) onSend(); };
   const widthClass = 'atris-chat-composer-column';
   const hasPrimaryMenuItems = Boolean(manualWorkspace || onMemory || onHandOffToOrchestrator);
-  const hasSessionMenuAction = Boolean((!live && onOpenAgent) || (live && onInterrupt));
+  const hasSessionMenuAction = Boolean((!live && onOpenAgent) || (live && (onInterrupt || onCloseAgent)));
   const showMoreMenu = hasPrimaryMenuItems || hasSessionMenuAction;
   const moreMenuNeedsAttention = !live || handoffPending;
   return <form title={surface==='planning' ? t('Shift+Enter for a new line')+' · '+t('Drag the handle to resize') : undefined} aria-label={surface === 'manual' ? t('Manual message composer') : t('Planning message composer')} className={`shrink-0 ${surface === 'planning' ? '@container flex min-h-0 flex-col px-4 pb-3 pt-2 sm:px-6' : 'px-5 pb-2.5 pt-1.5 sm:px-8'}`} onSubmit={event => { event.preventDefault(); if (canSend) submit(); }}>
@@ -191,6 +191,16 @@ export function ManualComposer({ agent, agents, live, native, pending, draft, fi
                     <DropdownMenuItem disabled={interruptDisabled} onSelect={onInterrupt}>
                       <Square className="h-4 w-4" />
                       <span>{t('Interrupt')}</span>
+                    </DropdownMenuItem>
+                  )}
+                  {live && onCloseAgent && (
+                    <DropdownMenuItem
+                      disabled={closeAgentDisabled ?? (!native || pending)}
+                      onSelect={onCloseAgent}
+                      className="text-destructive focus:text-destructive"
+                    >
+                      <Power className="h-4 w-4" />
+                      <span>{t('Close agent')}</span>
                     </DropdownMenuItem>
                   )}
                 </DropdownMenuContent>

@@ -1318,7 +1318,7 @@ export class CodexAdapter extends BaseRuntimeAdapter {
 }
 
 function translateCodexPermission(
-  options: Pick<SpawnAgentOptions, 'accessMode' | 'role' | 'planningControls' | 'planningScope' | 'explicitWriteGrant' | 'trustProfile' | 'permissionMode' | 'fullAccessConfirmation' | 'expectedFullAccessScope' | 'policyRevision' | 'isolated' | 'worktreePath' | 'cwd' | 'sessionId' | 'enableCoordinationMcp'>,
+  options: Pick<SpawnAgentOptions, 'accessMode' | 'role' | 'planningControls' | 'planningScope' | 'explicitWriteGrant' | 'trustProfile' | 'permissionMode' | 'fullAccessConfirmation' | 'expectedFullAccessScope' | 'policyRevision' | 'isolated' | 'worktreePath' | 'cwd' | 'sessionId' | 'enableCoordinationMcp' | 'isChildWorker'>,
   transport: 'app-server' | 'exec',
   sessionIdOverride?: string,
   explicitMode?: CodexPermissionMode,
@@ -1344,11 +1344,12 @@ function translateCodexPermission(
     worktreePath: options.worktreePath,
     cwd: options.cwd,
     enableCoordinationMcp: options.enableCoordinationMcp,
+    isChildWorker: options.isChildWorker,
   });
 }
 
 export function resolveCodexSandboxMode(
-  options: Pick<SpawnAgentOptions, 'accessMode' | 'role' | 'planningControls' | 'planningScope' | 'explicitWriteGrant' | 'trustProfile' | 'permissionMode' | 'fullAccessConfirmation' | 'expectedFullAccessScope' | 'policyRevision' | 'isolated' | 'worktreePath' | 'cwd' | 'sessionId' | 'enableCoordinationMcp'>,
+  options: Pick<SpawnAgentOptions, 'accessMode' | 'role' | 'planningControls' | 'planningScope' | 'explicitWriteGrant' | 'trustProfile' | 'permissionMode' | 'fullAccessConfirmation' | 'expectedFullAccessScope' | 'policyRevision' | 'isolated' | 'worktreePath' | 'cwd' | 'sessionId' | 'enableCoordinationMcp' | 'isChildWorker'>,
   explicitMode?: CodexPermissionMode,
 ): 'read-only' | 'workspace-write' | 'danger-full-access' {
   const mode = explicitMode ?? planningPermissionMode(options);
@@ -1373,7 +1374,7 @@ export function resolveCodexApprovalPolicy(
 }
 
 export function buildCodexAppServerArgs(
-  options: Pick<SpawnAgentOptions, 'accessMode' | 'model' | 'reasoningLevel' | 'role' | 'planningControls' | 'planningScope' | 'explicitWriteGrant' | 'readableRoots' | 'trustProfile' | 'permissionMode' | 'fullAccessConfirmation' | 'expectedFullAccessScope' | 'policyRevision' | 'isolated' | 'worktreePath' | 'cwd' | 'sessionId' | 'enableCoordinationMcp'>,
+  options: Pick<SpawnAgentOptions, 'accessMode' | 'model' | 'reasoningLevel' | 'role' | 'planningControls' | 'planningScope' | 'explicitWriteGrant' | 'readableRoots' | 'trustProfile' | 'permissionMode' | 'fullAccessConfirmation' | 'expectedFullAccessScope' | 'policyRevision' | 'isolated' | 'worktreePath' | 'cwd' | 'sessionId' | 'enableCoordinationMcp' | 'isChildWorker'>,
   cwd: string,
   controlPlaneArgs: string[] = [],
   explicitMode?: CodexPermissionMode,

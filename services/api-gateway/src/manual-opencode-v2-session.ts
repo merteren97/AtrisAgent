@@ -8,6 +8,7 @@ import {
   v2Questions,
   type V2Field,
 } from '../../runtime-host/src/adapters/opencode-v2';
+import type { OpenCodePermissionRuleMap } from '../../runtime-host/src/permission-translator';
 import {
   getFreePort,
   spawnHidden,
@@ -49,6 +50,8 @@ export interface OpenCodeV2SessionOptions {
   reasoning?: string;
   coordination?: { endpoint: string; script: string; token: string; runtimeToken?: string };
   extraMcpServers?: Record<string, { command: string; args: string[] }>;
+  permissionConfig?: OpenCodePermissionRuleMap;
+  agentMode?: 'build' | 'plan';
   startupTimeoutMs?: number;
   onClosed?: () => void;
 }
@@ -195,9 +198,11 @@ export function buildOpenCodeV2ConfigContent(
   inheritedRaw: string | undefined,
   coordination?: { script: string },
   extraMcpServers?: Record<string, { command: string; args: string[] }>,
+  permissionConfig?: OpenCodePermissionRuleMap,
 ): string | undefined {
   let base: Record<string, any> = {};
   const hasExtras = Boolean(extraMcpServers && Object.keys(extraMcpServers).length > 0);
+  const hasPermission = Boolean(permissionConfig && Object.keys(permissionConfig).length > 0);
   if (typeof inheritedRaw === 'string' && inheritedRaw.trim()) {
     try {
       const parsed = JSON.parse(inheritedRaw);
@@ -205,45 +210,77 @@ export function buildOpenCodeV2ConfigContent(
         base = parsed;
       }
     } catch {
-      if (!coordination && !hasExtras) return inheritedRaw;
+      if (!coordination && !hasExtras && !hasPermission) return inheritedRaw;
     }
   }
-  if (!coordination && !hasExtras) {
+  if (!coordination && !hasExtras && !hasPermission) {
     return typeof inheritedRaw === 'string' && inheritedRaw.trim() ? inheritedRaw : undefined;
   }
-  const existingMcp = base.mcp && typeof base.mcp === 'object' && !Array.isArray(base.mcp) ? base.mcp : {};
-  const existingServers = existingMcp.servers && typeof existingMcp.servers === 'object' && !Array.isArray(existingMcp.servers)
-    ? existingMcp.servers
-    : {};
-  const managedServers: Record<string, unknown> = {};
-  if (coordination) {
-    managedServers.atris_workspace = {
-      type: 'local',
-      command: [process.execPath, coordination.script],
-      disabled: false,
-      codemode: false,
-    };
-  }
-  if (extraMcpServers) {
-    for (const [name, server] of Object.entries(extraMcpServers)) {
-      managedServers[name] = {
+  const result: Record<string, any> = { ...base };
+  if (coordination || hasExtras) {
+    const existingMcp = base.mcp && typeof base.mcp === 'object' && !Array.isArray(base.mcp) ? base.mcp : {};
+    const existingServers = existingMcp.servers && typeof existingMcp.servers === 'object' && !Array.isArray(existingMcp.servers)
+      ? existingMcp.servers
+      : {};
+    const managedServers: Record<string, unknown> = {};
+    if (coordination) {
+      managedServers.atris_workspace = {
         type: 'local',
-        command: [server.command, ...server.args],
+        command: [process.execPath, coordination.script],
         disabled: false,
         codemode: false,
       };
     }
-  }
-  return JSON.stringify({
-    ...base,
-    mcp: {
+    if (extraMcpServers) {
+      for (const [name, server] of Object.entries(extraMcpServers)) {
+        managedServers[name] = {
+          type: 'local',
+          command: [server.command, ...server.args],
+          disabled: false,
+          codemode: false,
+        };
+      }
+    }
+    result.mcp = {
       ...existingMcp,
       servers: {
         ...existingServers,
         ...managedServers,
       },
-    },
-  });
+    };
+  }
+  if (hasPermission && permissionConfig) {
+    const existingPermission =
+      base.permission && typeof base.permission === 'object' && !Array.isArray(base.permission)
+        ? (base.permission as Record<string, unknown>)
+        : {};
+    const mergedPermission: Record<string, unknown> = { ...existingPermission };
+    for (const [toolKey, nextRule] of Object.entries(permissionConfig)) {
+      const prevRule = existingPermission[toolKey];
+      // Never weaken a stricter inherited 'deny' rule from OPENCODE_CONFIG_CONTENT.
+      if (prevRule === 'deny') {
+        continue;
+      }
+      if (
+        prevRule && typeof prevRule === 'object' && !Array.isArray(prevRule)
+        && nextRule && typeof nextRule === 'object' && !Array.isArray(nextRule)
+      ) {
+        const mergedMap: Record<string, unknown> = {
+          ...(nextRule as Record<string, unknown>),
+        };
+        for (const [pattern, effect] of Object.entries(prevRule as Record<string, unknown>)) {
+          if (effect === 'deny') {
+            mergedMap[pattern] = 'deny';
+          }
+        }
+        mergedPermission[toolKey] = mergedMap;
+      } else {
+        mergedPermission[toolKey] = nextRule;
+      }
+    }
+    result.permission = mergedPermission;
+  }
+  return JSON.stringify(result);
 }
 
 function writeJsonAtomic(filename: string, value: unknown): void {
@@ -352,6 +389,7 @@ export class ManualOpenCodeV2Session {
       process.env.OPENCODE_CONFIG_CONTENT,
       coordination,
       this.options.extraMcpServers,
+      this.options.permissionConfig,
     );
     const childEnv: NodeJS.ProcessEnv = {
       ...openCodeChildEnvironment(this.options.env),
@@ -412,6 +450,7 @@ export class ManualOpenCodeV2Session {
           method: 'POST',
           body: JSON.stringify({
             directory: this.options.cwd,
+            ...(this.options.agentMode ? { agent: this.options.agentMode } : {}),
             ...(modelRef ? { model: modelRef } : {}),
           }),
         });

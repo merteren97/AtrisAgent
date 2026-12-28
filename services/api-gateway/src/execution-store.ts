@@ -562,6 +562,38 @@ export class ExecutionStore {
     if (record?.workspaceId === workspaceId && record.requestedMode !== 'full_access') return record.requestedMode;
   }
 
+  /**
+   * Resolve the latest stored permission preference for a manual agent (falling back
+   * to the workspace default) even from internal coordination grants that have no HTTP user session.
+   */
+  latestManualAgentPermission(agentId: string, workspaceId?: string): UnifiedPermissionMode | undefined {
+    if (agentId) {
+      const agentRow = this.sqlite
+        .prepare(
+          `SELECT requested_mode FROM permission_preferences
+           WHERE scope_type = 'manual_agent' AND session_id = ? AND requested_mode <> 'full_access'
+           ORDER BY updated_at DESC LIMIT 1`,
+        )
+        .get(agentId) as { requested_mode?: string } | undefined;
+      if (agentRow?.requested_mode) {
+        return normalizeUnifiedPermissionMode(agentRow.requested_mode);
+      }
+    }
+    if (workspaceId) {
+      const wsRow = this.sqlite
+        .prepare(
+          `SELECT requested_mode FROM permission_preferences
+           WHERE scope_type = 'workspace' AND workspace_id = ? AND requested_mode <> 'full_access'
+           ORDER BY updated_at DESC LIMIT 1`,
+        )
+        .get(workspaceId) as { requested_mode?: string } | undefined;
+      if (wsRow?.requested_mode) {
+        return normalizeUnifiedPermissionMode(wsRow.requested_mode);
+      }
+    }
+    return undefined;
+  }
+
   saveWorkspacePermission(workspaceId: string, userId: string, mode: UnifiedPermissionMode) {
     if (!userId || !workspaceId) return;
     // A full-access grant belongs only to the explicitly confirmed session.

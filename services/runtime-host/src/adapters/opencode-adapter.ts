@@ -1140,6 +1140,7 @@ export class OpenCodeAdapter extends BaseRuntimeAdapter {
       worktreePath: options.worktreePath,
       cwd: workspaceCwd,
       enableCoordinationMcp: options.enableCoordinationMcp,
+      isChildWorker: options.isChildWorker,
     });
     const policyFingerprint = translated.policyFingerprint;
     const permissionConfig = translated.openCode?.configPermission;

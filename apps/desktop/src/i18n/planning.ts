@@ -650,4 +650,5 @@ export const planningTr: TranslationDictionary = {
   'Upload any missing local images referenced in this plan.': 'Bu planda referans verilen eksik yerel görselleri yükleyin.',
   '{count} missing plan image synced to the shared plan.': '{count} eksik plan görseli paylaşılan plana eşitlendi.',
   '{count} missing plan images synced to the shared plan.': '{count} eksik plan görseli paylaşılan plana eşitlendi.',
+  'Could not save folder trust.': 'Klasör güveni kaydedilemedi.',
 };

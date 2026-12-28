@@ -19,6 +19,7 @@ import {
   type ModelDescriptor,
   type ModelRouteCandidate,
   type RuntimeType,
+  type UnifiedPermissionMode,
   type WorkerOutcome,
 } from '@atris-agent-code/domain';
 import { LocalEventBus } from '@atris-agent-code/event-bus';
@@ -62,6 +63,7 @@ export interface ManualSubagentParent {
   runtimeType: string;
   model?: string;
   maxAccessMode?: 'read-only' | 'workspace-write';
+  permissionMode?: UnifiedPermissionMode;
   allowDelegation?: boolean;
   workspaceId?: string;
   policyRevision?: number;
@@ -140,6 +142,7 @@ export interface ManualManagedSubagentRecord {
   delegationDecision?: DelegationEligibilityDecision;
   workspaceId?: string;
   policyRevision?: number;
+  permissionMode?: UnifiedPermissionMode;
   state: 'working' | 'waiting' | 'stopped' | 'killed';
   completedSignaled?: boolean;
   failed?: boolean;
@@ -197,6 +200,7 @@ export interface ParentAuthoritativeContext {
   maxAccessMode?: EffectiveAccessMode;
   workspaceId?: string;
   policyRevision?: number;
+  permissionMode?: UnifiedPermissionMode;
 }
 
 export interface ManualSubagentManagerOptions {
@@ -884,9 +888,9 @@ export class ManualSubagentManager {
 
   private resolveAuthoritativeParentIdentity(
     parentAgentId: string,
-    sub?: Pick<ManualManagedSubagentRecord, 'workspaceId' | 'policyRevision'>,
-    parent?: Pick<ManualSubagentParent, 'workspaceId' | 'policyRevision'>,
-  ): { workspaceId?: string; policyRevision?: number } {
+    sub?: Pick<ManualManagedSubagentRecord, 'workspaceId' | 'policyRevision' | 'permissionMode'>,
+    parent?: Pick<ManualSubagentParent, 'workspaceId' | 'policyRevision' | 'permissionMode'>,
+  ): { workspaceId?: string; policyRevision?: number; permissionMode?: UnifiedPermissionMode } {
     const resolved = this.resolveParentContextById?.(parentAgentId);
     const workspaceId = resolved?.workspaceId || parent?.workspaceId || sub?.workspaceId;
     const policyRevision = typeof resolved?.policyRevision === 'number'
@@ -894,11 +898,13 @@ export class ManualSubagentManager {
       : typeof parent?.policyRevision === 'number'
         ? parent.policyRevision
         : sub?.policyRevision;
+    const permissionMode = resolved?.permissionMode ?? parent?.permissionMode ?? sub?.permissionMode;
     return {
       ...(workspaceId ? { workspaceId } : {}),
       ...(typeof policyRevision === 'number' && Number.isInteger(policyRevision) && policyRevision >= 1
         ? { policyRevision }
         : {}),
+      ...(permissionMode ? { permissionMode } : {}),
     };
   }
 
@@ -1266,6 +1272,7 @@ export class ManualSubagentManager {
         delegationDecision,
         ...(resolvedIdentity.workspaceId ? { workspaceId: resolvedIdentity.workspaceId } : {}),
         ...(typeof resolvedIdentity.policyRevision === 'number' ? { policyRevision: resolvedIdentity.policyRevision } : {}),
+        ...(resolvedIdentity.permissionMode ? { permissionMode: resolvedIdentity.permissionMode } : {}),
         state: 'working',
         statusMessage: 'Starting...',
         createdAt: now,
@@ -1302,7 +1309,7 @@ export class ManualSubagentManager {
       this.persistNow(parent.agentId);
       this.syncWorkerRunToStore(record, `${record.id}:attempt:1`, 'starting', 'running');
 
-      void this.launchTurn(state, record, profile, instruction, false, effectiveParentMax);
+      void this.launchTurn(state, record, profile, instruction, false, effectiveParentMax, resolvedIdentity.permissionMode);
 
       return {
         id: record.id,
@@ -1379,6 +1386,7 @@ export class ManualSubagentManager {
     userPrompt: string,
     isFollowUp: boolean,
     parentMaxAccessMode?: EffectiveAccessMode,
+    fallbackParentPermissionMode?: UnifiedPermissionMode,
   ): Promise<void> {
     if (this.closing || this.cancelledSubagents.has(sub.id)) {
       sub.state = 'killed';
@@ -1797,6 +1805,17 @@ export class ManualSubagentManager {
         finalize({ status: 'failed', error: effectiveAccess.reason });
         return;
       }
+      // Inherit the parent/workspace unified permission mode (e.g. auto_safe -> OpenCode auto_safe),
+      // while enforcing SEC-01 (read-only roles stay read_only) and SEC-03 (child workers never inherit full_access).
+      const liveParentPermission = this.resolveAuthoritativeParentIdentity(state.parentAgentId, sub).permissionMode
+        ?? fallbackParentPermissionMode
+        ?? sub.permissionMode;
+      const childPermissionMode: UnifiedPermissionMode =
+        effectiveAccess.accessMode === 'read-only'
+          ? 'read_only'
+          : liveParentPermission === 'full_access'
+            ? 'auto_safe'
+            : liveParentPermission ?? 'supervised';
       const spawnOptions: SpawnAgentOptions & {workerChannel:()=>string} = {
         sessionId,
         missionId: syntheticMissionId,
@@ -1804,6 +1823,8 @@ export class ManualSubagentManager {
         prompt: fullPrompt,
         role: runtimeRole,
         accessMode: effectiveAccess.accessMode,
+        permissionMode: childPermissionMode,
+        isChildWorker: true,
         model: sub.runtimeModelId,
         reasoningLevel: sub.reasoningLevel,
         cwd: verifiedCwd,
@@ -1869,6 +1890,7 @@ export class ManualSubagentManager {
         return;
       }
       const refreshedParentMax = this.resolveEffectiveParentMaxAccess(parent.agentId, parent.maxAccessMode);
+      const refreshedParentPermission = this.resolveAuthoritativeParentIdentity(parent.agentId, sub, parent).permissionMode;
       assertFollowUpAccessAllowed(sub, refreshedParentMax);
       sub.state = 'working';
       sub.completedSignaled = false;
@@ -1876,7 +1898,7 @@ export class ManualSubagentManager {
       sub.error = undefined;
       sub.updatedAt = new Date().toISOString();
       this.persistNow(parent.agentId);
-      void this.launchTurn(state, sub, profile, content, true, refreshedParentMax);
+      void this.launchTurn(state, sub, profile, content, true, refreshedParentMax, refreshedParentPermission);
     } catch (error) {
       sub.state = 'stopped';
       sub.failed = true;

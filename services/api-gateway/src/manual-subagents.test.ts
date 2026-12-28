@@ -1661,6 +1661,138 @@ async function run() {
       }
     }
 
+    // Verify parent permissionMode inheritance (auto_safe -> builder OpenCode gets auto_safe; full_access clamps child to auto_safe; read-only role stays read_only)
+    {
+      const permDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atris-subagent-perm-'));
+      let currentParentMode: 'read_only' | 'supervised' | 'auto_safe' | 'full_access' = 'auto_safe';
+      const capturedSpawns: Array<{ role?: string; accessMode?: string; permissionMode?: string; isChildWorker?: boolean }> = [];
+      const permProfiles: AccountProfile[] = [
+        ...profiles,
+        {
+          id: 'acc-oc',
+          runtimeType: 'opencode',
+          provider: 'opencode',
+          profileName: 'OpenCode',
+          authMethod: 'cli_login',
+          authStatus: 'connected',
+          configDir: permDir,
+          supportedModels: [],
+          usageScope: 'account',
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        },
+      ];
+      const permModels: ModelDescriptor[] = [
+        ...models,
+        {
+          catalogId: 'opencode:acc-oc:deepseek/deepseek-reasoner',
+          runtimeId: 'opencode',
+          accountProfileId: 'acc-oc',
+          providerId: 'opencode',
+          runtimeModelId: 'deepseek/deepseek-reasoner',
+          displayName: 'DeepSeek Reasoner',
+          supportedRoles: ['orchestrator', 'builder', 'reviewer', 'researcher', 'qa'],
+          supportedReasoning: ['medium', 'high'],
+          defaultReasoning: 'high',
+          inputModalities: ['text'],
+          availability: 'available',
+          source: 'discovered',
+        },
+      ];
+      const permManager = new ManualSubagentManager({
+        dataDir: permDir,
+        runtimeHost: {
+          getAccountProfileManager: () => ({ getProfiles: async () => permProfiles } as any),
+          getModelCatalogService: () => ({
+            getCachedCatalog: () => permModels,
+            discoverLiveModels: async () => permModels,
+          } as any),
+        },
+        resolveParentContextById: () => ({
+          workspaceId: 'ws-perm',
+          policyRevision: 1,
+          maxAccessMode: currentParentMode === 'read_only' ? 'read-only' : 'workspace-write',
+          permissionMode: currentParentMode,
+        }),
+        createAdapter: (_rt, bus) => ({
+          configureProfile() {},
+          async spawnAgent(opts: any) {
+            capturedSpawns.push({
+              role: opts.role,
+              accessMode: opts.accessMode,
+              permissionMode: opts.permissionMode,
+              isChildWorker: opts.isChildWorker,
+            });
+            setTimeout(() => {
+              bus.emit({
+                id: 'ev-perm-done',
+                type: 'task_completed',
+                missionId: opts.missionId,
+                taskId: opts.taskId,
+                agentInstanceId: opts.sessionId!,
+                result: 'done',
+                timestamp: new Date().toISOString(),
+              });
+            }, 5);
+            return {
+              id: opts.sessionId!,
+              agentInstanceId: opts.sessionId!,
+              runtimeSessionId: `prov-${opts.sessionId}`,
+              startedAt: new Date().toISOString(),
+              endedAt: null,
+            };
+          },
+          async cancel() {},
+          async shutdown() {},
+        }),
+      });
+      try {
+        const permParent = {
+          agentId: 'parent-perm-1',
+          cwd: permDir,
+          name: 'Codex Coordinator',
+          runtimeType: 'codex',
+          workspaceId: 'ws-perm',
+          policyRevision: 1,
+          maxAccessMode: 'workspace-write' as const,
+          permissionMode: 'auto_safe' as const,
+        };
+        const spawnedAuto = await permManager.spawn(permParent, {
+          name: 'oc-builder-auto',
+          role: 'builder',
+          accessMode: 'workspace-write',
+          cli: 'opencode',
+          instruction: 'Edit docs under auto_safe',
+        });
+        await permManager.awaitSubagents(permParent.agentId, { agentId: String(spawnedAuto.id), timeoutMs: 3_000 });
+        assert.equal(capturedSpawns[0]?.permissionMode, 'auto_safe', 'builder subagent inherits parent auto_safe');
+        assert.equal(capturedSpawns[0]?.isChildWorker, true, 'subagent always sets isChildWorker=true');
+
+        currentParentMode = 'full_access';
+        const spawnedFull = await permManager.spawn(permParent, {
+          name: 'oc-builder-full',
+          role: 'builder',
+          accessMode: 'workspace-write',
+          cli: 'opencode',
+          instruction: 'Edit docs under parent full_access',
+        });
+        await permManager.awaitSubagents(permParent.agentId, { agentId: String(spawnedFull.id), timeoutMs: 3_000 });
+        assert.equal(capturedSpawns[1]?.permissionMode, 'auto_safe', 'parent full_access clamps child builder to auto_safe (never full_access)');
+
+        const spawnedReader = await permManager.spawn(permParent, {
+          name: 'oc-reader',
+          role: 'researcher',
+          cli: 'opencode',
+          instruction: 'Read files only',
+        });
+        await permManager.awaitSubagents(permParent.agentId, { agentId: String(spawnedReader.id), timeoutMs: 3_000 });
+        assert.equal(capturedSpawns[2]?.permissionMode, 'read_only', 'read-only subagent stays read_only even under parent full_access');
+      } finally {
+        await permManager.closeAll();
+        fs.rmSync(permDir, { recursive: true, force: true });
+      }
+    }
+
     // Verify persistence reloads cleanly in a new manager instance
     const reloaded = new ManualSubagentManager({ dataDir });
     const reloadedSwarm = reloaded.readSwarmState({

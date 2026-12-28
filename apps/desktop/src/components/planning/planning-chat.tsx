@@ -13,6 +13,7 @@ import { ArtifactPreviewDialog, AssistantTurnProcess, findMatchingArtifact } fro
 import type { SharedToolArtifact } from '@/components/shared/ArtifactPreviewDialog';
 import { isMarkdownFilePath, loadLocalMarkdownPreview, markdownPreviewTitle } from '@/lib/markdown-file-preview';
 import { ManualQuestionCard } from '@/components/manual/manual-question';
+import { WorkspaceTrustCard } from '@/components/shared/workspace-trust-card';
 import { PermissionModeSelector } from '@/components/shared/PermissionModeSelector';
 import { ChatQueuePanel } from '@/components/shared/ChatQueuePanel';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
@@ -812,6 +813,10 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
   const [loadError, setLoadError] = useState<string>();
   const [actionError, setActionError] = useState<string>();
   const [busy, setBusy] = useState(false);
+  const [workspaceTrusted, setWorkspaceTrusted] = useState<boolean>(true);
+  const [trustCheckPath, setTrustCheckPath] = useState<string>('');
+  const [trustBusy, setTrustBusy] = useState(false);
+  const [trustError, setTrustError] = useState<string>();
   const [review, setReview] = useState<Review>();
   const [attachmentPreview, setAttachmentPreview] = useState<string>();
   const [openArtifact, setOpenArtifact] = useState<SharedToolArtifact | null>(null);
@@ -843,6 +848,31 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
     update(key, { catalogId: conversation.catalogId, reasoning: conversation.reasoning || '' });
   }, [key, conversation.catalogId, conversation.reasoning, update]);
   useEffect(() => { if (chat) onState(conversation.id, chat.status); }, [chat?.status, conversation.id, onState]);
+
+  const trustableRuntime = conversation.runtimeType === 'antigravity' || conversation.runtimeType === 'codex'
+    ? conversation.runtimeType
+    : null;
+  useEffect(() => {
+    if (!trustableRuntime || !workspaceId) {
+      setWorkspaceTrusted(true);
+      setTrustCheckPath('');
+      return;
+    }
+    let cancelled = false;
+    void apiRequest<{ trusted: boolean; path: string }>(
+      `/workspaces/${encodeURIComponent(workspaceId)}/trust?runtimeType=${encodeURIComponent(trustableRuntime)}`,
+      { cache: 'no-store' },
+    )
+      .then((res) => {
+        if (cancelled) return;
+        setWorkspaceTrusted(Boolean(res?.trusted));
+        setTrustCheckPath(res?.path || workspacePath);
+      })
+      .catch(() => {
+        if (!cancelled) setWorkspaceTrusted(true);
+      });
+    return () => { cancelled = true; };
+  }, [workspaceId, trustableRuntime, workspacePath]);
 
   useEffect(() => {
     alive.current = true;
@@ -1104,7 +1134,14 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
   const retryMessage = failed ? [...(chat?.messages || [])].reverse().find(message => message.role === 'user' && message.turnId === chat?.turnId) : undefined;
   const updateFailure = isPlanningUpdateFailure(failed, chat?.error);
   const failedUpdateTurnId = updateFailure ? (chat?.turnId ?? undefined) : undefined;
-  const visibleChatError = !dismissed ? chat?.error : undefined;
+  const trustErrorActive = Boolean(!dismissed && chat?.error && /^Folder trust is required for (Antigravity CLI|Codex CLI) in this workspace\./i.test(chat.error.trim()));
+  useEffect(() => {
+    if (trustErrorActive) setWorkspaceTrusted(false);
+  }, [trustErrorActive]);
+  const needsWorkspaceTrust = Boolean(trustableRuntime && !workspaceTrusted);
+  const trustCardRuntime = trustableRuntime || 'antigravity';
+  const trustCardPath = trustCheckPath || workspacePath;
+  const visibleChatError = !dismissed && !trustErrorActive ? chat?.error : undefined;
   const visibleErrorText = [loadError, actionError, visibleChatError].filter(Boolean).join('\n');
   const { historyStart, hiddenTurns, prevPageAnchorId } = useMemo(
     () => computePlanningHistoryWindow(chat?.messages ?? [], historyAnchor, CHAT_HISTORY_PAGE_SIZE),
@@ -1280,7 +1317,37 @@ function PlanningChatSession({ workspaceId, planId, onDocumentChange, conversati
     <div className="max-h-[45%] shrink-0 overflow-y-auto">
       <div className="px-4 sm:px-6">
       <div className="atris-chat-composer-column">
-        {retryMessage && !invalidRequest(chat?.error ?? '') && (
+        {needsWorkspaceTrust && (
+          <WorkspaceTrustCard
+            runtimeType={trustCardRuntime}
+            folderPath={trustCardPath}
+            busy={trustBusy}
+            error={trustError}
+            onTrust={async () => {
+              if (trustBusy) return;
+              setTrustBusy(true);
+              setTrustError(undefined);
+              try {
+                await apiRequest(`/workspaces/${encodeURIComponent(workspaceId)}/trust`, {
+                  method: 'POST',
+                  body: JSON.stringify({ runtimeType: trustCardRuntime }),
+                });
+                setWorkspaceTrusted(true);
+                if (chat?.turnId && trustErrorActive) {
+                  update(key, { dismissedErrorTurn: chat.turnId });
+                  if (retryMessage && !busy && model && !loadError) {
+                    void send(retryMessage);
+                  }
+                }
+              } catch (cause) {
+                setTrustError(cause instanceof Error ? cause.message : t('Could not save folder trust.'));
+              } finally {
+                setTrustBusy(false);
+              }
+            }}
+          />
+        )}
+        {retryMessage && !trustErrorActive && !invalidRequest(chat?.error ?? '') && (
           <div className="mb-2 flex flex-wrap items-center gap-2">
             {updateFailure && (
               <Button
