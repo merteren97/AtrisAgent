@@ -205,6 +205,9 @@ function normalizePlanningSharePayload(payload: unknown, hubBaseUrl: string): un
   if (Array.isArray(next.memberPreview)) {
     next = { ...next, memberPreview: normalizeAvatarList(next.memberPreview, hubBaseUrl) };
   }
+  if (Array.isArray(next.collaborators)) {
+    next = { ...next, collaborators: normalizeAvatarList(next.collaborators, hubBaseUrl) };
+  }
   return next;
 }
 
@@ -360,6 +363,16 @@ export class AtrisAuthService {
     return entry.token;
   }
 
+  getActiveSession(userId: string): { userId: string; token: string; session: AtrisSession } | null {
+    const now = this.now();
+    this.prune(now);
+    const entry = this.activeUserTokens.get(userId);
+    if (!entry || entry.staleUntil <= now) return null;
+    const cached = this.cache.get(entry.tokenHash);
+    if (!cached || cached.staleUntil <= now) return null;
+    return { userId, token: entry.token, session: cached.session };
+  }
+
   getLatestActiveSession(): { userId: string; token: string } | null {
     const now = this.now();
     this.prune(now);
@@ -371,6 +384,12 @@ export class AtrisAuthService {
       }
     }
     return latest ? { userId: latest.userId, token: latest.token } : null;
+  }
+
+  getLatestActiveSessionDetails(): { userId: string; token: string; session: AtrisSession } | null {
+    const latest = this.getLatestActiveSession();
+    if (!latest) return null;
+    return this.getActiveSession(latest.userId);
   }
 
   private async fetchSession(token: string, tokenHash: string, allowStaleOnFailure: boolean): Promise<{ session: AtrisSession; stale: boolean }> {

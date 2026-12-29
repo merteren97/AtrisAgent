@@ -3,7 +3,7 @@ import { PlanningError, validatePlanningBoard, type PlanningBoard, type Planning
 const fields = {
   board: ['title', 'summary', 'cover', 'coverFit', 'navLabel', 'appearance'],
   section: ['title', 'kind', 'status', 'summary', 'cover', 'body', 'bodyAppend'],
-  item: ['title', 'status', 'body', 'bodyAppend', 'media', 'compare', 'prompt', 'source'],
+  item: ['title', 'status', 'body', 'bodyAppend', 'media', 'compare', 'prompt', 'source', 'meta', 'attachments'],
 } as const;
 type Target = keyof typeof fields;
 type Node = PlanningBoardSection | PlanningBoardItem;
@@ -355,6 +355,12 @@ export function applyBoardEdits(current: PlanningBoard, edits: BoardEdit[]) {
         case 'source':
           if (value === null) delete next.source; else next.source = value;
           break;
+        case 'meta':
+          if (value === null) delete next.meta; else next.meta = value;
+          break;
+        case 'attachments':
+          if (value === null) delete next.attachments; else next.attachments = value;
+          break;
         default:
           break;
       }
@@ -370,10 +376,159 @@ function boardSnapshotMap(board: PlanningBoard): Map<string, string> {
   for (const { target, node, parent } of boardNodes(board)) {
     const allowed = target === 'section'
       ? ['title', 'kind', 'status', 'summary', 'cover', 'body']
-      : ['title', 'status', 'body', 'media', 'compare', 'prompt', 'source'];
+      : ['title', 'status', 'body', 'media', 'compare', 'prompt', 'source', 'meta', 'attachments'];
     map.set(keyOf(target, node.id), JSON.stringify({ parent: parent ?? null, ...pick(node, allowed) }));
   }
   return map;
+}
+
+export interface BoardMergeConflict {
+  target: 'board' | 'section' | 'item';
+  id?: string;
+  title?: string;
+  reason: string;
+}
+
+export type ThreeWayBoardMergeResult =
+  | { ok: true; board: PlanningBoard; mergedNodes: string[] }
+  | { ok: false; conflicts: BoardMergeConflict[] };
+
+/**
+ * Section/item-level 3-way merge for shared board synchronization.
+ * Merges disjoint local additions/updates/deletions on top of the latest remote board;
+ * reports structured conflicts whenever both sides modified or deleted the same node.
+ */
+export function threeWayMergeBoards(
+  base: PlanningBoard,
+  local: PlanningBoard,
+  remote: PlanningBoard,
+): ThreeWayBoardMergeResult {
+  const baseMap = boardSnapshotMap(base);
+  const localMap = boardSnapshotMap(local);
+  const remoteMap = boardSnapshotMap(remote);
+  const conflicts: BoardMergeConflict[] = [];
+
+  const localNodesByKey = new Map(boardNodes(local).map((entry) => [keyOf(entry.target, entry.node.id), entry]));
+  const remoteNodesByKey = new Map(boardNodes(remote).map((entry) => [keyOf(entry.target, entry.node.id), entry]));
+  const baseNodesByKey = new Map(boardNodes(base).map((entry) => [keyOf(entry.target, entry.node.id), entry]));
+
+  const allKeys = new Set<string>([...baseMap.keys(), ...localMap.keys(), ...remoteMap.keys()]);
+  const localChangedKeys: string[] = [];
+
+  for (const key of allKeys) {
+    const b = baseMap.get(key);
+    const l = localMap.get(key);
+    const r = remoteMap.get(key);
+    const localChanged = b !== l;
+    const remoteChanged = b !== r;
+    if (!localChanged) continue;
+    if (l === r) continue; // Converged identically
+    if (remoteChanged) {
+      const target = key === 'board' ? 'board' : key.startsWith('section:') ? 'section' : 'item';
+      const id = key === 'board' ? undefined : key.slice(key.indexOf(':') + 1);
+      const node = localNodesByKey.get(key)?.node ?? remoteNodesByKey.get(key)?.node ?? baseNodesByKey.get(key)?.node;
+      conflicts.push({
+        target,
+        ...(id ? { id } : {}),
+        ...(node ? { title: node.title } : {}),
+        reason: l === undefined
+          ? 'Deleted locally while modified remotely.'
+          : r === undefined
+            ? 'Modified locally while deleted remotely.'
+            : 'Modified both locally and remotely.',
+      });
+      continue;
+    }
+    localChangedKeys.push(key);
+  }
+
+  if (conflicts.length > 0) {
+    return { ok: false, conflicts };
+  }
+
+  const merged = structuredClone(remote);
+  merged.schemaVersion = 2;
+  const mergedNodes: string[] = [];
+
+  // Apply board-level metadata changes if local modified them
+  if (localChangedKeys.includes('board')) {
+    for (const field of fields.board) {
+      const nextVal = (local as unknown as Record<string, unknown>)[field];
+      if (nextVal === undefined) delete (merged as unknown as Record<string, unknown>)[field];
+      else (merged as unknown as Record<string, unknown>)[field] = structuredClone(nextVal);
+    }
+    mergedNodes.push('board');
+  }
+
+  // Apply section additions first (in parent-before-child order from local walk)
+  for (const entry of boardNodes(local)) {
+    if (entry.target !== 'section') continue;
+    const key = keyOf('section', entry.node.id);
+    if (!localChangedKeys.includes(key)) continue;
+    if (!baseMap.has(key)) {
+      const clone = structuredClone(entry.node as PlanningBoardSection);
+      clone.items = [];
+      clone.children = [];
+      const container = entry.parent ? findSection(merged.sections, entry.parent) : null;
+      if (entry.parent && !container) {
+        return { ok: false, conflicts: [{ target: 'section', id: entry.node.id, title: entry.node.title, reason: 'Parent section was removed remotely.' }] };
+      }
+      if (container) (container.children ??= []).push(clone);
+      else merged.sections.push(clone);
+      mergedNodes.push(key);
+    } else {
+      const targetSec = findSection(merged.sections, entry.node.id);
+      if (targetSec) {
+        const src = entry.node as PlanningBoardSection;
+        targetSec.title = src.title;
+        targetSec.kind = src.kind;
+        if (src.status === undefined) delete targetSec.status; else targetSec.status = src.status;
+        if (src.summary === undefined) delete targetSec.summary; else targetSec.summary = src.summary;
+        if (src.cover === undefined) delete targetSec.cover; else targetSec.cover = src.cover;
+        if (src.body === undefined) delete targetSec.body; else targetSec.body = src.body;
+        mergedNodes.push(key);
+      }
+    }
+  }
+
+  // Apply item additions and updates
+  for (const entry of boardNodes(local)) {
+    if (entry.target !== 'item') continue;
+    const key = keyOf('item', entry.node.id);
+    if (!localChangedKeys.includes(key)) continue;
+    const src = structuredClone(entry.node as PlanningBoardItem);
+    const parentSec = entry.parent ? findSection(merged.sections, entry.parent) : undefined;
+    if (!parentSec) {
+      return { ok: false, conflicts: [{ target: 'item', id: src.id, title: src.title, reason: 'Parent section was removed remotely.' }] };
+    }
+    if (!baseMap.has(key)) {
+      (parentSec.items ??= []).push(src);
+      mergedNodes.push(key);
+    } else {
+      removeItem(merged.sections, src.id);
+      (parentSec.items ??= []).push(src);
+      mergedNodes.push(key);
+    }
+  }
+
+  // Apply local deletions
+  for (const key of localChangedKeys) {
+    if (localMap.has(key)) continue;
+    if (key.startsWith('item:')) {
+      removeItem(merged.sections, key.slice(5));
+      mergedNodes.push(key);
+    } else if (key.startsWith('section:')) {
+      removeSection(merged.sections, key.slice(8));
+      mergedNodes.push(key);
+    }
+  }
+
+  try {
+    validatePlanningBoard(merged, merged.planId);
+  } catch {
+    return { ok: false, conflicts: [{ target: 'board', reason: 'Merged board failed validation.' }] };
+  }
+  return { ok: true, board: merged, mergedNodes };
 }
 
 export function canAutoMergeBoardEdits(base: PlanningBoard, current: PlanningBoard, edits: BoardEdit[]): boolean {

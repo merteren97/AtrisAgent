@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -77,15 +78,28 @@ async function run() {
     },
   };
 
+  const remoteAssets = new Map<string, { bytes: Buffer; mimeType: string; digest: string }>();
+
   const mockFetch = async (input: string | URL, init?: RequestInit): Promise<Response> => {
     const url = new URL(typeof input === 'string' ? input : input.toString());
     if (url.pathname === '/api/auth/me') {
       const authHeader = new Headers(init?.headers).get('authorization') || '';
       const userId = authHeader.includes('owner-token') ? 'owner-user' : 'collab-user';
-      return new Response(JSON.stringify({ user: { id: userId, email: `${userId}@example.com` } }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
+      const displayName = userId === 'owner-user' ? 'Mert EREN' : 'Laz Collaborator';
+      return new Response(
+        JSON.stringify({
+          user: {
+            id: userId,
+            name: displayName,
+            email: `${userId}@example.com`,
+            avatarUrl: `https://hub.test/avatars/${userId}.png`,
+          },
+        }),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        },
+      );
     }
     if (url.pathname === '/api/apps/agent/access') {
       return new Response(
@@ -98,7 +112,35 @@ async function run() {
         return new Response(JSON.stringify({ error: 'Hub offline' }), { status: 503 });
       }
       const id = url.searchParams.get('id');
+      const action = url.searchParams.get('action');
+      const assetPath = url.searchParams.get('path');
       const method = (init?.method || 'GET').toUpperCase();
+      if (action === 'asset' && id && assetPath) {
+        const key = `${id}:${assetPath}`;
+        if (method === 'PUT') {
+          const bytes = Buffer.from(init?.body as Uint8Array);
+          const digest = createHash('sha256').update(bytes).digest('hex');
+          const mimeType = assetPath.endsWith('.png') ? 'image/png' : 'application/octet-stream';
+          remoteAssets.set(key, { bytes, mimeType, digest });
+          const plan = remotePlans[id];
+          if (plan) {
+            const others = (plan.assets ?? []).filter((a) => a.path !== assetPath);
+            plan.assets = [...others, { path: assetPath, mimeType, byteSize: bytes.length, digest }];
+          }
+          return new Response(JSON.stringify({ path: assetPath, mimeType, byteSize: bytes.length, digest }), {
+            status: 201,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (method === 'GET') {
+          const entry = remoteAssets.get(key);
+          if (!entry) return new Response(JSON.stringify({ error: 'Asset not found' }), { status: 404 });
+          return new Response(new Uint8Array(entry.bytes), {
+            status: 200,
+            headers: { 'Content-Type': entry.mimeType },
+          });
+        }
+      }
       if (method === 'GET' && !id) {
         return new Response(JSON.stringify({ plans: Object.values(remotePlans), next: null }), {
           status: 200,
@@ -383,6 +425,249 @@ async function run() {
     });
     assert.equal(ownerUnlinkRes.status, 200);
     assert.equal(store.get(wsId, ownerLocal.id).id, ownerLocal.id, 'Owner local plan must survive unlink');
+
+    // 12. Schema v1 -> v2 lossless migration on disk
+    const legacyDir = path.join(wsDir, '.atris-plans', 'legacy-plan--legacy-v1');
+    fs.mkdirSync(path.join(legacyDir, 'board', 'content'), { recursive: true });
+    fs.mkdirSync(path.join(legacyDir, 'research'), { recursive: true });
+    fs.mkdirSync(path.join(legacyDir, 'assets'), { recursive: true });
+    fs.mkdirSync(path.join(legacyDir, 'chat'), { recursive: true });
+    fs.mkdirSync(path.join(legacyDir, '.history'), { recursive: true });
+    fs.writeFileSync(path.join(legacyDir, 'plan.md'), '# Legacy v1 Plan\n');
+    fs.writeFileSync(path.join(legacyDir, 'chat', 'messages.jsonl'), '');
+    fs.writeFileSync(
+      path.join(legacyDir, 'plan.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        id: 'legacy-v1',
+        workspaceId: wsId,
+        title: 'Legacy v1 Plan',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        status: 'draft',
+        pinned: false,
+        archivedAt: null,
+      }),
+    );
+    fs.writeFileSync(path.join(legacyDir, 'board', 'content', 's1.md'), 'Legacy body');
+    fs.writeFileSync(
+      path.join(legacyDir, 'board', 'board.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        planId: 'legacy-v1',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        sections: [{ id: 's1', title: 'Legacy Section', kind: 'section', bodyPath: 'board/content/s1.md' }],
+      }),
+    );
+    const migratedMeta = store.get(wsId, 'legacy-v1');
+    assert.equal(migratedMeta.schemaVersion, 2);
+    const migratedBoard = store.readBoard(wsId, 'legacy-v1');
+    assert(migratedBoard);
+    assert.equal(migratedBoard.board.schemaVersion, 2);
+    assert.equal(migratedBoard.board.sections[0].body, 'Legacy body');
+
+    // 13. Timeline MCP tools (plan_attach_asset, board_edit auto-attribution anti-spoofing, plan_timeline_list)
+    //     + sha256 blob upload/download across two users + 3-way OCC merge + offline queue + SSE live push!
+    const v2SharedId = 'b2c3d4e5-2222-4333-8444-555566667777';
+    remotePlans[v2SharedId] = {
+      id: v2SharedId,
+      title: 'Grill Issue Timeline Plan',
+      status: 'draft',
+      role: 'editor',
+      revision: 1,
+      updatedAt: '2026-12-29T00:00:00.000Z',
+      markdown: '# Timeline Plan\n',
+      research: [],
+      board: {
+        schemaVersion: 2,
+        sections: [
+          { id: 'updates', title: 'Updates', kind: 'timeline', body: 'Chronological updates', items: [] },
+          { id: 'tasks', title: 'Tasks', kind: 'section', body: 'Feature tasks', items: [] },
+        ],
+      },
+      assets: [],
+      collaborators: [
+        { userId: 'owner-user', displayName: 'Mert EREN', email: 'owner-user@example.com', avatarUrl: 'https://hub.test/avatars/owner-user.png', color: '#6366f1', role: 'owner' },
+        { userId: 'collab-user', displayName: 'Laz Collaborator', email: 'collab-user@example.com', avatarUrl: 'https://hub.test/avatars/collab-user.png', color: '#10b981', role: 'editor' },
+      ],
+    };
+
+    // Create a second workspace for User B (owner-user) to test cross-user blob download & live SSE sync
+    const wsDirB = path.join(root, 'workspace-b');
+    fs.mkdirSync(wsDirB, { recursive: true });
+    const wsIdB = 'ws-owner-b';
+    sqlite.prepare('INSERT INTO workspaces (id, path) VALUES (?, ?)').run(wsIdB, wsDirB);
+
+    await fetch(`${server.origin}/api/planning-share-workspaces/${wsId}/plans/${v2SharedId}/link`, {
+      method: 'POST',
+      headers: collabHeaders,
+      body: JSON.stringify({}),
+    });
+    await fetch(`${server.origin}/api/planning-share-workspaces/${wsIdB}/plans/${v2SharedId}/link`, {
+      method: 'POST',
+      headers: ownerHeaders,
+      body: JSON.stringify({}),
+    });
+
+    // Write a valid 1x1 PNG in workspace A and attach via plan_attach_asset
+    const png1x1 = Buffer.from(
+      '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
+      'hex',
+    );
+    const shotPath = path.join(wsDir, 'grill-v5-shot.png');
+    fs.writeFileSync(shotPath, png1x1);
+
+    const attached = (await executePlanningMcpTool({
+      store,
+      workspaceId: wsId,
+      role: 'builder',
+      tool: 'plan_attach_asset',
+      args: { planId: v2SharedId, localPath: 'grill-v5-shot.png', caption: 'Grill station v5 screenshot' },
+      allowWorkspacePlanSwitch: true,
+      sharedPlanSync: syncService,
+    })) as { attachment: { id: string; path: string; sha256: string; width: number; height: number; caption: string }; synced: boolean };
+    assert.equal(attached.synced, true);
+    assert.equal(attached.attachment.width, 1);
+    assert.equal(attached.attachment.height, 1);
+    assert.equal(attached.attachment.sha256, createHash('sha256').update(png1x1).digest('hex'));
+
+    // Subscribe User B to SSE events BEFORE User A posts the timeline update
+    const sseEvents: Array<{ type: string; revision?: number }> = [];
+    const unsubscribeB = syncService.subscribePlanEvents(
+      'owner-user',
+      'owner-token',
+      wsIdB,
+      v2SharedId,
+      (evt) => sseEvents.push(evt),
+      150,
+    );
+
+    // User A calls board_edit with SPOOFED createdBy -> server must stamp real authenticated user (collab-user)!
+    const boardBefore = (await executePlanningMcpTool({
+      store,
+      workspaceId: wsId,
+      role: 'builder',
+      tool: 'board_read',
+      args: { planId: v2SharedId },
+      allowWorkspacePlanSwitch: true,
+      sharedPlanSync: syncService,
+    })) as { revision: string };
+    const edited = (await executePlanningMcpTool({
+      store,
+      workspaceId: wsId,
+      role: 'builder',
+      tool: 'board_edit',
+      args: {
+        planId: v2SharedId,
+        expectedRevision: boardBefore.revision,
+        edits: [
+          {
+            op: 'add_item',
+            sectionId: 'updates',
+            item: {
+              id: 'upd-v5',
+              title: 'Grill heat sync shipped',
+              status: 'done',
+              body: '- Authoritative heat timers\n- Zero drift on reconnect',
+              createdBy: { userId: 'spoofed-id', displayName: 'Fake Hacker' },
+              meta: {
+                commitRef: 'fe74d07',
+                branch: 'main',
+                testSummary: '49 passed, 0 failed',
+                verdict: 'pass',
+                tags: ['sync', 'netcode'],
+              },
+              attachments: [attached.attachment],
+            },
+          },
+        ],
+      },
+      allowWorkspacePlanSwitch: true,
+      sharedPlanSync: syncService,
+    })) as { sharedRevision: number };
+    assert.equal(edited.sharedRevision, 2);
+
+    // Wait up to 2s for User B's SSE poller to detect revision 2 and download the sha256 image blob!
+    const deadline = Date.now() + 2_000;
+    while (Date.now() < deadline && !sseEvents.some((e) => e.type === 'plan_updated' && e.revision === 2)) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    unsubscribeB();
+    assert(sseEvents.some((e) => e.type === 'plan_updated' && e.revision === 2), 'User B SSE must receive plan_updated within 2s');
+
+    // Verify User B's local mirror has the auto-downloaded PNG blob AND authentic createdBy!
+    const userBBlob = store.readAssetBytes(wsIdB, `shared-${v2SharedId}`, attached.attachment.path);
+    assert.equal(userBBlob.sha256, attached.attachment.sha256, 'User B must auto-download sha256-verified image blob');
+
+    const timelineB = (await executePlanningMcpTool({
+      store,
+      workspaceId: wsIdB,
+      role: 'builder',
+      tool: 'plan_timeline_list',
+      args: { planId: v2SharedId, authorUserId: 'collab-user', limit: 10 },
+      allowWorkspacePlanSwitch: true,
+      sharedPlanSync: syncService,
+    })) as { items: Array<{ item: { id: string; createdBy?: { userId: string; displayName: string }; meta?: { commitRef?: string }; attachments?: Array<{ sha256?: string }> } }>; total: number };
+    assert.equal(timelineB.total, 1);
+    assert.equal(timelineB.items[0].item.id, 'upd-v5');
+    assert.equal(timelineB.items[0].item.createdBy?.userId, 'collab-user', 'Spoofed createdBy must be overridden by server session user');
+    assert.equal(timelineB.items[0].item.createdBy?.displayName, 'Laz Collaborator');
+    assert.equal(timelineB.items[0].item.meta?.commitRef, 'fe74d07');
+    assert.equal(timelineB.items[0].item.attachments?.[0]?.sha256, attached.attachment.sha256);
+
+    // 14. 3-way OCC merge: User A and User B edit disjoint sections concurrently -> auto-merges cleanly!
+    const boardBRev = store.readBoard(wsIdB, `shared-${v2SharedId}`)!;
+    store.patchBoard(wsIdB, `shared-${v2SharedId}`, {
+      expectedRevision: boardBRev.revision,
+      edits: [{ op: 'add_item', sectionId: 'tasks', item: { id: 'task-b1', title: 'Owner task B', status: 'in-progress' } }],
+    });
+    // Meanwhile User A pushes a disjoint update to 'updates' section (advancing cloud rev 2 -> 3)
+    const boardARev = store.readBoard(wsId, `shared-${v2SharedId}`)!;
+    store.patchBoard(wsId, `shared-${v2SharedId}`, {
+      expectedRevision: boardARev.revision,
+      edits: [{ op: 'add_item', sectionId: 'updates', item: { id: 'upd-v6', title: 'Collab update A', status: 'done' } }],
+    });
+    const pushA = await syncService.pushLocalToCloud('collab-user', 'collab-token', wsId, v2SharedId);
+    assert.equal(pushA.cloud.revision, 3);
+
+    // Now User B pushes (local base was v2, cloud is v3, edits are disjoint!) -> auto-merges to v4!
+    const pushBMerged = await syncService.pushLocalToCloud('owner-user', 'owner-token', wsIdB, v2SharedId);
+    assert.equal(pushBMerged.pushed, true);
+    assert.equal(pushBMerged.autoMerged, true, 'Disjoint concurrent board edits must 3-way auto-merge');
+    assert.equal(pushBMerged.cloud.revision, 4);
+    const mergedSections = pushBMerged.cloud.board!.sections;
+    assert(mergedSections.find((s) => s.id === 'updates')?.items?.some((i) => i.id === 'upd-v6'), 'Merged board must keep User A item');
+    assert(mergedSections.find((s) => s.id === 'tasks')?.items?.some((i) => i.id === 'task-b1'), 'Merged board must keep User B item');
+
+    // 15. Offline write queue + automatic reconnect flush without data loss
+    hubOffline = true;
+    const boardOfflineBefore = store.readBoard(wsIdB, `shared-${v2SharedId}`)!;
+    const offlineWrite = (await executePlanningMcpTool({
+      store,
+      workspaceId: wsIdB,
+      role: 'builder',
+      tool: 'board_edit',
+      args: {
+        planId: v2SharedId,
+        expectedRevision: boardOfflineBefore.revision,
+        edits: [{ op: 'add_item', sectionId: 'updates', item: { id: 'upd-offline', title: 'Offline timeline note', status: 'idea' } }],
+      },
+      allowWorkspacePlanSwitch: true,
+      sharedPlanSync: syncService,
+    })) as { queuedOffline?: boolean; pendingOps?: number };
+    assert.equal(offlineWrite.queuedOffline, true, 'Offline write should queue instead of losing data');
+    assert.equal(offlineWrite.pendingOps, 1);
+
+    // Reconnect -> push flushes pendingOps back to 0 and advances cloud to v5
+    hubOffline = false;
+    const flushed = await syncService.pushLocalToCloud('owner-user', 'owner-token', wsIdB, v2SharedId);
+    assert.equal(flushed.pushed, true);
+    assert.equal(flushed.cloud.revision, 5);
+    assert.equal(syncService.getSyncMetadata('owner-user', wsIdB, v2SharedId).pendingOps, 0);
+    assert(
+      remotePlans[v2SharedId].board?.sections.find((s) => s.id === 'updates')?.items?.some((i) => i.id === 'upd-offline'),
+      'Offline edit must reach AtrisHub after reconnect',
+    );
 
     console.log('Shared plan sync & MCP live tests passed.');
   } finally {

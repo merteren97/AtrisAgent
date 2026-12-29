@@ -28,7 +28,7 @@ export function linkAllows(link:Link, tool:string, args?:Record<string,unknown>)
     return link.kind==='planning' && !!link.planId && (tool!=='asset_import' || link.access!=='read');
   }
   if (link.kind==='planning') {
-    const planTool=['plan_list','plan_read','plan_patch','board_read','board_edit','plan_history_list','plan_repair'].includes(tool);
+    const planTool=['plan_list','plan_read','plan_patch','board_read','board_edit','plan_history_list','plan_repair','plan_attach_asset','plan_timeline_list'].includes(tool);
     const expanded=link.access==='build' || link.access==='delegate';
     if (!planTool && !(expanded && (tool.startsWith('workspace_') || ['mission_start','mission_status','planning_handoff','plan_list','plan_create'].includes(tool)))) return false;
   }
@@ -36,7 +36,7 @@ export function linkAllows(link:Link, tool:string, args?:Record<string,unknown>)
   if (tool==='mission_start' || tool==='planning_handoff') return link.access==='delegate';
   if (tool==='workspace_run_command') return link.access==='build' || link.access==='delegate';
   if (tool==='workspace_git' && args!==undefined && isGitMutating(args)) return link.access!=='read';
-  if (['workspace_write_file','workspace_apply_patch','plan_patch','plan_create','board_edit','plan_repair'].includes(tool)) return link.access!=='read';
+  if (['workspace_write_file','workspace_apply_patch','plan_patch','plan_create','board_edit','plan_repair','plan_attach_asset'].includes(tool)) return link.access!=='read';
   return true;
 }
 

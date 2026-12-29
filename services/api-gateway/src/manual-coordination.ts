@@ -345,7 +345,7 @@ export function installManualCoordinationCallRoute(app: Express, jsonParser: any
       if (isPlanningMcpTool(tool)) {
         const planning = manualCoordination.planningForGrant(req.headers.authorization);
         if (!planning) return void res.status(403).json({ error: 'Planning tools are unavailable for this workspace.' });
-        if ('readOnly' in planning && planning.readOnly && ['plan_patch','board_edit','plan_repair'].includes(tool))
+        if ('readOnly' in planning && planning.readOnly && ['plan_patch','board_edit','plan_repair','plan_attach_asset'].includes(tool))
           return void res.status(403).json({error:'Read-only planning turn.'});
         const allowSwitch = !('planId' in planning);
         const activeHandoffPlanId = allowSwitch ? manualCoordination.handoffPlanIdForAgent(planning.agentId) : undefined;

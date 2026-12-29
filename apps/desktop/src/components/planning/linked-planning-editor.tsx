@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
+  Clock,
   History,
   Link2Off,
   Loader2,
@@ -21,7 +23,7 @@ import { Input } from '@/components/ui/input';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import { ApiError, apiRequest } from '@/lib/api-client';
+import { ApiError, apiRequest, getApiBaseUrl, runtimeHeaders } from '@/lib/api-client';
 import { useAuthSession } from '@/lib/auth-session';
 import { publishPlanningMedia, uploadPlanningMedia } from '@/lib/planning-share-media';
 import { getAuthToken } from '@/lib/token-provider';
@@ -34,16 +36,19 @@ import { planningChatKey, usePlanningChatStore } from '@/stores/planning-chat-st
 import { useRightDockStore } from '@/stores/right-dock-store';
 import { useSettingsStore } from '@/stores/settings-store';
 import {
+  documentKey,
   planApi,
   planSyncDotClass,
-  planSyncLabel,
+  planSyncLabelWithQueue,
   sharedPlanningWorkspace,
   usePlanningStore,
   type PlanExecutionRecord,
   type PlanSyncState,
   type PlanningBoard,
+  type PlanningCollaborator,
   type PlanningFile,
   type PlanningSource,
+  type PlanningSyncMetadata,
 } from '@/stores/planning-store';
 import { PlanningBoardView } from './planning-board';
 import { collectPlanReferencedAssets, matchLocalAssets, selectAssetsWithinSharedQuota } from './planning-asset-refs';
@@ -53,7 +58,15 @@ import { PlanningFilesDialog } from './planning-files-dialog';
 import { PlanningHistoryPanel } from './planning-history-panel';
 import { PlanningMedia } from './planning-media';
 import { ShareTriggerButton } from './planning-sharing';
+import { PlanningActivityTimeline } from './planning-timeline';
 import { useI18n } from '@/stores/language-store';
+
+type SyncConflictState = {
+  message: string;
+  conflicts?: Array<{ target: string; id?: string; title?: string; reason: string }>;
+  serverRevision?: number;
+  localRevision?: number;
+};
 
 type LinkedPlan = {
   title: string;
@@ -69,6 +82,8 @@ type LinkedPlan = {
   board?: Omit<PlanningBoard, 'planId' | 'updatedAt'> | null;
   memberCount?: number;
   memberPreview?: Array<{ email: string; name?: string | null; avatarUrl?: string | null }>;
+  collaborators?: PlanningCollaborator[];
+  sync?: PlanningSyncMetadata;
 };
 
 const selectClass =
@@ -129,6 +144,9 @@ function Editor({
   const [showFiles, setShowFiles] = useState(false);
   const [syncState, setSyncState] = useState<PlanSyncState>('synced');
   const [syncingNow, setSyncingNow] = useState(false);
+  const [pendingOps, setPendingOps] = useState(0);
+  const [syncConflict, setSyncConflict] = useState<SyncConflictState | null>(null);
+  const [resolvingConflict, setResolvingConflict] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [uploading, setUploading] = useState(false);
@@ -231,8 +249,11 @@ function Editor({
       const previousRev = lastRevisionRef.current;
       lastRevisionRef.current = data.revision;
       setPlan(data);
+      setPendingOps(data.sync?.pendingOps ?? 0);
+      setSyncState(data.sync?.pendingOps ? 'offline' : 'synced');
       setError('');
       if (previousRev !== null && data.revision !== previousRev) {
+        usePlanningStore.getState().bumpSharedMediaVersion(planId);
         if (userId) void usePlanningStore.getState().refreshLinked(userId, rawWorkspaceId);
         if (!options?.suppressNotice) {
           setNotice(t('Synced to latest revision (v{rev}).', { rev: data.revision }));
@@ -248,6 +269,8 @@ function Editor({
         if (cause.status === 403 || cause.status === 404) {
           usePlanningStore.getState().clearWorkspaceDrafts(workspaceId, planId);
         }
+      } else if (cause instanceof ApiError && cause.status >= 500) {
+        setSyncState('offline');
       }
       setError(cause instanceof Error ? cause.message : t('The shared plan is unavailable.'));
       return null;
@@ -267,29 +290,41 @@ function Editor({
   );
 
   const pushLocalMirrorToCloud = useCallback(
-    async (changedPath?: string) => {
+    async (changedPath?: string, options?: { forceOverwrite?: boolean }) => {
       if (syncingPushRef.current) {
         pendingPushPathRef.current = changedPath || '__pending__';
         return;
       }
       syncingPushRef.current = true;
-      setSyncState('saving');
+      setSyncState('syncing');
       try {
         const result = await apiRequest<{
           pushed: boolean;
+          autoMerged?: boolean;
           revision: number;
+          sync?: PlanningSyncMetadata;
           plan?: LinkedPlan;
         }>(`${base}/sync-local`, {
           method: 'POST',
-          body: JSON.stringify({ direction: 'push' }),
+          body: JSON.stringify({
+            direction: 'push',
+            ...(options?.forceOverwrite ? { forceOverwrite: true } : {}),
+          }),
         });
+        setSyncConflict(null);
+        setPendingOps(result?.sync?.pendingOps ?? 0);
         if (result?.plan) {
           lastRevisionRef.current = result.plan.revision;
           setPlan(result.plan);
           setSyncState('synced');
+          usePlanningStore.getState().bumpSharedMediaVersion(planId);
           if (userId) void usePlanningStore.getState().refreshLinked(userId, rawWorkspaceId);
           if (result.pushed) {
-            setNotice(t('Synced assistant edits to v{rev}.', { rev: result.plan.revision }));
+            setNotice(
+              result.autoMerged
+                ? t('Auto-merged and synced to v{rev}.', { rev: result.plan.revision })
+                : t('Synced assistant edits to v{rev}.', { rev: result.plan.revision }),
+            );
           }
         } else {
           await refresh({ suppressNotice: true });
@@ -304,11 +339,24 @@ function Editor({
           }
         }
       } catch (cause) {
-        setSyncState('error');
         if (cause instanceof ApiError && cause.status === 409) {
-          await refresh({ suppressNotice: true });
-          setNotice(t('Shared plan changed remotely while syncing. Reloaded latest revision.'));
+          const details = cause.details as {
+            conflicts?: SyncConflictState['conflicts'];
+            serverRevision?: number;
+            localRevision?: number;
+          } | undefined;
+          setSyncState('error');
+          setSyncConflict({
+            message: cause.message || t('Shared plan changed remotely while syncing.'),
+            conflicts: details?.conflicts,
+            serverRevision: details?.serverRevision,
+            localRevision: details?.localRevision,
+          });
+        } else if (cause instanceof ApiError && cause.status >= 500) {
+          setPendingOps((prev) => Math.max(1, prev + 1));
+          setSyncState('offline');
         } else {
+          setSyncState('error');
           setError(cause instanceof Error ? cause.message : t('Could not sync local changes to the shared plan.'));
         }
       } finally {
@@ -320,8 +368,43 @@ function Editor({
         }
       }
     },
-    [base, path, rawWorkspaceId, refresh, t, userId],
+    [base, path, planId, rawWorkspaceId, refresh, t, userId],
   );
+
+  const resolveConflictPull = async () => {
+    setResolvingConflict(true);
+    setError('');
+    try {
+      const result = await apiRequest<{ revision: number; plan?: LinkedPlan; sync?: PlanningSyncMetadata }>(
+        `${base}/sync-local`,
+        { method: 'POST', body: JSON.stringify({ direction: 'pull' }) },
+      );
+      setSyncConflict(null);
+      setPendingOps(result?.sync?.pendingOps ?? 0);
+      if (result?.plan) {
+        lastRevisionRef.current = result.plan.revision;
+        setPlan(result.plan);
+      } else {
+        await refresh({ suppressNotice: true });
+      }
+      setSyncState('synced');
+      setNotice(t('Synced to latest revision (v{rev}).', { rev: result?.revision ?? plan?.revision ?? '' }));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : t('The shared plan is unavailable.'));
+    } finally {
+      setResolvingConflict(false);
+    }
+  };
+
+  const resolveConflictForcePush = async () => {
+    setResolvingConflict(true);
+    setError('');
+    try {
+      await pushLocalMirrorToCloud(undefined, { forceOverwrite: true });
+    } finally {
+      setResolvingConflict(false);
+    }
+  };
 
   const handleAssistantDocumentChange = useCallback(
     (changedPath: string) => {
@@ -348,18 +431,101 @@ function Editor({
         void loadExecutions();
       }
     };
+    const handleOnline = () => {
+      void refresh({ suppressNotice: true });
+      if (pendingOps > 0 && plan?.role !== 'viewer') {
+        void pushLocalMirrorToCloud();
+      }
+    };
     void refresh();
     void loadExecutions();
     const timer = setInterval(tick, 5_000);
     window.addEventListener('focus', tick);
-    window.addEventListener('online', tick);
+    window.addEventListener('online', handleOnline);
     return () => {
       request.current++;
       clearInterval(timer);
       window.removeEventListener('focus', tick);
-      window.removeEventListener('online', tick);
+      window.removeEventListener('online', handleOnline);
     };
-  }, [refresh, loadExecutions]);
+  }, [refresh, loadExecutions, pendingOps, plan?.role, pushLocalMirrorToCloud]);
+
+  // Live SSE auto-pull stream for sub-3s collaborator updates
+  useEffect(() => {
+    let disposed = false;
+    let controller: AbortController | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const connect = async () => {
+      if (disposed) return;
+      controller = new AbortController();
+      try {
+        const headers = runtimeHeaders({ Accept: 'text/event-stream' });
+        const token = getAuthToken();
+        if (token) headers.set('Authorization', `Bearer ${token}`);
+        const response = await fetch(`${getApiBaseUrl()}${base}/events`, {
+          method: 'GET',
+          headers,
+          signal: controller.signal,
+        });
+        if (!response.ok || !response.body) {
+          throw new Error(`SSE HTTP ${response.status}`);
+        }
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done || disposed) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() ?? '';
+          for (const frame of frames) {
+            const dataLine = frame
+              .split('\n')
+              .find((line) => line.startsWith('data:'));
+            if (!dataLine) continue;
+            try {
+              const evt = JSON.parse(dataLine.slice(5).trim()) as {
+                type: string;
+                revision?: number;
+                sync?: PlanningSyncMetadata;
+                conflicts?: SyncConflictState['conflicts'];
+              };
+              if (evt.sync && typeof evt.sync.pendingOps === 'number') {
+                setPendingOps(evt.sync.pendingOps);
+              }
+              if (evt.type === 'plan_updated') {
+                if (evt.revision == null || evt.revision !== lastRevisionRef.current) {
+                  void refresh({ suppressNotice: true });
+                }
+              } else if (evt.type === 'conflict') {
+                setSyncState('error');
+                setSyncConflict({
+                  message: t('Shared plan changed remotely while syncing.'),
+                  conflicts: evt.conflicts,
+                });
+              }
+            } catch {
+              // Ignore malformed SSE payload
+            }
+          }
+        }
+      } catch {
+        // Reconnect after backoff when visible
+      }
+      if (!disposed) {
+        reconnectTimer = setTimeout(() => void connect(), 3_000);
+      }
+    };
+
+    void connect();
+    return () => {
+      disposed = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      controller?.abort();
+    };
+  }, [base, refresh, t]);
 
   const assets = plan?.assets ?? [];
   const missingReferencedAssets = useMemo(() => {
@@ -673,7 +839,7 @@ function Editor({
             {plan && (
               <span className="mt-0.5 flex items-center gap-1.5 text-[10px] tabular-nums text-muted-foreground">
                 <span className={`h-1.5 w-1.5 rounded-full ${planSyncDotClass(syncState)}`} />
-                {t(planSyncLabel(syncState))} · v{plan.revision} · {readOnly ? t('Can view') : plan.role === 'owner' ? t('Owner') : t('Can edit')}
+                {t(planSyncLabelWithQueue(syncState, pendingOps), { count: pendingOps })} · v{plan.revision} · {readOnly ? t('Can view') : plan.role === 'owner' ? t('Owner') : t('Can edit')}
               </span>
             )}
           </div>
@@ -692,11 +858,20 @@ function Editor({
               </Button>
               <Button
                 size="sm"
-                variant={path !== 'board' && path !== 'history' ? 'secondary' : 'ghost'}
+                variant={path !== 'board' && path !== 'timeline' && path !== 'history' ? 'secondary' : 'ghost'}
                 className="h-7 px-2.5 text-xs"
                 onClick={() => open('plan.md')}
               >
                 {t('Document')}
+              </Button>
+              <Button
+                size="sm"
+                variant={path === 'timeline' ? 'secondary' : 'ghost'}
+                className="h-7 gap-1 px-2.5 text-xs"
+                onClick={() => open('timeline')}
+              >
+                <Clock className="h-3 w-3" />
+                <span className="hidden sm:inline">{t('Timeline')}</span>
               </Button>
               <Button
                 size="sm"
@@ -944,6 +1119,72 @@ function Editor({
         </div>
       )}
 
+      {syncConflict && (
+        <div
+          role="alert"
+          className="flex shrink-0 flex-wrap items-start justify-between gap-3 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs"
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <div className="min-w-0 space-y-1">
+              <p className="font-semibold text-foreground">{t('Sync conflict detected')}</p>
+              <p className="text-muted-foreground">
+                {syncConflict.message} {t('A local backup is kept in History.')}
+              </p>
+              {syncConflict.conflicts && syncConflict.conflicts.length > 0 && (
+                <ul className="list-disc space-y-0.5 pl-4 text-[11px] text-muted-foreground">
+                  {syncConflict.conflicts.slice(0, 4).map((c, idx) => (
+                    <li key={`${c.target}-${c.id ?? idx}`}>
+                      <span className="font-medium text-foreground">{c.title || c.id || c.target}</span>: {c.reason}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </div>
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-7 px-2.5 text-xs"
+              disabled={resolvingConflict}
+              onClick={() => void resolveConflictPull()}
+            >
+              {t('Use remote version')}
+            </Button>
+            {!readOnly && (
+              <Button
+                size="sm"
+                variant="secondary"
+                className="h-7 px-2.5 text-xs"
+                disabled={resolvingConflict}
+                onClick={() => void resolveConflictForcePush()}
+              >
+                {t('Keep my changes')}
+              </Button>
+            )}
+            {effectiveLocalPlanId && (
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-7 px-2 text-xs"
+                onClick={() => open('history')}
+              >
+                {t('History')}
+              </Button>
+            )}
+            <button
+              type="button"
+              aria-label={t('Dismiss message')}
+              className="rounded p-1 text-muted-foreground hover:text-foreground"
+              onClick={() => setSyncConflict(null)}
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {notice && !error && (
         <div role="status" className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-primary/5 px-5 py-1.5 text-xs text-foreground">
           <span className="truncate">{notice}</span>
@@ -972,6 +1213,7 @@ function Editor({
               planId={planId}
               planTitle={plan.title}
               readOnly={readOnly}
+              collaborators={plan.collaborators}
               files={files}
               refreshKey={plan.revision}
               onAskAI={!readOnly && effectiveLocalPlanId ? askBoardAssistant : undefined}
@@ -982,6 +1224,27 @@ function Editor({
               onSaved={() => void handleCloudSaved('board')}
               onFilesChanged={refresh}
             />
+          ) : path === 'timeline' ? (
+            <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
+              <PlanningActivityTimeline
+                workspaceId={workspaceId}
+                planId={planId}
+                board={
+                  plan.board
+                    ? { ...plan.board, schemaVersion: plan.board.schemaVersion ?? 2, planId, updatedAt: plan.updatedAt || '' }
+                    : { schemaVersion: 2, planId, updatedAt: plan.updatedAt || '', sections: [] }
+                }
+                collaborators={plan.collaborators}
+                readOnly={readOnly}
+                onOpenSectionItem={(sectionPath, itemId) => {
+                  usePlanningStore.getState().setLocation(documentKey(workspaceId, planId, 'location'), {
+                    path: sectionPath,
+                    itemId,
+                  });
+                  open('board');
+                }}
+              />
+            </div>
           ) : path === 'history' && effectiveLocalPlanId ? (
             <PlanningHistoryPanel
               workspaceId={rawWorkspaceId}

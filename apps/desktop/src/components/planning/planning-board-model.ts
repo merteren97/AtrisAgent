@@ -1,8 +1,8 @@
 import type { PlanningBoard, PlanningBoardItem, PlanningBoardKind, PlanningBoardSection, PlanningBoardStatus } from '@/stores/planning-store';
 
 export const boardKinds: Array<{ id: PlanningBoardKind; label: string }> = [
-  { id: 'section', label: 'Section' }, { id: 'gallery', label: 'Gallery' }, { id: 'comparison', label: 'Comparison' },
-  { id: 'checklist', label: 'Checklist' }, { id: 'research', label: 'Research' }, { id: 'note', label: 'Note' },
+  { id: 'section', label: 'Section' }, { id: 'timeline', label: 'Timeline' }, { id: 'gallery', label: 'Gallery' },
+  { id: 'comparison', label: 'Comparison' }, { id: 'checklist', label: 'Checklist' }, { id: 'research', label: 'Research' }, { id: 'note', label: 'Note' },
 ];
 export const boardStatuses: Array<{ id: PlanningBoardStatus; label: string; variant: 'default' | 'outline' | 'success' | 'warning' | 'destructive' }> = [
   { id: 'idea', label: 'Idea', variant: 'outline' }, { id: 'in-progress', label: 'In progress', variant: 'default' },
@@ -30,7 +30,18 @@ export function searchBoard(entries: BoardEntry[], query: string, status: Planni
   const terms = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
   return entries.filter(entry => {
     const node = entry.item || entry.section;
-    const haystack = [node.title, node.body, entry.item?.prompt, entry.item?.source, !entry.item && entry.section.summary].filter(Boolean).join(' ').toLocaleLowerCase();
+    const haystack = [
+      node.title,
+      node.body,
+      entry.item?.prompt,
+      entry.item?.source,
+      entry.item?.meta?.tags?.join(' '),
+      entry.item?.meta?.commitRef,
+      entry.item?.meta?.branch,
+      entry.item?.meta?.testSummary,
+      entry.item?.createdBy?.displayName,
+      !entry.item && entry.section.summary,
+    ].filter(Boolean).join(' ').toLocaleLowerCase();
     return (!status || node.status === status) && terms.every(term => haystack.includes(term));
   });
 }

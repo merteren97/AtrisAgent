@@ -19,8 +19,22 @@ const activeChatRequests = new Set<string>();
 const MAX_FILES = 2000;
 const MAX_CHAT_BYTES = 16 * 1024 * 1024;
 const MAX_SNAPSHOT_BYTES = 1024 * 1024 * 1024;
+export interface PlanningCollaborator {
+  userId: string;
+  displayName: string;
+  email: string;
+  avatarUrl?: string | null;
+  color: string;
+  role: 'owner' | 'editor' | 'viewer';
+}
+export interface PlanningSyncMetadata {
+  mode: 'auto';
+  lastSyncedAt?: string | null;
+  serverRevision?: number | null;
+  pendingOps: number;
+}
 export interface PlanningDocument {
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
   id: string;
   workspaceId: string;
   title: string;
@@ -30,6 +44,8 @@ export interface PlanningDocument {
   pinned: boolean;
   archivedAt: string | null;
   sharedMirror?: boolean;
+  collaborators?: PlanningCollaborator[];
+  sync?: PlanningSyncMetadata;
 }
 export interface PlanningMessage {
   id: string;
@@ -42,14 +58,41 @@ export interface PlanningMessage {
   planningChat?: Record<string, unknown>;
 }
 export interface PlanningFile { path: string; byteSize: number; mimeType: string; }
-export type PlanningBoardKind = 'section' | 'gallery' | 'comparison' | 'checklist' | 'research' | 'note';
+export type PlanningBoardKind = 'section' | 'gallery' | 'comparison' | 'checklist' | 'research' | 'note' | 'timeline';
 export type PlanningBoardStatus = 'idea' | 'in-progress' | 'review' | 'done' | 'blocked';
 export type PlanningBoardCompareMode = 'slider' | 'side-by-side';
+export type PlanningBoardVerdict = 'pass' | 'warn' | 'fail' | 'info';
+export interface PlanningBoardAuthor {
+  userId: string;
+  displayName: string;
+  avatarUrl?: string | null;
+  agentModel?: string;
+}
+export interface PlanningBoardItemMeta {
+  commitRef?: string;
+  branch?: string;
+  testSummary?: string;
+  verdict?: PlanningBoardVerdict;
+  tags?: string[];
+}
+export interface PlanningBoardAttachment {
+  id: string;
+  path: string;
+  remoteUrl?: string;
+  caption?: string;
+  width?: number;
+  height?: number;
+  sha256?: string;
+}
 export interface PlanningBoardMedia { path: string; alt?: string; label?: string; }
 export interface PlanningBoardCompare { mode: PlanningBoardCompareMode; before: string; after: string; }
 export interface PlanningBoardItem {
   id: string; title: string; status?: PlanningBoardStatus; body?: string;
   media?: PlanningBoardMedia[]; compare?: PlanningBoardCompare; prompt?: string; source?: string;
+  createdAt?: string; updatedAt?: string;
+  createdBy?: PlanningBoardAuthor; updatedBy?: PlanningBoardAuthor;
+  meta?: PlanningBoardItemMeta;
+  attachments?: PlanningBoardAttachment[];
   corrupt?: boolean; bodyError?: string;
 }
 export interface PlanningBoardSection {
@@ -93,7 +136,7 @@ export interface PlanningAppearance {
   navWeight?: PlanningNavWeight;
 }
 export interface PlanningBoard {
-  schemaVersion: 1; planId: string; updatedAt: string; sections: PlanningBoardSection[];
+  schemaVersion: 1 | 2; planId: string; updatedAt: string; sections: PlanningBoardSection[];
   title?: string; summary?: string; cover?: string; coverFit?: PlanningCoverFit; navLabel?: string; appearance?: PlanningAppearance;
   boardHealth?: PlanningBoardHealth;
 }
@@ -105,6 +148,10 @@ interface StoredBoardCompare extends PlanningBoardCompare {}
 interface StoredBoardItem {
   id: string; title: string; status?: PlanningBoardStatus; bodyPath: string;
   media?: StoredBoardMedia[]; compare?: StoredBoardCompare; prompt?: string; source?: string;
+  createdAt?: string; updatedAt?: string;
+  createdBy?: PlanningBoardAuthor; updatedBy?: PlanningBoardAuthor;
+  meta?: PlanningBoardItemMeta;
+  attachments?: PlanningBoardAttachment[];
 }
 interface StoredBoardSection {
   id: string; title: string; kind: PlanningBoardKind; status?: PlanningBoardStatus;
@@ -112,12 +159,69 @@ interface StoredBoardSection {
   children?: StoredBoardSection[]; items?: StoredBoardItem[];
 }
 interface StoredBoard {
-  schemaVersion: 1; planId: string; updatedAt: string; sections: StoredBoardSection[];
+  schemaVersion: 1 | 2; planId: string; updatedAt: string; sections: StoredBoardSection[];
   title?: string; summary?: string; cover?: string; coverFit?: PlanningCoverFit; navLabel?: string; appearance?: PlanningAppearance;
 }
-const BOARD_KINDS: PlanningBoardKind[] = ['section', 'gallery', 'comparison', 'checklist', 'research', 'note'];
+const BOARD_KINDS: PlanningBoardKind[] = ['section', 'gallery', 'comparison', 'checklist', 'research', 'note', 'timeline'];
 const BOARD_STATUSES: PlanningBoardStatus[] = ['idea', 'in-progress', 'review', 'done', 'blocked'];
+const BOARD_VERDICTS: PlanningBoardVerdict[] = ['pass', 'warn', 'fail', 'info'];
 const BOARD_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/;
+const COLLABORATOR_PALETTE = ['#6366f1', '#0ea5e9', '#10b981', '#f59e0b', '#ec4899', '#8b5cf6', '#14b8a6', '#f97316'];
+export function deterministicCollaboratorColor(seed: string): string {
+  const digest = createHash('sha256').update(seed || 'atris').digest();
+  return COLLABORATOR_PALETTE[digest[0] % COLLABORATOR_PALETTE.length];
+}
+export function parseImageDimensions(bytes: Buffer, mime: string): { width?: number; height?: number } {
+  try {
+    if (mime === 'image/png' && bytes.length >= 24) {
+      const width = bytes.readUInt32BE(16);
+      const height = bytes.readUInt32BE(20);
+      if (width > 0 && height > 0 && width <= 32768 && height <= 32768) return { width, height };
+    } else if (mime === 'image/gif' && bytes.length >= 10) {
+      const width = bytes.readUInt16LE(6);
+      const height = bytes.readUInt16LE(8);
+      if (width > 0 && height > 0 && width <= 32768 && height <= 32768) return { width, height };
+    } else if (mime === 'image/jpeg' && bytes.length >= 4) {
+      let offset = 2;
+      while (offset + 9 < bytes.length) {
+        if (bytes[offset] !== 0xff) { offset += 1; continue; }
+        const marker = bytes[offset + 1];
+        if (marker === 0xd8 || marker === 0xd9 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+          offset += 2;
+          continue;
+        }
+        const length = bytes.readUInt16BE(offset + 2);
+        if (length < 2) break;
+        if ((marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7) || (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf)) {
+          if (offset + 9 <= bytes.length) {
+            const height = bytes.readUInt16BE(offset + 5);
+            const width = bytes.readUInt16BE(offset + 7);
+            if (width > 0 && height > 0 && width <= 32768 && height <= 32768) return { width, height };
+          }
+          break;
+        }
+        offset += 2 + length;
+      }
+    } else if (mime === 'image/webp' && bytes.length >= 30) {
+      const chunk = bytes.subarray(12, 16).toString('ascii');
+      if (chunk === 'VP8X' && bytes.length >= 30) {
+        const width = 1 + bytes.readUIntLE(24, 3);
+        const height = 1 + bytes.readUIntLE(27, 3);
+        if (width > 0 && height > 0 && width <= 32768 && height <= 32768) return { width, height };
+      } else if (chunk === 'VP8 ' && bytes.length >= 30) {
+        const width = bytes.readUInt16LE(26) & 0x3fff;
+        const height = bytes.readUInt16LE(28) & 0x3fff;
+        if (width > 0 && height > 0 && width <= 32768 && height <= 32768) return { width, height };
+      } else if (chunk === 'VP8L' && bytes.length >= 25) {
+        const bits = bytes.readUInt32LE(21);
+        const width = (bits & 0x3fff) + 1;
+        const height = ((bits >> 14) & 0x3fff) + 1;
+        if (width > 0 && height > 0 && width <= 32768 && height <= 32768) return { width, height };
+      }
+    }
+  } catch { /* Non-fatal dimension sniff */ }
+  return {};
+}
 export interface PlanningExecution {
   schemaVersion: 1;
   id: string;
@@ -388,6 +492,225 @@ function boardSource(value: unknown): string | undefined {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') fail('Board source must use http or https.');
   return value;
 }
+function boardIsoTimestamp(value: unknown, field: string): string | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value !== 'string' || value.length > 64 || !Number.isFinite(Date.parse(value))) {
+    fail(`${field} must be an ISO-8601 timestamp.`);
+  }
+  return value;
+}
+function boardAuthor(value: unknown, field: string): PlanningBoardAuthor | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'object' || Array.isArray(value)) fail(`Invalid ${field}.`);
+  const raw = value as Record<string, unknown>;
+  if (typeof raw.userId !== 'string' || !raw.userId.trim() || raw.userId.length > 128 || /[\x00-\x1f\x7f]/.test(raw.userId)) {
+    fail(`${field}.userId is invalid.`);
+  }
+  if (typeof raw.displayName !== 'string' || !raw.displayName.trim() || raw.displayName.length > 200 || /[\x00-\x1f\x7f]/.test(raw.displayName)) {
+    fail(`${field}.displayName is invalid.`);
+  }
+  const avatarUrl = raw.avatarUrl === undefined || raw.avatarUrl === null
+    ? (raw.avatarUrl === null ? null : undefined)
+    : (() => {
+        if (typeof raw.avatarUrl !== 'string' || raw.avatarUrl.length > 2048 || /[\x00-\x1f\x7f]/.test(raw.avatarUrl)) {
+          fail(`${field}.avatarUrl is invalid.`);
+        }
+        return raw.avatarUrl;
+      })();
+  const agentModel = raw.agentModel === undefined || raw.agentModel === null || raw.agentModel === ''
+    ? undefined
+    : (() => {
+        if (typeof raw.agentModel !== 'string' || raw.agentModel.length > 128 || /[\x00-\x1f\x7f]/.test(raw.agentModel)) {
+          fail(`${field}.agentModel is invalid.`);
+        }
+        return raw.agentModel.trim();
+      })();
+  return {
+    userId: raw.userId.trim(),
+    displayName: raw.displayName.trim(),
+    ...(avatarUrl !== undefined ? { avatarUrl } : {}),
+    ...(agentModel ? { agentModel } : {}),
+  };
+}
+function boardItemMeta(value: unknown): PlanningBoardItemMeta | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'object' || Array.isArray(value)) fail('Invalid item metadata.');
+  const raw = value as Record<string, unknown>;
+  const commitRef = boardOptionalLabel(raw.commitRef, 'Commit reference', 128);
+  const branch = boardOptionalLabel(raw.branch, 'Branch name', 200);
+  const testSummary = boardText(raw.testSummary, 'Test summary', 500)?.trim() || undefined;
+  const verdict = raw.verdict === undefined || raw.verdict === null || raw.verdict === ''
+    ? undefined
+    : (() => {
+        if (typeof raw.verdict !== 'string' || !BOARD_VERDICTS.includes(raw.verdict as PlanningBoardVerdict)) {
+          fail('Invalid item meta verdict.');
+        }
+        return raw.verdict as PlanningBoardVerdict;
+      })();
+  const tags = raw.tags === undefined || raw.tags === null
+    ? undefined
+    : (() => {
+        if (!Array.isArray(raw.tags) || raw.tags.length > 24) fail('Item meta tags must contain at most 24 entries.');
+        const cleaned: string[] = [];
+        const seen = new Set<string>();
+        for (const tag of raw.tags) {
+          const item = boardOptionalLabel(tag, 'Tag', 64);
+          if (!item) continue;
+          const key = item.toLowerCase();
+          if (seen.has(key)) continue;
+          seen.add(key);
+          cleaned.push(item);
+        }
+        return cleaned.length ? cleaned : undefined;
+      })();
+  const out: PlanningBoardItemMeta = {
+    ...(commitRef ? { commitRef } : {}),
+    ...(branch ? { branch } : {}),
+    ...(testSummary ? { testSummary } : {}),
+    ...(verdict ? { verdict } : {}),
+    ...(tags ? { tags } : {}),
+  };
+  return Object.keys(out).length ? out : undefined;
+}
+function boardAttachments(value: unknown): PlanningBoardAttachment[] | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value) || value.length > 32) fail('Board attachments must be an array of at most 32 entries.');
+  return value.map((entry, idx) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) fail('Invalid board attachment entry.');
+    const raw = entry as Record<string, unknown>;
+    const id = typeof raw.id === 'string' && BOARD_ID.test(raw.id) ? raw.id : `att-${idx + 1}`;
+    const assetPath = boardAsset(raw.path, 'Attachment path');
+    const remoteUrl = raw.remoteUrl === undefined || raw.remoteUrl === null || raw.remoteUrl === ''
+      ? undefined
+      : (() => {
+          if (typeof raw.remoteUrl !== 'string' || raw.remoteUrl.length > 2048 || /[\x00-\x1f\x7f]/.test(raw.remoteUrl)) {
+            fail('Invalid attachment remoteUrl.');
+          }
+          if (!/^https?:\/\//i.test(raw.remoteUrl) && !raw.remoteUrl.startsWith('/')) {
+            fail('Invalid attachment remoteUrl.');
+          }
+          return raw.remoteUrl;
+        })();
+    const caption = boardText(raw.caption, 'Attachment caption', 1000);
+    const width = raw.width === undefined || raw.width === null
+      ? undefined
+      : (() => {
+          if (typeof raw.width !== 'number' || !Number.isInteger(raw.width) || raw.width < 1 || raw.width > 32768) {
+            fail('Invalid attachment width.');
+          }
+          return raw.width;
+        })();
+    const height = raw.height === undefined || raw.height === null
+      ? undefined
+      : (() => {
+          if (typeof raw.height !== 'number' || !Number.isInteger(raw.height) || raw.height < 1 || raw.height > 32768) {
+            fail('Invalid attachment height.');
+          }
+          return raw.height;
+        })();
+    const sha256 = raw.sha256 === undefined || raw.sha256 === null || raw.sha256 === ''
+      ? undefined
+      : (() => {
+          if (typeof raw.sha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(raw.sha256)) {
+            fail('Invalid attachment sha256.');
+          }
+          return raw.sha256.toLowerCase();
+        })();
+    return {
+      id,
+      path: assetPath,
+      ...(remoteUrl !== undefined ? { remoteUrl } : {}),
+      ...(caption !== undefined ? { caption } : {}),
+      ...(width !== undefined ? { width } : {}),
+      ...(height !== undefined ? { height } : {}),
+      ...(sha256 !== undefined ? { sha256 } : {}),
+    };
+  });
+}
+function boardItemSemanticSignature(item: PlanningBoardItem): string {
+  return JSON.stringify({
+    title: item.title,
+    status: item.status ?? null,
+    body: item.body ?? '',
+    media: item.media ?? null,
+    compare: item.compare ?? null,
+    prompt: item.prompt ?? null,
+    source: item.source ?? null,
+    meta: item.meta ?? null,
+    attachments: item.attachments ?? null,
+  });
+}
+export function stampBoardAttribution(
+  nextBoard: PlanningBoard,
+  previousBoard: PlanningBoard | null,
+  actor: PlanningBoardAuthor,
+  timestamp = now(),
+): PlanningBoard {
+  const prevItems = new Map<string, PlanningBoardItem>();
+  const indexItems = (sections: PlanningBoardSection[]) => {
+    for (const sec of sections) {
+      for (const item of sec.items ?? []) prevItems.set(item.id, item);
+      if (sec.children) indexItems(sec.children);
+    }
+  };
+  if (previousBoard) indexItems(previousBoard.sections);
+
+  const serverActor = (agentModel?: string): PlanningBoardAuthor => ({
+    userId: actor.userId,
+    displayName: actor.displayName,
+    ...(actor.avatarUrl !== undefined ? { avatarUrl: actor.avatarUrl } : {}),
+    ...(agentModel || actor.agentModel ? { agentModel: agentModel || actor.agentModel } : {}),
+  });
+
+  const stampSections = (sections: PlanningBoardSection[]): PlanningBoardSection[] =>
+    sections.map((section) => ({
+      ...section,
+      ...(section.items
+        ? {
+            items: section.items.map((item) => {
+              const prev = prevItems.get(item.id);
+              const requestedModel = item.updatedBy?.agentModel || item.createdBy?.agentModel;
+              if (!prev) {
+                const author = serverActor(requestedModel);
+                return {
+                  ...item,
+                  createdAt: timestamp,
+                  updatedAt: timestamp,
+                  createdBy: author,
+                  updatedBy: author,
+                };
+              }
+              const changed = boardItemSemanticSignature(item) !== boardItemSemanticSignature(prev);
+              const preservedCreatedBy = prev.createdBy ?? serverActor();
+              const preservedCreatedAt = prev.createdAt ?? timestamp;
+              if (changed) {
+                return {
+                  ...item,
+                  createdAt: preservedCreatedAt,
+                  createdBy: preservedCreatedBy,
+                  updatedAt: timestamp,
+                  updatedBy: serverActor(requestedModel),
+                };
+              }
+              return {
+                ...item,
+                createdAt: preservedCreatedAt,
+                createdBy: preservedCreatedBy,
+                ...(prev.updatedAt ? { updatedAt: prev.updatedAt } : {}),
+                ...(prev.updatedBy ? { updatedBy: prev.updatedBy } : {}),
+              };
+            }),
+          }
+        : {}),
+      ...(section.children ? { children: stampSections(section.children) } : {}),
+    }));
+
+  return {
+    ...nextBoard,
+    schemaVersion: 2,
+    sections: stampSections(nextBoard.sections),
+  };
+}
 const BOARD_COVER_FITS: PlanningCoverFit[] = ['cover', 'logo', 'contain'];
 const BOARD_NAV_FONTS: PlanningNavFont[] = ['inherit', 'sans', 'editorial', 'mono', 'display', 'rounded'];
 const BOARD_NAV_SIZES: PlanningNavSize[] = ['xs', 'sm', 'md', 'lg'];
@@ -438,7 +761,7 @@ function boardAppearance(value: unknown): PlanningAppearance | undefined {
 function normalizeBoard(value: unknown, planId: string): { manifest: StoredBoard; bodies: Map<string, string> } {
   if (!value || typeof value !== 'object' || Array.isArray(value)) fail('Expected a board object.');
   const input = value as Record<string, unknown>;
-  if (input.schemaVersion !== 1) fail('Unsupported board schema version.');
+  if (input.schemaVersion !== 1 && input.schemaVersion !== 2) fail('Unsupported board schema version.');
   if (input.planId !== planId) fail('Board planId does not match this plan.');
   if (!Array.isArray(input.sections)) fail('Board sections must be an array.');
   const ids = new Set<string>();
@@ -461,6 +784,12 @@ function normalizeBoard(value: unknown, planId: string): { manifest: StoredBoard
       const body = boardText(item.body, 'Item body') ?? '';
       if (Buffer.byteLength(body) > MAX_PLANNING_BOARD_BODY_BYTES) fail('Item body exceeds the size limit.', 413);
       bodies.set(id, body);
+      const createdAt = boardIsoTimestamp(item.createdAt, 'Item createdAt');
+      const updatedAt = boardIsoTimestamp(item.updatedAt, 'Item updatedAt');
+      const createdBy = boardAuthor(item.createdBy, 'Item createdBy');
+      const updatedBy = boardAuthor(item.updatedBy, 'Item updatedBy');
+      const meta = boardItemMeta(item.meta);
+      const attachments = boardAttachments(item.attachments);
       return {
         id, title: boardTitle(item.title, 'Item title'), bodyPath: boardBodyPath(id),
         ...(boardStatus(item.status) === undefined ? {} : { status: boardStatus(item.status)! }),
@@ -468,6 +797,12 @@ function normalizeBoard(value: unknown, planId: string): { manifest: StoredBoard
         ...(boardCompare(item.compare) === undefined ? {} : { compare: boardCompare(item.compare)! }),
         ...(boardText(item.prompt, 'Item prompt', 20_000) === undefined ? {} : { prompt: boardText(item.prompt, 'Item prompt', 20_000)! }),
         ...(boardSource(item.source) === undefined ? {} : { source: boardSource(item.source)! }),
+        ...(createdAt === undefined ? {} : { createdAt }),
+        ...(updatedAt === undefined ? {} : { updatedAt }),
+        ...(createdBy === undefined ? {} : { createdBy }),
+        ...(updatedBy === undefined ? {} : { updatedBy }),
+        ...(meta === undefined ? {} : { meta }),
+        ...(attachments === undefined ? {} : { attachments }),
       };
     });
   };
@@ -500,7 +835,7 @@ function normalizeBoard(value: unknown, planId: string): { manifest: StoredBoard
   const navLabel = boardOptionalLabel(input.navLabel, 'Navigation label', 40);
   const appearance = boardAppearance(input.appearance);
   const manifest: StoredBoard = {
-    schemaVersion: 1, planId, updatedAt: now(), sections: normalizedSections,
+    schemaVersion: 2, planId, updatedAt: now(), sections: normalizedSections,
     ...(title === undefined ? {} : { title }),
     ...(input.summary === undefined ? {} : { summary: boardText(input.summary, 'Plan summary', 4000)! }),
     ...(input.cover === undefined ? {} : { cover: boardAsset(input.cover, 'Plan cover') }),
@@ -514,7 +849,7 @@ function normalizeBoard(value: unknown, planId: string): { manifest: StoredBoard
   return { manifest, bodies };
 }
 function hydrateBoardWithPaths(raw: unknown, root: string, planId: string): { board: PlanningBoard; bodyPaths: string[] } {
-  if (!raw || typeof raw !== 'object' || (raw as StoredBoard).schemaVersion !== 1 || (raw as StoredBoard).planId !== planId || !Array.isArray((raw as StoredBoard).sections)) {
+  if (!raw || typeof raw !== 'object' || ((raw as StoredBoard).schemaVersion !== 1 && (raw as StoredBoard).schemaVersion !== 2) || (raw as StoredBoard).planId !== planId || !Array.isArray((raw as StoredBoard).sections)) {
     fail('Invalid planning board.', 409, 'INVALID_PLANNING_DATA');
   }
   const errors: PlanningBoardError[] = [];
@@ -575,7 +910,7 @@ function hydrateBoardWithPaths(raw: unknown, root: string, planId: string): { bo
   };
   const stored = raw as StoredBoard;
   const coverFit = boardCoverFit(stored.coverFit);
-  const board: PlanningBoard = { schemaVersion: 1, planId, updatedAt: stored.updatedAt, sections: walk(stored.sections, 1),
+  const board: PlanningBoard = { schemaVersion: 2, planId, updatedAt: stored.updatedAt, sections: walk(stored.sections, 1),
     ...(stored.title === undefined ? {} : { title: stored.title }),
     ...(stored.summary === undefined ? {} : { summary: stored.summary }),
     ...(stored.cover === undefined ? {} : { cover: stored.cover }),
@@ -692,14 +1027,14 @@ export class PlanningStore {
       if (!fs.lstatSync(planRoot).isDirectory()) continue;
       const metadata = json<PlanningDocument>(planRoot, 'plan.json');
       if (!metadata || typeof metadata !== 'object' || typeof metadata.id !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/.test(metadata.id)
-        || metadata.schemaVersion !== 1 || typeof metadata.title !== 'string' || !metadata.title.trim() || metadata.title.length > 200 || !['draft', 'ready'].includes(metadata.status)
+        || (metadata.schemaVersion !== 1 && metadata.schemaVersion !== 2) || typeof metadata.title !== 'string' || !metadata.title.trim() || metadata.title.length > 200 || !['draft', 'ready'].includes(metadata.status)
         || typeof metadata.pinned !== 'boolean' || typeof metadata.createdAt !== 'string' || typeof metadata.updatedAt !== 'string'
         || (metadata.archivedAt !== null && typeof metadata.archivedAt !== 'string')
         || (metadata.sharedMirror !== undefined && typeof metadata.sharedMirror !== 'boolean')
         || ids.has(metadata.id)) fail('Invalid or duplicate planning metadata.', 409, 'INVALID_PLANNING_DATA');
       ids.add(metadata.id);
       // Portable folders belong to the workspace in which they are currently opened.
-      records.push({ root: planRoot, metadata: { ...metadata, workspaceId } });
+      records.push({ root: planRoot, metadata: { ...metadata, schemaVersion: 2, workspaceId } });
     }
     return records;
   }
@@ -714,8 +1049,8 @@ export class PlanningStore {
           const planRoot = contained(root, cachedDir);
           if (fs.existsSync(planRoot) && fs.lstatSync(planRoot).isDirectory()) {
             const metadata = json<PlanningDocument>(planRoot, 'plan.json');
-            if (metadata && metadata.schemaVersion === 1 && (metadata.id === planId || cachedDir === planId || (planId.includes('--') && metadata.id === planId.split('--').pop()))) {
-              return { root: planRoot, metadata: { ...metadata, workspaceId } };
+            if (metadata && (metadata.schemaVersion === 1 || metadata.schemaVersion === 2) && (metadata.id === planId || cachedDir === planId || (planId.includes('--') && metadata.id === planId.split('--').pop()))) {
+              return { root: planRoot, metadata: { ...metadata, schemaVersion: 2, workspaceId } };
             }
           }
         }
@@ -751,7 +1086,7 @@ export class PlanningStore {
     if (fs.existsSync(destination)) fail('Plan directory already exists.', 409);
     const staging = directory(root, `.create-${randomUUID()}`);
     const metadata: PlanningDocument = {
-      schemaVersion: 1,
+      schemaVersion: 2,
       id,
       workspaceId,
       title,
@@ -766,7 +1101,7 @@ export class PlanningStore {
     atomic(staging, 'plan.md', input.content ?? `# ${title}\n\n`);
     atomic(staging, 'chat/messages.jsonl', '');
     writeJson(staging, 'chat/conversations.json', { schemaVersion: 1, conversations: [] });
-    writeJson(staging, 'board/board.json', { schemaVersion: 1, planId: id, updatedAt: now(), sections: [] } satisfies StoredBoard);
+    writeJson(staging, 'board/board.json', { schemaVersion: 2, planId: id, updatedAt: now(), sections: [] } satisfies StoredBoard);
     writeJson(staging, 'plan.json', metadata);
     fs.renameSync(staging, destination);
     return metadata;
@@ -776,14 +1111,28 @@ export class PlanningStore {
     return value.trim();
   }
   get(workspaceId: string, planId: string): PlanningDocument { return this.plan(workspaceId, planId).metadata; }
-  update(workspaceId: string, planId: string, input: { title?: string; status?: 'draft' | 'ready'; pinned?: boolean; archivedAt?: string | null }): PlanningDocument {
+  update(workspaceId: string, planId: string, input: {
+    title?: string;
+    status?: 'draft' | 'ready';
+    pinned?: boolean;
+    archivedAt?: string | null;
+    collaborators?: PlanningCollaborator[];
+    sync?: PlanningSyncMetadata;
+  }): PlanningDocument {
     const { root, metadata } = this.plan(workspaceId, planId);
+    metadata.schemaVersion = 2;
     if (input.title !== undefined) metadata.title = this.title(input.title);
     if (input.status !== undefined) { if (!['draft', 'ready'].includes(input.status)) fail('Invalid plan status.'); metadata.status = input.status; }
     if (input.pinned !== undefined) { if (typeof input.pinned !== 'boolean') fail('pinned must be boolean.'); metadata.pinned = input.pinned; }
     if (input.archivedAt !== undefined) {
       if (input.archivedAt !== null && (typeof input.archivedAt !== 'string' || !Number.isFinite(Date.parse(input.archivedAt)))) fail('archivedAt must be an ISO date or null.');
       metadata.archivedAt = input.archivedAt;
+    }
+    if (input.collaborators !== undefined) {
+      metadata.collaborators = input.collaborators;
+    }
+    if (input.sync !== undefined) {
+      metadata.sync = input.sync;
     }
     metadata.updatedAt = now();
     writeJson(root, 'plan.json', metadata);
@@ -953,13 +1302,17 @@ export class PlanningStore {
     preserveUntouchedCorrupt?: boolean;
     source?: string;
     summary?: string;
+    actor?: PlanningBoardAuthor;
   }): PlanningBoardVersion {
     const { root, metadata } = this.plan(workspaceId, planId);
     const expected = expectedBoardRevision(input.expectedRevision);
     const existing = this.readBoard(workspaceId, planId);
     if (existing ? existing.revision !== expected : expected !== null) fail('Board changed on disk. Reload and merge the draft.', 409, 'REVISION_CONFLICT');
     if (!input.allowCorruptClear && !input.preserveUntouchedCorrupt) this.assertNoCorruptNodes(input.board, existing);
-    const { manifest, bodies } = normalizeBoard(input.board, planId);
+    const boardInput = input.actor && input.board && typeof input.board === 'object' && !Array.isArray(input.board)
+      ? stampBoardAttribution(input.board as PlanningBoard, existing?.board ?? null, input.actor)
+      : input.board;
+    const { manifest, bodies } = normalizeBoard(boardInput, planId);
     directory(root, 'board/content');
     const existingManifest = existing ? json<StoredBoard>(root, 'board/board.json', MAX_PLANNING_BOARD_BYTES) : null;
     if (existing && existingManifest) {
@@ -1044,7 +1397,7 @@ export class PlanningStore {
       const document = this.readDocument(workspaceId, planId, 'plan.md');
       sections.push({ id: 'plan', title: this.plan(workspaceId, planId).metadata.title, kind: 'section', body: document.content.replace(/^#\s+.*\n?/, '').trim() });
     }
-    return this.writeBoard(workspaceId, planId, { board: { schemaVersion: 1, planId, updatedAt: now(), sections }, expectedRevision: existing ? existing.revision : expectedRevision });
+    return this.writeBoard(workspaceId, planId, { board: { schemaVersion: 2, planId, updatedAt: now(), sections }, expectedRevision: existing ? existing.revision : expectedRevision });
   }
   readDocument(workspaceId: string, planId: string, relative: string): { path: string; content: string; revision: string } {
     validatePlanningPath(relative, true);
@@ -1148,6 +1501,54 @@ export class PlanningStore {
       try { const filename = contained(root, `assets/${temporaryName}`); if (fs.existsSync(filename)) fs.unlinkSync(filename); } catch { /* Preserve unsafe paths for explicit recovery. */ }
     }
   }
+  importAssetBuffer(
+    workspaceId: string,
+    planId: string,
+    input: { filename: string; mimeType?: string; bytes: Buffer; exactPath?: string; overwriteIfSameOrExact?: boolean },
+  ): PlanningFile & { sha256: string; width?: number; height?: number } {
+    if (!Buffer.isBuffer(input.bytes) || input.bytes.length === 0) fail('Asset bytes are required.');
+    if (input.bytes.length > this.maxAssetBytes) fail('Asset exceeds the upload size limit.', 413);
+    const targetRelative = input.exactPath ? validatePlanningPath(input.exactPath) : `assets/${safeName(input.filename)}`;
+    if (!targetRelative.startsWith('assets/')) fail('Asset path must start with assets/.');
+    let mime = input.mimeType || planningMime(targetRelative);
+    const sniffed = sniffImageMime(input.bytes.subarray(0, 64));
+    if (sniffed && (mime.startsWith('image/') || mime === 'application/octet-stream')) mime = sniffed;
+    if (mime === 'application/octet-stream') fail('Unsupported MIME type or filename extension.');
+    validateMime(input.bytes.subarray(0, 64), mime);
+    const sha256 = hash(input.bytes);
+    const dims = parseImageDimensions(input.bytes, mime);
+    const { root } = this.plan(workspaceId, planId);
+    const safeRoot = path.resolve(root);
+    let finalRelative = targetRelative;
+    const candidateAbs = path.resolve(contained(root, finalRelative, true));
+    if (!candidateAbs.startsWith(safeRoot + path.sep)) fail('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
+    if (fs.existsSync(candidateAbs)) {
+      const existingBytes = readBytes(root, finalRelative, this.maxAssetBytes);
+      if (hash(existingBytes) === sha256) {
+        return { path: finalRelative, byteSize: existingBytes.length, mimeType: mime, sha256, ...dims };
+      }
+      if (!input.overwriteIfSameOrExact) {
+        const ext = path.extname(input.filename);
+        const stem = input.filename.slice(0, input.filename.length - ext.length).slice(0, 100);
+        finalRelative = `assets/${safeName(`${stem}-${sha256.slice(0, 8)}${ext}`)}`;
+      }
+    }
+    const finalAbs = path.resolve(contained(root, finalRelative, true));
+    if (!finalAbs.startsWith(safeRoot + path.sep)) fail('Unsafe planning path.', 409, 'UNSAFE_PLANNING_PATH');
+    atomic(root, finalRelative, input.bytes);
+    this.update(workspaceId, planId, {});
+    return { path: finalRelative, byteSize: input.bytes.length, mimeType: mime, sha256, ...dims };
+  }
+  readAssetBytes(workspaceId: string, planId: string, relative: string): { bytes: Buffer; sha256: string; mimeType: string } {
+    const safeRel = validatePlanningPath(relative);
+    if (!safeRel.startsWith('assets/')) fail('Asset path must start with assets/.');
+    const { root } = this.plan(workspaceId, planId);
+    const bytes = readBytes(root, safeRel, this.maxAssetBytes);
+    let mimeType = planningMime(safeRel);
+    const sniffed = sniffImageMime(bytes.subarray(0, 64));
+    if (sniffed && (mimeType.startsWith('image/') || mimeType === 'application/octet-stream')) mimeType = sniffed;
+    return { bytes, sha256: hash(bytes), mimeType };
+  }
   resolveFile(workspaceId: string, planId: string, relative: string): PlanningFile & { absolutePath: string } {
     validatePlanningPath(relative);
     const { root } = this.plan(workspaceId, planId);
@@ -1209,6 +1610,20 @@ export class PlanningStore {
                 changed = true;
                 if (filtered.length) item.media = filtered;
                 else delete item.media;
+              }
+            }
+          }
+          if (item.attachments) {
+            if (mode.kind === 'rename') {
+              for (const att of item.attachments) {
+                if (att.path === mode.fromPath) { att.path = mode.toPath; changed = true; }
+              }
+            } else {
+              const filtered = item.attachments.filter(att => att.path !== mode.targetPath);
+              if (filtered.length !== item.attachments.length) {
+                changed = true;
+                if (filtered.length) item.attachments = filtered;
+                else delete item.attachments;
               }
             }
           }
@@ -2065,15 +2480,15 @@ export class PlanningStore {
     });
     return { repaired: true, mode: input.mode, board: saved, summary: `Sanitized ${repairedCount} board node(s)` };
   }
-  patchBoard(workspaceId: string, planId: string, input: { expectedRevision: unknown; edits: unknown }): PlanningBoardVersion {
+  patchBoard(workspaceId: string, planId: string, input: { expectedRevision: unknown; edits: unknown; actor?: PlanningBoardAuthor }): PlanningBoardVersion {
     const expected = expectedBoardRevision(input.expectedRevision);
     const edits = parseBoardEdits(input.edits);
     const current = this.readBoard(workspaceId, planId);
     if (!current) {
       if (expected !== null) fail('Board changed on disk. Reload and merge the draft.', 409, 'REVISION_CONFLICT');
-      const empty: PlanningBoard = { schemaVersion: 1, planId, updatedAt: now(), sections: [] };
+      const empty: PlanningBoard = { schemaVersion: 2, planId, updatedAt: now(), sections: [] };
       const next = applyBoardEdits(empty, edits);
-      return this.writeBoard(workspaceId, planId, { board: next, expectedRevision: null, source: 'board_patch' });
+      return this.writeBoard(workspaceId, planId, { board: next, expectedRevision: null, source: 'board_patch', actor: input.actor });
     }
     if (current.revision === expected) {
       const corruptIds = new Set(current.board.boardHealth?.errors.map((entry) => entry.nodeId) ?? []);
@@ -2104,6 +2519,7 @@ export class PlanningStore {
         expectedRevision: current.revision,
         preserveUntouchedCorrupt: corruptIds.size > 0,
         source: 'board_patch',
+        actor: input.actor,
       });
     }
     // Attempt safe disjoint node auto-merge if a matching base revision exists in .history/
@@ -2116,6 +2532,7 @@ export class PlanningStore {
           expectedRevision: current.revision,
           source: 'board_patch_merge',
           summary: 'Auto-merged disjoint board edits',
+          actor: input.actor,
         });
       }
     }

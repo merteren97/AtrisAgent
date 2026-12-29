@@ -8,7 +8,7 @@ import { MarkdownContent } from '@/components/chat/markdown-content';
 import { ApiError, apiRequest, getApiBaseUrl, runtimeHeaders } from '@/lib/api-client';
 import { getAuthToken } from '@/lib/token-provider';
 import { useI18n } from '@/stores/language-store';
-import { boardApi, isSharedPlanningWorkspace, documentKey, emptyPlanningLocation, planApi, usePlanningStore, type PlanSyncState, type PlanningBoard, type PlanningBoardItem, type PlanningBoardSection, type PlanningBoardStatus, type PlanningBoardVersion, type PlanningCoverFit, type PlanningFile, type PlanningLocation, type PlanningNavFont, type PlanningNavSize, type PlanningNavWeight } from '@/stores/planning-store';
+import { boardApi, isSharedPlanningWorkspace, documentKey, emptyPlanningLocation, planApi, usePlanningStore, type PlanSyncState, type PlanningBoard, type PlanningBoardItem, type PlanningBoardSection, type PlanningBoardStatus, type PlanningBoardVersion, type PlanningCollaborator, type PlanningCoverFit, type PlanningFile, type PlanningLocation, type PlanningNavFont, type PlanningNavSize, type PlanningNavWeight } from '@/stores/planning-store';
 import { boardChanges, boardStatuses, flattenBoard, searchBoard, sectionAt, validBoardPath, type BoardEntry } from './planning-board-model';
 import { BoardActions, BoardNavigation, BoardOverview, BoardSearchResults, BoardStatus, BoardThumbnail, ItemReading, NAV_FONT_STACKS, NAV_SIZE_CLASSES, NAV_WEIGHT_CLASSES, SectionCard, SectionItems } from './planning-board-content';
 import { ItemEditor, SectionEditor } from './planning-board-editor';
@@ -24,8 +24,8 @@ function reorder<T>(entries: T[], from: number, to: number) {
   const [entry] = entries.splice(from, 1); entries.splice(to, 0, entry);
 }
 
-export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitle, visible = true, readOnly = false, files, refreshKey, onOpenFiles, onOpenDocument = () => {}, onOpenHistory, onStatus, onAskAI, onRenamePlan, onBoardTitleSync, onFilesChanged, onSaved }: {
-  workspaceId: string; planId: string; workspacePath?: string; planTitle?: string; files: PlanningFile[]; refreshKey: number; onOpenFiles: () => void; onOpenDocument?: () => void; onOpenHistory?: () => void;
+export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitle, visible = true, readOnly = false, files, collaborators, refreshKey, onOpenFiles, onOpenDocument = () => {}, onOpenHistory, onStatus, onAskAI, onRenamePlan, onBoardTitleSync, onFilesChanged, onSaved }: {
+  workspaceId: string; planId: string; workspacePath?: string; planTitle?: string; files: PlanningFile[]; collaborators?: PlanningCollaborator[]; refreshKey: number; onOpenFiles: () => void; onOpenDocument?: () => void; onOpenHistory?: () => void;
   onStatus: (status: PlanSyncState) => void; onAskAI?: (instruction?: string) => void; visible?: boolean; readOnly?: boolean;
   onRenamePlan?: (title: string) => Promise<void>; onBoardTitleSync?: () => void; onFilesChanged?: () => void; onSaved?: () => void;
 }) {
@@ -349,7 +349,7 @@ export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitl
               <div className="mb-6 flex items-start justify-between gap-3"><div className="min-w-0"><h1 ref={heading} tabIndex={-1} className="break-words text-[28px] font-semibold tracking-tight outline-none">{item.title}</h1>{['review', 'blocked'].includes(item.status || '') && <div className="mt-3"><BoardStatus status={item.status} /></div>}</div>
                 {editing && !readOnly ? <Button size="sm" variant="ghost" onClick={() => setEditing(false)} className="shrink-0 text-xs"><Check className="mr-1 h-3.5 w-3.5" />{t('Reading view')}</Button> : <BoardActions title={item.title} {...itemActions(item, section.items!.findIndex(entry => entry.id === item.id))} />}
               </div>
-              {editing && !readOnly ? <fieldset disabled={conflict || readOnly}><ItemEditor key={item.id} item={item} workspaceId={workspaceId} planId={planId} files={files} onChange={patch => updateItem(item.id, patch)} onFiles={onOpenFiles} /></fieldset> : <ItemReading item={item} workspaceId={workspaceId} planId={planId} workspacePath={workspacePath} onCompareMode={mode => { if (item.compare) updateItem(item.id, { compare: { ...item.compare, mode } }); }} />}
+              {editing && !readOnly ? <fieldset disabled={conflict || readOnly}><ItemEditor key={item.id} item={item} workspaceId={workspaceId} planId={planId} files={files} onChange={patch => updateItem(item.id, patch)} onFiles={onOpenFiles} /></fieldset> : <ItemReading item={item} workspaceId={workspaceId} planId={planId} workspacePath={workspacePath} collaborators={collaborators} onCompareMode={mode => { if (item.compare) updateItem(item.id, { compare: { ...item.compare, mode } }); }} />}
             </section>
             : section ? <section aria-label={t('Section content')}><header className="mb-6">
               <div className="flex items-start justify-between gap-3"><h1 ref={heading} tabIndex={-1} className="break-words text-[28px] font-semibold tracking-tight outline-none">{section.title}</h1>
@@ -359,7 +359,22 @@ export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitl
               </header>
               {editing && !readOnly ? <fieldset disabled={conflict || readOnly} className="mb-8"><SectionEditor section={section} files={files} onChange={updateSection} /></fieldset> : <>{section.cover && <div className="mb-6 overflow-hidden rounded-xl"><BoardThumbnail workspaceId={workspaceId} planId={planId} path={section.cover} /></div>}{section.body && <MarkdownContent content={section.body} workspaceId={workspaceId} planId={planId} cwd={workspacePath} className="mb-8 text-[13px] leading-7" />}</>}
               {Boolean(section.children?.length) && <section className="mb-7"><div className="grid gap-4 @min-[650px]/board:grid-cols-2">{section.children!.map((child, index) => <SectionCard key={child.id} section={child} workspaceId={workspaceId} planId={planId} onOpen={() => select([...path, child.id])} actions={sectionActions(child, index, section.children!, path)} onRepaired={() => void load()} onOpenHistory={onOpenHistory} />)}</div></section>}
-              <SectionItems section={section} workspaceId={workspaceId} planId={planId} onOpen={entry => select(path, entry.id)} onToggle={(entry, done) => updateItem(entry.id, { status: done ? 'done' : 'idea' })} actions={itemActions} disabled={conflict || readOnly} onRepaired={() => void load()} onOpenHistory={onOpenHistory} />
+              <SectionItems
+                section={section}
+                workspaceId={workspaceId}
+                planId={planId}
+                workspacePath={workspacePath}
+                collaborators={collaborators}
+                onOpen={entry => select(path, entry.id)}
+                onToggle={(entry, done) => updateItem(entry.id, { status: done ? 'done' : 'idea' })}
+                onAddItem={addItem}
+                onEditItem={entry => select(path, entry.id, true)}
+                onDeleteItem={entry => setDeleting({ kind: 'item', path, itemId: entry.id, title: entry.title })}
+                actions={itemActions}
+                disabled={conflict || readOnly}
+                onRepaired={() => void load()}
+                onOpenHistory={onOpenHistory}
+              />
               {onAskAI && !section.body && !section.items?.length && !section.children?.length && !editing && <p className="py-4 text-sm leading-7 text-muted-foreground">{t('Use Edit with AI to shape this section, add references or explore the next step.')}</p>}
             </section> : <>
               <h1 ref={heading} tabIndex={-1} className="sr-only outline-none">{t('Plan overview')}</h1>

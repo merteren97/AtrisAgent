@@ -1,15 +1,16 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
-import { ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, CheckCheck, Circle, CircleAlert, FileText, GripVertical, ImageIcon, Layers, LayoutGrid, ListChecks, MoreHorizontal, Pencil, Sparkles, Trash2 } from 'lucide-react';
+import { ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, CheckCheck, Circle, CircleAlert, Clock, FileText, GripVertical, ImageIcon, Layers, LayoutGrid, ListChecks, MoreHorizontal, Pencil, Sparkles, Trash2 } from 'lucide-react';
 import { useI18n } from '@/stores/language-store';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { MarkdownContent } from '@/components/chat/markdown-content';
-import type { PlanningAppearance, PlanningBoardItem, PlanningBoardSection, PlanningBoardStatus, PlanningCoverFit, PlanningNavFont, PlanningNavSize, PlanningNavWeight } from '@/stores/planning-store';
+import type { PlanningAppearance, PlanningBoardItem, PlanningBoardSection, PlanningBoardStatus, PlanningCollaborator, PlanningCoverFit, PlanningNavFont, PlanningNavSize, PlanningNavWeight } from '@/stores/planning-store';
 import { boardProgress, boardStatuses, flattenBoard, type BoardEntry } from './planning-board-model';
 import { PlanningMedia, usePlanningMediaUrl } from './planning-media';
 import { PlanningCompare } from './planning-compare';
 import { CorruptNodeNotice, PlanningCardErrorBoundary } from './planning-recovery-panel';
+import { PlanningAttachmentGallery, PlanningItemAttribution, PlanningItemMetaBadges, PlanningTimelineView } from './planning-timeline';
 
 export const NAV_FONT_STACKS: Record<PlanningNavFont, string | undefined> = {
   inherit: undefined,
@@ -34,7 +35,7 @@ export const NAV_WEIGHT_CLASSES: Record<PlanningNavWeight, string> = {
   bold: 'font-bold',
 };
 
-export const kindIcons = { section: Layers, gallery: ImageIcon, comparison: LayoutGrid, checklist: ListChecks, research: BookOpen, note: FileText };
+export const kindIcons = { section: Layers, timeline: Clock, gallery: ImageIcon, comparison: LayoutGrid, checklist: ListChecks, research: BookOpen, note: FileText };
 export function BoardStatus({ status }: { status?: PlanningBoardStatus }) {
   const { t } = useI18n();
   const entry = boardStatuses.find(value => value.id === status);
@@ -235,11 +236,18 @@ export function BoardOverview({ title, entries, workspaceId, planId, workspacePa
   </header>;
 }
 
-export function ItemReading({ item, workspaceId, planId, workspacePath, onCompareMode }: { item: PlanningBoardItem; workspaceId: string; planId: string; workspacePath?: string; onCompareMode: (mode: 'slider' | 'side-by-side') => void }) {
+export function ItemReading({ item, workspaceId, planId, workspacePath, collaborators, onCompareMode }: { item: PlanningBoardItem; workspaceId: string; planId: string; workspacePath?: string; collaborators?: PlanningCollaborator[]; onCompareMode: (mode: 'slider' | 'side-by-side') => void }) {
   const { t } = useI18n();
+  const hasAttachments = Boolean(item.attachments?.length);
   return <div className="space-y-5">
+    <PlanningItemAttribution author={item.createdBy} updatedBy={item.updatedBy} createdAt={item.createdAt} updatedAt={item.updatedAt} collaborators={collaborators} />
+    <PlanningItemMetaBadges meta={item.meta} />
     {item.compare && <PlanningCompare workspaceId={workspaceId} planId={planId} compare={item.compare} onModeChange={onCompareMode} />}
-    {Boolean(item.media?.length) && <div className="grid gap-4 @min-[700px]/board:grid-cols-2">{item.media!.map(media => <PlanningMedia key={media.path} workspaceId={workspaceId} planId={planId} path={media.path} label={media.label} alt={media.alt} />)}</div>}
+    {hasAttachments ? (
+      <PlanningAttachmentGallery workspaceId={workspaceId} planId={planId} attachments={item.attachments} media={item.media} />
+    ) : Boolean(item.media?.length) && (
+      <div className="grid gap-4 @min-[700px]/board:grid-cols-2">{item.media!.map(media => <PlanningMedia key={media.path} workspaceId={workspaceId} planId={planId} path={media.path} label={media.label} alt={media.alt} />)}</div>
+    )}
     {item.body ? <MarkdownContent content={item.body} workspaceId={workspaceId} planId={planId} cwd={workspacePath} className="text-[13px] leading-7" /> : <p className="text-sm text-muted-foreground">{t('No description yet. Edit this item to add context.')}</p>}
     {item.source && <a href={item.source} target="_blank" rel="noreferrer" className="inline-flex max-w-full items-center gap-2 break-all text-xs text-primary underline-offset-4 hover:underline"><BookOpen className="h-3.5 w-3.5 shrink-0" />{item.source}</a>}
     {item.prompt && <details className="rounded-lg border border-border/70 px-4 py-3"><summary className="cursor-pointer text-xs font-medium">{t('Prompt / next iteration')}</summary><p className="mt-3 whitespace-pre-wrap text-xs leading-6 text-muted-foreground">{item.prompt}</p></details>}
@@ -247,13 +255,38 @@ export function ItemReading({ item, workspaceId, planId, workspacePath, onCompar
   </div>;
 }
 
-export function SectionItems({ section, workspaceId, planId, onOpen, onToggle, actions, disabled, onRepaired, onOpenHistory }: {
-  section: PlanningBoardSection; workspaceId: string; planId: string; onOpen: (item: PlanningBoardItem) => void;
-  onToggle: (item: PlanningBoardItem, done: boolean) => void; actions: (item: PlanningBoardItem, index: number) => CardActions; disabled: boolean;
+export function SectionItems({ section, workspaceId, planId, workspacePath, collaborators, onOpen, onToggle, onAddItem, onEditItem, onDeleteItem, actions, disabled, onRepaired, onOpenHistory }: {
+  section: PlanningBoardSection; workspaceId: string; planId: string; workspacePath?: string; collaborators?: PlanningCollaborator[];
+  onOpen: (item: PlanningBoardItem) => void;
+  onToggle: (item: PlanningBoardItem, done: boolean) => void;
+  onAddItem?: () => void;
+  onEditItem?: (item: PlanningBoardItem) => void;
+  onDeleteItem?: (item: PlanningBoardItem) => void;
+  actions: (item: PlanningBoardItem, index: number) => CardActions; disabled: boolean;
   onRepaired?: () => void; onOpenHistory?: () => void;
 }) {
   const { t } = useI18n();
-  const items = section.items || [], checklist = section.kind === 'checklist', prose = !['gallery', 'comparison'].includes(section.kind);
+  const items = section.items || [];
+  if (section.kind === 'timeline') {
+    return (
+      <PlanningTimelineView
+        workspaceId={workspaceId}
+        planId={planId}
+        workspacePath={workspacePath}
+        items={items}
+        collaborators={collaborators}
+        readOnly={disabled}
+        sectionTitle={section.title}
+        onAddItem={onAddItem}
+        onOpenItem={onOpen}
+        onEditItem={onEditItem}
+        onDeleteItem={onDeleteItem}
+        onRepaired={onRepaired}
+        onOpenHistory={onOpenHistory}
+      />
+    );
+  }
+  const checklist = section.kind === 'checklist', prose = !['gallery', 'comparison'].includes(section.kind);
   if (!items.length) return null;
   return <div className={prose ? 'divide-y divide-border/40' : 'grid gap-5 @min-[600px]/board:grid-cols-2 @min-[1150px]/board:grid-cols-3'}>{items.map((item, index) => {
     const preview = item.media?.find(media => /\.(png|jpe?g|webp|gif)$/i.test(media.path))?.path || item.compare?.after;

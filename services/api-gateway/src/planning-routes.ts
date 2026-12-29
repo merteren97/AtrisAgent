@@ -3,7 +3,21 @@ import { availablePlanningRuns } from './planning-handoff';
 import fs from 'node:fs';
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { Express, Request, RequestHandler, Response } from 'express';
-import { PlanningError, PlanningStore, validatePlanningPath } from './planning-store';
+import type { AuthenticatedRequest } from './auth';
+import { PlanningError, PlanningStore, validatePlanningPath, type PlanningBoardAuthor } from './planning-store';
+
+function actorFromRequest(req: Request): PlanningBoardAuthor | undefined {
+  const user = (req as AuthenticatedRequest).atrisAuth?.session?.user;
+  if (!user || typeof user.id !== 'string' || !user.id.trim()) return undefined;
+  const name = typeof user.name === 'string' && user.name.trim() ? user.name.trim() : undefined;
+  const email = typeof user.email === 'string' && user.email.trim() ? user.email.trim() : undefined;
+  const avatarUrl = typeof user.avatarUrl === 'string' && user.avatarUrl.trim() ? user.avatarUrl.trim() : null;
+  return {
+    userId: user.id,
+    displayName: name || email || user.id,
+    avatarUrl,
+  };
+}
 
 const BASE = '/api/workspaces/:workspaceId/plans';
 type Fence = (workspaceId: string) => boolean;
@@ -196,11 +210,13 @@ export function installPlanningRoutes(
   app.get(`${BASE}/:planId/board`, route((_req, res, workspaceId, planId) => res.set('Cache-Control', 'no-store').json(store.readBoard(workspaceId, planId))));
   app.put(`${BASE}/:planId/board`, route((req, res, workspaceId, planId) => {
     assertWritable(workspaceId, planId);
-    return store.withPlanLock(workspaceId, planId, () => res.json(store.writeBoard(workspaceId, planId, { board: req.body?.board, expectedRevision: req.body?.expectedRevision })));
+    const actor = actorFromRequest(req);
+    return store.withPlanLock(workspaceId, planId, () => res.json(store.writeBoard(workspaceId, planId, { board: req.body?.board, expectedRevision: req.body?.expectedRevision, actor })));
   }));
   app.patch(`${BASE}/:planId/board`, route((req, res, workspaceId, planId) => {
     assertWritable(workspaceId, planId);
-    return store.withPlanLock(workspaceId, planId, () => res.json(store.patchBoard(workspaceId, planId, { expectedRevision: req.body?.expectedRevision, edits: req.body?.edits })));
+    const actor = actorFromRequest(req);
+    return store.withPlanLock(workspaceId, planId, () => res.json(store.patchBoard(workspaceId, planId, { expectedRevision: req.body?.expectedRevision, edits: req.body?.edits, actor })));
   }));
   app.get(`${BASE}/:planId/outline`, route((_req, res, workspaceId, planId) => res.set('Cache-Control', 'no-store').json(store.deriveOutline(workspaceId, planId))));
   app.post(`${BASE}/:planId/board/convert`, route((req, res, workspaceId, planId) => {
