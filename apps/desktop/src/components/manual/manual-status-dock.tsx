@@ -1,5 +1,5 @@
 import { useEffect, useId, useState, type ReactNode } from 'react';
-import { ArrowUpRight, FileDiff, ShieldAlert } from 'lucide-react';
+import { ArrowUpRight, FileCode, FileDiff, ShieldAlert, Terminal } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { apiRequest } from '@/lib/api-client';
 import { useChatChangeSummary } from '@/components/chat/chat-change-summary';
@@ -25,6 +25,10 @@ interface WorkerApprovalRecord {
   operationFingerprint: string;
   expiresAt: string;
   summary: string;
+  approvalType?: string;
+  toolName?: string;
+  command?: string;
+  path?: string;
   status: string;
   createdAt: string;
 }
@@ -187,48 +191,88 @@ export function ManualStatusDock({
   return (
     <div data-manual-status-dock className="shrink-0 px-5 pt-1 sm:px-8">
       <div className="atris-chat-composer-column">
-        {activeApproval && (
-          <div
-            role="region"
-            aria-label={t('Subagent approval required')}
-            data-worker-approval-card
-            className="mb-2 rounded-xl border border-primary/30 bg-primary/5 px-3.5 py-2.5 text-xs"
-          >
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex min-w-0 items-start gap-2">
-                <ShieldAlert aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
-                <div className="min-w-0">
-                  <p className="font-semibold text-foreground">
-                    {t('{name} needs your approval', { name: approvalWorkerName || t('Subagent') })}
-                  </p>
-                  <p className="mt-0.5 break-words text-muted-foreground">{activeApproval.summary}</p>
-                  {approvalError && <p role="alert" className="mt-1 text-[11px] text-destructive">{approvalError}</p>}
+        {activeApproval && (() => {
+          const typeLabel =
+            activeApproval.approvalType === 'command_execution'
+              ? t('Command')
+              : activeApproval.approvalType === 'file_change'
+                ? t('File change')
+                : activeApproval.approvalType === 'mcp_tool'
+                  ? activeApproval.toolName || t('MCP tool')
+                  : null;
+          const summaryText = activeApproval.summary === 'Run shell command'
+            ? t('Run shell command')
+            : activeApproval.summary === 'Modify workspace file'
+              ? t('Modify workspace file')
+              : activeApproval.summary;
+          return (
+            <div
+              role="region"
+              aria-label={t('Subagent approval required')}
+              data-worker-approval-card
+              className="mb-2 rounded-xl border border-primary/30 bg-primary/5 px-3.5 py-2.5 text-xs"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex min-w-0 flex-1 items-start gap-2">
+                  <ShieldAlert aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <p className="font-semibold text-foreground">
+                        {t('{name} needs your approval', { name: approvalWorkerName || t('Subagent') })}
+                      </p>
+                      {typeLabel && (
+                        <span className="rounded-md border border-border/70 bg-background/80 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                          {typeLabel}
+                        </span>
+                      )}
+                    </div>
+                    {summaryText && summaryText !== activeApproval.command && (
+                      <p className="break-words text-muted-foreground">{summaryText}</p>
+                    )}
+                    {activeApproval.command && (
+                      <div className="flex items-start gap-1.5 rounded-lg border border-border/70 bg-background/85 px-2.5 py-1.5 font-mono text-[11px] text-foreground">
+                        <Terminal aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                        <code className="max-h-24 min-w-0 flex-1 overflow-y-auto whitespace-pre-wrap break-all">
+                          {activeApproval.command}
+                        </code>
+                      </div>
+                    )}
+                    {activeApproval.path && (
+                      <div className="flex items-center gap-1.5 rounded-lg border border-border/70 bg-background/70 px-2.5 py-1 font-mono text-[11px] text-muted-foreground">
+                        <FileCode aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+                        <span className="min-w-0 truncate" title={activeApproval.path}>
+                          {activeApproval.path}
+                        </span>
+                      </div>
+                    )}
+                    {approvalError && <p role="alert" className="text-[11px] text-destructive">{approvalError}</p>}
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={approvalBusyId === activeApproval.approvalId}
+                    onClick={() => void decideWorkerApproval(activeApproval, 'rejected')}
+                    className="h-7 px-2.5 text-xs"
+                  >
+                    {t('Deny')}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={approvalBusyId === activeApproval.approvalId}
+                    onClick={() => void decideWorkerApproval(activeApproval, 'approved')}
+                    className="h-7 px-2.5 text-xs"
+                  >
+                    {t('Approve')}
+                  </Button>
                 </div>
               </div>
-              <div className="flex shrink-0 items-center gap-1.5">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  disabled={approvalBusyId === activeApproval.approvalId}
-                  onClick={() => void decideWorkerApproval(activeApproval, 'rejected')}
-                  className="h-7 px-2.5 text-xs"
-                >
-                  {t('Deny')}
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  disabled={approvalBusyId === activeApproval.approvalId}
-                  onClick={() => void decideWorkerApproval(activeApproval, 'approved')}
-                  className="h-7 px-2.5 text-xs"
-                >
-                  {t('Approve')}
-                </Button>
-              </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
         {hasActivity && (
           <TurnProcessView
             key={`drawer:${turnKey}`}

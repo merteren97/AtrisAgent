@@ -1132,6 +1132,9 @@ async function run() {
         assert.equal(apr1.workerRunId, codexWorker.id);
         assert.equal(apr1.providerApprovalId, 'provider-apr-1');
         assert.equal(apr1.policyRevision, 7);
+        assert.equal(apr1.command, 'npm test');
+        assert.equal(apr1.approvalType, 'command');
+        assert.equal(apr1.toolName, 'run_command');
         assert.ok(apr1.operationFingerprint.length === 64);
         assert.equal(seenApprovals.length, 1);
 

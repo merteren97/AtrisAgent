@@ -87,6 +87,10 @@ export type WorkerApprovalDecisionBinding = ScopedWorkerApprovalBinding;
 
 export interface ScopedPendingWorkerApproval extends ScopedWorkerApprovalBinding {
   summary: string;
+  approvalType?: string;
+  toolName?: string;
+  command?: string;
+  path?: string;
   status: 'pending' | 'approved' | 'rejected' | 'expired';
   createdAt: string;
   decidedAt?: string;
@@ -1616,7 +1620,16 @@ export class ManualSubagentManager {
         sub.updatedAt = new Date().toISOString();
         this.schedulePersist(state.parentAgentId);
       } else if (event.type === 'approval_requested') {
-        const desc = sanitizePublicText(event.description || event.toolName || event.approvalType || 'action', 240) || 'action';
+        const cleanCommand = typeof event.command === 'string' ? sanitizePublicText(event.command, 400) : '';
+        const cleanPath = typeof event.path === 'string' ? sanitizePublicText(event.path, 240) : '';
+        const cleanToolName = typeof event.toolName === 'string' ? sanitizePublicText(event.toolName, 120) : '';
+        const cleanApprovalType = typeof event.approvalType === 'string' ? sanitizePublicText(event.approvalType, 64) : '';
+        const rawDesc = sanitizePublicText(event.description || cleanToolName || cleanApprovalType || 'action', 240) || 'action';
+        const desc = cleanCommand && !rawDesc.includes(cleanCommand)
+          ? sanitizePublicText(`${rawDesc}: ${cleanCommand}`, 320)
+          : cleanPath && !rawDesc.includes(cleanPath)
+            ? sanitizePublicText(`${rawDesc}: ${cleanPath}`, 320)
+            : rawDesc;
         const currentActive = this.activeRuns.get(sub.id);
         const negotiatedTransport = currentActive?.attemptId === attemptId ? currentActive.transport : undefined;
         const providerSessionId = currentActive?.attemptId === attemptId ? currentActive.providerSessionId : undefined;
@@ -1690,7 +1703,11 @@ export class ManualSubagentManager {
             policyRevision: authIdentity.policyRevision!,
             operationFingerprint: computeApprovalOperationFingerprint(event, sub.id, attemptId),
             expiresAt,
-            summary: desc,
+            summary: rawDesc,
+            ...(cleanApprovalType ? { approvalType: cleanApprovalType } : {}),
+            ...(cleanToolName ? { toolName: cleanToolName } : {}),
+            ...(cleanCommand ? { command: cleanCommand } : {}),
+            ...(cleanPath ? { path: cleanPath } : {}),
             status: 'pending',
             createdAt,
           };

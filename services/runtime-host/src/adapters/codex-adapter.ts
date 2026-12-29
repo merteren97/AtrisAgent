@@ -1177,6 +1177,47 @@ export class CodexAdapter extends BaseRuntimeAdapter {
           : isFile
             ? 'file_change'
             : 'shell';
+        const extractCmd = (raw: unknown): string | undefined => {
+          if (typeof raw === 'string' && raw.trim()) return raw.trim();
+          if (Array.isArray(raw)) {
+            const parts = raw
+              .map((entry) => {
+                if (typeof entry === 'string') return entry.trim();
+                if (entry && typeof entry === 'object') {
+                  const rec = entry as Record<string, unknown>;
+                  if (typeof rec.cmd === 'string' && rec.cmd.trim()) return rec.cmd.trim();
+                  if (typeof rec.command === 'string' && rec.command.trim()) return rec.command.trim();
+                }
+                return '';
+              })
+              .filter(Boolean);
+            if (parts.length > 0) return parts.join(' ');
+          }
+          return undefined;
+        };
+        const command =
+          extractCmd(params.command)
+          || extractCmd(params.parsedCmd)
+          || extractCmd(params.cmd)
+          || extractCmd(params.argv)
+          || extractCmd(params.item?.command);
+        const changePaths = params.changes && typeof params.changes === 'object' && !Array.isArray(params.changes)
+          ? Object.keys(params.changes as Record<string, unknown>).filter((k) => k.trim())
+          : [];
+        const targetPath =
+          (typeof params.path === 'string' && params.path.trim() ? params.path.trim() : undefined)
+          || (typeof params.filePath === 'string' && params.filePath.trim() ? params.filePath.trim() : undefined)
+          || (typeof params.grantRoot === 'string' && params.grantRoot.trim() ? params.grantRoot.trim() : undefined)
+          || (changePaths.length > 0 ? changePaths.slice(0, 3).join(', ') : undefined)
+          || (typeof params.cwd === 'string' && params.cwd.trim() && !isFile ? params.cwd.trim() : undefined);
+        const explicitReason =
+          (typeof params.reason === 'string' && params.reason.trim() ? params.reason.trim() : undefined)
+          || (typeof params.description === 'string' && params.description.trim() ? params.description.trim() : undefined);
+        const fallbackDescription = isMcp
+          ? `Use MCP tool ${toolName}`
+          : isFile
+            ? 'Modify workspace file'
+            : 'Run shell command';
         state.pendingApprovals.set(approvalId, { rpcId: message.id, method: message.method, params });
         this.emitEvent({
           id: crypto.randomUUID(),
@@ -1187,9 +1228,9 @@ export class CodexAdapter extends BaseRuntimeAdapter {
           approvalId: `${sessionId}:${approvalId}`,
           approvalType,
           toolName,
-          command: typeof params.command === 'string' ? params.command : Array.isArray(params.parsedCmd) ? params.parsedCmd.join(' ') : undefined,
-          path: typeof params.path === 'string' ? params.path : typeof params.filePath === 'string' ? params.filePath : undefined,
-          description: typeof params.reason === 'string' ? params.reason : typeof params.description === 'string' ? params.description : `Codex requested approval (${message.method})`,
+          command,
+          path: targetPath,
+          description: explicitReason || fallbackDescription,
           timestamp: new Date().toISOString(),
         });
         return;
