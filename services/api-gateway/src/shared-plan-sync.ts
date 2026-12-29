@@ -223,6 +223,14 @@ export class SharedPlanSyncService {
   private readonly bgSyncInFlight = new Set<string>();
   private readonly eventSubscribers = new Map<string, Set<(event: SharedPlanSyncEvent) => void>>();
   private readonly eventPollers = new Map<string, ReturnType<typeof setInterval>>();
+  private readonly debouncedPushes = new Map<string, {
+    timer: ReturnType<typeof setTimeout>;
+    userId: string;
+    token: string;
+    workspaceId: string;
+    sharedPlanId: string;
+    resolvers: Array<{ resolve: (result: SharedPushResult) => void; reject: (error: unknown) => void }>;
+  }>();
 
   constructor(
     private readonly sqlite: Database.Database,
@@ -813,6 +821,98 @@ export class SharedPlanSyncService {
   }
 
   /**
+   * Coalesce rapid back-to-back local auto-saves into a single AtrisHub push.
+   * Multiple calls within `delayMs` reset the timer and share the same final push promise.
+   */
+  scheduleDebouncedPush(
+    userId: string,
+    token: string,
+    workspaceId: string,
+    sharedPlanId: string,
+    delayMs = 1_500,
+  ): Promise<SharedPushResult> {
+    const key = `${userId}:${workspaceId}:${sharedPlanId}`;
+    return new Promise<SharedPushResult>((resolve, reject) => {
+      const existing = this.debouncedPushes.get(key);
+      if (existing) {
+        clearTimeout(existing.timer);
+        existing.token = token;
+        existing.resolvers.push({ resolve, reject });
+        existing.timer = setTimeout(() => {
+          void this.flushDebouncedPush(userId, workspaceId, sharedPlanId).catch(() => undefined);
+        }, Math.max(0, delayMs));
+        if (typeof existing.timer === 'object' && existing.timer && 'unref' in existing.timer) {
+          (existing.timer as { unref?: () => void }).unref?.();
+        }
+        return;
+      }
+
+      const entry = {
+        timer: setTimeout(() => {
+          void this.flushDebouncedPush(userId, workspaceId, sharedPlanId).catch(() => undefined);
+        }, Math.max(0, delayMs)),
+        userId,
+        token,
+        workspaceId,
+        sharedPlanId,
+        resolvers: [{ resolve, reject }],
+      };
+      if (typeof entry.timer === 'object' && entry.timer && 'unref' in entry.timer) {
+        (entry.timer as { unref?: () => void }).unref?.();
+      }
+      this.debouncedPushes.set(key, entry);
+    });
+  }
+
+  /**
+   * Immediately execute a pending debounced push for `(userId, workspaceId, sharedPlanId)`.
+   * Returns `null` if no debounced push is currently scheduled.
+   */
+  async flushDebouncedPush(
+    userId: string,
+    workspaceId: string,
+    sharedPlanId: string,
+  ): Promise<SharedPushResult | null> {
+    const key = `${userId}:${workspaceId}:${sharedPlanId}`;
+    const entry = this.debouncedPushes.get(key);
+    if (!entry) return null;
+    clearTimeout(entry.timer);
+    this.debouncedPushes.delete(key);
+    const activeToken = this.auth.getActiveSessionToken(entry.userId) ?? entry.token;
+    try {
+      const result = await this.pushLocalToCloud(
+        entry.userId,
+        activeToken,
+        entry.workspaceId,
+        entry.sharedPlanId,
+      );
+      for (const waiter of entry.resolvers) waiter.resolve(result);
+      return result;
+    } catch (error) {
+      for (const waiter of entry.resolvers) waiter.reject(error);
+      throw error;
+    }
+  }
+
+  /**
+   * Cancel all pending debounce timers and event pollers (for clean shutdown / tests).
+   */
+  dispose(): void {
+    for (const entry of this.debouncedPushes.values()) {
+      clearTimeout(entry.timer);
+      for (const waiter of entry.resolvers) {
+        waiter.reject(new PlanningError('Shared plan sync service disposed.', 499, 'SYNC_DISPOSED'));
+      }
+    }
+    this.debouncedPushes.clear();
+    for (const timer of this.eventPollers.values()) {
+      clearInterval(timer);
+    }
+    this.eventPollers.clear();
+    this.eventSubscribers.clear();
+  }
+
+  /**
    * Push local mirror changes (e.g., from PlanningChat, MCP tools, or offline queue) back to AtrisHub.
    * Automatically uploads missing referenced local assets and attempts section/item-level 3-way merge
    * when the cloud revision advanced concurrently.
@@ -826,7 +926,14 @@ export class SharedPlanSyncService {
     expectedSharedRevision?: number | null,
     options?: { forceOverwrite?: boolean },
   ): Promise<SharedPushResult> {
-    return this.withSyncLock(`${workspaceId}:${sharedPlanId}`, async () => {
+    const debounceKey = `${userId}:${workspaceId}:${sharedPlanId}`;
+    const pendingDebounce = this.debouncedPushes.get(debounceKey);
+    if (pendingDebounce) {
+      clearTimeout(pendingDebounce.timer);
+      this.debouncedPushes.delete(debounceKey);
+    }
+
+    const pushPromise = this.withSyncLock(`${workspaceId}:${sharedPlanId}`, async () => {
       const cloud = await this.fetchCloudPlan(token, sharedPlanId);
       if (cloud.role === 'viewer') {
         throw new PlanningError('This plan is shared with view permission.', 403, 'SHARED_VIEW_ONLY');
@@ -1044,6 +1151,19 @@ export class SharedPlanSyncService {
         planFilePath,
       };
     });
+
+    try {
+      const result = await pushPromise;
+      if (pendingDebounce) {
+        for (const waiter of pendingDebounce.resolvers) waiter.resolve(result);
+      }
+      return result;
+    } catch (error) {
+      if (pendingDebounce) {
+        for (const waiter of pendingDebounce.resolvers) waiter.reject(error);
+      }
+      throw error;
+    }
   }
 
   /**

@@ -58,15 +58,49 @@ export interface PlanningMessage {
   planningChat?: Record<string, unknown>;
 }
 export interface PlanningFile { path: string; byteSize: number; mimeType: string; }
-export type PlanningBoardKind = 'section' | 'gallery' | 'comparison' | 'checklist' | 'research' | 'note' | 'timeline';
+export type PlanningBoardKind =
+  | 'section'
+  | 'gallery'
+  | 'comparison'
+  | 'checklist'
+  | 'research'
+  | 'note'
+  | 'timeline'
+  | 'rules'
+  | 'risks'
+  | 'decisions'
+  | 'metrics'
+  | 'roadmap';
 export type PlanningBoardStatus = 'idea' | 'in-progress' | 'review' | 'done' | 'blocked';
 export type PlanningBoardCompareMode = 'slider' | 'side-by-side';
 export type PlanningBoardVerdict = 'pass' | 'warn' | 'fail' | 'info';
+export type PlanningBoardRuleSeverity = 'must' | 'should' | 'info';
+export type PlanningBoardRiskImpact = 'low' | 'medium' | 'high' | 'critical';
+export type PlanningBoardRiskLikelihood = 'low' | 'medium' | 'high';
+export type PlanningBoardDecisionState = 'proposed' | 'accepted' | 'superseded' | 'rejected';
+export type PlanningBoardMetricTrend = 'up' | 'down' | 'flat';
 export interface PlanningBoardAuthor {
   userId: string;
   displayName: string;
   avatarUrl?: string | null;
   agentModel?: string;
+}
+export interface PlanningBoardItemUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedTokens?: number;
+  reasoningTokens?: number;
+  totalTokens?: number;
+  costUsd?: number;
+  model?: string;
+  provider?: string;
+}
+export interface PlanningBoardItemMetric {
+  value: string;
+  target?: string;
+  unit?: string;
+  trend?: PlanningBoardMetricTrend;
+  progress?: number;
 }
 export interface PlanningBoardItemMeta {
   commitRef?: string;
@@ -74,6 +108,23 @@ export interface PlanningBoardItemMeta {
   testSummary?: string;
   verdict?: PlanningBoardVerdict;
   tags?: string[];
+  usage?: PlanningBoardItemUsage;
+  durationMs?: number;
+  startedAt?: string;
+  severity?: PlanningBoardRuleSeverity;
+  scope?: string[];
+  enforcement?: string;
+  impact?: PlanningBoardRiskImpact;
+  likelihood?: PlanningBoardRiskLikelihood;
+  mitigation?: string;
+  killSwitch?: string;
+  decisionState?: PlanningBoardDecisionState;
+  rationale?: string;
+  alternatives?: string[];
+  metric?: PlanningBoardItemMetric;
+  phase?: string;
+  targetDate?: string;
+  progress?: number;
 }
 export interface PlanningBoardAttachment {
   id: string;
@@ -137,7 +188,7 @@ export interface PlanningAppearance {
 }
 export interface PlanningBoard {
   schemaVersion: 1 | 2; planId: string; updatedAt: string; sections: PlanningBoardSection[];
-  title?: string; summary?: string; cover?: string; coverFit?: PlanningCoverFit; navLabel?: string; appearance?: PlanningAppearance;
+  title?: string; summary?: string; cover?: string; coverFit?: PlanningCoverFit; navLabel?: string; versionLabel?: string; appearance?: PlanningAppearance;
   boardHealth?: PlanningBoardHealth;
 }
 export interface PlanningBoardVersion { board: PlanningBoard; revision: string; }
@@ -160,11 +211,64 @@ interface StoredBoardSection {
 }
 interface StoredBoard {
   schemaVersion: 1 | 2; planId: string; updatedAt: string; sections: StoredBoardSection[];
-  title?: string; summary?: string; cover?: string; coverFit?: PlanningCoverFit; navLabel?: string; appearance?: PlanningAppearance;
+  title?: string; summary?: string; cover?: string; coverFit?: PlanningCoverFit; navLabel?: string; versionLabel?: string; appearance?: PlanningAppearance;
 }
-const BOARD_KINDS: PlanningBoardKind[] = ['section', 'gallery', 'comparison', 'checklist', 'research', 'note', 'timeline'];
+const BOARD_KINDS: PlanningBoardKind[] = [
+  'section',
+  'gallery',
+  'comparison',
+  'checklist',
+  'research',
+  'note',
+  'timeline',
+  'rules',
+  'risks',
+  'decisions',
+  'metrics',
+  'roadmap',
+];
 const BOARD_STATUSES: PlanningBoardStatus[] = ['idea', 'in-progress', 'review', 'done', 'blocked'];
 const BOARD_VERDICTS: PlanningBoardVerdict[] = ['pass', 'warn', 'fail', 'info'];
+const BOARD_RULE_SEVERITIES: PlanningBoardRuleSeverity[] = ['must', 'should', 'info'];
+const BOARD_RISK_IMPACTS: PlanningBoardRiskImpact[] = ['low', 'medium', 'high', 'critical'];
+const BOARD_RISK_LIKELIHOODS: PlanningBoardRiskLikelihood[] = ['low', 'medium', 'high'];
+const BOARD_DECISION_STATES: PlanningBoardDecisionState[] = ['proposed', 'accepted', 'superseded', 'rejected'];
+const BOARD_METRIC_TRENDS: PlanningBoardMetricTrend[] = ['up', 'down', 'flat'];
+const BOARD_META_KEYS = new Set([
+  'commitRef',
+  'branch',
+  'testSummary',
+  'verdict',
+  'tags',
+  'usage',
+  'durationMs',
+  'startedAt',
+  'severity',
+  'scope',
+  'enforcement',
+  'impact',
+  'likelihood',
+  'mitigation',
+  'killSwitch',
+  'decisionState',
+  'rationale',
+  'alternatives',
+  'metric',
+  'phase',
+  'targetDate',
+  'progress',
+]);
+const BOARD_USAGE_KEYS = new Set([
+  'inputTokens',
+  'outputTokens',
+  'cachedTokens',
+  'reasoningTokens',
+  'totalTokens',
+  'costUsd',
+  'model',
+  'provider',
+]);
+const BOARD_METRIC_KEYS = new Set(['value', 'target', 'unit', 'trend', 'progress']);
 const BOARD_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/;
 const COLLABORATOR_PALETTE = ['#6366f1', '#0ea5e9', '#10b981', '#f59e0b', '#ec4899', '#8b5cf6', '#14b8a6', '#f97316'];
 export function deterministicCollaboratorColor(seed: string): string {
@@ -499,6 +603,22 @@ function boardIsoTimestamp(value: unknown, field: string): string | undefined {
   }
   return value;
 }
+const BOARD_ISO_8601 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+function boardIso8601(value: unknown, field: string): string | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value !== 'string' || value.length > 64 || !BOARD_ISO_8601.test(value) || !Number.isFinite(Date.parse(value))) {
+    fail(`${field} must be an ISO-8601 timestamp.`);
+  }
+  return value;
+}
+const MAX_BOARD_DURATION_MS = 2_592_000_000;
+function boardOptionalDurationMs(value: unknown, field: string): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(value) || value < 0 || value > MAX_BOARD_DURATION_MS) {
+    fail(`${field} must be a non-negative integer at most ${MAX_BOARD_DURATION_MS}.`);
+  }
+  return value;
+}
 function boardAuthor(value: unknown, field: string): PlanningBoardAuthor | undefined {
   if (value === undefined || value === null) return undefined;
   if (typeof value !== 'object' || Array.isArray(value)) fail(`Invalid ${field}.`);
@@ -532,21 +652,114 @@ function boardAuthor(value: unknown, field: string): PlanningBoardAuthor | undef
     ...(agentModel ? { agentModel } : {}),
   };
 }
+function boardByteString(value: unknown, field: string, maxBytes: number): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string') fail(`${field} must be text.`);
+  const cleaned = value.replace(/[\x00-\x1f\x7f]/g, '').trim();
+  if (!cleaned) return undefined;
+  if (Buffer.byteLength(cleaned, 'utf8') > maxBytes) fail(`${field} must be at most ${maxBytes} bytes.`);
+  return cleaned;
+}
+function boardOptionalTokenCount(value: unknown, field: string): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(value) || value < 0 || value > 1_000_000_000) {
+    fail(`${field} must be a non-negative integer at most 1000000000.`);
+  }
+  return value;
+}
+function boardOptionalProgress(value: unknown, field: string): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 100) {
+    fail(`${field} must be a number between 0 and 100.`);
+  }
+  return value;
+}
+function boardOptionalEnum<T extends string>(value: unknown, allowed: readonly T[], field: string): T | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value !== 'string' || !allowed.includes(value as T)) fail(`Invalid ${field}.`);
+  return value as T;
+}
+function boardStringArray(value: unknown, field: string, maxEntries: number, maxBytes: number, dedupeCaseInsensitive = false): string[] | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value) || value.length > maxEntries) fail(`${field} must contain at most ${maxEntries} entries.`);
+  const cleaned: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of value) {
+    const item = boardByteString(entry, field, maxBytes);
+    if (!item) continue;
+    const key = dedupeCaseInsensitive ? item.toLowerCase() : item;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    cleaned.push(item);
+  }
+  return cleaned.length ? cleaned : undefined;
+}
+function boardItemUsage(value: unknown): PlanningBoardItemUsage | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'object' || Array.isArray(value)) fail('Invalid item meta usage.');
+  const raw = value as Record<string, unknown>;
+  for (const key of Object.keys(raw)) {
+    if (!BOARD_USAGE_KEYS.has(key)) fail(`Unknown item meta usage key: ${key}.`);
+  }
+  const inputTokens = boardOptionalTokenCount(raw.inputTokens, 'Usage inputTokens');
+  const outputTokens = boardOptionalTokenCount(raw.outputTokens, 'Usage outputTokens');
+  const cachedTokens = boardOptionalTokenCount(raw.cachedTokens, 'Usage cachedTokens');
+  const reasoningTokens = boardOptionalTokenCount(raw.reasoningTokens, 'Usage reasoningTokens');
+  const totalTokens = boardOptionalTokenCount(raw.totalTokens, 'Usage totalTokens');
+  const costUsd = raw.costUsd === undefined || raw.costUsd === null
+    ? undefined
+    : (() => {
+        if (typeof raw.costUsd !== 'number' || !Number.isFinite(raw.costUsd) || raw.costUsd < 0 || raw.costUsd > 100_000) {
+          fail('Usage costUsd must be a non-negative finite number at most 100000.');
+        }
+        return raw.costUsd;
+      })();
+  const model = boardByteString(raw.model, 'Usage model', 128);
+  const provider = boardByteString(raw.provider, 'Usage provider', 64);
+  const out: PlanningBoardItemUsage = {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cachedTokens !== undefined ? { cachedTokens } : {}),
+    ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+    ...(costUsd !== undefined ? { costUsd } : {}),
+    ...(model ? { model } : {}),
+    ...(provider ? { provider } : {}),
+  };
+  return Object.keys(out).length ? out : undefined;
+}
+function boardItemMetric(value: unknown): PlanningBoardItemMetric | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'object' || Array.isArray(value)) fail('Invalid item meta metric.');
+  const raw = value as Record<string, unknown>;
+  for (const key of Object.keys(raw)) {
+    if (!BOARD_METRIC_KEYS.has(key)) fail(`Unknown item meta metric key: ${key}.`);
+  }
+  const metricValue = boardByteString(raw.value, 'Metric value', 64);
+  if (!metricValue) fail('Metric value is required and must be non-empty text (max 64 bytes).');
+  const target = boardByteString(raw.target, 'Metric target', 64);
+  const unit = boardByteString(raw.unit, 'Metric unit', 32);
+  const trend = boardOptionalEnum(raw.trend, BOARD_METRIC_TRENDS, 'item meta metric trend');
+  const progress = boardOptionalProgress(raw.progress, 'Metric progress');
+  return {
+    value: metricValue,
+    ...(target ? { target } : {}),
+    ...(unit ? { unit } : {}),
+    ...(trend ? { trend } : {}),
+    ...(progress !== undefined ? { progress } : {}),
+  };
+}
 function boardItemMeta(value: unknown): PlanningBoardItemMeta | undefined {
   if (value === undefined || value === null) return undefined;
   if (typeof value !== 'object' || Array.isArray(value)) fail('Invalid item metadata.');
   const raw = value as Record<string, unknown>;
+  for (const key of Object.keys(raw)) {
+    if (!BOARD_META_KEYS.has(key)) fail(`Unknown item meta key: ${key}.`);
+  }
   const commitRef = boardOptionalLabel(raw.commitRef, 'Commit reference', 128);
   const branch = boardOptionalLabel(raw.branch, 'Branch name', 200);
   const testSummary = boardText(raw.testSummary, 'Test summary', 500)?.trim() || undefined;
-  const verdict = raw.verdict === undefined || raw.verdict === null || raw.verdict === ''
-    ? undefined
-    : (() => {
-        if (typeof raw.verdict !== 'string' || !BOARD_VERDICTS.includes(raw.verdict as PlanningBoardVerdict)) {
-          fail('Invalid item meta verdict.');
-        }
-        return raw.verdict as PlanningBoardVerdict;
-      })();
+  const verdict = boardOptionalEnum(raw.verdict, BOARD_VERDICTS, 'item meta verdict');
   const tags = raw.tags === undefined || raw.tags === null
     ? undefined
     : (() => {
@@ -563,12 +776,46 @@ function boardItemMeta(value: unknown): PlanningBoardItemMeta | undefined {
         }
         return cleaned.length ? cleaned : undefined;
       })();
+  const usage = boardItemUsage(raw.usage);
+  const durationMs = boardOptionalDurationMs(raw.durationMs, 'Item meta durationMs');
+  const startedAt = boardIso8601(raw.startedAt, 'Item meta startedAt');
+  const severity = boardOptionalEnum(raw.severity, BOARD_RULE_SEVERITIES, 'item meta severity');
+  const scope = boardStringArray(raw.scope, 'Item meta scope', 16, 48, true);
+  const enforcement = boardByteString(raw.enforcement, 'Item meta enforcement', 240);
+  const impact = boardOptionalEnum(raw.impact, BOARD_RISK_IMPACTS, 'item meta impact');
+  const likelihood = boardOptionalEnum(raw.likelihood, BOARD_RISK_LIKELIHOODS, 'item meta likelihood');
+  const mitigation = boardText(raw.mitigation, 'Item meta mitigation', 1200)?.trim() || undefined;
+  const killSwitch = boardText(raw.killSwitch, 'Item meta killSwitch', 1200)?.trim() || undefined;
+  const decisionState = boardOptionalEnum(raw.decisionState, BOARD_DECISION_STATES, 'item meta decisionState');
+  const rationale = boardText(raw.rationale, 'Item meta rationale', 1200)?.trim() || undefined;
+  const alternatives = boardStringArray(raw.alternatives, 'Item meta alternatives', 12, 240);
+  const metric = boardItemMetric(raw.metric);
+  const phase = boardByteString(raw.phase, 'Item meta phase', 64);
+  const targetDate = boardByteString(raw.targetDate, 'Item meta targetDate', 64);
+  const progress = boardOptionalProgress(raw.progress, 'Item meta progress');
   const out: PlanningBoardItemMeta = {
     ...(commitRef ? { commitRef } : {}),
     ...(branch ? { branch } : {}),
     ...(testSummary ? { testSummary } : {}),
     ...(verdict ? { verdict } : {}),
     ...(tags ? { tags } : {}),
+    ...(usage ? { usage } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(startedAt ? { startedAt } : {}),
+    ...(severity ? { severity } : {}),
+    ...(scope ? { scope } : {}),
+    ...(enforcement ? { enforcement } : {}),
+    ...(impact ? { impact } : {}),
+    ...(likelihood ? { likelihood } : {}),
+    ...(mitigation ? { mitigation } : {}),
+    ...(killSwitch ? { killSwitch } : {}),
+    ...(decisionState ? { decisionState } : {}),
+    ...(rationale ? { rationale } : {}),
+    ...(alternatives ? { alternatives } : {}),
+    ...(metric ? { metric } : {}),
+    ...(phase ? { phase } : {}),
+    ...(targetDate ? { targetDate } : {}),
+    ...(progress !== undefined ? { progress } : {}),
   };
   return Object.keys(out).length ? out : undefined;
 }
@@ -833,6 +1080,7 @@ function normalizeBoard(value: unknown, planId: string): { manifest: StoredBoard
   const title = boardOptionalLabel(input.title, 'Board title', 200);
   const coverFit = boardCoverFit(input.coverFit);
   const navLabel = boardOptionalLabel(input.navLabel, 'Navigation label', 40);
+  const versionLabel = boardByteString(input.versionLabel, 'Board versionLabel', 64);
   const appearance = boardAppearance(input.appearance);
   const manifest: StoredBoard = {
     schemaVersion: 2, planId, updatedAt: now(), sections: normalizedSections,
@@ -841,6 +1089,7 @@ function normalizeBoard(value: unknown, planId: string): { manifest: StoredBoard
     ...(input.cover === undefined ? {} : { cover: boardAsset(input.cover, 'Plan cover') }),
     ...(coverFit === undefined ? {} : { coverFit }),
     ...(navLabel === undefined ? {} : { navLabel }),
+    ...(versionLabel === undefined ? {} : { versionLabel }),
     ...(appearance === undefined ? {} : { appearance }),
   };
   let total = Buffer.byteLength(JSON.stringify(manifest));
@@ -916,6 +1165,7 @@ function hydrateBoardWithPaths(raw: unknown, root: string, planId: string): { bo
     ...(stored.cover === undefined ? {} : { cover: stored.cover }),
     ...(coverFit === undefined ? {} : { coverFit }),
     ...(stored.navLabel === undefined ? {} : { navLabel: stored.navLabel }),
+    ...(stored.versionLabel === undefined ? {} : { versionLabel: stored.versionLabel }),
     ...(stored.appearance === undefined ? {} : { appearance: stored.appearance }),
     ...(errors.length > 0 ? { boardHealth: { corruptCount: errors.length, errors } } : {}),
   };

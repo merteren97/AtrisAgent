@@ -97,6 +97,20 @@ const timeLabel = (iso: string, locale: string) => {
   }
 };
 
+function formatRelativeTime(iso: string | null | undefined, t: (k: string, v?: Record<string, string | number>) => string): string {
+  if (!iso) return t('just now');
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return t('just now');
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 45) return t('just now');
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return t('{n}m ago', { n: diffMin });
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return t('{n}h ago', { n: diffHr });
+  const diffDay = Math.floor(diffHr / 24);
+  return t('{n}d ago', { n: diffDay });
+}
+
 export function LinkedPlanningEditor({
   workspaceId,
   planId,
@@ -249,6 +263,7 @@ function Editor({
       const previousRev = lastRevisionRef.current;
       lastRevisionRef.current = data.revision;
       setPlan(data);
+      usePlanningStore.getState().markLinkedPlanViewed(planId, data.revision);
       setPendingOps(data.sync?.pendingOps ?? 0);
       setSyncState(data.sync?.pendingOps ? 'offline' : 'synced');
       setError('');
@@ -316,6 +331,7 @@ function Editor({
         if (result?.plan) {
           lastRevisionRef.current = result.plan.revision;
           setPlan(result.plan);
+          usePlanningStore.getState().markLinkedPlanViewed(planId, result.plan.revision);
           setSyncState('synced');
           usePlanningStore.getState().bumpSharedMediaVersion(planId);
           if (userId) void usePlanningStore.getState().refreshLinked(userId, rawWorkspaceId);
@@ -835,13 +851,45 @@ function Editor({
             <TooltipContent side="bottom">{t('All plans')}</TooltipContent>
           </Tooltip>
           <div className="min-w-0">
-            <h1 className="truncate text-sm font-semibold">{plan?.title ?? t('Shared plan')}</h1>
-            {plan && (
-              <span className="mt-0.5 flex items-center gap-1.5 text-[10px] tabular-nums text-muted-foreground">
-                <span className={`h-1.5 w-1.5 rounded-full ${planSyncDotClass(syncState)}`} />
-                {t(planSyncLabelWithQueue(syncState, pendingOps), { count: pendingOps })} · v{plan.revision} · {readOnly ? t('Can view') : plan.role === 'owner' ? t('Owner') : t('Can edit')}
-              </span>
-            )}
+            <div className="flex min-w-0 items-center gap-1.5">
+              <h1 className="truncate text-sm font-semibold">{plan?.title ?? t('Shared plan')}</h1>
+              {plan?.board?.versionLabel && (
+                <span className="shrink-0 rounded-full border border-primary/25 bg-primary/10 px-1.5 py-px font-mono text-[10px] font-medium text-primary">
+                  {plan.board.versionLabel}
+                </span>
+              )}
+            </div>
+            {plan && (() => {
+              const lastSyncedIso = plan.sync?.lastSyncedAt || plan.updatedAt;
+              const isBusy = syncState === 'syncing' || syncState === 'saving' || syncingNow;
+              const statusText = isBusy
+                ? t(planSyncLabelWithQueue(syncState, pendingOps), { count: pendingOps })
+                : `${t(planSyncLabelWithQueue(syncState, pendingOps), { count: pendingOps })} · ${formatRelativeTime(lastSyncedIso, t)}`;
+              const collabCount = plan.collaborators?.length ?? plan.memberCount ?? 0;
+              return (
+                <Tooltip delayDuration={300}>
+                  <TooltipTrigger asChild>
+                    <span className="mt-0.5 inline-flex cursor-default items-center gap-1.5 text-[10px] tabular-nums text-muted-foreground">
+                      <span className={`h-1.5 w-1.5 rounded-full ${planSyncDotClass(syncState)}`} />
+                      {statusText} · {readOnly ? t('Can view') : plan.role === 'owner' ? t('Owner') : t('Can edit')}
+                    </span>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom" className="text-[11px]">
+                    <p className="font-mono">
+                      {t('Sync #{rev}', { rev: plan.revision })}
+                      {lastSyncedIso ? ` · ${t('Last synced {time}', { time: timeLabel(lastSyncedIso, locale) })}` : ''}
+                    </p>
+                    {collabCount > 0 && (
+                      <p className="mt-0.5 text-muted-foreground">
+                        {collabCount === 1
+                          ? t('{count} collaborator', { count: collabCount })
+                          : t('{count} collaborators', { count: collabCount })}
+                      </p>
+                    )}
+                  </TooltipContent>
+                </Tooltip>
+              );
+            })()}
           </div>
         </div>
 

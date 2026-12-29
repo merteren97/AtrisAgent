@@ -4,7 +4,7 @@ import { Button } from '@/components/ui/button';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
 import { MarkdownContent } from '@/components/chat/markdown-content';
-import { documentKey, usePlanningStore, type PlanningBoardItem, type PlanningBoardItemMeta, type PlanningBoardSection, type PlanningBoardStatus, type PlanningBoardVerdict, type PlanningFile } from '@/stores/planning-store';
+import { documentKey, usePlanningStore, type PlanningBoardItem, type PlanningBoardItemMeta, type PlanningBoardItemUsage, type PlanningBoardKind, type PlanningBoardSection, type PlanningBoardStatus, type PlanningBoardVerdict, type PlanningFile } from '@/stores/planning-store';
 import { useI18n } from '@/stores/language-store';
 import { boardKinds, boardStatuses } from './planning-board-model';
 import { PlanningMedia } from './planning-media';
@@ -17,6 +17,7 @@ function SelectDropdown({
   value,
   placeholder,
   options,
+  disabled = false,
   onChange,
 }: {
   label?: string;
@@ -24,15 +25,16 @@ function SelectDropdown({
   value: string;
   placeholder: string;
   options: Array<{ value: string; label: string }>;
+  disabled?: boolean;
   onChange: (next: string) => void;
 }) {
   const active = options.find(opt => opt.value === value);
   return (
-    <div className="grid gap-1.5 text-xs font-medium">
+    <div className={`grid gap-1.5 text-xs font-medium ${disabled ? 'opacity-60' : ''}`}>
       {label && <span>{label}</span>}
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <Button type="button" variant="outline" aria-label={ariaLabel} className="h-9 w-full justify-between px-3 text-xs font-normal">
+          <Button type="button" variant="outline" disabled={disabled} aria-label={ariaLabel} className="h-9 w-full justify-between px-3 text-xs font-normal">
             <span className="truncate">{active?.label || placeholder}</span>
             <ChevronDown className="ml-2 h-3.5 w-3.5 shrink-0 opacity-60" />
           </Button>
@@ -157,7 +159,7 @@ export function SectionEditor({ section, files, onChange }: { section: PlanningB
     <p className="text-[11px] text-muted-foreground">{t('Changes save automatically. Switch to reading to view the full section.')}</p>
   </div>;
 }
-export function ItemEditor({ item, workspaceId, planId, files, onChange, onFiles }: { item: PlanningBoardItem; workspaceId: string; planId: string; files: PlanningFile[]; onChange: (patch: Partial<PlanningBoardItem>) => void; onFiles: () => void }) {
+export function ItemEditor({ item, sectionKind, workspaceId, planId, files, onChange, onFiles }: { item: PlanningBoardItem; sectionKind?: PlanningBoardKind; workspaceId: string; planId: string; files: PlanningFile[]; onChange: (patch: Partial<PlanningBoardItem>) => void; onFiles: () => void }) {
   const { t } = useI18n();
   const locationKey = documentKey(workspaceId, planId, 'location');
   const comparisonDraft = usePlanningStore.getState().locations[locationKey]?.comparisonDrafts?.[item.id];
@@ -169,7 +171,11 @@ export function ItemEditor({ item, workspaceId, planId, files, onChange, onFiles
   const [compare, setCompare] = useState(comparisonDraft || { before: item.compare?.before || '', after: item.compare?.after || '' });
   const [previewBody, setPreviewBody] = useState(false);
   const [tagsDraft, setTagsDraft] = useState((item.meta?.tags || []).join(', '));
+  const [scopeDraft, setScopeDraft] = useState((item.meta?.scope || []).join(', '));
+  const [alternativesDraft, setAlternativesDraft] = useState((item.meta?.alternatives || []).join(', '));
   useEffect(() => { setTagsDraft((item.meta?.tags || []).join(', ')); }, [item.id, item.meta?.tags?.join(',')]);
+  useEffect(() => { setScopeDraft((item.meta?.scope || []).join(', ')); }, [item.id, item.meta?.scope?.join(',')]);
+  useEffect(() => { setAlternativesDraft((item.meta?.alternatives || []).join(', ')); }, [item.id, item.meta?.alternatives?.join(',')]);
   useEffect(() => { setCompare(item.compare ? { before: item.compare.before, after: item.compare.after } : comparisonDraft || { before: '', after: '' }); }, [item.id, item.compare?.before, item.compare?.after]);
   const galleryOptions = assets.filter(file => !item.media?.some(media => media.path === file.path)).map(file => ({ value: file.path, label: file.path }));
   const attachmentOptions = assets.filter(file => !item.attachments?.some(att => att.path === file.path)).map(file => ({ value: file.path, label: file.path }));
@@ -177,12 +183,30 @@ export function ItemEditor({ item, workspaceId, planId, files, onChange, onFiles
     const next: PlanningBoardItemMeta = { ...item.meta, ...patch };
     for (const key of Object.keys(next) as Array<keyof PlanningBoardItemMeta>) {
       const val = next[key];
-      if (val === undefined || val === '' || (Array.isArray(val) && val.length === 0)) {
+      if (val === undefined || val === '' || (typeof val === 'number' && !Number.isFinite(val)) || (Array.isArray(val) && val.length === 0)) {
         delete next[key];
+      }
+    }
+    if (next.metric) {
+      if (typeof next.metric.progress === 'number' && !Number.isFinite(next.metric.progress)) {
+        const cleanedMetric = { ...next.metric };
+        delete cleanedMetric.progress;
+        next.metric = cleanedMetric;
       }
     }
     onChange({ meta: Object.keys(next).length ? next : undefined });
   };
+  const updateUsage = (patch: Partial<PlanningBoardItemUsage>) => {
+    const next: PlanningBoardItemUsage = { ...item.meta?.usage, ...patch };
+    for (const key of Object.keys(next) as Array<keyof PlanningBoardItemUsage>) {
+      const val = next[key];
+      if (val === undefined || val === '' || (typeof val === 'number' && !Number.isFinite(val))) {
+        delete next[key];
+      }
+    }
+    updateMeta({ usage: Object.keys(next).length ? next : undefined });
+  };
+  const hasMetricValue = Boolean(item.meta?.metric?.value?.trim());
   return <div className="space-y-5 rounded-xl border border-primary/20 bg-card p-5">
     <label className="grid gap-1.5 text-xs font-medium">{t('Title')}<Input aria-label={t('Item title')} value={item.title} maxLength={200} onChange={event => onChange({ title: event.target.value })} /></label>
     <StatusSelect value={item.status} onChange={status => onChange({ status })} />
@@ -233,21 +257,397 @@ export function ItemEditor({ item, workspaceId, planId, files, onChange, onFiles
           onChange={next => updateMeta({ verdict: (next || undefined) as PlanningBoardVerdict | undefined })}
         />
       </div>
-      <label className="grid gap-1.5 text-xs font-medium">
-        {t('Tags (comma-separated)')}
-        <Input
-          aria-label={t('Tags')}
-          value={tagsDraft}
-          placeholder={t('e.g. ui, backend, release')}
-          onChange={event => {
-            const raw = event.target.value;
-            setTagsDraft(raw);
-            const parsed = raw.split(',').map(s => s.trim()).filter(Boolean);
-            updateMeta({ tags: parsed.length ? parsed : undefined });
-          }}
-        />
-      </label>
+      <div className="grid gap-3 @min-[550px]/board:grid-cols-2">
+        <label className="grid gap-1.5 text-xs font-medium">
+          {t('Tags (comma-separated)')}
+          <Input
+            aria-label={t('Tags')}
+            value={tagsDraft}
+            placeholder={t('e.g. ui, backend, release')}
+            onChange={event => {
+              const raw = event.target.value;
+              setTagsDraft(raw);
+              const parsed = raw.split(',').map(s => s.trim()).filter(Boolean);
+              updateMeta({ tags: parsed.length ? parsed : undefined });
+            }}
+          />
+        </label>
+        <label className="grid gap-1.5 text-xs font-medium">
+          {t('Duration (min)')}
+          <Input
+            type="number"
+            min={0}
+            max={43200}
+            step="1"
+            aria-label={t('Duration (min)')}
+            value={typeof item.meta?.durationMs === 'number' && item.meta.durationMs > 0 ? Math.round((item.meta.durationMs / 60_000) * 100) / 100 : ''}
+            placeholder="e.g. 24"
+            className="font-mono text-xs tabular-nums"
+            onChange={event => {
+              const raw = event.target.value;
+              if (!raw) {
+                updateMeta({ durationMs: undefined });
+                return;
+              }
+              const num = Number(raw);
+              if (!Number.isFinite(num)) return;
+              const clampedMins = Math.min(43200, Math.max(0, num));
+              const nextMs = Math.round(clampedMins * 60_000);
+              updateMeta({ durationMs: nextMs > 0 ? nextMs : undefined });
+            }}
+          />
+        </label>
+      </div>
+      <div className="border-t border-border/50 pt-3">
+        <p className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">{t('Token & cost usage')}</p>
+        <div className="grid gap-3 @min-[550px]/board:grid-cols-3">
+          <label className="grid gap-1.5 text-xs font-medium">
+            {t('Total tokens')}
+            <Input
+              type="number"
+              min={0}
+              max={1_000_000_000}
+              aria-label={t('Total tokens')}
+              value={item.meta?.usage?.totalTokens ?? ''}
+              placeholder="e.g. 42800"
+              className="font-mono text-xs tabular-nums"
+              onChange={event => {
+                const raw = event.target.value;
+                if (!raw) {
+                  updateUsage({ totalTokens: undefined });
+                  return;
+                }
+                const num = Number(raw);
+                if (!Number.isFinite(num)) return;
+                updateUsage({ totalTokens: Math.min(1_000_000_000, Math.max(0, Math.round(num))) });
+              }}
+            />
+          </label>
+          <label className="grid gap-1.5 text-xs font-medium">
+            {t('Cost (USD)')}
+            <Input
+              type="number"
+              min={0}
+              max={100_000}
+              step="0.01"
+              aria-label={t('Cost (USD)')}
+              value={item.meta?.usage?.costUsd ?? ''}
+              placeholder="e.g. 0.14"
+              className="font-mono text-xs tabular-nums"
+              onChange={event => {
+                const raw = event.target.value;
+                if (!raw) {
+                  updateUsage({ costUsd: undefined });
+                  return;
+                }
+                const num = Number(raw);
+                if (!Number.isFinite(num)) return;
+                updateUsage({ costUsd: Math.min(100_000, Math.max(0, num)) });
+              }}
+            />
+          </label>
+          <label className="grid gap-1.5 text-xs font-medium">
+            {t('Model')}
+            <Input
+              aria-label={t('Model')}
+              value={item.meta?.usage?.model || ''}
+              maxLength={128}
+              placeholder="e.g. claude-sonnet-4"
+              className="font-mono text-xs"
+              onChange={event => updateUsage({ model: event.target.value.trim() || undefined })}
+            />
+          </label>
+        </div>
+      </div>
     </section>
+
+    {sectionKind === 'rules' && (
+      <section className="space-y-3 rounded-lg border border-border/70 bg-muted/10 p-3.5">
+        <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">{t('Rule details')}</h3>
+        <div className="grid gap-3 @min-[550px]/board:grid-cols-2">
+          <SelectDropdown
+            label={t('Severity')}
+            ariaLabel={t('Rule severity')}
+            value={item.meta?.severity || ''}
+            placeholder={t('None')}
+            options={[
+              { value: '', label: t('None') },
+              { value: 'must', label: t('Mandatory') },
+              { value: 'should', label: t('Recommended') },
+              { value: 'info', label: t('Guideline') },
+            ]}
+            onChange={next => updateMeta({ severity: (next || undefined) as PlanningBoardItemMeta['severity'] })}
+          />
+          <label className="grid gap-1.5 text-xs font-medium">
+            {t('Enforcement')}
+            <Input
+              aria-label={t('Enforcement')}
+              value={item.meta?.enforcement || ''}
+              maxLength={240}
+              placeholder="e.g. CI check, Code review"
+              onChange={event => updateMeta({ enforcement: event.target.value || undefined })}
+            />
+          </label>
+        </div>
+        <label className="grid gap-1.5 text-xs font-medium">
+          {t('Scope (comma-separated)')}
+          <Input
+            aria-label={t('Scope')}
+            value={scopeDraft}
+            placeholder="e.g. git, unity, test"
+            onChange={event => {
+              const raw = event.target.value;
+              setScopeDraft(raw);
+              const parsed = raw.split(',').map(s => s.trim()).filter(Boolean);
+              updateMeta({ scope: parsed.length ? parsed : undefined });
+            }}
+          />
+        </label>
+      </section>
+    )}
+
+    {sectionKind === 'risks' && (
+      <section className="space-y-3 rounded-lg border border-border/70 bg-muted/10 p-3.5">
+        <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">{t('Risk details')}</h3>
+        <div className="grid gap-3 @min-[550px]/board:grid-cols-2">
+          <SelectDropdown
+            label={t('Impact')}
+            ariaLabel={t('Risk impact')}
+            value={item.meta?.impact || ''}
+            placeholder={t('None')}
+            options={[
+              { value: '', label: t('None') },
+              { value: 'low', label: t('Low') },
+              { value: 'medium', label: t('Medium') },
+              { value: 'high', label: t('High') },
+              { value: 'critical', label: t('Critical') },
+            ]}
+            onChange={next => updateMeta({ impact: (next || undefined) as PlanningBoardItemMeta['impact'] })}
+          />
+          <SelectDropdown
+            label={t('Likelihood')}
+            ariaLabel={t('Risk likelihood')}
+            value={item.meta?.likelihood || ''}
+            placeholder={t('None')}
+            options={[
+              { value: '', label: t('None') },
+              { value: 'low', label: t('Low') },
+              { value: 'medium', label: t('Medium') },
+              { value: 'high', label: t('High') },
+            ]}
+            onChange={next => updateMeta({ likelihood: (next || undefined) as PlanningBoardItemMeta['likelihood'] })}
+          />
+        </div>
+        <label className="grid gap-1.5 text-xs font-medium">
+          {t('Mitigation')}
+          <Input
+            aria-label={t('Mitigation')}
+            value={item.meta?.mitigation || ''}
+            maxLength={1200}
+            placeholder={t('How to reduce or avoid this risk…')}
+            onChange={event => updateMeta({ mitigation: event.target.value || undefined })}
+          />
+        </label>
+        <label className="grid gap-1.5 text-xs font-medium">
+          {t('Kill-switch')}
+          <Input
+            aria-label={t('Kill-switch')}
+            value={item.meta?.killSwitch || ''}
+            maxLength={1200}
+            placeholder={t('Immediate fallback trigger…')}
+            onChange={event => updateMeta({ killSwitch: event.target.value || undefined })}
+          />
+        </label>
+      </section>
+    )}
+
+    {sectionKind === 'decisions' && (
+      <section className="space-y-3 rounded-lg border border-border/70 bg-muted/10 p-3.5">
+        <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">{t('Decision details')}</h3>
+        <SelectDropdown
+          label={t('Decision state')}
+          ariaLabel={t('Decision state')}
+          value={item.meta?.decisionState || ''}
+          placeholder={t('Proposed')}
+          options={[
+            { value: 'proposed', label: t('Proposed') },
+            { value: 'accepted', label: t('Accepted') },
+            { value: 'superseded', label: t('Superseded') },
+            { value: 'rejected', label: t('Rejected') },
+          ]}
+          onChange={next => updateMeta({ decisionState: (next || undefined) as PlanningBoardItemMeta['decisionState'] })}
+        />
+        <label className="grid gap-1.5 text-xs font-medium">
+          {t('Rationale')}
+          <DebouncedTextarea
+            key={`${item.id}:rationale`}
+            aria-label={t('Rationale')}
+            value={item.meta?.rationale || ''}
+            maxLength={1200}
+            rows={2}
+            onCommit={next => updateMeta({ rationale: next || undefined })}
+            className={textClass}
+          />
+        </label>
+        <label className="grid gap-1.5 text-xs font-medium">
+          {t('Alternatives considered (comma-separated)')}
+          <Input
+            aria-label={t('Alternatives considered')}
+            value={alternativesDraft}
+            placeholder="e.g. Option A, Option B"
+            onChange={event => {
+              const raw = event.target.value;
+              setAlternativesDraft(raw);
+              const parsed = raw.split(',').map(s => s.trim()).filter(Boolean);
+              updateMeta({ alternatives: parsed.length ? parsed : undefined });
+            }}
+          />
+        </label>
+      </section>
+    )}
+
+    {sectionKind === 'metrics' && (
+      <section className="space-y-3 rounded-lg border border-border/70 bg-muted/10 p-3.5">
+        <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">{t('Metric details')}</h3>
+        <div className="grid gap-3 @min-[550px]/board:grid-cols-3">
+          <label className="grid gap-1.5 text-xs font-medium">
+            {t('Value')}
+            <Input
+              aria-label={t('Metric value')}
+              value={item.meta?.metric?.value || ''}
+              maxLength={64}
+              placeholder="e.g. 98.4"
+              className="font-mono text-xs tabular-nums"
+              onChange={event => {
+                const value = event.target.value;
+                updateMeta({ metric: value.trim() ? { ...item.meta?.metric, value } : undefined });
+              }}
+            />
+          </label>
+          <label className="grid gap-1.5 text-xs font-medium">
+            {t('Unit')}
+            <Input
+              aria-label={t('Metric unit')}
+              value={item.meta?.metric?.unit || ''}
+              maxLength={32}
+              disabled={!hasMetricValue}
+              placeholder="e.g. ms, %"
+              onChange={event => {
+                if (!item.meta?.metric?.value?.trim()) return;
+                updateMeta({ metric: { ...item.meta.metric, unit: event.target.value || undefined } });
+              }}
+            />
+          </label>
+          <label className="grid gap-1.5 text-xs font-medium">
+            {t('Target')}
+            <Input
+              aria-label={t('Metric target')}
+              value={item.meta?.metric?.target || ''}
+              maxLength={64}
+              disabled={!hasMetricValue}
+              placeholder="e.g. <100ms"
+              onChange={event => {
+                if (!item.meta?.metric?.value?.trim()) return;
+                updateMeta({ metric: { ...item.meta.metric, target: event.target.value || undefined } });
+              }}
+            />
+          </label>
+        </div>
+        <div className="grid gap-3 @min-[550px]/board:grid-cols-2">
+          <SelectDropdown
+            label={t('Trend')}
+            ariaLabel={t('Metric trend')}
+            value={item.meta?.metric?.trend || ''}
+            placeholder={t('None')}
+            disabled={!hasMetricValue}
+            options={[
+              { value: '', label: t('None') },
+              { value: 'up', label: t('Up') },
+              { value: 'down', label: t('Down') },
+              { value: 'flat', label: t('Flat') },
+            ]}
+            onChange={next => {
+              if (!item.meta?.metric?.value?.trim()) return;
+              updateMeta({ metric: { ...item.meta.metric, trend: (next || undefined) as 'up' | 'down' | 'flat' | undefined } });
+            }}
+          />
+          <label className="grid gap-1.5 text-xs font-medium">
+            {t('Progress (%)')}
+            <Input
+              type="number"
+              min={0}
+              max={100}
+              disabled={!hasMetricValue}
+              aria-label={t('Metric progress')}
+              value={item.meta?.metric?.progress ?? ''}
+              placeholder="0–100"
+              className="font-mono text-xs tabular-nums"
+              onChange={event => {
+                if (!item.meta?.metric?.value?.trim()) return;
+                const raw = event.target.value;
+                if (!raw) {
+                  updateMeta({ metric: { ...item.meta.metric, progress: undefined } });
+                  return;
+                }
+                const num = Number(raw);
+                if (!Number.isFinite(num)) return;
+                updateMeta({ metric: { ...item.meta.metric, progress: Math.min(100, Math.max(0, num)) } });
+              }}
+            />
+          </label>
+        </div>
+      </section>
+    )}
+
+    {sectionKind === 'roadmap' && (
+      <section className="space-y-3 rounded-lg border border-border/70 bg-muted/10 p-3.5">
+        <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">{t('Roadmap details')}</h3>
+        <div className="grid gap-3 @min-[550px]/board:grid-cols-3">
+          <label className="grid gap-1.5 text-xs font-medium">
+            {t('Phase')}
+            <Input
+              aria-label={t('Phase')}
+              value={item.meta?.phase || ''}
+              maxLength={64}
+              placeholder="e.g. V1 Core"
+              onChange={event => updateMeta({ phase: event.target.value || undefined })}
+            />
+          </label>
+          <label className="grid gap-1.5 text-xs font-medium">
+            {t('Target date')}
+            <Input
+              aria-label={t('Target date')}
+              value={item.meta?.targetDate || ''}
+              maxLength={64}
+              placeholder="e.g. Q1 2027"
+              onChange={event => updateMeta({ targetDate: event.target.value || undefined })}
+            />
+          </label>
+          <label className="grid gap-1.5 text-xs font-medium">
+            {t('Progress (%)')}
+            <Input
+              type="number"
+              min={0}
+              max={100}
+              aria-label={t('Progress (%)')}
+              value={item.meta?.progress ?? ''}
+              placeholder="0–100"
+              className="font-mono text-xs tabular-nums"
+              onChange={event => {
+                const raw = event.target.value;
+                if (!raw) {
+                  updateMeta({ progress: undefined });
+                  return;
+                }
+                const num = Number(raw);
+                if (!Number.isFinite(num)) return;
+                updateMeta({ progress: Math.min(100, Math.max(0, num)) });
+              }}
+            />
+          </label>
+        </div>
+      </section>
+    )}
     <section>
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <h3 className="text-sm font-semibold">{t('Timeline attachments')}</h3>

@@ -790,6 +790,98 @@ manualCoordination.setSharedPlanSync(sharedPlanSync, (agentId) => {
     return undefined;
   }
 });
+const MAX_USAGE_WATERMARKS = 500;
+const MAX_DURATION_WATERMARK_MS = 2_592_000_000;
+const usageWatermarks = new Map<string, {
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  reasoningTokens: number;
+  costUsd: number;
+  durationMs: number;
+}>();
+const pendingDurationHints = new Map<string, number>();
+manualCoordination.setUsageHintResolver((agentId) => {
+  try {
+    const agent = manualConversationStore.agent(agentId);
+    const summary = manualConversationStore.agentUsageSummary(agent);
+    if (!summary.usageAvailable && summary.totalCostUsd === null && !(summary.durationMs > 0)) return undefined;
+    const toInt = (n: number | null | undefined) =>
+      typeof n === 'number' && Number.isFinite(n) && n >= 0 ? Math.min(1_000_000_000, Math.round(n)) : undefined;
+    const inputTokens = toInt(summary.inputTokens);
+    const outputTokens = toInt(summary.outputTokens);
+    const cachedTokens = toInt(summary.cachedTokens);
+    const reasoningTokens = toInt(summary.reasoningTokens);
+    const costUsd = typeof summary.totalCostUsd === 'number' && Number.isFinite(summary.totalCostUsd) && summary.totalCostUsd >= 0
+      ? Math.min(100_000, Number(summary.totalCostUsd.toFixed(6)))
+      : undefined;
+    const rawDurationMs = typeof summary.durationMs === 'number' && Number.isFinite(summary.durationMs) && summary.durationMs >= 0
+      ? Math.min(MAX_DURATION_WATERMARK_MS, Math.round(summary.durationMs))
+      : 0;
+
+    const prev = usageWatermarks.get(agentId);
+    const deltaInput = Math.max(0, (inputTokens ?? 0) - (prev?.inputTokens ?? 0));
+    const deltaOutput = Math.max(0, (outputTokens ?? 0) - (prev?.outputTokens ?? 0));
+    const deltaCached = Math.max(0, (cachedTokens ?? 0) - (prev?.cachedTokens ?? 0));
+    const deltaReasoning = Math.max(0, (reasoningTokens ?? 0) - (prev?.reasoningTokens ?? 0));
+    const deltaCost = costUsd !== undefined
+      ? Math.max(0, Number((costUsd - (prev?.costUsd ?? 0)).toFixed(6)))
+      : undefined;
+    const deltaDurationMs = Math.min(MAX_DURATION_WATERMARK_MS, Math.max(0, rawDurationMs - (prev?.durationMs ?? 0)));
+    const totalTokens = Math.min(1_000_000_000, deltaInput + deltaOutput);
+    const hasTokens = totalTokens > 0;
+    const hasCost = deltaCost !== undefined && deltaCost > 0;
+    const hasDuration = deltaDurationMs > 0;
+    if (!hasTokens && !hasCost && !hasDuration) return undefined;
+
+    if (usageWatermarks.has(agentId)) {
+      usageWatermarks.delete(agentId);
+    } else if (usageWatermarks.size >= MAX_USAGE_WATERMARKS) {
+      const oldestKey = usageWatermarks.keys().next().value;
+      if (oldestKey !== undefined) usageWatermarks.delete(oldestKey);
+    }
+    usageWatermarks.set(agentId, {
+      inputTokens: Math.max(prev?.inputTokens ?? 0, inputTokens ?? 0),
+      outputTokens: Math.max(prev?.outputTokens ?? 0, outputTokens ?? 0),
+      cachedTokens: Math.max(prev?.cachedTokens ?? 0, cachedTokens ?? 0),
+      reasoningTokens: Math.max(prev?.reasoningTokens ?? 0, reasoningTokens ?? 0),
+      costUsd: Math.max(prev?.costUsd ?? 0, costUsd ?? 0),
+      durationMs: Math.max(prev?.durationMs ?? 0, rawDurationMs),
+    });
+
+    if (hasDuration) {
+      if (pendingDurationHints.has(agentId)) {
+        pendingDurationHints.delete(agentId);
+      } else if (pendingDurationHints.size >= MAX_USAGE_WATERMARKS) {
+        const oldestKey = pendingDurationHints.keys().next().value;
+        if (oldestKey !== undefined) pendingDurationHints.delete(oldestKey);
+      }
+      pendingDurationHints.set(agentId, deltaDurationMs);
+    }
+
+    if (!hasTokens && !hasCost) return undefined;
+
+    return {
+      ...(inputTokens !== undefined && deltaInput > 0 ? { inputTokens: deltaInput } : {}),
+      ...(outputTokens !== undefined && deltaOutput > 0 ? { outputTokens: deltaOutput } : {}),
+      ...(cachedTokens !== undefined && deltaCached > 0 ? { cachedTokens: deltaCached } : {}),
+      ...(reasoningTokens !== undefined && deltaReasoning > 0 ? { reasoningTokens: deltaReasoning } : {}),
+      ...(hasTokens ? { totalTokens } : {}),
+      ...(hasCost ? { costUsd: deltaCost } : {}),
+      ...(agent.model ? { model: agent.model.slice(0, 128) } : {}),
+      ...(agent.runtimeType ? { provider: agent.runtimeType.slice(0, 64) } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}, (agentId) => {
+  usageWatermarks.delete(agentId);
+  pendingDurationHints.delete(agentId);
+}, (agentId) => {
+  const durationMs = pendingDurationHints.get(agentId);
+  pendingDurationHints.delete(agentId);
+  return durationMs;
+});
 installPlanningShareWorkspaceRoutes(app, sqlite, authService, planningFence, planningHandoffOptions, {
   syncService: sharedPlanSync,
   onBeforeDeleteMirror: (workspaceId, planId) => cancelPlanningChat?.(workspaceId, planId),

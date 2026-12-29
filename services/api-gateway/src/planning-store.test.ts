@@ -827,3 +827,167 @@ test('delete blocks path traversal and symlinked plan directories without deleti
   assert.throws(() => store.delete('one', 'plan-one'), status(409, 'UNSAFE_PLANNING_PATH'));
   assert.equal(fs.readFileSync(sentinel, 'utf8'), 'do-not-delete');
 });
+
+test('board supports versionLabel, 12 section kinds, and enriched item meta with strict validation', (t) => {
+  const { store } = fixture(t);
+  const initialBoard = store.readBoard('one', 'plan-one');
+  const saved = store.writeBoard('one', 'plan-one', {
+    expectedRevision: initialBoard?.revision ?? null,
+    board: {
+      schemaVersion: 2,
+      planId: 'plan-one',
+      updatedAt: new Date().toISOString(),
+      versionLabel: 'v2.1-rc1',
+      sections: [
+        {
+          id: 'rules-sec',
+          title: 'Standing Rules',
+          kind: 'rules',
+          items: [
+            {
+              id: 'rule-1',
+              title: 'No silent fallbacks',
+              meta: {
+                severity: 'must',
+                scope: ['api-gateway', 'desktop'],
+                enforcement: 'CI + PR review',
+              },
+            },
+          ],
+        },
+        {
+          id: 'risks-sec',
+          title: 'Risks',
+          kind: 'risks',
+          items: [
+            {
+              id: 'risk-1',
+              title: 'Hub latency spike',
+              meta: {
+                impact: 'high',
+                likelihood: 'medium',
+                mitigation: 'Debounce rapid saves.',
+                killSwitch: 'Disable auto-push via feature flag.',
+              },
+            },
+          ],
+        },
+        {
+          id: 'decisions-sec',
+          title: 'Decisions',
+          kind: 'decisions',
+          items: [
+            {
+              id: 'dec-1',
+              title: 'Use 3-way merge on boards',
+              meta: {
+                decisionState: 'accepted',
+                rationale: 'Preserves disjoint edits across collaborators.',
+                alternatives: ['Last write wins', 'Manual lock only'],
+              },
+            },
+          ],
+        },
+        {
+          id: 'metrics-sec',
+          title: 'Metrics',
+          kind: 'metrics',
+          items: [
+            {
+              id: 'met-1',
+              title: 'P95 sync latency',
+              meta: {
+                metric: { value: '180', target: '250', unit: 'ms', trend: 'down', progress: 72 },
+              },
+            },
+          ],
+        },
+        {
+          id: 'roadmap-sec',
+          title: 'Roadmap',
+          kind: 'roadmap',
+          items: [
+            {
+              id: 'road-1',
+              title: 'GA Rollout',
+              meta: {
+                phase: 'Phase 3',
+                targetDate: '2027-02-01',
+                progress: 65,
+              },
+            },
+          ],
+        },
+        {
+          id: 'timeline-sec',
+          title: 'Timeline',
+          kind: 'timeline',
+          items: [
+            {
+              id: 'tl-1',
+              title: 'Implemented schema v2',
+              meta: {
+                durationMs: 12_500,
+                startedAt: '2026-12-29T00:00:00.000Z',
+                usage: {
+                  inputTokens: 1200,
+                  outputTokens: 450,
+                  cachedTokens: 300,
+                  reasoningTokens: 100,
+                  totalTokens: 1650,
+                  costUsd: 0.042,
+                  model: 'gemini-2.5-pro',
+                  provider: 'google',
+                },
+              },
+            },
+          ],
+        },
+      ],
+    },
+  });
+
+  assert.equal(saved.board.versionLabel, 'v2.1-rc1');
+  assert.equal(saved.board.sections.find((s) => s.id === 'rules-sec')?.kind, 'rules');
+  assert.equal(saved.board.sections.find((s) => s.id === 'risks-sec')?.items?.[0]?.meta?.impact, 'high');
+  assert.equal(saved.board.sections.find((s) => s.id === 'decisions-sec')?.items?.[0]?.meta?.decisionState, 'accepted');
+  assert.equal(saved.board.sections.find((s) => s.id === 'metrics-sec')?.items?.[0]?.meta?.metric?.progress, 72);
+  assert.equal(saved.board.sections.find((s) => s.id === 'roadmap-sec')?.items?.[0]?.meta?.progress, 65);
+  assert.equal(saved.board.sections.find((s) => s.id === 'timeline-sec')?.items?.[0]?.meta?.usage?.totalTokens, 1650);
+  assert.equal(saved.board.sections.find((s) => s.id === 'timeline-sec')?.items?.[0]?.meta?.durationMs, 12_500);
+  assert.equal(saved.board.sections.find((s) => s.id === 'timeline-sec')?.items?.[0]?.meta?.startedAt, '2026-12-29T00:00:00.000Z');
+
+  // Patching versionLabel via patchBoard works
+  const patched = store.patchBoard('one', 'plan-one', {
+    expectedRevision: saved.revision,
+    edits: [{ op: 'update', target: 'board', changes: { versionLabel: 'v2.2-final' } }],
+  });
+  assert.equal(patched.board.versionLabel, 'v2.2-final');
+
+  // Strict validation rejects invalid bounds, enums, and unknown keys
+  const baseBoard = (meta: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
+    schemaVersion: 2 as const,
+    planId: 'plan-one',
+    updatedAt: new Date().toISOString(),
+    ...extra,
+    sections: [{ id: 's1', title: 'S1', kind: 'timeline' as const, items: [{ id: 'i1', title: 'I1', meta }] }],
+  });
+
+  assert.throws(() => store.writeBoard('one', 'plan-one', { expectedRevision: patched.revision, board: baseBoard({}, { versionLabel: 'x'.repeat(65) }) }), /versionLabel/i);
+  assert.throws(() => store.writeBoard('one', 'plan-one', { expectedRevision: patched.revision, board: baseBoard({ usage: { totalTokens: -5 } }) }), /totalTokens/i);
+  assert.throws(() => store.writeBoard('one', 'plan-one', { expectedRevision: patched.revision, board: baseBoard({ usage: { totalTokens: 1_000_000_001 } }) }), /totalTokens/i);
+  assert.throws(() => store.writeBoard('one', 'plan-one', { expectedRevision: patched.revision, board: baseBoard({ usage: { costUsd: -0.1 } }) }), /costUsd/i);
+  assert.throws(() => store.writeBoard('one', 'plan-one', { expectedRevision: patched.revision, board: baseBoard({ usage: { costUsd: 100_000.01 } }) }), /costUsd/i);
+  assert.throws(() => store.writeBoard('one', 'plan-one', { expectedRevision: patched.revision, board: baseBoard({ progress: 101 }) }), /progress/i);
+  assert.throws(() => store.writeBoard('one', 'plan-one', { expectedRevision: patched.revision, board: baseBoard({ severity: 'blocker' }) }), /severity/i);
+  assert.throws(() => store.writeBoard('one', 'plan-one', { expectedRevision: patched.revision, board: baseBoard({ impact: 'extreme' }) }), /impact/i);
+  assert.throws(() => store.writeBoard('one', 'plan-one', { expectedRevision: patched.revision, board: baseBoard({ decisionState: 'maybe' }) }), /decisionState/i);
+  assert.throws(() => store.writeBoard('one', 'plan-one', { expectedRevision: patched.revision, board: baseBoard({ metric: { value: '1', trend: 'sideways' } }) }), /trend/i);
+  assert.throws(() => store.writeBoard('one', 'plan-one', { expectedRevision: patched.revision, board: baseBoard({ unknownField: true }) }), /Unknown item meta key/i);
+  assert.throws(() => store.writeBoard('one', 'plan-one', { expectedRevision: patched.revision, board: baseBoard({ usage: { bogus: 1 } }) }), /Unknown item meta usage key/i);
+  assert.throws(() => store.writeBoard('one', 'plan-one', { expectedRevision: patched.revision, board: baseBoard({ durationMs: -1 }) }), /durationMs/i);
+  assert.throws(() => store.writeBoard('one', 'plan-one', { expectedRevision: patched.revision, board: baseBoard({ durationMs: 1.5 }) }), /durationMs/i);
+  assert.throws(() => store.writeBoard('one', 'plan-one', { expectedRevision: patched.revision, board: baseBoard({ durationMs: 2_592_000_001 }) }), /durationMs/i);
+  assert.throws(() => store.writeBoard('one', 'plan-one', { expectedRevision: patched.revision, board: baseBoard({ startedAt: 'not-a-date' }) }), /startedAt/i);
+  assert.throws(() => store.writeBoard('one', 'plan-one', { expectedRevision: patched.revision, board: baseBoard({ startedAt: '2026-12-29' }) }), /startedAt/i);
+});

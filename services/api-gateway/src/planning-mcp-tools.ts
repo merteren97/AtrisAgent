@@ -6,7 +6,7 @@ import { redactSensitiveValue } from '@atris-agent-code/event-bus';
 import { ActionBroker } from '@atris-agent-code/policy-engine';
 import { boardEditContext } from './planning-board-edits';
 import { applyDocumentPatches, parseDocumentPatches } from './planning-chat';
-import type { PlanningBoardItem, PlanningBoardSection, PlanningStore } from './planning-store';
+import type { PlanningBoardItem, PlanningBoardItemUsage, PlanningBoardSection, PlanningStore } from './planning-store';
 import type { SharedPlanSyncService } from './shared-plan-sync';
 
 export const PLANNING_MCP_TOOL_NAMES = [
@@ -34,6 +34,30 @@ export const WORKSPACE_GET_RULES_SCHEMA = {
 };
 
 const boardStatus = { type: 'string', enum: ['idea', 'in-progress', 'review', 'done', 'blocked'] };
+const boardSectionKinds = [
+  'section',
+  'timeline',
+  'rules',
+  'risks',
+  'decisions',
+  'metrics',
+  'roadmap',
+  'gallery',
+  'comparison',
+  'checklist',
+  'research',
+  'note',
+] as const;
+const boardItemMetaDescription =
+  'Optional structured metadata: ' +
+  '{ commitRef?, branch?, testSummary?, verdict?: "pass"|"warn"|"fail"|"info", tags?: string[], ' +
+  'usage?: { inputTokens?, outputTokens?, cachedTokens?, reasoningTokens?, totalTokens?, costUsd?, model?, provider? }, ' +
+  'durationMs?: number (0..2592000000), startedAt?: string (ISO-8601), ' +
+  'severity?: "must"|"should"|"info", scope?: string[] (<=16, <=48B), enforcement?: string (<=240B), ' +
+  'impact?: "low"|"medium"|"high"|"critical", likelihood?: "low"|"medium"|"high", mitigation?: string (<=1200B), killSwitch?: string (<=1200B), ' +
+  'decisionState?: "proposed"|"accepted"|"superseded"|"rejected", rationale?: string (<=1200B), alternatives?: string[] (<=12, <=240B), ' +
+  'metric?: { value: string, target?: string, unit?: string, trend?: "up"|"down"|"flat", progress?: 0..100 }, ' +
+  'phase?: string (<=64B), targetDate?: string (<=64B), progress?: 0..100 }.';
 
 export const PLANNING_MCP_TOOLS = [
   {
@@ -115,21 +139,35 @@ export const PLANNING_MCP_TOOLS = [
               changes: {
                 type: 'object',
                 properties: {
+                  versionLabel: { type: ['string', 'null'], description: 'Top-level board version badge (target: "board" only, max 64 bytes, e.g. "v2.4-draft").' },
+                  kind: { type: 'string', enum: boardSectionKinds, description: 'Section kind (target: "section"). Use rules for standing policies/rules instead of checklist, risks for risks & kill-switches, decisions for ADRs, metrics for KPIs/test targets, roadmap for phases/milestones, timeline for chronological work log.' },
                   status: boardStatus,
-                  meta: { type: 'object', description: 'Optional structured metadata: { commitRef?, branch?, testSummary?, verdict?: "pass"|"warn"|"fail"|"info", tags?: string[] }.' },
+                  meta: { type: 'object', description: boardItemMetaDescription },
                   attachments: { type: 'array', description: 'Optional attachment objects from plan_attach_asset.' },
                 },
-                description: 'Fields to update. Use bodyAppend to extend omitted text.',
+                description: 'Fields to update. On target: "board" supports title, summary, cover, coverFit, navLabel, versionLabel, appearance. Use bodyAppend to extend omitted text.',
               },
-              section: { type: 'object', description: 'For add_section, include a unique id, title, and kind (section|gallery|comparison|checklist|research|note|timeline).' },
+              section: {
+                type: 'object',
+                properties: {
+                  id: { type: 'string' },
+                  title: { type: 'string' },
+                  kind: {
+                    type: 'string',
+                    enum: boardSectionKinds,
+                    description: 'Pick the semantic kind: rules (standing rules/policies, NOT checklist), risks (risks & kill-switches), decisions (ADRs with rationale/alternatives), metrics (KPIs/test targets), roadmap (phases/milestones), timeline (chronological updates/logs), checklist (actionable tasks), research (findings), gallery (images), comparison (before/after), note (freeform), section (generic).',
+                  },
+                },
+                description: 'For add_section, include a unique id, title, and kind (section|timeline|rules|risks|decisions|metrics|roadmap|gallery|comparison|checklist|research|note). Prefer dedicated kinds: rules instead of checklist for standing policies, risks for risks/kill-switches, decisions for ADRs, metrics for KPIs/test targets, roadmap for phases/milestones.',
+              },
               item: {
                 type: 'object',
                 properties: {
                   status: boardStatus,
-                  meta: { type: 'object', description: 'Optional structured metadata: { commitRef?, branch?, testSummary?, verdict?, tags? }.' },
+                  meta: { type: 'object', description: boardItemMetaDescription },
                   attachments: { type: 'array', description: 'Optional attachment objects from plan_attach_asset.' },
                 },
-                description: 'For add_item, include a unique id and title. Author attribution (createdBy/updatedBy) is stamped automatically from the active authenticated user.',
+                description: 'For add_item, include a unique id and title. Author attribution (createdBy/updatedBy) is stamped automatically from the active authenticated user. Timeline items may also auto-receive meta.usage when runtime usage telemetry is available.',
               },
               sectionId: { type: 'string', description: 'Destination section for add_item or moving an item.' },
               parentId: { type: ['string', 'null'], description: 'Destination parent for sections. Omit for root.' },
@@ -210,6 +248,137 @@ export interface ExecutePlanningMcpToolInput {
   allowWorkspacePlanSwitch: boolean;
   sharedPlanSync?: SharedPlanSyncService;
   activeHandoffPlanId?: string;
+  usageHint?: PlanningBoardItemUsage;
+  resolveUsageHint?: () => PlanningBoardItemUsage | undefined;
+  durationHintMs?: number;
+  resolveDurationHintMs?: () => number | undefined;
+}
+
+const MAX_DURATION_HINT_MS = 2_592_000_000;
+
+function hasUsableUsageHint(usage: PlanningBoardItemUsage | undefined): usage is PlanningBoardItemUsage {
+  if (!usage || typeof usage !== 'object') return false;
+  return usage.totalTokens !== undefined || usage.costUsd !== undefined;
+}
+
+function hasUsableDurationHint(durationMs: number | undefined): durationMs is number {
+  return typeof durationMs === 'number' && Number.isInteger(durationMs) && durationMs > 0 && durationMs <= MAX_DURATION_HINT_MS;
+}
+
+function enrichTimelineUsageEdits(
+  rawEdits: unknown,
+  currentSections: PlanningBoardSection[] | undefined,
+  usageHint: PlanningBoardItemUsage | undefined,
+  durationHintMs?: number,
+): unknown {
+  const enrichUsage = hasUsableUsageHint(usageHint);
+  const enrichDuration = hasUsableDurationHint(durationHintMs);
+  if (!Array.isArray(rawEdits) || (!enrichUsage && !enrichDuration)) return rawEdits;
+
+  const sectionKinds = new Map<string, PlanningBoardSection['kind']>();
+  const itemSectionMap = new Map<string, string>();
+  const indexSections = (sections: PlanningBoardSection[]) => {
+    for (const sec of sections) {
+      sectionKinds.set(sec.id, sec.kind);
+      for (const item of sec.items ?? []) {
+        itemSectionMap.set(item.id, sec.id);
+      }
+      if (sec.children) indexSections(sec.children);
+    }
+  };
+  if (currentSections) indexSections(currentSections);
+
+  // Also index sections added earlier in the same batch so add_section + add_item works seamlessly.
+  for (const edit of rawEdits) {
+    if (edit && typeof edit === 'object' && edit.op === 'add_section' && edit.section && typeof edit.section === 'object') {
+      const sec = edit.section as PlanningBoardSection;
+      if (typeof sec.id === 'string') {
+        sectionKinds.set(sec.id, (sec.kind ?? 'section') as PlanningBoardSection['kind']);
+      }
+    }
+  }
+
+  return rawEdits.map((edit) => {
+    if (!edit || typeof edit !== 'object' || Array.isArray(edit)) return edit;
+    const record = edit as Record<string, unknown>;
+    const op = record.op === undefined ? 'update' : record.op;
+
+    if (op === 'add_item' && typeof record.sectionId === 'string' && record.item && typeof record.item === 'object' && !Array.isArray(record.item)) {
+      if (sectionKinds.get(record.sectionId) !== 'timeline') return edit;
+      const item = record.item as Record<string, unknown>;
+      const existingMeta = item.meta && typeof item.meta === 'object' && !Array.isArray(item.meta)
+        ? (item.meta as Record<string, unknown>)
+        : {};
+      const patchUsage = enrichUsage && existingMeta.usage === undefined;
+      const patchDuration = enrichDuration && existingMeta.durationMs === undefined;
+      if (!patchUsage && !patchDuration) return edit;
+      return {
+        ...record,
+        item: {
+          ...item,
+          meta: {
+            ...existingMeta,
+            ...(patchUsage ? { usage: { ...usageHint } } : {}),
+            ...(patchDuration ? { durationMs: durationHintMs } : {}),
+          },
+        },
+      };
+    }
+
+    if (op === 'update' && record.target === 'item' && typeof record.id === 'string' && record.changes && typeof record.changes === 'object' && !Array.isArray(record.changes)) {
+      const sectionId = itemSectionMap.get(record.id);
+      if (!sectionId || sectionKinds.get(sectionId) !== 'timeline') return edit;
+      const changes = record.changes as Record<string, unknown>;
+      if (changes.meta === null) return edit;
+      if (changes.meta !== undefined) {
+        if (typeof changes.meta !== 'object' || Array.isArray(changes.meta)) return edit;
+        const nextMeta = changes.meta as Record<string, unknown>;
+        const patchUsage = enrichUsage && nextMeta.usage === undefined;
+        const patchDuration = enrichDuration && nextMeta.durationMs === undefined;
+        if (!patchUsage && !patchDuration) return edit;
+        return {
+          ...record,
+          changes: {
+            ...changes,
+            meta: {
+              ...nextMeta,
+              ...(patchUsage ? { usage: { ...usageHint } } : {}),
+              ...(patchDuration ? { durationMs: durationHintMs } : {}),
+            },
+          },
+        };
+      }
+      // If caller updated other fields on a timeline item without touching meta, only enrich if existing item lacks usage/durationMs.
+      let existingItem: PlanningBoardItem | undefined;
+      const findItem = (sections: PlanningBoardSection[]) => {
+        for (const sec of sections) {
+          if (sec.id === sectionId) {
+            existingItem = sec.items?.find((it) => it.id === record.id);
+            return;
+          }
+          if (sec.children) findItem(sec.children);
+          if (existingItem) return;
+        }
+      };
+      if (currentSections) findItem(currentSections);
+      const patchUsage = enrichUsage && existingItem?.meta?.usage === undefined;
+      const patchDuration = enrichDuration && existingItem?.meta?.durationMs === undefined;
+      if (!patchUsage && !patchDuration) return edit;
+      return {
+        ...record,
+        changes: {
+          ...changes,
+          meta: {
+            ...(existingItem?.meta ?? {}),
+            ...(patchUsage ? { usage: { ...usageHint } } : {}),
+            ...(patchDuration ? { durationMs: durationHintMs } : {}),
+          },
+        },
+      };
+    }
+
+    return edit;
+  });
 }
 
 function failPlanningTool(message: string, status = 400): never {
@@ -422,15 +591,18 @@ export async function executePlanningMcpTool(input: ExecutePlanningMcpToolInput)
         const actor = input.sharedPlanSync?.resolveActorForMcp(
           resolvedTarget?.kind === 'shared' ? resolvedTarget.userId : undefined,
         );
+        const usageHint = input.usageHint ?? input.resolveUsageHint?.();
+        const durationHintMs = input.durationHintMs ?? input.resolveDurationHintMs?.();
         const result = await input.store.withPlanLock(workspaceId, planId, () => {
           const current = input.store.readBoard(workspaceId, planId);
           if (args.expectedRevision === undefined && current) {
             failPlanningTool('expectedRevision is required; call board_read first and pass its revision.');
           }
           const expectedRevision = args.expectedRevision === undefined ? null : args.expectedRevision;
+          const edits = enrichTimelineUsageEdits(args.edits, current?.board.sections, usageHint, durationHintMs);
           const updated = input.store.patchBoard(workspaceId, planId, {
             expectedRevision,
-            edits: args.edits,
+            edits,
             ...(actor ? { actor } : {}),
           });
           return {

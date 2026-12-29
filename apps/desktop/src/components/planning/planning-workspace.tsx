@@ -1209,7 +1209,10 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                           <Users className="h-4 w-4 text-primary" />
                         </span>
                         <span className="flex items-center gap-1.5">
-                          <span className="inline-flex items-center gap-1 rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-medium text-primary">
+                          <span
+                            title={shared.revision != null ? t('Sync #{rev}', { rev: shared.revision }) : undefined}
+                            className="inline-flex items-center gap-1 rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-medium text-primary"
+                          >
                             {shared.memberPreview && shared.memberPreview.length > 0 ? (
                               <span className="flex items-center -space-x-1">
                                 {shared.memberPreview.slice(0, 2).map((p) => (
@@ -1226,7 +1229,6 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                               <RefreshCw className="h-2.5 w-2.5" />
                             )}
                             {t('Synced')}
-                            {shared.revision != null ? ` · v${shared.revision}` : ''}
                           </span>
                         </span>
                       </span>

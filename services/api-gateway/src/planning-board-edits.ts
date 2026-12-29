@@ -1,7 +1,7 @@
 import { PlanningError, validatePlanningBoard, type PlanningBoard, type PlanningBoardItem, type PlanningBoardSection } from './planning-store';
 
 const fields = {
-  board: ['title', 'summary', 'cover', 'coverFit', 'navLabel', 'appearance'],
+  board: ['title', 'summary', 'cover', 'coverFit', 'navLabel', 'versionLabel', 'appearance'],
   section: ['title', 'kind', 'status', 'summary', 'cover', 'body', 'bodyAppend'],
   item: ['title', 'status', 'body', 'bodyAppend', 'media', 'compare', 'prompt', 'source', 'meta', 'attachments'],
 } as const;
@@ -335,6 +335,9 @@ export function applyBoardEdits(current: PlanningBoard, edits: BoardEdit[]) {
           break;
         case 'navLabel':
           if (value === null) delete next.navLabel; else next.navLabel = value;
+          break;
+        case 'versionLabel':
+          if (value === null) delete next.versionLabel; else next.versionLabel = value;
           break;
         case 'appearance':
           if (value === null) delete next.appearance;

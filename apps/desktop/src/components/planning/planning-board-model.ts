@@ -2,7 +2,9 @@ import type { PlanningBoard, PlanningBoardItem, PlanningBoardKind, PlanningBoard
 
 export const boardKinds: Array<{ id: PlanningBoardKind; label: string }> = [
   { id: 'section', label: 'Section' }, { id: 'timeline', label: 'Timeline' }, { id: 'gallery', label: 'Gallery' },
-  { id: 'comparison', label: 'Comparison' }, { id: 'checklist', label: 'Checklist' }, { id: 'research', label: 'Research' }, { id: 'note', label: 'Note' },
+  { id: 'comparison', label: 'Comparison' }, { id: 'checklist', label: 'Checklist' }, { id: 'research', label: 'Research' },
+  { id: 'note', label: 'Note' }, { id: 'rules', label: 'Rules' }, { id: 'risks', label: 'Risks' },
+  { id: 'decisions', label: 'Decisions' }, { id: 'metrics', label: 'Metrics' }, { id: 'roadmap', label: 'Roadmap' },
 ];
 export const boardStatuses: Array<{ id: PlanningBoardStatus; label: string; variant: 'default' | 'outline' | 'success' | 'warning' | 'destructive' }> = [
   { id: 'idea', label: 'Idea', variant: 'outline' }, { id: 'in-progress', label: 'In progress', variant: 'default' },
@@ -39,6 +41,12 @@ export function searchBoard(entries: BoardEntry[], query: string, status: Planni
       entry.item?.meta?.commitRef,
       entry.item?.meta?.branch,
       entry.item?.meta?.testSummary,
+      entry.item?.meta?.scope?.join(' '),
+      entry.item?.meta?.mitigation,
+      entry.item?.meta?.killSwitch,
+      entry.item?.meta?.rationale,
+      entry.item?.meta?.phase,
+      entry.item?.meta?.metric?.value,
       entry.item?.createdBy?.displayName,
       !entry.item && entry.section.summary,
     ].filter(Boolean).join(' ').toLocaleLowerCase();
@@ -57,6 +65,7 @@ export function boardChanges(saved: PlanningBoard | null, draft: PlanningBoard):
   if (saved?.cover !== draft.cover) changes.push('Updated project cover');
   if (saved?.coverFit !== draft.coverFit) changes.push('Updated cover display mode');
   if (saved?.navLabel !== draft.navLabel) changes.push('Updated sidebar heading');
+  if (saved?.versionLabel !== draft.versionLabel) changes.push('Updated version label');
   if (JSON.stringify(saved?.appearance) !== JSON.stringify(draft.appearance)) changes.push('Updated typography, accent or spacing');
   for (const [id, entry] of after) {
     const node = entry.item || entry.section, old = before.get(id), previous = old && (old.item || old.section);

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
-import { ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, CheckCheck, Circle, CircleAlert, Clock, FileText, GripVertical, ImageIcon, Layers, LayoutGrid, ListChecks, MoreHorizontal, Pencil, Sparkles, Trash2 } from 'lucide-react';
+import { AlertTriangle, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, CheckCheck, Circle, CircleAlert, Clock, FileText, Gauge, GripVertical, ImageIcon, Layers, LayoutGrid, ListChecks, Milestone, MoreHorizontal, Pencil, Scale, ShieldCheck, Sparkles, Trash2 } from 'lucide-react';
 import { useI18n } from '@/stores/language-store';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -11,6 +11,7 @@ import { PlanningMedia, usePlanningMediaUrl } from './planning-media';
 import { PlanningCompare } from './planning-compare';
 import { CorruptNodeNotice, PlanningCardErrorBoundary } from './planning-recovery-panel';
 import { PlanningAttachmentGallery, PlanningItemAttribution, PlanningItemMetaBadges, PlanningTimelineView } from './planning-timeline';
+import { DecisionsSectionView, InlineCodeText, ItemKindMetaSummary, MetricsSectionView, RisksSectionView, RoadmapSectionView, RulesSectionView } from './planning-board-kinds';
 
 export const NAV_FONT_STACKS: Record<PlanningNavFont, string | undefined> = {
   inherit: undefined,
@@ -35,7 +36,7 @@ export const NAV_WEIGHT_CLASSES: Record<PlanningNavWeight, string> = {
   bold: 'font-bold',
 };
 
-export const kindIcons = { section: Layers, timeline: Clock, gallery: ImageIcon, comparison: LayoutGrid, checklist: ListChecks, research: BookOpen, note: FileText };
+export const kindIcons = { section: Layers, timeline: Clock, gallery: ImageIcon, comparison: LayoutGrid, checklist: ListChecks, research: BookOpen, note: FileText, rules: ShieldCheck, risks: AlertTriangle, decisions: Scale, metrics: Gauge, roadmap: Milestone };
 export function BoardStatus({ status }: { status?: PlanningBoardStatus }) {
   const { t } = useI18n();
   const entry = boardStatuses.find(value => value.id === status);
@@ -117,7 +118,7 @@ export function BoardNavigation({ sections, path, onSelect, onDocument, onFiles,
         return <button key={entry.section.id} onClick={() => onSelect(entry.path)} aria-current={selected ? 'page' : undefined} title={entry.trail.join(' / ')} style={{ ...navItemStyle, paddingLeft: 10 + (entry.path.length - 1) * 12 }} className={`relative mb-0.5 flex w-full min-w-0 items-center gap-2 rounded-md py-1.5 pr-2 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring ${navSizeClass} ${selected ? 'bg-primary/10 font-semibold text-primary' : `${navWeightClass} text-muted-foreground hover:bg-muted/50 hover:text-foreground`}`}>
           {entry.path.length > 1 && <span aria-hidden="true" style={{ left: 10 + (entry.path.length - 2) * 12 }} className="absolute bottom-1 top-1 w-px bg-border/60" />}
           {selected && <span aria-hidden="true" className="absolute bottom-1 left-0 top-1 w-0.5 rounded-full bg-primary" />}
-          <span className="truncate">{entry.section.title}</span>
+          <span className="truncate"><InlineCodeText text={entry.section.title} /></span>
           {entry.section.status === 'blocked' && <span aria-label={t('Blocked')} className="ml-auto h-1.5 w-1.5 shrink-0 rounded-full bg-warning" />}
         </button>;
       })}
@@ -182,7 +183,7 @@ export function SectionCard({ section, workspaceId, planId, onOpen, actions, onR
           <div className="flex items-start gap-2">
             {!actions.disabled && <span aria-hidden="true" className="mt-1 shrink-0 cursor-grab text-muted-foreground/40 opacity-0 transition-opacity group-hover:opacity-100"><GripVertical className="h-3.5 w-3.5" /></span>}
             <button onClick={onOpen} className="min-w-0 flex-1 rounded text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-              <h3 className="[overflow-wrap:anywhere] text-[15px] font-semibold leading-6 hover:underline underline-offset-4">{section.title}</h3>
+              <h3 className="[overflow-wrap:anywhere] text-[15px] font-semibold leading-6 hover:underline underline-offset-4"><InlineCodeText text={section.title} /></h3>
               {(section.summary || section.body) && <InlineSnippet text={section.summary || section.body || ''} className="mt-1 line-clamp-3 text-[13px] leading-6 text-muted-foreground" />}
             </button>
             <div className="shrink-0"><BoardActions title={section.title} {...actions} /></div>
@@ -211,13 +212,20 @@ export function SectionCard({ section, workspaceId, planId, onOpen, actions, onR
   );
 }
 
-export function BoardOverview({ title, entries, workspaceId, planId, workspacePath, summary, cover: projectCover, coverFit = 'cover', disabled, onRenamePlan }: {
-  title: string; entries: BoardEntry[]; workspaceId: string; planId: string; workspacePath?: string; summary?: string;
+export function BoardOverview({ title, entries, workspaceId, planId, workspacePath, summary, versionLabel, cover: projectCover, coverFit = 'cover', disabled, onRenamePlan }: {
+  title: string; entries: BoardEntry[]; workspaceId: string; planId: string; workspacePath?: string; summary?: string; versionLabel?: string;
   cover?: string; coverFit?: PlanningCoverFit; disabled?: boolean; onRenamePlan?: (title: string) => Promise<void>;
 }) {
   const { t } = useI18n();
   const cover = projectCover || entries.find(entry => !entry.item && entry.section.cover)?.section.cover;
-  const headingNode = onRenamePlan ? <InlineEditable value={title} ariaLabel={t('Rename plan')} editLabel={t('Rename plan')} disabled={disabled} inputClassName="text-[26px] font-semibold tracking-tight" onSave={onRenamePlan}><h1 className="text-[28px] font-semibold leading-tight tracking-tight">{title}</h1></InlineEditable> : <h1 className="text-[28px] font-semibold leading-tight tracking-tight">{title}</h1>;
+  const trimmedVersion = versionLabel?.trim();
+  const versionBadge = trimmedVersion ? (
+    <span className="inline-flex shrink-0 items-center rounded-md border border-primary/25 bg-primary/10 px-2 py-0.5 font-mono text-[11px] font-semibold tracking-tight text-primary">
+      {trimmedVersion}
+    </span>
+  ) : null;
+  const titleNode = onRenamePlan ? <InlineEditable value={title} ariaLabel={t('Rename plan')} editLabel={t('Rename plan')} disabled={disabled} inputClassName="text-[26px] font-semibold tracking-tight" onSave={onRenamePlan}><h1 className="text-[28px] font-semibold leading-tight tracking-tight">{title}</h1></InlineEditable> : <h1 className="text-[28px] font-semibold leading-tight tracking-tight">{title}</h1>;
+  const headingNode = versionBadge ? <div className="flex flex-wrap items-center gap-2.5"><div className="min-w-0 flex-1">{titleNode}</div>{versionBadge}</div> : titleNode;
   return <header className="mb-8">
     {cover && coverFit === 'logo' ? (
       <div className="mb-4 flex flex-col items-start gap-3 @min-[540px]/board:flex-row @min-[540px]/board:items-center @min-[540px]/board:gap-4">
@@ -242,6 +250,7 @@ export function ItemReading({ item, workspaceId, planId, workspacePath, collabor
   return <div className="space-y-5">
     <PlanningItemAttribution author={item.createdBy} updatedBy={item.updatedBy} createdAt={item.createdAt} updatedAt={item.updatedAt} collaborators={collaborators} />
     <PlanningItemMetaBadges meta={item.meta} />
+    <ItemKindMetaSummary meta={item.meta} />
     {item.compare && <PlanningCompare workspaceId={workspaceId} planId={planId} compare={item.compare} onModeChange={onCompareMode} />}
     {hasAttachments ? (
       <PlanningAttachmentGallery workspaceId={workspaceId} planId={planId} attachments={item.attachments} media={item.media} />
@@ -286,6 +295,21 @@ export function SectionItems({ section, workspaceId, planId, workspacePath, coll
       />
     );
   }
+  if (section.kind === 'rules') {
+    return <RulesSectionView items={items} workspaceId={workspaceId} planId={planId} workspacePath={workspacePath} disabled={disabled} onOpen={onOpen} actions={actions} onRepaired={onRepaired} onOpenHistory={onOpenHistory} />;
+  }
+  if (section.kind === 'risks') {
+    return <RisksSectionView items={items} workspaceId={workspaceId} planId={planId} workspacePath={workspacePath} disabled={disabled} onOpen={onOpen} actions={actions} onRepaired={onRepaired} onOpenHistory={onOpenHistory} />;
+  }
+  if (section.kind === 'decisions') {
+    return <DecisionsSectionView items={items} workspaceId={workspaceId} planId={planId} workspacePath={workspacePath} disabled={disabled} onOpen={onOpen} actions={actions} onRepaired={onRepaired} onOpenHistory={onOpenHistory} />;
+  }
+  if (section.kind === 'metrics') {
+    return <MetricsSectionView items={items} workspaceId={workspaceId} planId={planId} workspacePath={workspacePath} disabled={disabled} onOpen={onOpen} actions={actions} onRepaired={onRepaired} onOpenHistory={onOpenHistory} />;
+  }
+  if (section.kind === 'roadmap') {
+    return <RoadmapSectionView items={items} workspaceId={workspaceId} planId={planId} workspacePath={workspacePath} disabled={disabled} onOpen={onOpen} actions={actions} onRepaired={onRepaired} onOpenHistory={onOpenHistory} />;
+  }
   const checklist = section.kind === 'checklist', prose = !['gallery', 'comparison'].includes(section.kind);
   if (!items.length) return null;
   return <div className={prose ? 'divide-y divide-border/40' : 'grid gap-5 @min-[600px]/board:grid-cols-2 @min-[1150px]/board:grid-cols-3'}>{items.map((item, index) => {
@@ -296,7 +320,7 @@ export function SectionItems({ section, workspaceId, planId, workspacePath, coll
           {!disabled && prose && <span aria-hidden="true" className="mt-1.5 shrink-0 cursor-grab text-muted-foreground/40 opacity-0 transition-opacity group-hover:opacity-100"><GripVertical className="h-3.5 w-3.5" /></span>}
           {checklist && <input type="checkbox" aria-label={t('Mark {title} done', { title: item.title })} checked={item.status === 'done'} disabled={disabled} onChange={event => onToggle(item, event.target.checked)} className="mt-1 h-4 w-4 shrink-0 accent-primary" />}
           {!checklist && !prose && preview && <button onClick={() => onOpen(item)} aria-label={t('Open {title}', { title: item.title })} className="block w-full border-b border-border/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"><BoardThumbnail workspaceId={workspaceId} planId={planId} path={preview} /></button>}
-          <div className={`min-w-0 flex-1 ${prose ? '' : 'p-4'}`}><div className="flex items-start justify-between gap-2"><button onClick={() => onOpen(item)} className="min-w-0 flex-1 rounded text-left focus-visible:ring-2 focus-visible:ring-ring"><h3 className={`break-words text-sm font-medium leading-6 ${item.status === 'done' && checklist ? 'text-muted-foreground line-through' : 'group-hover:text-primary'}`}>{item.title}</h3>{item.body && <InlineSnippet text={item.body} className={`mt-1 text-[13px] leading-6 text-muted-foreground ${prose ? 'line-clamp-4' : 'line-clamp-2'}`} />}</button><div className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"><BoardActions title={item.title} {...actions(item, index)} /></div></div>
+          <div className={`min-w-0 flex-1 ${prose ? '' : 'p-4'}`}><div className="flex items-start justify-between gap-2"><button onClick={() => onOpen(item)} className="min-w-0 flex-1 rounded text-left focus-visible:ring-2 focus-visible:ring-ring"><h3 className={`break-words text-sm font-medium leading-6 ${item.status === 'done' && checklist ? 'text-muted-foreground line-through' : 'group-hover:text-primary'}`}><InlineCodeText text={item.title} /></h3>{item.body && <InlineSnippet text={item.body} className={`mt-1 text-[13px] leading-6 text-muted-foreground ${prose ? 'line-clamp-4' : 'line-clamp-2'}`} />}</button><div className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"><BoardActions title={item.title} {...actions(item, index)} /></div></div>
             {item.corrupt && onRepaired && (
               <div className="mt-2">
                 <CorruptNodeNotice workspaceId={workspaceId} planId={planId} nodeId={item.id} title={item.title} error={item.bodyError} onRepaired={onRepaired} onOpenHistory={onOpenHistory} />
@@ -312,5 +336,5 @@ export function SectionItems({ section, workspaceId, planId, workspacePath, coll
 
 export function BoardSearchResults({ entries, onOpen }: { entries: BoardEntry[]; onOpen: (entry: BoardEntry) => void }) {
   const { t } = useI18n();
-  return <section aria-label={t('Search results')}><h2 className="mb-4 text-lg font-semibold">{t('Search results')} <span className="text-sm font-normal text-muted-foreground">{entries.length}</span></h2>{!entries.length ? <p role="status" className="py-8 text-sm text-muted-foreground">{t('No matching content. Try a different phrase or status.')}</p> : <div className="divide-y divide-border/50">{entries.map(entry => <button key={entry.item?.id || entry.section.id} onClick={() => onOpen(entry)} className="flex w-full items-center gap-4 rounded px-2 py-3 text-left hover:text-primary focus-visible:ring-2 focus-visible:ring-ring"><span className="min-w-0 flex-1"><span className="block text-sm font-medium">{(entry.item || entry.section).title}</span><span className="mt-1 block truncate text-[11px] text-muted-foreground">{entry.trail.join(' / ')}</span></span><ArrowRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" /></button>)}</div>}</section>;
+  return <section aria-label={t('Search results')}><h2 className="mb-4 text-lg font-semibold">{t('Search results')} <span className="text-sm font-normal text-muted-foreground">{entries.length}</span></h2>{!entries.length ? <p role="status" className="py-8 text-sm text-muted-foreground">{t('No matching content. Try a different phrase or status.')}</p> : <div className="divide-y divide-border/50">{entries.map(entry => <button key={entry.item?.id || entry.section.id} onClick={() => onOpen(entry)} className="flex w-full items-center gap-4 rounded px-2 py-3 text-left hover:text-primary focus-visible:ring-2 focus-visible:ring-ring"><span className="min-w-0 flex-1"><span className="block text-sm font-medium"><InlineCodeText text={(entry.item || entry.section).title} /></span><span className="mt-1 block truncate text-[11px] text-muted-foreground">{entry.trail.join(' / ')}</span></span><ArrowRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" /></button>)}</div>}</section>;
 }

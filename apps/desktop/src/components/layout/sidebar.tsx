@@ -226,6 +226,7 @@ export function Sidebar() {
     linkedPlans: state.linkedPlans,
     activeByWorkspace: state.activeByWorkspace,
     linkedPlanByWorkspace: state.linkedPlanByWorkspace,
+    lastViewedRevisions: state.lastViewedRevisions,
     errors: state.errors,
     toggleGroup: state.toggleGroup,
     select: state.select,
@@ -1178,12 +1179,14 @@ export function Sidebar() {
                         <div id={`planning-group-${workspace.id}`} hidden={Boolean(planning.groups[`${workspace.id}:planning`])}>
                           {standaloneLinked.slice(0, 6).map(shared => {
                             const isActive = manual.mode === 'planning' && activeLinkedId === shared.id;
+                            const lastViewed = planning.lastViewedRevisions[shared.id];
+                            const hasUpdates = shared.revision != null && lastViewed != null && shared.revision > lastViewed;
                             return (
                               <button
                                 type="button"
                                 key={`shared:${shared.id}`}
                                 aria-current={isActive ? 'page' : undefined}
-                                title={`${shared.title} · ${t('Shared plan')}${shared.revision ? ` (v${shared.revision})` : ''}`}
+                                title={`${shared.title} · ${t('Shared plan')}${shared.revision ? ` (sync #${shared.revision})` : ''}${hasUpdates ? ` · ${t('New updates')}` : ''}`}
                                 className={`mb-0.5 flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-xs transition-colors hover:bg-sidebar-accent ${isActive ? 'bg-primary/10 text-sidebar-foreground' : 'text-sidebar-muted'}`}
                                 onClick={() => {
                                   planning.selectLinkedPlan(workspace.id, shared.id);
@@ -1193,22 +1196,24 @@ export function Sidebar() {
                               >
                                 <UsersRound className="h-3.5 w-3.5 shrink-0 text-primary" />
                                 <span className="min-w-0 flex-1 truncate text-left">{shared.title}</span>
-                                {shared.revision != null && (
-                                  <span className="shrink-0 rounded bg-primary/10 px-1 py-px text-[9px] font-medium tabular-nums text-primary">
-                                    v{shared.revision}
-                                  </span>
-                                )}
+                                <span
+                                  aria-label={hasUpdates ? t('New updates') : t('Synced')}
+                                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${hasUpdates ? 'bg-blue-500' : 'bg-emerald-500/70'}`}
+                                />
                               </button>
                             );
                           })}
                           {localPlans.slice(0, Math.max(2, 8 - Math.min(standaloneLinked.length, 6))).map(plan => {
                             const linked = linkedByLocal.get(plan.id);
                             const isActive = manual.mode === 'planning' && (linked ? activeLinkedId === linked.id : (!activeLinkedId && activeLocalId === plan.id));
+                            const linkedLastViewed = linked ? planning.lastViewedRevisions[linked.id] : undefined;
+                            const linkedHasUpdates = Boolean(linked && linked.revision != null && linkedLastViewed != null && linked.revision > linkedLastViewed);
                             return (
                               <button
                                 type="button"
                                 key={plan.id}
                                 aria-current={isActive ? 'page' : undefined}
+                                title={linked ? `${plan.title} · ${t('Shared plan')}${linked.revision ? ` (sync #${linked.revision})` : ''}${linkedHasUpdates ? ` · ${t('New updates')}` : ''}` : plan.title}
                                 className={`mb-0.5 flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-xs transition-colors hover:bg-sidebar-accent ${isActive ? 'bg-primary/10 text-sidebar-foreground' : 'text-sidebar-muted'}`}
                                 onClick={() => {
                                   if (linked) planning.selectLinkedPlan(workspace.id, linked.id);
@@ -1219,10 +1224,11 @@ export function Sidebar() {
                               >
                                 {linked ? <UsersRound className="h-3.5 w-3.5 shrink-0 text-primary" /> : <FileText className="h-3.5 w-3.5 shrink-0" />}
                                 <span className="min-w-0 flex-1 truncate text-left">{plan.title}</span>
-                                {linked?.revision != null ? (
-                                  <span className="shrink-0 rounded bg-primary/10 px-1 py-px text-[9px] font-medium tabular-nums text-primary">
-                                    v{linked.revision}
-                                  </span>
+                                {linked ? (
+                                  <span
+                                    aria-label={linkedHasUpdates ? t('New updates') : t('Synced')}
+                                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${linkedHasUpdates ? 'bg-blue-500' : 'bg-emerald-500/70'}`}
+                                  />
                                 ) : plan.status === 'ready' ? (
                                   <Check className="h-3 w-3 shrink-0 text-primary" />
                                 ) : null}
