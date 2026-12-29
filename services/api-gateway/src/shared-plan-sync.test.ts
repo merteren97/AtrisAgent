@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import express from 'express';
+import rateLimit from 'express-rate-limit';
 import { AtrisAuthService } from './auth';
 import { executePlanningMcpTool } from './planning-mcp-tools';
 import { installPlanningRoutes } from './planning-routes';
@@ -144,6 +145,7 @@ async function run() {
   const syncService = new SharedPlanSyncService(sqlite, store, auth);
 
   const app = express();
+  app.use(rateLimit({ windowMs: 60_000, limit: 2_000, standardHeaders: false, legacyHeaders: false }));
   app.use(express.json());
   app.use(auth.requireAuth);
   installPlanningRoutes(app, store, {
