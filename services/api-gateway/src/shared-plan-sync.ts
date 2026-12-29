@@ -1,12 +1,19 @@
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
 import type Database from 'better-sqlite3';
 import type { AtrisAuthService } from './auth';
+import { threeWayMergeBoards, type BoardMergeConflict } from './planning-board-edits';
 import {
+  deterministicCollaboratorColor,
   PlanningError,
   validatePlanningBoard,
   type PlanningBoard,
+  type PlanningBoardAuthor,
+  type PlanningBoardSection,
+  type PlanningCollaborator,
   type PlanningFile,
   type PlanningStore,
+  type PlanningSyncMetadata,
 } from './planning-store';
 
 export type SharedPlanRole = 'owner' | 'editor' | 'viewer';
@@ -23,6 +30,10 @@ export interface SharedPlanMemberPreview {
   role?: string;
 }
 
+export interface SharedPlanAssetEntry extends PlanningFile {
+  digest?: string;
+}
+
 export interface SharedCloudPlan {
   id: string;
   title: string;
@@ -33,9 +44,11 @@ export interface SharedCloudPlan {
   markdown: string;
   research: SharedPlanResearchNote[];
   board?: Omit<PlanningBoard, 'planId' | 'updatedAt'> | null;
-  assets?: PlanningFile[];
+  assets?: SharedPlanAssetEntry[];
   memberCount?: number;
   memberPreview?: SharedPlanMemberPreview[];
+  collaborators?: PlanningCollaborator[];
+  sync?: PlanningSyncMetadata;
 }
 
 export interface SharedMirrorSyncResult {
@@ -45,13 +58,27 @@ export interface SharedMirrorSyncResult {
   role: SharedPlanRole;
   mirrorManaged: boolean;
   planFilePath: string | null;
+  downloadedAssets: string[];
+  sync: PlanningSyncMetadata;
 }
 
 export interface SharedPushResult {
   cloud: SharedCloudPlan;
   pushed: boolean;
+  autoMerged?: boolean;
+  mergedNodes?: string[];
+  uploadedAssets?: string[];
   localPlanId: string;
   planFilePath: string | null;
+}
+
+export interface SharedPlanSyncEvent {
+  type: 'connected' | 'plan_updated' | 'sync_state' | 'conflict';
+  sharedPlanId: string;
+  revision?: number;
+  updatedAt?: string;
+  sync?: PlanningSyncMetadata;
+  conflicts?: BoardMergeConflict[];
 }
 
 export interface WorkspacePlanListItem {
@@ -102,16 +129,67 @@ interface SyncStateRow {
   role: string | null;
   title: string | null;
   updated_at: string | null;
+  pending_ops?: number;
+  last_synced_at?: string | null;
+  base_board_json?: string | null;
 }
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_SHARED_ASSET_BYTES = 8 * 1024 * 1024;
+
+function collectBoardAssetPaths(board: Omit<PlanningBoard, 'planId' | 'updatedAt'> | null | undefined): Set<string> {
+  const paths = new Set<string>();
+  if (!board) return paths;
+  if (board.cover?.startsWith('assets/')) paths.add(board.cover);
+  const walk = (sections: PlanningBoardSection[]) => {
+    for (const sec of sections) {
+      if (sec.cover?.startsWith('assets/')) paths.add(sec.cover);
+      for (const item of sec.items ?? []) {
+        for (const m of item.media ?? []) if (m.path?.startsWith('assets/')) paths.add(m.path);
+        for (const a of item.attachments ?? []) if (a.path?.startsWith('assets/')) paths.add(a.path);
+        if (item.compare?.before?.startsWith('assets/')) paths.add(item.compare.before);
+        if (item.compare?.after?.startsWith('assets/')) paths.add(item.compare.after);
+      }
+      if (sec.children) walk(sec.children);
+    }
+  };
+  walk(board.sections ?? []);
+  return paths;
+}
+
+function normalizeCollaborators(plan: SharedCloudPlan): PlanningCollaborator[] | undefined {
+  if (Array.isArray(plan.collaborators) && plan.collaborators.length > 0) {
+    return plan.collaborators.map((c) => ({
+      userId: c.userId,
+      displayName: c.displayName || c.email,
+      email: c.email,
+      avatarUrl: c.avatarUrl ?? null,
+      color: c.color || deterministicCollaboratorColor(c.userId || c.email),
+      role: normalizeRole(c.role),
+    }));
+  }
+  if (!Array.isArray(plan.memberPreview) || !plan.memberPreview.length) return undefined;
+  return plan.memberPreview
+    .filter((m) => typeof m.email === 'string' && m.email.trim())
+    .map((m) => {
+      const email = m.email!.trim();
+      return {
+        userId: email,
+        displayName: m.name?.trim() || email,
+        email,
+        avatarUrl: m.avatarUrl ?? null,
+        color: deterministicCollaboratorColor(email),
+        role: normalizeRole(m.role ?? 'editor'),
+      };
+    });
+}
 
 function normalizeRole(value: unknown): SharedPlanRole {
   return value === 'owner' || value === 'editor' || value === 'viewer' ? value : 'viewer';
 }
 
 function hydrateBoard(plan: SharedCloudPlan): PlanningBoard {
-  return { ...(plan.board || { schemaVersion: 1, sections: [] }), planId: plan.id, updatedAt: plan.updatedAt };
+  return { ...(plan.board || { schemaVersion: 2, sections: [] }), planId: plan.id, updatedAt: plan.updatedAt };
 }
 
 function stripBoardMetadata(board: PlanningBoard): Omit<PlanningBoard, 'planId' | 'updatedAt'> {
@@ -143,6 +221,8 @@ function researchEqual(a: SharedPlanResearchNote[], b: SharedPlanResearchNote[])
 export class SharedPlanSyncService {
   private readonly locks = new Map<string, Promise<unknown>>();
   private readonly bgSyncInFlight = new Set<string>();
+  private readonly eventSubscribers = new Map<string, Set<(event: SharedPlanSyncEvent) => void>>();
+  private readonly eventPollers = new Map<string, ReturnType<typeof setInterval>>();
 
   constructor(
     private readonly sqlite: Database.Database,
@@ -160,6 +240,9 @@ export class SharedPlanSyncService {
         role TEXT,
         title TEXT,
         updated_at TEXT,
+        pending_ops INTEGER NOT NULL DEFAULT 0,
+        last_synced_at TEXT,
+        base_board_json TEXT,
         PRIMARY KEY (user_id, workspace_id, shared_plan_id)
       );
       CREATE INDEX IF NOT EXISTS idx_planning_shared_sync_ws_local
@@ -167,6 +250,169 @@ export class SharedPlanSyncService {
       CREATE INDEX IF NOT EXISTS idx_planning_shared_sync_ws_shared
         ON planning_shared_sync_state(workspace_id, shared_plan_id);
     `);
+    const cols = new Set(
+      (this.sqlite.prepare("PRAGMA table_info('planning_shared_sync_state')").all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    if (!cols.has('pending_ops')) {
+      this.sqlite.exec('ALTER TABLE planning_shared_sync_state ADD COLUMN pending_ops INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!cols.has('last_synced_at')) {
+      this.sqlite.exec('ALTER TABLE planning_shared_sync_state ADD COLUMN last_synced_at TEXT');
+    }
+    if (!cols.has('base_board_json')) {
+      this.sqlite.exec('ALTER TABLE planning_shared_sync_state ADD COLUMN base_board_json TEXT');
+    }
+  }
+
+  emitEvent(userId: string, workspaceId: string, sharedPlanId: string, event: SharedPlanSyncEvent): void {
+    const key = `${userId}:${workspaceId}:${sharedPlanId}`;
+    const listeners = this.eventSubscribers.get(key);
+    if (!listeners?.size) return;
+    for (const listener of listeners) {
+      try {
+        listener(event);
+      } catch {
+        // Ignore broken subscriber callback
+      }
+    }
+  }
+
+  subscribePlanEvents(
+    userId: string,
+    token: string,
+    workspaceId: string,
+    sharedPlanId: string,
+    onEvent: (event: SharedPlanSyncEvent) => void,
+    pollIntervalMs = 2_000,
+  ): () => void {
+    const key = `${userId}:${workspaceId}:${sharedPlanId}`;
+    let listeners = this.eventSubscribers.get(key);
+    if (!listeners) {
+      listeners = new Set();
+      this.eventSubscribers.set(key, listeners);
+    }
+    listeners.add(onEvent);
+
+    if (!this.eventPollers.has(key)) {
+      let polling = false;
+      const timer = setInterval(() => {
+        if (polling) return;
+        polling = true;
+        void (async () => {
+          try {
+            const activeToken = this.auth.getActiveSessionToken(userId) ?? token;
+            if (!activeToken) return;
+            const prevState = this.readSyncState(userId, workspaceId, sharedPlanId);
+            if ((prevState?.pending_ops ?? 0) > 0) {
+              try {
+                const flushed = await this.pushLocalToCloud(userId, activeToken, workspaceId, sharedPlanId);
+                if (flushed.pushed) {
+                  this.emitEvent(userId, workspaceId, sharedPlanId, {
+                    type: 'plan_updated',
+                    sharedPlanId,
+                    revision: flushed.cloud.revision,
+                    updatedAt: flushed.cloud.updatedAt,
+                    sync: this.getSyncMetadata(userId, workspaceId, sharedPlanId),
+                  });
+                }
+                return;
+              } catch (err) {
+                if (err instanceof PlanningError && err.statusCode === 409) {
+                  this.emitEvent(userId, workspaceId, sharedPlanId, {
+                    type: 'conflict',
+                    sharedPlanId,
+                    sync: this.getSyncMetadata(userId, workspaceId, sharedPlanId),
+                    conflicts: (err as PlanningError & { conflicts?: BoardMergeConflict[] }).conflicts,
+                  });
+                }
+                return;
+              }
+            }
+            const cloud = await this.fetchCloudPlan(activeToken, sharedPlanId);
+            if (prevState?.last_synced_revision !== cloud.revision) {
+              const synced = await this.mirrorCloudToLocal(userId, workspaceId, cloud, { token: activeToken });
+              this.emitEvent(userId, workspaceId, sharedPlanId, {
+                type: 'plan_updated',
+                sharedPlanId,
+                revision: synced.revision,
+                updatedAt: cloud.updatedAt,
+                sync: synced.sync,
+              });
+            }
+          } catch {
+            // Transient offline / hub hiccup; retry on next tick
+          } finally {
+            polling = false;
+          }
+        })();
+      }, pollIntervalMs);
+      if (typeof timer === 'object' && timer && 'unref' in timer) {
+        (timer as { unref?: () => void }).unref?.();
+      }
+      this.eventPollers.set(key, timer);
+    }
+
+    return () => {
+      const current = this.eventSubscribers.get(key);
+      if (!current) return;
+      current.delete(onEvent);
+      if (current.size === 0) {
+        this.eventSubscribers.delete(key);
+        const timer = this.eventPollers.get(key);
+        if (timer) {
+          clearInterval(timer);
+          this.eventPollers.delete(key);
+        }
+      }
+    };
+  }
+
+  getSyncMetadata(userId: string, workspaceId: string, sharedPlanId: string): PlanningSyncMetadata {
+    const state = this.readSyncState(userId, workspaceId, sharedPlanId);
+    return {
+      mode: 'auto',
+      lastSyncedAt: state?.last_synced_at ?? state?.updated_at ?? null,
+      serverRevision: state?.last_synced_revision ?? null,
+      pendingOps: state?.pending_ops ?? 0,
+    };
+  }
+
+  incrementPendingOps(userId: string, workspaceId: string, sharedPlanId: string): number {
+    this.sqlite
+      .prepare(
+        'UPDATE planning_shared_sync_state SET pending_ops = COALESCE(pending_ops, 0) + 1 WHERE user_id = ? AND workspace_id = ? AND shared_plan_id = ?',
+      )
+      .run(userId, workspaceId, sharedPlanId);
+    const next = this.readSyncState(userId, workspaceId, sharedPlanId)?.pending_ops ?? 1;
+    this.emitEvent(userId, workspaceId, sharedPlanId, {
+      type: 'sync_state',
+      sharedPlanId,
+      sync: this.getSyncMetadata(userId, workspaceId, sharedPlanId),
+    });
+    return next;
+  }
+
+  /**
+   * Resolve a verified PlanningBoardAuthor from the active authenticated AtrisHub session.
+   * Never trusts client-supplied names or IDs.
+   */
+  resolveActorForMcp(userId?: string, agentModel?: string): PlanningBoardAuthor | undefined {
+    const details = userId
+      ? this.auth.getActiveSession(userId)
+      : this.auth.getLatestActiveSessionDetails();
+    if (!details?.session?.user?.id) return undefined;
+    const user = details.session.user;
+    const name = typeof user.name === 'string' && user.name.trim() ? user.name.trim() : undefined;
+    const email = typeof user.email === 'string' && user.email.trim() ? user.email.trim() : undefined;
+    const avatarUrl = typeof user.avatarUrl === 'string' && user.avatarUrl.trim() ? user.avatarUrl.trim() : null;
+    return {
+      userId: user.id,
+      displayName: name || email || user.id,
+      avatarUrl,
+      ...(agentModel ? { agentModel } : {}),
+    };
   }
 
   private withSyncLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
@@ -207,20 +453,27 @@ export class SharedPlanSyncService {
     role: SharedPlanRole;
     title: string;
     updatedAt: string;
+    pendingOps?: number;
+    lastSyncedAt?: string | null;
+    baseBoardJson?: string | null;
   }): void {
     this.sqlite
       .prepare(
         `INSERT INTO planning_shared_sync_state (
           user_id, workspace_id, shared_plan_id, local_plan_id,
-          mirror_managed, last_synced_revision, role, title, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          mirror_managed, last_synced_revision, role, title, updated_at,
+          pending_ops, last_synced_at, base_board_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(user_id, workspace_id, shared_plan_id) DO UPDATE SET
           local_plan_id = excluded.local_plan_id,
           mirror_managed = excluded.mirror_managed,
           last_synced_revision = excluded.last_synced_revision,
           role = excluded.role,
           title = excluded.title,
-          updated_at = excluded.updated_at`,
+          updated_at = excluded.updated_at,
+          pending_ops = excluded.pending_ops,
+          last_synced_at = excluded.last_synced_at,
+          base_board_json = COALESCE(excluded.base_board_json, planning_shared_sync_state.base_board_json)`,
       )
       .run(
         input.userId,
@@ -232,6 +485,9 @@ export class SharedPlanSyncService {
         input.role,
         input.title,
         input.updatedAt,
+        input.pendingOps ?? 0,
+        input.lastSyncedAt ?? new Date().toISOString(),
+        input.baseBoardJson ?? null,
       );
   }
 
@@ -292,15 +548,97 @@ export class SharedPlanSyncService {
     return plan;
   }
 
+  private async syncRemoteAssetsToLocal(
+    token: string | null,
+    workspaceId: string,
+    sharedPlanId: string,
+    localPlanId: string,
+    remoteAssets: SharedPlanAssetEntry[] | undefined,
+  ): Promise<string[]> {
+    if (!token || !remoteAssets?.length) return [];
+    const downloaded: string[] = [];
+    for (const asset of remoteAssets) {
+      if (!asset?.path?.startsWith('assets/')) continue;
+      let needsDownload = true;
+      try {
+        const existing = this.store.readAssetBytes(workspaceId, localPlanId, asset.path);
+        if (!asset.digest || existing.sha256 === asset.digest.toLowerCase()) {
+          needsDownload = false;
+        }
+      } catch {
+        needsDownload = true;
+      }
+      if (!needsDownload) continue;
+      try {
+        const response = await this.auth.planningShareAsset(token, sharedPlanId, asset.path);
+        if (!response.ok) continue;
+        const bytes = Buffer.from(await response.arrayBuffer());
+        if (!bytes.length || bytes.length > MAX_SHARED_ASSET_BYTES) continue;
+        this.store.importAssetBuffer(workspaceId, localPlanId, {
+          filename: path.basename(asset.path),
+          exactPath: asset.path,
+          mimeType: asset.mimeType,
+          bytes,
+          overwriteIfSameOrExact: true,
+        });
+        downloaded.push(asset.path);
+      } catch {
+        // Best-effort asset blob download; never break text/board mirror sync
+      }
+    }
+    return downloaded;
+  }
+
+  private async uploadMissingAssetsToCloud(
+    token: string,
+    workspaceId: string,
+    sharedPlanId: string,
+    localPlanId: string,
+    remoteAssets: SharedPlanAssetEntry[] | undefined,
+    localBoard: Omit<PlanningBoard, 'planId' | 'updatedAt'> | null | undefined,
+  ): Promise<string[]> {
+    const remoteByPath = new Map<string, string | undefined>();
+    for (const asset of remoteAssets ?? []) {
+      if (asset?.path) remoteByPath.set(asset.path, asset.digest?.toLowerCase());
+    }
+    const candidatePaths = new Set<string>(collectBoardAssetPaths(localBoard));
+    try {
+      for (const file of this.store.listFiles(workspaceId, localPlanId)) {
+        if (file.path.startsWith('assets/')) candidatePaths.add(file.path);
+      }
+    } catch {
+      // Ignore listing error
+    }
+    const uploaded: string[] = [];
+    for (const assetPath of candidatePaths) {
+      try {
+        const { bytes, sha256 } = this.store.readAssetBytes(workspaceId, localPlanId, assetPath);
+        if (!bytes.length || bytes.length > MAX_SHARED_ASSET_BYTES) continue;
+        if (remoteByPath.has(assetPath)) {
+          const remoteDigest = remoteByPath.get(assetPath);
+          if (!remoteDigest || remoteDigest === sha256) continue;
+        }
+        const res = await this.auth.planningShareAsset(token, sharedPlanId, assetPath, bytes);
+        if (res.ok || res.status === 201 || res.status === 200) {
+          uploaded.push(assetPath);
+          remoteByPath.set(assetPath, sha256);
+        }
+      } catch {
+        // Continue uploading remaining eligible assets
+      }
+    }
+    return uploaded;
+  }
+
   /**
    * Ensure a local mirror plan exists on disk for the linked shared plan and
-   * write the cloud plan's latest markdown, research notes, and board to disk.
+   * write the cloud plan's latest markdown, research notes, board, and sha256 assets to disk.
    */
   async mirrorCloudToLocal(
     userId: string,
     workspaceId: string,
     plan: SharedCloudPlan,
-    options?: { force?: boolean },
+    options?: { force?: boolean; token?: string },
   ): Promise<SharedMirrorSyncResult> {
     return this.withSyncLock(`${workspaceId}:${plan.id}`, async () => {
       const link = this.findLinkByUser(userId, workspaceId, plan.id);
@@ -339,21 +677,39 @@ export class SharedPlanSyncService {
       }
 
       const targetLocalId = localPlanId;
+      const syncToken = options?.token ?? this.auth.getActiveSessionToken(userId);
+      const downloadedAssets = await this.syncRemoteAssetsToLocal(
+        syncToken,
+        workspaceId,
+        plan.id,
+        targetLocalId,
+        plan.assets,
+      );
+
+      const syncedAt = new Date().toISOString();
+      const pendingOps = options?.force === true ? 0 : (state?.pending_ops ?? 0);
+      const syncMeta: PlanningSyncMetadata = {
+        mode: 'auto',
+        lastSyncedAt: syncedAt,
+        serverRevision: plan.revision,
+        pendingOps,
+      };
+      const collaborators = normalizeCollaborators(plan);
+
       await this.store.withPlanLock(workspaceId, targetLocalId, () => {
         const meta = this.store.get(workspaceId, targetLocalId);
-        const needsMetadataUpdate = meta.title !== plan.title || meta.status !== plan.status;
         const revisionChanged =
           options?.force === true
           || state?.last_synced_revision === null
           || state?.last_synced_revision === undefined
           || state.last_synced_revision !== plan.revision;
 
-        if (needsMetadataUpdate) {
-          this.store.update(workspaceId, targetLocalId, {
-            title: plan.title,
-            status: plan.status,
-          });
-        }
+        this.store.update(workspaceId, targetLocalId, {
+          ...(meta.title !== plan.title ? { title: plan.title } : {}),
+          ...(meta.status !== plan.status ? { status: plan.status } : {}),
+          ...(collaborators ? { collaborators } : {}),
+          sync: syncMeta,
+        });
 
         // Sync plan.md: overwrite existing file only when cloud revision advanced (or forced);
         // when revision is unchanged, only materialize if missing so unpushed local edits are never reverted by polling.
@@ -416,8 +772,9 @@ export class SharedPlanSyncService {
             this.store.writeBoard(workspaceId, targetLocalId, {
               board: {
                 ...plan.board,
+                schemaVersion: plan.board.schemaVersion ?? 2,
                 planId: targetLocalId,
-                updatedAt: plan.updatedAt || new Date().toISOString(),
+                updatedAt: plan.updatedAt || syncedAt,
               },
               expectedRevision: localBoardVersion?.revision ?? null,
               source: 'shared_sync',
@@ -436,7 +793,10 @@ export class SharedPlanSyncService {
         lastSyncedRevision: plan.revision,
         role: plan.role,
         title: plan.title,
-        updatedAt: plan.updatedAt || new Date().toISOString(),
+        updatedAt: plan.updatedAt || syncedAt,
+        pendingOps,
+        lastSyncedAt: syncedAt,
+        baseBoardJson: plan.board ? JSON.stringify(plan.board) : null,
       });
 
       return {
@@ -446,12 +806,16 @@ export class SharedPlanSyncService {
         role: plan.role,
         mirrorManaged,
         planFilePath: this.store.resolvePlanFilePath(workspaceId, targetLocalId, 'plan.md'),
+        downloadedAssets,
+        sync: syncMeta,
       };
     });
   }
 
   /**
-   * Push local mirror changes (e.g., from PlanningChat or MCP tools) back to AtrisHub.
+   * Push local mirror changes (e.g., from PlanningChat, MCP tools, or offline queue) back to AtrisHub.
+   * Automatically uploads missing referenced local assets and attempts section/item-level 3-way merge
+   * when the cloud revision advanced concurrently.
    */
   async pushLocalToCloud(
     userId: string,
@@ -460,6 +824,7 @@ export class SharedPlanSyncService {
     sharedPlanId: string,
     explicitLocalPlanId?: string | null,
     expectedSharedRevision?: number | null,
+    options?: { forceOverwrite?: boolean },
   ): Promise<SharedPushResult> {
     return this.withSyncLock(`${workspaceId}:${sharedPlanId}`, async () => {
       const cloud = await this.fetchCloudPlan(token, sharedPlanId);
@@ -468,14 +833,6 @@ export class SharedPlanSyncService {
       }
       const link = this.findLinkByUser(userId, workspaceId, sharedPlanId);
       const state = this.readSyncState(userId, workspaceId, sharedPlanId);
-      const baseExpectedRev = expectedSharedRevision ?? state?.last_synced_revision ?? null;
-      if (baseExpectedRev != null && cloud.revision !== baseExpectedRev) {
-        throw new PlanningError(
-          `The shared plan changed remotely (local mirror v${baseExpectedRev}, cloud v${cloud.revision}). Sync the latest revision before pushing.`,
-          409,
-          'REVISION_CONFLICT',
-        );
-      }
       const localPlanId = explicitLocalPlanId || link?.local_plan_id || state?.local_plan_id;
       if (!localPlanId) {
         throw new PlanningError('No local mirror is linked to this shared plan.', 404, 'LOCAL_MIRROR_MISSING');
@@ -496,18 +853,103 @@ export class SharedPlanSyncService {
         }
       }
       const localBoardVersion = this.store.readBoard(workspaceId, localPlanId);
-      const localPortableBoard = localBoardVersion ? stripBoardMetadata(localBoardVersion.board) : cloud.board;
+      let localPortableBoard = localBoardVersion ? stripBoardMetadata(localBoardVersion.board) : cloud.board;
       const nextTitle = localMeta.title || cloud.title;
       const nextStatus = localMeta.status || cloud.status;
+      let nextMarkdown = localPlanDoc.content;
+      let nextResearch = localResearch;
+      let autoMerged = false;
+      let mergedNodes: string[] | undefined;
+
+      const baseExpectedRev = expectedSharedRevision ?? state?.last_synced_revision ?? null;
+      if (!options?.forceOverwrite && baseExpectedRev != null && cloud.revision !== baseExpectedRev) {
+        // Attempt section/item-level 3-way merge when we have a stored base board snapshot
+        // and plan.md / research did not diverge with conflicting remote text edits.
+        let baseBoardPortable: Omit<PlanningBoard, 'planId' | 'updatedAt'> | null = null;
+        if (state?.base_board_json) {
+          try {
+            baseBoardPortable = JSON.parse(state.base_board_json) as Omit<PlanningBoard, 'planId' | 'updatedAt'>;
+          } catch {
+            baseBoardPortable = null;
+          }
+        }
+        const markdownDiverged = localPlanDoc.content !== cloud.markdown;
+        const researchDiverged = !researchEqual(localResearch, cloud.research ?? []);
+        if (baseBoardPortable && localBoardVersion && cloud.board && !markdownDiverged && !researchDiverged) {
+          const baseFull: PlanningBoard = { ...baseBoardPortable, planId: localPlanId, updatedAt: '' };
+          const remoteFull: PlanningBoard = { ...cloud.board, planId: localPlanId, updatedAt: cloud.updatedAt };
+          const mergeResult = threeWayMergeBoards(baseFull, localBoardVersion.board, remoteFull);
+          if (mergeResult.ok) {
+            const savedMerged = this.store.writeBoard(workspaceId, localPlanId, {
+              board: mergeResult.board,
+              expectedRevision: localBoardVersion.revision,
+              source: 'shared_3way_merge',
+              summary: `Auto-merged with cloud v${cloud.revision}`,
+            });
+            localPortableBoard = stripBoardMetadata(savedMerged.board);
+            nextMarkdown = cloud.markdown;
+            nextResearch = cloud.research ?? [];
+            autoMerged = true;
+            mergedNodes = mergeResult.mergedNodes;
+          } else {
+            const err = Object.assign(
+              new PlanningError(
+                `The shared plan changed remotely (local mirror v${baseExpectedRev}, cloud v${cloud.revision}). Review conflicts before syncing.`,
+                409,
+                'REVISION_CONFLICT',
+              ),
+              {
+                conflicts: mergeResult.conflicts,
+                serverRevision: cloud.revision,
+                localRevision: baseExpectedRev,
+              },
+            );
+            throw err;
+          }
+        } else {
+          const conflicts: BoardMergeConflict[] = [
+            {
+              target: 'board',
+              reason: markdownDiverged
+                ? `plan.md changed remotely (v${baseExpectedRev} → v${cloud.revision}).`
+                : `Shared plan changed remotely (v${baseExpectedRev} → v${cloud.revision}).`,
+            },
+          ];
+          const err = Object.assign(
+            new PlanningError(
+              `The shared plan changed remotely (local mirror v${baseExpectedRev}, cloud v${cloud.revision}). Sync the latest revision before pushing.`,
+              409,
+              'REVISION_CONFLICT',
+            ),
+            {
+              conflicts,
+              serverRevision: cloud.revision,
+              localRevision: baseExpectedRev,
+            },
+          );
+          throw err;
+        }
+      }
+
+      // Upload any missing referenced/local assets before saving board to AtrisHub
+      const uploadedAssets = await this.uploadMissingAssetsToCloud(
+        token,
+        workspaceId,
+        sharedPlanId,
+        localPlanId,
+        cloud.assets,
+        localPortableBoard,
+      );
 
       const changed =
         nextTitle !== cloud.title
         || nextStatus !== cloud.status
-        || localPlanDoc.content !== cloud.markdown
-        || !researchEqual(localResearch, cloud.research ?? [])
+        || nextMarkdown !== cloud.markdown
+        || !researchEqual(nextResearch, cloud.research ?? [])
         || !boardsEqual(localPortableBoard, cloud.board);
 
       const planFilePath = this.store.resolvePlanFilePath(workspaceId, localPlanId, 'plan.md');
+      const syncedAt = new Date().toISOString();
       if (!changed) {
         this.upsertSyncState({
           userId,
@@ -519,16 +961,22 @@ export class SharedPlanSyncService {
           role: cloud.role,
           title: cloud.title,
           updatedAt: cloud.updatedAt,
+          pendingOps: 0,
+          lastSyncedAt: syncedAt,
+          baseBoardJson: cloud.board ? JSON.stringify(cloud.board) : null,
         });
-        return { cloud, pushed: false, localPlanId, planFilePath };
+        this.store.update(workspaceId, localPlanId, {
+          sync: { mode: 'auto', lastSyncedAt: syncedAt, serverRevision: cloud.revision, pendingOps: 0 },
+        });
+        return { cloud, pushed: false, uploadedAssets, localPlanId, planFilePath };
       }
 
       const payload = JSON.stringify({
         operationId: randomUUID(),
         title: nextTitle,
         status: nextStatus,
-        markdown: localPlanDoc.content,
-        research: localResearch,
+        markdown: nextMarkdown,
+        research: nextResearch,
         ...(localPortableBoard ? { board: localPortableBoard } : {}),
       });
       const result = await this.auth.planningShare(
@@ -555,11 +1003,12 @@ export class SharedPlanSyncService {
         ...cloud,
         title: nextTitle,
         status: nextStatus,
-        markdown: localPlanDoc.content,
-        research: localResearch,
+        markdown: nextMarkdown,
+        research: nextResearch,
         ...(localPortableBoard ? { board: localPortableBoard } : {}),
         revision,
         updatedAt,
+        sync: { mode: 'auto', lastSyncedAt: updatedAt, serverRevision: revision, pendingOps: 0 },
       };
       this.upsertSyncState({
         userId,
@@ -571,8 +1020,29 @@ export class SharedPlanSyncService {
         role: cloud.role,
         title: nextTitle,
         updatedAt,
+        pendingOps: 0,
+        lastSyncedAt: updatedAt,
+        baseBoardJson: localPortableBoard ? JSON.stringify(localPortableBoard) : null,
       });
-      return { cloud: updatedCloud, pushed: true, localPlanId, planFilePath };
+      this.store.update(workspaceId, localPlanId, {
+        sync: { mode: 'auto', lastSyncedAt: updatedAt, serverRevision: revision, pendingOps: 0 },
+      });
+      this.emitEvent(userId, workspaceId, sharedPlanId, {
+        type: 'plan_updated',
+        sharedPlanId,
+        revision,
+        updatedAt,
+        sync: updatedCloud.sync,
+      });
+      return {
+        cloud: updatedCloud,
+        pushed: true,
+        autoMerged,
+        ...(mergedNodes ? { mergedNodes } : {}),
+        uploadedAssets,
+        localPlanId,
+        planFilePath,
+      };
     });
   }
 
@@ -902,23 +1372,63 @@ export class SharedPlanSyncService {
 
   /**
    * Push an MCP write on a shared plan's local mirror immediately back to AtrisHub.
+   * When offline/unavailable, queues the change in pendingOps so it auto-syncs on reconnect.
    */
   async syncAfterMcpWrite(
     workspaceId: string,
     target: Extract<ResolvedMcpPlanTarget, { kind: 'shared' }>,
-  ): Promise<{ sharedRevision: number }> {
+  ): Promise<{ sharedRevision: number | null; queuedOffline?: boolean; pendingOps?: number; autoMerged?: boolean }> {
     const token = this.auth.getActiveSessionToken(target.userId);
     if (!token) {
-      throw new PlanningError('Reconnect to AtrisHub to save changes to this shared plan.', 503, 'SHARING_UNAVAILABLE');
+      const pendingOps = this.incrementPendingOps(target.userId, workspaceId, target.sharedPlanId);
+      return { sharedRevision: target.sharedRevision, queuedOffline: true, pendingOps };
     }
-    const result = await this.pushLocalToCloud(
-      target.userId,
-      token,
-      workspaceId,
-      target.sharedPlanId,
-      target.localPlanId,
-      target.sharedRevision,
-    );
-    return { sharedRevision: result.cloud.revision };
+    try {
+      const result = await this.pushLocalToCloud(
+        target.userId,
+        token,
+        workspaceId,
+        target.sharedPlanId,
+        target.localPlanId,
+        target.sharedRevision,
+      );
+      return { sharedRevision: result.cloud.revision, autoMerged: result.autoMerged };
+    } catch (error) {
+      if (error instanceof PlanningError && error.statusCode >= 500) {
+        const pendingOps = this.incrementPendingOps(target.userId, workspaceId, target.sharedPlanId);
+        return { sharedRevision: target.sharedRevision, queuedOffline: true, pendingOps };
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Upload a newly attached local asset to AtrisHub (or queue offline if disconnected).
+   */
+  async syncAttachedAsset(
+    workspaceId: string,
+    target: Extract<ResolvedMcpPlanTarget, { kind: 'shared' }>,
+    assetPath: string,
+    bytes: Buffer,
+  ): Promise<{ synced: boolean; pendingOps: number }> {
+    const token = this.auth.getActiveSessionToken(target.userId);
+    if (!token) {
+      const pendingOps = this.incrementPendingOps(target.userId, workspaceId, target.sharedPlanId);
+      return { synced: false, pendingOps };
+    }
+    try {
+      const response = await this.auth.planningShareAsset(token, target.sharedPlanId, assetPath, bytes);
+      if (response.ok || response.status === 200 || response.status === 201) {
+        return { synced: true, pendingOps: this.getSyncMetadata(target.userId, workspaceId, target.sharedPlanId).pendingOps };
+      }
+      if (response.status >= 500) {
+        const pendingOps = this.incrementPendingOps(target.userId, workspaceId, target.sharedPlanId);
+        return { synced: false, pendingOps };
+      }
+      return { synced: false, pendingOps: this.getSyncMetadata(target.userId, workspaceId, target.sharedPlanId).pendingOps };
+    } catch {
+      const pendingOps = this.incrementPendingOps(target.userId, workspaceId, target.sharedPlanId);
+      return { synced: false, pendingOps };
+    }
   }
 }

@@ -109,9 +109,9 @@ const requests = [
 const readable = new Set([
   'workspace_read_range','workspace_file_info','workspace_list_files','workspace_search','workspace_read_file','workspace_read_files','workspace_tree',
   'agent_status','agent_result','agent_list','agent_questions','agent_list_models',
-  'asset_list','plan_validate','plan_list','plan_read','board_read','plan_history_list','mission_status',
+  'asset_list','plan_validate','plan_list','plan_read','board_read','plan_history_list','plan_timeline_list','mission_status',
 ]);
-const edits = new Set(['workspace_write_file','workspace_apply_patch','plan_create','plan_patch','board_edit','asset_import']);
+const edits = new Set(['workspace_write_file','workspace_apply_patch','plan_create','plan_patch','board_edit','plan_attach_asset','asset_import']);
 const tools = [
   tool('chat_history','Read shared messages in order. Pass the last seq as after. Check during work for new instructions.',{after:{type:'integer',minimum:0}},[]),
   tool('chat_send','Send progress updates, tool summaries, and your final answer back to the user in the AtrisAgent chat window. Always call chat_send to report results after completing requested work. Reuse operationId on retries.',{text:str,operationId:str}),

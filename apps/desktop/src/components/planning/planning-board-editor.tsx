@@ -4,7 +4,7 @@ import { Button } from '@/components/ui/button';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
 import { MarkdownContent } from '@/components/chat/markdown-content';
-import { documentKey, usePlanningStore, type PlanningBoardItem, type PlanningBoardSection, type PlanningBoardStatus, type PlanningFile } from '@/stores/planning-store';
+import { documentKey, usePlanningStore, type PlanningBoardItem, type PlanningBoardItemMeta, type PlanningBoardSection, type PlanningBoardStatus, type PlanningBoardVerdict, type PlanningFile } from '@/stores/planning-store';
 import { useI18n } from '@/stores/language-store';
 import { boardKinds, boardStatuses } from './planning-board-model';
 import { PlanningMedia } from './planning-media';
@@ -168,8 +168,21 @@ export function ItemEditor({ item, workspaceId, planId, files, onChange, onFiles
   const assets = files.filter(file => file.path.startsWith('assets/')), images = assets.filter(file => file.mimeType.startsWith('image/'));
   const [compare, setCompare] = useState(comparisonDraft || { before: item.compare?.before || '', after: item.compare?.after || '' });
   const [previewBody, setPreviewBody] = useState(false);
+  const [tagsDraft, setTagsDraft] = useState((item.meta?.tags || []).join(', '));
+  useEffect(() => { setTagsDraft((item.meta?.tags || []).join(', ')); }, [item.id, item.meta?.tags?.join(',')]);
   useEffect(() => { setCompare(item.compare ? { before: item.compare.before, after: item.compare.after } : comparisonDraft || { before: '', after: '' }); }, [item.id, item.compare?.before, item.compare?.after]);
   const galleryOptions = assets.filter(file => !item.media?.some(media => media.path === file.path)).map(file => ({ value: file.path, label: file.path }));
+  const attachmentOptions = assets.filter(file => !item.attachments?.some(att => att.path === file.path)).map(file => ({ value: file.path, label: file.path }));
+  const updateMeta = (patch: Partial<PlanningBoardItemMeta>) => {
+    const next: PlanningBoardItemMeta = { ...item.meta, ...patch };
+    for (const key of Object.keys(next) as Array<keyof PlanningBoardItemMeta>) {
+      const val = next[key];
+      if (val === undefined || val === '' || (Array.isArray(val) && val.length === 0)) {
+        delete next[key];
+      }
+    }
+    onChange({ meta: Object.keys(next).length ? next : undefined });
+  };
   return <div className="space-y-5 rounded-xl border border-primary/20 bg-card p-5">
     <label className="grid gap-1.5 text-xs font-medium">{t('Title')}<Input aria-label={t('Item title')} value={item.title} maxLength={200} onChange={event => onChange({ title: event.target.value })} /></label>
     <StatusSelect value={item.status} onChange={status => onChange({ status })} />
@@ -188,6 +201,87 @@ export function ItemEditor({ item, workspaceId, planId, files, onChange, onFiles
     </div>
     <label className="grid gap-1.5 text-xs font-medium">{t('Prompt / next iteration')}<DebouncedTextarea key={`${item.id}:prompt`} aria-label={t('Item prompt')} value={item.prompt || ''} rows={3} onCommit={next => onChange({ prompt: next || undefined })} className={textClass} /></label>
     <label className="grid gap-1.5 text-xs font-medium">{t('Source URL')}<Input aria-label={t('Item source')} value={item.source || ''} onChange={event => onChange({ source: event.target.value || undefined })} placeholder="https://…" /></label>
+    <section className="space-y-3 rounded-lg border border-border/70 bg-muted/10 p-3.5">
+      <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">{t('Update metadata')}</h3>
+      <div className="grid gap-3 @min-[550px]/board:grid-cols-2">
+        <label className="grid gap-1.5 text-xs font-medium">
+          {t('Commit')}
+          <Input aria-label={t('Commit reference')} value={item.meta?.commitRef || ''} maxLength={80} placeholder="e.g. a1b2c3d" className="font-mono text-xs" onChange={event => updateMeta({ commitRef: event.target.value.trim() || undefined })} />
+        </label>
+        <label className="grid gap-1.5 text-xs font-medium">
+          {t('Branch')}
+          <Input aria-label={t('Branch name')} value={item.meta?.branch || ''} maxLength={120} placeholder="e.g. feat/timeline" className="font-mono text-xs" onChange={event => updateMeta({ branch: event.target.value.trim() || undefined })} />
+        </label>
+      </div>
+      <div className="grid gap-3 @min-[550px]/board:grid-cols-2">
+        <label className="grid gap-1.5 text-xs font-medium">
+          {t('Test summary')}
+          <Input aria-label={t('Test summary')} value={item.meta?.testSummary || ''} maxLength={200} placeholder={t('e.g. 24 passed, 0 failed')} onChange={event => updateMeta({ testSummary: event.target.value || undefined })} />
+        </label>
+        <SelectDropdown
+          label={t('Verdict')}
+          ariaLabel={t('Update verdict')}
+          value={item.meta?.verdict || ''}
+          placeholder={t('None')}
+          options={[
+            { value: '', label: t('None') },
+            { value: 'pass', label: t('Pass') },
+            { value: 'warn', label: t('Warn') },
+            { value: 'fail', label: t('Fail') },
+            { value: 'info', label: t('Info') },
+          ]}
+          onChange={next => updateMeta({ verdict: (next || undefined) as PlanningBoardVerdict | undefined })}
+        />
+      </div>
+      <label className="grid gap-1.5 text-xs font-medium">
+        {t('Tags (comma-separated)')}
+        <Input
+          aria-label={t('Tags')}
+          value={tagsDraft}
+          placeholder={t('e.g. ui, backend, release')}
+          onChange={event => {
+            const raw = event.target.value;
+            setTagsDraft(raw);
+            const parsed = raw.split(',').map(s => s.trim()).filter(Boolean);
+            updateMeta({ tags: parsed.length ? parsed : undefined });
+          }}
+        />
+      </label>
+    </section>
+    <section>
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-sm font-semibold">{t('Timeline attachments')}</h3>
+        <button type="button" onClick={onFiles} className="text-xs text-primary underline-offset-4 hover:underline">{t('Upload files')}</button>
+      </div>
+      <SelectDropdown
+        ariaLabel={t('Add attachment file')}
+        value=""
+        placeholder={t('Attach a file from assets/…')}
+        options={attachmentOptions}
+        onChange={next => {
+          if (!next) return;
+          const id = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `att-${Date.now()}`;
+          onChange({ attachments: [...(item.attachments || []), { id, path: next }] });
+        }}
+      />
+      {item.attachments?.map((att, index) => (
+        <div key={att.id || att.path} className="mt-3 rounded-lg border border-border p-3">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <span className="truncate font-mono text-[11px] text-muted-foreground" title={att.path}>{att.path}</span>
+            <button type="button" className="shrink-0 text-xs text-destructive" onClick={() => onChange({ attachments: item.attachments?.filter((_, i) => i !== index) })}>{t('Remove')}</button>
+          </div>
+          <label className="grid gap-1.5 text-xs">
+            {t('Caption')}
+            <Input
+              aria-label={t('Caption for {path}', { path: att.path })}
+              value={att.caption || ''}
+              placeholder={t('Describe this screenshot or artifact…')}
+              onChange={event => onChange({ attachments: item.attachments?.map((entry, i) => i === index ? { ...entry, caption: event.target.value || undefined } : entry) })}
+            />
+          </label>
+        </div>
+      ))}
+    </section>
     <section><div className="mb-3 flex flex-wrap items-center justify-between gap-2"><h3 className="text-sm font-semibold">{t('Media gallery')}</h3><button type="button" onClick={onFiles} className="text-xs text-primary underline-offset-4 hover:underline">{t('Upload files')}</button></div>
       <SelectDropdown ariaLabel={t('Add gallery file')} value="" placeholder={t('Link a file…')} options={galleryOptions} onChange={next => { if (next) onChange({ media: [...(item.media || []), { path: next }] }); }} />
       {item.media?.map((media, index) => <div key={media.path} className="mt-3 rounded-lg border border-border p-3"><PlanningMedia workspaceId={workspaceId} planId={planId} path={media.path} label={media.label} alt={media.alt} /><label className="grid gap-1.5 text-xs">{t('Alt text')}<Input aria-label={t('Alt text for {path}', { path: media.path })} value={media.alt || ''} onChange={event => onChange({ media: item.media?.map((entry, i) => i === index ? { ...entry, alt: event.target.value } : entry) })} /></label><button type="button" className="mt-3 text-xs text-destructive" onClick={() => onChange({ media: item.media?.filter((_, i) => i !== index) })}>{t('Remove from gallery')}</button></div>)}

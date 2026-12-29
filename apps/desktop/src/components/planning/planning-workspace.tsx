@@ -6,6 +6,7 @@ import {
   ArrowRight,
   BookOpen,
   Check,
+  Clock,
   FileText,
   FolderPlus,
   History,
@@ -55,6 +56,7 @@ import {
   type DocumentVersion,
   type PlanExecutionRecord,
   type PlanSyncState,
+  type PlanningBoard,
   type PlanningBoardVersion,
   type PlanningCoverFit,
   type PlanningDocument,
@@ -66,6 +68,7 @@ import { PlanningBoardView } from './planning-board';
 import { PlanningChat } from './planning-chat';
 import { PlanningFilesDialog } from './planning-files-dialog';
 import { PlanningHistoryPanel } from './planning-history-panel';
+import { PlanningActivityTimeline } from './planning-timeline';
 import { ShareTriggerButton, UserAvatar, type SharedPlanSummary } from './planning-sharing';
 import { LinkedPlanningEditor } from './linked-planning-editor';
 import { useI18n } from '@/stores/language-store';
@@ -139,7 +142,8 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
 
   const locationKey = documentKey(workspaceId, planId || '', 'location');
   const savedLocation = store.locations[locationKey];
-  const [view, setView] = useState<'board' | 'document' | 'history'>(savedLocation?.view || 'board');
+  const [view, setView] = useState<'board' | 'document' | 'timeline' | 'history'>(savedLocation?.view || 'board');
+  const [liveBoard, setLiveBoard] = useState<PlanningBoard | null>(null);
   const [assistantUpdatedPath, setAssistantUpdatedPath] = useState<string | null>(null);
   const [filesOpen, setFilesOpen] = useState(false);
   const [documentPath, setDocumentPath] = useState(savedLocation?.documentPath || 'plan.md');
@@ -219,6 +223,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
       setExecutions([]);
       setLivePlanRevision(null);
       setLiveBoardRevision(null);
+      setLiveBoard(null);
       return;
     }
     const base = planApi(workspaceId, planId);
@@ -228,6 +233,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
       apiRequest<PlanningBoardVersion | null>(boardApi(workspaceId, planId)).catch(() => null),
     ]);
     if (selection.current !== planId || request !== executionRequest.current) return;
+    if (boardRes?.board) setLiveBoard(boardRes.board);
     if (execRes && Array.isArray(execRes.executions)) setExecutions(execRes.executions);
     if (docRes) setLivePlanRevision(docRes.revision);
     if (boardRes) setLiveBoardRevision(boardRes.revision);
@@ -1448,6 +1454,18 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                   </Button>
                   <Button
                     size="sm"
+                    variant={view === 'timeline' ? 'secondary' : 'ghost'}
+                    className="h-7 gap-1 px-2.5 text-xs"
+                    onClick={() => {
+                      setView('timeline');
+                      void loadExecutionsAndRevisions();
+                    }}
+                  >
+                    <Clock className="h-3 w-3" />
+                    <span className="hidden sm:inline">{t('Timeline')}</span>
+                  </Button>
+                  <Button
+                    size="sm"
                     variant={filesOpen ? 'secondary' : 'ghost'}
                     className="h-7 px-2.5 text-xs"
                     onClick={() => setFilesOpen(true)}
@@ -1651,6 +1669,7 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                   planId={plan.id}
                   workspacePath={workspace?.path}
                   planTitle={plan.title}
+                  collaborators={plan.collaborators}
                   visible={view === 'board'}
                   files={files}
                   refreshKey={refreshKey}
@@ -1692,6 +1711,21 @@ function PlanningWorkspaceContent({ workspaceId }: { workspaceId: string }) {
                     void loadExecutionsAndRevisions();
                   }}
                 />
+              )}
+              {view === 'timeline' && (
+                <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
+                  <PlanningActivityTimeline
+                    workspaceId={workspaceId}
+                    planId={plan.id}
+                    workspacePath={workspace?.path}
+                    board={liveBoard}
+                    collaborators={plan.collaborators}
+                    onOpenSectionItem={(sectionPath, itemId) => {
+                      store.setLocation(locationKey, { path: sectionPath, itemId });
+                      setView('board');
+                    }}
+                  />
+                </div>
               )}
               {view === 'history' && (
                 <PlanningHistoryPanel

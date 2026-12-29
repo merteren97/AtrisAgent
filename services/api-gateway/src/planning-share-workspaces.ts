@@ -78,7 +78,16 @@ function documentPath(req: Request) {
 }
 
 function sendProblem(res: Response, error: unknown) {
-  if (error instanceof PlanningError) return res.status(error.statusCode).json({ code: error.code, error: error.message });
+  if (error instanceof PlanningError) {
+    const extra = error as PlanningError & { conflicts?: unknown; serverRevision?: number; localRevision?: number };
+    return res.status(error.statusCode).json({
+      code: error.code,
+      error: error.message,
+      ...(extra.conflicts ? { conflicts: extra.conflicts } : {}),
+      ...(extra.serverRevision !== undefined ? { serverRevision: extra.serverRevision } : {}),
+      ...(extra.localRevision !== undefined ? { localRevision: extra.localRevision } : {}),
+    });
+  }
   return res.status(503).json({ code: 'SHARING_UNAVAILABLE', error: 'Could not reach AtrisHub.' });
 }
 
@@ -445,42 +454,92 @@ export function installPlanningShareWorkspaceRoutes(
     });
     return res.status(result.duplicate ? 200 : input.target === 'manual' ? 201 : 202).json(result);
   }));
+  app.get(root + '/:planId/events', (req, res) => {
+    try {
+      const { userId, token, workspaceId } = scope(req);
+      const id = planId(req);
+      if (!linked.get(userId, workspaceId, id)) {
+        return void sendProblem(res, new PlanningError('Link this shared plan to the workspace first.', 404));
+      }
+      if (!syncService) {
+        return void sendProblem(res, new PlanningError('Live sync stream is not configured.', 503));
+      }
+      res.set({
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache, no-store, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      res.flushHeaders?.();
+      const writeEvent = (payload: unknown) => {
+        if (!res.writableEnded) {
+          res.write(`data: ${JSON.stringify(payload)}\n\n`);
+        }
+      };
+      writeEvent({
+        type: 'connected',
+        sharedPlanId: id,
+        sync: syncService.getSyncMetadata(userId, workspaceId, id),
+      });
+      const unsubscribe = syncService.subscribePlanEvents(userId, token, workspaceId, id, writeEvent);
+      const ping = setInterval(() => {
+        if (!res.writableEnded) res.write(': ping\n\n');
+      }, 20_000);
+      req.on('close', () => {
+        clearInterval(ping);
+        unsubscribe();
+      });
+    } catch (error) {
+      sendProblem(res, error);
+    }
+  });
   app.post(root + '/:planId/sync-local', route(async (req, res) => {
     if (!syncService) return problem(503, 'Local mirror sync is not configured.');
     const { userId, token, workspaceId } = scope(req);
     const id = planId(req);
     if (!linked.get(userId, workspaceId, id)) return problem(404, 'Link this shared plan to the workspace first.');
     const direction = req.body?.direction === 'push' ? 'push' : 'pull';
+    const forceOverwrite = req.body?.forceOverwrite === true;
     if (direction === 'push') {
-      const result = await syncService.pushLocalToCloud(userId, token, workspaceId, id);
+      const result = await syncService.pushLocalToCloud(userId, token, workspaceId, id, undefined, undefined, {
+        forceOverwrite,
+      });
       return res.json({
         direction: 'push',
         pushed: result.pushed,
+        autoMerged: Boolean(result.autoMerged),
+        ...(result.mergedNodes ? { mergedNodes: result.mergedNodes } : {}),
+        ...(result.uploadedAssets ? { uploadedAssets: result.uploadedAssets } : {}),
         revision: result.cloud.revision,
         localPlanId: result.localPlanId,
         planFilePath: result.planFilePath,
+        sync: syncService.getSyncMetadata(userId, workspaceId, id),
         plan: { ...result.cloud, localPlanId: result.localPlanId, planFilePath: result.planFilePath },
       });
     }
     const plan = await fetchPlan(auth, token, id);
-    const synced = await syncService.mirrorCloudToLocal(userId, workspaceId, plan, { force: true });
+    const synced = await syncService.mirrorCloudToLocal(userId, workspaceId, plan, { force: true, token });
     return res.json({
       direction: 'pull',
       revision: synced.revision,
       localPlanId: synced.localPlanId,
       planFilePath: synced.planFilePath,
-      plan: { ...plan, localPlanId: synced.localPlanId, planFilePath: synced.planFilePath },
+      downloadedAssets: synced.downloadedAssets,
+      sync: synced.sync,
+      plan: { ...plan, localPlanId: synced.localPlanId, planFilePath: synced.planFilePath, sync: synced.sync },
     });
   }));
   app.get(root + '/:planId', route(async (req, res) => {
-    const { userId, workspaceId, plan } = await readLinked(req);
+    const { userId, token, workspaceId, plan } = await readLinked(req);
     let syncedLocalPlanId: string | null = null;
     let planFilePath: string | null = null;
+    let syncMeta: unknown = undefined;
     if (syncService) {
       try {
-        const synced = await syncService.mirrorCloudToLocal(userId, workspaceId, plan);
+        const synced = await syncService.mirrorCloudToLocal(userId, workspaceId, plan, { token });
         syncedLocalPlanId = synced.localPlanId;
         planFilePath = synced.planFilePath;
+        syncMeta = synced.sync;
       } catch {
         // Keep read working even if local disk mirror is temporarily unavailable
       }
@@ -489,6 +548,7 @@ export function installPlanningShareWorkspaceRoutes(
       ...plan,
       ...(syncedLocalPlanId ? { localPlanId: syncedLocalPlanId } : {}),
       ...(planFilePath ? { planFilePath } : {}),
+      ...(syncMeta ? { sync: syncMeta } : {}),
     });
   }));
   app.get(root + '/:planId/board', route(async (req, res) => {

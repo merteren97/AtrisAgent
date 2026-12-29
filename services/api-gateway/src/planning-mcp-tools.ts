@@ -1,8 +1,12 @@
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { redactSensitiveValue } from '@atris-agent-code/event-bus';
 import { ActionBroker } from '@atris-agent-code/policy-engine';
 import { boardEditContext } from './planning-board-edits';
 import { applyDocumentPatches, parseDocumentPatches } from './planning-chat';
-import type { PlanningStore } from './planning-store';
+import type { PlanningBoardItem, PlanningBoardSection, PlanningStore } from './planning-store';
 import type { SharedPlanSyncService } from './shared-plan-sync';
 
 export const PLANNING_MCP_TOOL_NAMES = [
@@ -13,6 +17,8 @@ export const PLANNING_MCP_TOOL_NAMES = [
   'board_edit',
   'plan_history_list',
   'plan_repair',
+  'plan_attach_asset',
+  'plan_timeline_list',
 ] as const;
 
 export type PlanningMcpToolName = (typeof PLANNING_MCP_TOOL_NAMES)[number];
@@ -106,9 +112,25 @@ export const PLANNING_MCP_TOOLS = [
               op: { type: 'string', enum: ['update', 'add_section', 'add_item', 'delete', 'move'], default: 'update' },
               target: { type: 'string', enum: ['board', 'section', 'item'] },
               id: { type: 'string', description: 'Existing section or item ID from board_read.' },
-              changes: { type: 'object', properties: { status: boardStatus }, description: 'Fields to update. Use bodyAppend to extend omitted text.' },
-              section: { type: 'object', description: 'For add_section, include a unique id and title.' },
-              item: { type: 'object', properties: { status: boardStatus }, description: 'For add_item, include a unique id and title.' },
+              changes: {
+                type: 'object',
+                properties: {
+                  status: boardStatus,
+                  meta: { type: 'object', description: 'Optional structured metadata: { commitRef?, branch?, testSummary?, verdict?: "pass"|"warn"|"fail"|"info", tags?: string[] }.' },
+                  attachments: { type: 'array', description: 'Optional attachment objects from plan_attach_asset.' },
+                },
+                description: 'Fields to update. Use bodyAppend to extend omitted text.',
+              },
+              section: { type: 'object', description: 'For add_section, include a unique id, title, and kind (section|gallery|comparison|checklist|research|note|timeline).' },
+              item: {
+                type: 'object',
+                properties: {
+                  status: boardStatus,
+                  meta: { type: 'object', description: 'Optional structured metadata: { commitRef?, branch?, testSummary?, verdict?, tags? }.' },
+                  attachments: { type: 'array', description: 'Optional attachment objects from plan_attach_asset.' },
+                },
+                description: 'For add_item, include a unique id and title. Author attribution (createdBy/updatedBy) is stamped automatically from the active authenticated user.',
+              },
               sectionId: { type: 'string', description: 'Destination section for add_item or moving an item.' },
               parentId: { type: ['string', 'null'], description: 'Destination parent for sections. Omit for root.' },
               index: { type: 'integer', minimum: 0 },
@@ -144,6 +166,32 @@ export const PLANNING_MCP_TOOLS = [
         planId: { type: 'string', description: 'Optional plan ID when operating in workspace_planning mode.' },
       },
       required: ['mode'],
+    },
+  },
+  {
+    name: 'plan_attach_asset',
+    description: 'Validate and copy a local image/asset file into the plan assets/ folder, compute sha256 + dimensions, auto-sync to shared collaborators, and return a ready-to-use attachment object for board_edit.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        localPath: { type: 'string', description: 'Workspace-relative or absolute path (inside workspace or system temp dir) to the image/asset file.' },
+        caption: { type: 'string', description: 'Optional short caption describing the attachment.' },
+        planId: { type: 'string', description: 'Optional local plan ID or linked shared plan UUID when operating in workspace_planning mode.' },
+      },
+      required: ['localPath'],
+    },
+  },
+  {
+    name: 'plan_timeline_list',
+    description: 'List chronological timeline/activity items from the plan board (newest first) with optional author filter and cursor pagination.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        authorUserId: { type: 'string', description: 'Optional author userId filter.' },
+        limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum items to return (default 20).' },
+        cursor: { type: 'string', description: 'Opaque pagination cursor from previous plan_timeline_list call.' },
+        planId: { type: 'string', description: 'Optional local plan ID or linked shared plan UUID when operating in workspace_planning mode.' },
+      },
     },
   },
 ] as const;
@@ -231,7 +279,10 @@ export async function executePlanningMcpTool(input: ExecutePlanningMcpToolInput)
     const requestedPlanId = input.allowWorkspacePlanSwitch
       ? (typeof args.planId === 'string' && args.planId.trim() ? args.planId.trim() : input.planId)
       : input.planId;
-    const isWriteTool = input.tool === 'plan_patch' || input.tool === 'board_edit' || input.tool === 'plan_repair';
+    const isWriteTool = input.tool === 'plan_patch'
+      || input.tool === 'board_edit'
+      || input.tool === 'plan_repair'
+      || input.tool === 'plan_attach_asset';
 
     const resolvedTarget = input.sharedPlanSync
       ? await input.sharedPlanSync.resolveForMcp(workspaceId, requestedPlanId, {
@@ -368,6 +419,9 @@ export async function executePlanningMcpTool(input: ExecutePlanningMcpToolInput)
       }
 
       case 'board_edit': {
+        const actor = input.sharedPlanSync?.resolveActorForMcp(
+          resolvedTarget?.kind === 'shared' ? resolvedTarget.userId : undefined,
+        );
         const result = await input.store.withPlanLock(workspaceId, planId, () => {
           const current = input.store.readBoard(workspaceId, planId);
           if (args.expectedRevision === undefined && current) {
@@ -377,6 +431,7 @@ export async function executePlanningMcpTool(input: ExecutePlanningMcpToolInput)
           const updated = input.store.patchBoard(workspaceId, planId, {
             expectedRevision,
             edits: args.edits,
+            ...(actor ? { actor } : {}),
           });
           return {
             revision: updated.revision,
@@ -390,9 +445,155 @@ export async function executePlanningMcpTool(input: ExecutePlanningMcpToolInput)
             ...result,
             sharedPlanId: resolvedTarget.sharedPlanId,
             sharedRevision: pushed.sharedRevision,
+            ...(pushed.queuedOffline ? { queuedOffline: true, pendingOps: pushed.pendingOps } : {}),
+            ...(pushed.autoMerged ? { autoMerged: true } : {}),
           };
         }
         return result;
+      }
+
+      case 'plan_attach_asset': {
+        const rawLocalPath = typeof args.localPath === 'string' ? args.localPath.trim() : '';
+        if (!rawLocalPath || rawLocalPath.length > 1024 || /[\x00-\x1f\x7f]/.test(rawLocalPath)) {
+          throw Object.assign(new Error('plan_attach_asset requires a valid "localPath".'), { status: 400 });
+        }
+        const caption = typeof args.caption === 'string' && args.caption.trim()
+          ? args.caption.trim().slice(0, 1000)
+          : undefined;
+        const wsRoot = path.resolve(fs.realpathSync(input.store.workspace(workspaceId).path));
+        const tmpRoot = path.resolve(fs.realpathSync(os.tmpdir()));
+        const candidate = path.isAbsolute(rawLocalPath)
+          ? path.resolve(rawLocalPath)
+          : path.resolve(wsRoot, rawLocalPath);
+        const safeRoot = candidate.startsWith(wsRoot + path.sep)
+          ? wsRoot
+          : candidate.startsWith(tmpRoot + path.sep)
+            ? tmpRoot
+            : null;
+        if (!safeRoot) {
+          throw Object.assign(new Error('localPath must be inside the workspace or system temp directory.'), { status: 403 });
+        }
+        const normalizedCandidate = path.resolve(safeRoot, path.relative(safeRoot, candidate));
+        if (!normalizedCandidate.startsWith(safeRoot + path.sep)) {
+          throw Object.assign(new Error('localPath must be inside the workspace or system temp directory.'), { status: 403 });
+        }
+        let stat: fs.Stats;
+        try {
+          stat = fs.lstatSync(normalizedCandidate);
+        } catch {
+          throw Object.assign(new Error('Asset file not found at localPath.'), { status: 404 });
+        }
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) {
+          throw Object.assign(new Error('localPath must point to a regular non-symlink file.'), { status: 400 });
+        }
+        const realFile = path.resolve(fs.realpathSync(normalizedCandidate));
+        if (!realFile.startsWith(safeRoot + path.sep)) {
+          throw Object.assign(new Error('localPath resolves outside allowed directories.'), { status: 403 });
+        }
+        if (stat.size <= 0 || stat.size > 8 * 1024 * 1024) {
+          throw Object.assign(new Error('Asset file must be between 1 byte and 8 MiB.'), { status: 413 });
+        }
+        const bytes = fs.readFileSync(realFile);
+        const imported = await input.store.withPlanLock(workspaceId, planId, () =>
+          input.store.importAssetBuffer(workspaceId, planId, {
+            filename: path.basename(realFile),
+            bytes,
+          }),
+        );
+        const attachmentId = `att-${imported.sha256.slice(0, 12)}-${randomUUID().slice(0, 6)}`;
+        let synced = true;
+        let pendingOps = 0;
+        let remoteUrl: string | undefined;
+        if (resolvedTarget?.kind === 'shared' && input.sharedPlanSync) {
+          const uploadRes = await input.sharedPlanSync.syncAttachedAsset(
+            workspaceId,
+            resolvedTarget,
+            imported.path,
+            bytes,
+          );
+          synced = uploadRes.synced;
+          pendingOps = uploadRes.pendingOps;
+          remoteUrl = `/api/planning-shares/asset/${encodeURIComponent(resolvedTarget.sharedPlanId)}?path=${encodeURIComponent(imported.path)}`;
+        }
+        const attachment = {
+          id: attachmentId,
+          path: imported.path,
+          ...(remoteUrl ? { remoteUrl } : {}),
+          ...(caption ? { caption } : {}),
+          ...(imported.width !== undefined ? { width: imported.width } : {}),
+          ...(imported.height !== undefined ? { height: imported.height } : {}),
+          sha256: imported.sha256,
+        };
+        return {
+          attachment,
+          mimeType: imported.mimeType,
+          byteSize: imported.byteSize,
+          synced,
+          ...(pendingOps > 0 ? { pendingOps } : {}),
+          ...sharedReadMeta,
+        };
+      }
+
+      case 'plan_timeline_list': {
+        const authorFilter = typeof args.authorUserId === 'string' && args.authorUserId.trim()
+          ? args.authorUserId.trim()
+          : undefined;
+        const limitRaw = typeof args.limit === 'number' && Number.isFinite(args.limit) ? Math.floor(args.limit) : 20;
+        const limit = Math.min(Math.max(limitRaw, 1), 100);
+        const offsetRaw = typeof args.cursor === 'string' && /^\d+$/.test(args.cursor.trim())
+          ? Number.parseInt(args.cursor.trim(), 10)
+          : 0;
+        const offset = Number.isSafeInteger(offsetRaw) && offsetRaw >= 0 ? offsetRaw : 0;
+
+        const version = input.store.readBoard(workspaceId, planId);
+        const docMeta = input.store.get(workspaceId, planId);
+        const collected: Array<{
+          sectionId: string;
+          sectionTitle: string;
+          sectionKind: PlanningBoardSection['kind'];
+          path: string[];
+          item: PlanningBoardItem;
+          sortMs: number;
+        }> = [];
+        const walk = (sections: PlanningBoardSection[], trail: string[]) => {
+          for (const sec of sections) {
+            const nextPath = [...trail, sec.id];
+            for (const item of sec.items ?? []) {
+              const include =
+                sec.kind === 'timeline'
+                || Boolean(item.createdAt || item.updatedAt || item.createdBy || item.meta || item.attachments?.length);
+              if (!include) continue;
+              if (
+                authorFilter
+                && item.createdBy?.userId !== authorFilter
+                && item.updatedBy?.userId !== authorFilter
+              ) {
+                continue;
+              }
+              const ts = Date.parse(item.createdAt || item.updatedAt || '');
+              collected.push({
+                sectionId: sec.id,
+                sectionTitle: sec.title,
+                sectionKind: sec.kind,
+                path: nextPath,
+                item,
+                sortMs: Number.isFinite(ts) ? ts : 0,
+              });
+            }
+            if (sec.children) walk(sec.children, nextPath);
+          }
+        };
+        if (version?.board) walk(version.board.sections, []);
+        collected.sort((a, b) => b.sortMs - a.sortMs || b.item.id.localeCompare(a.item.id));
+        const page = collected.slice(offset, offset + limit).map(({ sortMs: _sortMs, ...entry }) => entry);
+        const nextCursor = offset + limit < collected.length ? String(offset + limit) : null;
+        return {
+          items: page,
+          total: collected.length,
+          nextCursor,
+          collaborators: docMeta.collaborators ?? [],
+          ...sharedReadMeta,
+        };
       }
 
       case 'plan_history_list': {

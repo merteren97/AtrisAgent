@@ -22,6 +22,14 @@ export function planSyncLabel(state: PlanSyncState): string {
   }
 }
 
+export function planSyncLabelWithQueue(state: PlanSyncState, pendingOps?: number): string {
+  if (pendingOps && pendingOps > 0) {
+    if (state === 'offline') return `Offline — ${pendingOps} queued`;
+    if (state === 'syncing') return `Syncing ${pendingOps}…`;
+  }
+  return planSyncLabel(state);
+}
+
 export function planSyncDotClass(state: PlanSyncState): string {
   switch (state) {
     case 'saved':
@@ -47,9 +55,55 @@ export interface PlanExecutionRecord {
   sharedRevision?: number | null;
 }
 
+export interface PlanningCollaborator {
+  userId: string;
+  displayName: string;
+  email: string;
+  avatarUrl?: string | null;
+  color: string;
+  role: 'owner' | 'editor' | 'viewer';
+}
+
+export interface PlanningSyncMetadata {
+  mode: 'auto';
+  lastSyncedAt?: string | null;
+  serverRevision?: number | null;
+  pendingOps: number;
+}
+
+export type PlanningBoardVerdict = 'pass' | 'warn' | 'fail' | 'info';
+
+export interface PlanningBoardAuthor {
+  userId: string;
+  displayName: string;
+  avatarUrl?: string | null;
+  agentModel?: string;
+}
+
+export interface PlanningBoardItemMeta {
+  commitRef?: string;
+  branch?: string;
+  testSummary?: string;
+  verdict?: PlanningBoardVerdict;
+  tags?: string[];
+}
+
+export interface PlanningBoardAttachment {
+  id: string;
+  path: string;
+  remoteUrl?: string;
+  caption?: string;
+  width?: number;
+  height?: number;
+  sha256?: string;
+}
+
 export interface PlanningDocument {
   id: string; workspaceId: string; title: string; status: 'draft' | 'ready';
   createdAt: string; updatedAt: string; pinned: boolean; archivedAt: string | null;
+  schemaVersion?: 1 | 2;
+  collaborators?: PlanningCollaborator[];
+  sync?: PlanningSyncMetadata;
 }
 export interface PlanningFile { path: string; byteSize: number; mimeType: string }
 export interface LinkedSharedPlanSummary {
@@ -67,7 +121,7 @@ export interface LinkedSharedPlanSummary {
 export interface DocumentVersion { path: string; content: string; revision: string }
 export interface PlanningDraft { content: string; baseContent: string; baseRevision: string }
 export interface PlanningSource { workspaceId: string; planId: string; executionId: string; snapshotPath: string }
-export type PlanningBoardKind = 'section' | 'gallery' | 'comparison' | 'checklist' | 'research' | 'note';
+export type PlanningBoardKind = 'section' | 'gallery' | 'comparison' | 'checklist' | 'research' | 'note' | 'timeline';
 export type PlanningBoardStatus = 'idea' | 'in-progress' | 'review' | 'done' | 'blocked';
 export type PlanningBoardCompareMode = 'slider' | 'side-by-side';
 export interface PlanningBoardMedia { path: string; alt?: string; label?: string }
@@ -75,6 +129,8 @@ export interface PlanningBoardCompare { mode: PlanningBoardCompareMode; before: 
 export interface PlanningBoardItem {
   id: string; title: string; status?: PlanningBoardStatus; body?: string;
   media?: PlanningBoardMedia[]; compare?: PlanningBoardCompare; prompt?: string; source?: string;
+  createdAt?: string; updatedAt?: string; createdBy?: PlanningBoardAuthor; updatedBy?: PlanningBoardAuthor;
+  meta?: PlanningBoardItemMeta; attachments?: PlanningBoardAttachment[];
   corrupt?: boolean; bodyError?: string;
 }
 export interface PlanningBoardSection {
@@ -109,7 +165,7 @@ export interface PlanningAppearance {
 }
 
 export interface PlanningBoard {
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
   planId: string;
   updatedAt: string;
   title?: string;
@@ -147,7 +203,7 @@ export interface PlanningRepairResult {
 }
 export interface PlanningLocation {
   path: string[]; itemId: string | null; query: string; status: PlanningBoardStatus | '';
-  view: 'board' | 'document' | 'history'; documentPath: string; scroll: Record<string, number>;
+  view: 'board' | 'document' | 'timeline' | 'history'; documentPath: string; scroll: Record<string, number>;
   appearance?: PlanningAppearance;
   comparisonDrafts?: Record<string, { before: string; after: string }>;
 }
