@@ -170,6 +170,80 @@ async function run() {
       /cannot be overridden/i,
     );
 
+    // 6. Auto-enrich meta.usage on timeline board_edit when usageHint is provided (without overriding explicit usage)
+    const boardBeforeUsage = (await executePlanningMcpTool({
+      store, workspaceId: 'ws-1', planId, role: 'builder', tool: 'board_read',
+      args: {}, allowWorkspacePlanSwitch: false,
+    })) as { revision: string | null };
+
+    const withTimeline = (await executePlanningMcpTool({
+      store, workspaceId: 'ws-1', planId, role: 'builder', tool: 'board_edit',
+      args: {
+        expectedRevision: boardBeforeUsage.revision,
+        edits: [
+          { op: 'update', target: 'board', changes: { versionLabel: 'v3.0-mcp' } },
+          { op: 'add_section', section: { id: 'tl-sec', title: 'Activity', kind: 'timeline' } },
+          { op: 'add_item', sectionId: 'tl-sec', item: { id: 'tl-auto', title: 'Auto usage entry' } },
+          {
+            op: 'add_item',
+            sectionId: 'tl-sec',
+            item: { id: 'tl-explicit', title: 'Explicit usage entry', meta: { durationMs: 777, usage: { totalTokens: 99, costUsd: 0.01 } } },
+          },
+          { op: 'add_section', section: { id: 'rules-sec', title: 'Rules', kind: 'rules' } },
+          { op: 'add_item', sectionId: 'rules-sec', item: { id: 'rule-auto', title: 'No auto usage on rules', meta: { severity: 'must' } } },
+        ],
+      },
+      allowWorkspacePlanSwitch: false,
+      resolveUsageHint: () => ({ inputTokens: 200, outputTokens: 100, totalTokens: 300, costUsd: 0.05, model: 'test-model' }),
+      resolveDurationHintMs: () => 4321,
+    })) as { revision: string };
+
+    const afterUsage = store.readBoard('ws-1', planId)!;
+    assert.equal(afterUsage.board.versionLabel, 'v3.0-mcp');
+    const tlSection = afterUsage.board.sections.find((s) => s.id === 'tl-sec')!;
+    assert.deepEqual(
+      tlSection.items?.find((i) => i.id === 'tl-auto')?.meta?.usage,
+      { inputTokens: 200, outputTokens: 100, totalTokens: 300, costUsd: 0.05, model: 'test-model' },
+    );
+    assert.equal(tlSection.items?.find((i) => i.id === 'tl-auto')?.meta?.durationMs, 4321);
+    assert.deepEqual(
+      tlSection.items?.find((i) => i.id === 'tl-explicit')?.meta?.usage,
+      { totalTokens: 99, costUsd: 0.01 },
+    );
+    assert.equal(tlSection.items?.find((i) => i.id === 'tl-explicit')?.meta?.durationMs, 777);
+    const rulesSection = afterUsage.board.sections.find((s) => s.id === 'rules-sec')!;
+    assert.equal(rulesSection.items?.find((i) => i.id === 'rule-auto')?.meta?.usage, undefined);
+    assert.equal(rulesSection.items?.find((i) => i.id === 'rule-auto')?.meta?.durationMs, undefined);
+
+    // Updating a timeline item without usage merges usageHint while preserving existing meta fields
+    await executePlanningMcpTool({
+      store, workspaceId: 'ws-1', planId, role: 'builder', tool: 'board_edit',
+      args: {
+        expectedRevision: withTimeline.revision,
+        edits: [
+          { op: 'add_item', sectionId: 'tl-sec', item: { id: 'tl-update', title: 'To update', meta: { tags: ['sync'] } } },
+        ],
+      },
+      allowWorkspacePlanSwitch: false,
+    });
+    const preUpdateRev = store.readBoard('ws-1', planId)!.revision;
+    await executePlanningMcpTool({
+      store, workspaceId: 'ws-1', planId, role: 'builder', tool: 'board_edit',
+      args: {
+        expectedRevision: preUpdateRev,
+        edits: [
+          { op: 'update', target: 'item', id: 'tl-update', changes: { title: 'Updated title', meta: { tags: ['sync', 'done'] } } },
+        ],
+      },
+      allowWorkspacePlanSwitch: false,
+      usageHint: { totalTokens: 500, costUsd: 0.08 },
+      durationHintMs: 9000,
+    });
+    const updatedItem = store.readBoard('ws-1', planId)!.board.sections.find((s) => s.id === 'tl-sec')!.items!.find((i) => i.id === 'tl-update')!;
+    assert.deepEqual(updatedItem.meta?.tags, ['sync', 'done']);
+    assert.deepEqual(updatedItem.meta?.usage, { totalTokens: 500, costUsd: 0.08 });
+    assert.equal(updatedItem.meta?.durationMs, 9000);
+
     console.log('Planning MCP tools unit tests passed.');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

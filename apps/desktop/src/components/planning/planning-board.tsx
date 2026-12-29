@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { AlertTriangle, ArrowLeft, Check, ChevronRight, ListTree, Loader2, MoreHorizontal, Plus, Search, Sparkles, Trash2, Upload, X } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, Check, ChevronDown, ChevronRight, ListTree, Loader2, MoreHorizontal, Plus, Search, Sparkles, Trash2, Upload, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -9,8 +9,9 @@ import { ApiError, apiRequest, getApiBaseUrl, runtimeHeaders } from '@/lib/api-c
 import { getAuthToken } from '@/lib/token-provider';
 import { useI18n } from '@/stores/language-store';
 import { boardApi, isSharedPlanningWorkspace, documentKey, emptyPlanningLocation, planApi, usePlanningStore, type PlanSyncState, type PlanningBoard, type PlanningBoardItem, type PlanningBoardSection, type PlanningBoardStatus, type PlanningBoardVersion, type PlanningCollaborator, type PlanningCoverFit, type PlanningFile, type PlanningLocation, type PlanningNavFont, type PlanningNavSize, type PlanningNavWeight } from '@/stores/planning-store';
-import { boardChanges, boardStatuses, flattenBoard, searchBoard, sectionAt, validBoardPath, type BoardEntry } from './planning-board-model';
-import { BoardActions, BoardNavigation, BoardOverview, BoardSearchResults, BoardStatus, BoardThumbnail, ItemReading, NAV_FONT_STACKS, NAV_SIZE_CLASSES, NAV_WEIGHT_CLASSES, SectionCard, SectionItems } from './planning-board-content';
+import { boardChanges, boardKinds, boardStatuses, flattenBoard, searchBoard, sectionAt, validBoardPath, type BoardEntry } from './planning-board-model';
+import { BoardActions, BoardNavigation, BoardOverview, BoardSearchResults, BoardStatus, BoardThumbnail, ItemReading, kindIcons, NAV_FONT_STACKS, NAV_SIZE_CLASSES, NAV_WEIGHT_CLASSES, SectionCard, SectionItems } from './planning-board-content';
+import { InlineCodeText } from './planning-board-kinds';
 import { ItemEditor, SectionEditor } from './planning-board-editor';
 import { PlanningDiffView } from './planning-diff-view';
 import { PlanningRecoveryPanel } from './planning-recovery-panel';
@@ -322,9 +323,9 @@ export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitl
         <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/60 px-4 py-2.5">
           <nav aria-label={t('Board breadcrumb')} className="flex min-w-0 items-center gap-1 text-xs">{isCompactSidebar && <Button variant="ghost" size="icon" className="h-7 w-7" aria-label={t('Browse plan sections')} onClick={() => setNavigationOpen(true)}><ListTree className="h-4 w-4" /></Button>}<button className="rounded px-1 py-1 text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring" onClick={() => select([])}>{t('Overview')}</button>{path.map((id, index) => <span key={id} className="flex min-w-0 items-center gap-1"><ChevronRight className="h-3 w-3 shrink-0 text-muted-foreground" /><button className="max-w-32 truncate rounded px-1 py-1 focus-visible:ring-2 focus-visible:ring-ring" onClick={() => select(path.slice(0, index + 1))}>{sectionAt(version.board.sections, path.slice(0, index + 1))?.title || id}</button></span>)}</nav>
           <div className="flex items-center gap-1">
-            <Button size="sm" variant="ghost" className="h-8 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground" onClick={() => setSearchOpen(v => !v)} title={t('Find in plan (Ctrl+K)')}><Search className="h-3.5 w-3.5" /><span className="hidden @min-[680px]/board:inline">{t('Find in plan')}</span></Button>
-            {!conflict && !readOnly && <Button size="sm" variant="outline" className="h-8 gap-1 px-2.5 text-xs" onClick={() => section ? addItem() : addSection([])}><Plus className="h-3.5 w-3.5" />{section ? t('Add item') : t('Add section')}</Button>}
-            {onAskAI && <Button size="sm" variant="ghost" className="h-8 gap-1.5 text-xs" onClick={askAI}><Sparkles className="h-3.5 w-3.5 text-primary" />{t('Edit with AI')}</Button>}
+            <Button size="icon" variant="ghost" className="h-8 w-8 text-muted-foreground hover:text-foreground" onClick={() => setSearchOpen(v => !v)} title={t('Find in plan (Ctrl+K)')} aria-label={t('Find in plan')}><Search className="h-3.5 w-3.5" /></Button>
+            {!conflict && !readOnly && section?.kind !== 'timeline' && <Button size="sm" variant="outline" className="h-8 gap-1 px-2.5 text-xs" onClick={() => section ? addItem() : addSection([])}><Plus className="h-3.5 w-3.5" />{section ? t('Add item') : t('Add section')}</Button>}
+            {onAskAI && <Button size="icon" variant="ghost" className="h-8 w-8 text-primary" onClick={askAI} title={t('Edit with AI')} aria-label={t('Edit with AI')}><Sparkles className="h-3.5 w-3.5" /></Button>}
             <DropdownMenu><DropdownMenuTrigger asChild><Button size="icon" variant="ghost" className="h-8 w-8 text-muted-foreground" aria-label={t('Page options')}><MoreHorizontal className="h-4 w-4" /></Button></DropdownMenuTrigger><DropdownMenuContent align="end">
               <DropdownMenuItem onSelect={() => setSearchOpen(true)}>{t('Find in plan')}</DropdownMenuItem>
               <DropdownMenuItem disabled={conflict || readOnly} onSelect={() => setAppearanceOpen(true)}>{t('Appearance')}</DropdownMenuItem>
@@ -346,14 +347,44 @@ export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitl
           <div className="mx-auto max-w-5xl" style={readingStyle}>
             {searching ? <BoardSearchResults entries={results} onOpen={openEntry} /> : item && section ? <section aria-label={t('Item detail')}>
               <button className="mb-5 flex items-center gap-1.5 rounded text-xs text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring" onClick={() => select(path)}><ArrowLeft className="h-3.5 w-3.5" />{t('Back to {title}', { title: section.title })}</button>
-              <div className="mb-6 flex items-start justify-between gap-3"><div className="min-w-0"><h1 ref={heading} tabIndex={-1} className="break-words text-[28px] font-semibold tracking-tight outline-none">{item.title}</h1>{['review', 'blocked'].includes(item.status || '') && <div className="mt-3"><BoardStatus status={item.status} /></div>}</div>
+              <div className="mb-6 flex items-start justify-between gap-3"><div className="min-w-0"><h1 ref={heading} tabIndex={-1} className="break-words text-[28px] font-semibold tracking-tight outline-none"><InlineCodeText text={item.title} /></h1>{['review', 'blocked'].includes(item.status || '') && <div className="mt-3"><BoardStatus status={item.status} /></div>}</div>
                 {editing && !readOnly ? <Button size="sm" variant="ghost" onClick={() => setEditing(false)} className="shrink-0 text-xs"><Check className="mr-1 h-3.5 w-3.5" />{t('Reading view')}</Button> : <BoardActions title={item.title} {...itemActions(item, section.items!.findIndex(entry => entry.id === item.id))} />}
               </div>
-              {editing && !readOnly ? <fieldset disabled={conflict || readOnly}><ItemEditor key={item.id} item={item} workspaceId={workspaceId} planId={planId} files={files} onChange={patch => updateItem(item.id, patch)} onFiles={onOpenFiles} /></fieldset> : <ItemReading item={item} workspaceId={workspaceId} planId={planId} workspacePath={workspacePath} collaborators={collaborators} onCompareMode={mode => { if (item.compare) updateItem(item.id, { compare: { ...item.compare, mode } }); }} />}
+              {editing && !readOnly ? <fieldset disabled={conflict || readOnly}><ItemEditor key={item.id} item={item} sectionKind={section.kind} workspaceId={workspaceId} planId={planId} files={files} onChange={patch => updateItem(item.id, patch)} onFiles={onOpenFiles} /></fieldset> : <ItemReading item={item} workspaceId={workspaceId} planId={planId} workspacePath={workspacePath} collaborators={collaborators} onCompareMode={mode => { if (item.compare) updateItem(item.id, { compare: { ...item.compare, mode } }); }} />}
             </section>
             : section ? <section aria-label={t('Section content')}><header className="mb-6">
-              <div className="flex items-start justify-between gap-3"><h1 ref={heading} tabIndex={-1} className="break-words text-[28px] font-semibold tracking-tight outline-none">{section.title}</h1>
-                {editing && !readOnly ? <Button size="sm" variant="ghost" className="shrink-0 text-xs" onClick={() => setEditing(false)}><Check className="mr-1 h-3.5 w-3.5" />{t('Reading view')}</Button> : <BoardActions title={section.title} {...sectionActions(section, (path.length === 1 ? version.board.sections : sectionAt(version.board.sections, path.slice(0, -1))?.children || []).findIndex(entry => entry.id === section.id), path.length === 1 ? version.board.sections : sectionAt(version.board.sections, path.slice(0, -1))?.children || [], path.slice(0, -1))} />}
+              <div className="flex items-start justify-between gap-3"><h1 ref={heading} tabIndex={-1} className="break-words text-[28px] font-semibold tracking-tight outline-none"><InlineCodeText text={section.title} /></h1>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {!readOnly && !conflict && (() => {
+                    const ActiveIcon = kindIcons[section.kind] || kindIcons.section;
+                    const activeLabel = boardKinds.find(k => k.id === section.kind)?.label || 'Section';
+                    return (
+                      <DropdownMenu>
+                        <DropdownMenuTrigger asChild>
+                          <Button type="button" size="sm" variant="ghost" className="h-7 gap-1.5 rounded-md border border-transparent px-2 text-[11px] font-medium text-muted-foreground hover:border-border/70 hover:bg-muted/40 hover:text-foreground" aria-label={t('Change section view type')}>
+                            <ActiveIcon className="h-3.5 w-3.5" />
+                            <span className="hidden sm:inline">{t(activeLabel)}</span>
+                            <ChevronDown className="h-3 w-3 opacity-60" />
+                          </Button>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end" className="min-w-40">
+                          {boardKinds.map(kind => {
+                            const KindIcon = kindIcons[kind.id] || kindIcons.section;
+                            const isSelected = section.kind === kind.id;
+                            return (
+                              <DropdownMenuItem key={kind.id} onSelect={() => updateSection({ kind: kind.id })}>
+                                <KindIcon className="mr-2 h-3.5 w-3.5 opacity-80" />
+                                <span className="flex-1">{t(kind.label)}</span>
+                                {isSelected && <Check className="ml-2 h-3.5 w-3.5 text-primary" />}
+                              </DropdownMenuItem>
+                            );
+                          })}
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    );
+                  })()}
+                  {editing && !readOnly ? <Button size="sm" variant="ghost" className="shrink-0 text-xs" onClick={() => setEditing(false)}><Check className="mr-1 h-3.5 w-3.5" />{t('Reading view')}</Button> : <BoardActions title={section.title} {...sectionActions(section, (path.length === 1 ? version.board.sections : sectionAt(version.board.sections, path.slice(0, -1))?.children || []).findIndex(entry => entry.id === section.id), path.length === 1 ? version.board.sections : sectionAt(version.board.sections, path.slice(0, -1))?.children || [], path.slice(0, -1))} />}
+                </div>
               </div>
               {section.summary && <p className="mt-3 max-w-2xl text-[14px] leading-7 text-muted-foreground">{section.summary}</p>}{section.status === 'blocked' && <div className="mt-3"><BoardStatus status={section.status} /></div>}
               </header>
@@ -378,7 +409,7 @@ export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitl
               {onAskAI && !section.body && !section.items?.length && !section.children?.length && !editing && <p className="py-4 text-sm leading-7 text-muted-foreground">{t('Use Edit with AI to shape this section, add references or explore the next step.')}</p>}
             </section> : <>
               <h1 ref={heading} tabIndex={-1} className="sr-only outline-none">{t('Plan overview')}</h1>
-              <BoardOverview title={resolvedPlanTitle} entries={entries} workspaceId={workspaceId} planId={planId} workspacePath={workspacePath} summary={version.board.summary} cover={version.board.cover} coverFit={coverFit} disabled={conflict || readOnly} onRenamePlan={onRenamePlan} />
+              <BoardOverview title={resolvedPlanTitle} entries={entries} workspaceId={workspaceId} planId={planId} workspacePath={workspacePath} summary={version.board.summary} versionLabel={version.board.versionLabel} cover={version.board.cover} coverFit={coverFit} disabled={conflict || readOnly} onRenamePlan={onRenamePlan} />
               {!version.board.sections.length && !readOnly ? <div className="py-6"><p className="mb-5 max-w-md text-sm leading-7 text-muted-foreground">{t('Tell the assistant what you have in mind. It will organize your ideas, references and next steps into a project page.')}</p><div className="flex flex-wrap gap-2">{onAskAI && <Button size="sm" variant="outline" onClick={askAI}><Sparkles className="mr-2 h-3.5 w-3.5" />{t('Create with AI')}</Button>}<Button size="sm" variant="ghost" onClick={() => addSection([])}><Plus className="mr-1.5 h-3.5 w-3.5" />{t('Add section')}</Button></div></div>
                 : <div className="grid gap-4 @min-[600px]/board:grid-cols-2 @min-[1150px]/board:grid-cols-3">{version.board.sections.map((entry, index) => <SectionCard key={entry.id} section={entry} workspaceId={workspaceId} planId={planId} onOpen={() => select([entry.id])} actions={sectionActions(entry, index, version.board.sections, [])} onRepaired={() => void load()} onOpenHistory={onOpenHistory} />)}</div>}
             </>}
@@ -425,6 +456,7 @@ export function PlanningBoardView({ workspaceId, planId, workspacePath, planTitl
         <section className="space-y-3 border-t border-border/60 pt-4">
           <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">{t('Sidebar Navigation')}</h3>
           <label className="grid gap-1.5 text-xs font-medium">{t('Sidebar heading')}<Input value={version.board.navLabel ?? ''} maxLength={40} placeholder={t('Project')} onChange={event => mutate(board => { if (event.target.value) board.navLabel = event.target.value; else delete board.navLabel; })} className="h-9 text-xs" /></label>
+          <label className="grid gap-1.5 text-xs font-medium">{t('Milestone version label')}<Input value={version.board.versionLabel ?? ''} maxLength={64} placeholder="e.g. v1.0" onChange={event => mutate(board => { if (event.target.value) board.versionLabel = event.target.value; else delete board.versionLabel; })} onBlur={event => { const trimmed = event.target.value.trim(); if (trimmed !== (version.board.versionLabel ?? '')) { mutate(board => { if (trimmed) board.versionLabel = trimmed; else delete board.versionLabel; }); } }} className="h-9 font-mono text-xs" /></label>
           <div className="grid gap-3 sm:grid-cols-2">
             <label className="grid gap-1.5 text-xs font-medium">{t('Category font')}<select aria-label={t('Category font')} className="h-9 rounded-lg border border-input bg-background px-3 text-xs" value={appearance.navFont || 'inherit'} onChange={event => setAppearance({ ...appearance, navFont: event.target.value as PlanningNavFont })}>
               <option value="inherit">{t('Inherit')}</option><option value="sans">{t('Sans')}</option><option value="editorial">{t('Editorial')}</option><option value="mono">{t('Mono')}</option><option value="display">{t('Display')}</option><option value="rounded">{t('Rounded')}</option>

@@ -669,6 +669,58 @@ async function run() {
       'Offline edit must reach AtrisHub after reconnect',
     );
 
+    // 16. Debounced push coalesces rapid back-to-back local auto-saves into a single cloud push
+    const revBeforeDebounce = remotePlans[v2SharedId].revision;
+    const docPath = `shared-${v2SharedId}`;
+    const doc1 = store.readDocument(wsIdB, docPath, 'plan.md');
+    store.writeDocument(wsIdB, docPath, { path: 'plan.md', content: '# Rapid Save 1', expectedRevision: doc1.revision });
+    const p1 = syncService.scheduleDebouncedPush('owner-user', 'owner-token', wsIdB, v2SharedId, 80);
+    const doc2 = store.readDocument(wsIdB, docPath, 'plan.md');
+    store.writeDocument(wsIdB, docPath, { path: 'plan.md', content: '# Rapid Save 2', expectedRevision: doc2.revision });
+    const p2 = syncService.scheduleDebouncedPush('owner-user', 'owner-token', wsIdB, v2SharedId, 80);
+    const doc3 = store.readDocument(wsIdB, docPath, 'plan.md');
+    store.writeDocument(wsIdB, docPath, { path: 'plan.md', content: '# Rapid Save Final', expectedRevision: doc3.revision });
+    const p3 = syncService.scheduleDebouncedPush('owner-user', 'owner-token', wsIdB, v2SharedId, 80);
+
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    assert.equal(r1.cloud.revision, revBeforeDebounce + 1, 'Rapid edits must coalesce into 1 revision bump');
+    assert.equal(r2.cloud.revision, r1.cloud.revision);
+    assert.equal(r3.cloud.revision, r1.cloud.revision);
+    assert.equal(remotePlans[v2SharedId].markdown, '# Rapid Save Final', 'Coalesced push must carry latest state');
+
+    // 16a. Explicit pushLocalToCloud cancels a pending debounced timer without double-pushing
+    const revBeforeExplicit = remotePlans[v2SharedId].revision;
+    const doc4 = store.readDocument(wsIdB, docPath, 'plan.md');
+    store.writeDocument(wsIdB, docPath, { path: 'plan.md', content: '# Explicit Override Push', expectedRevision: doc4.revision });
+    const pendingDebounced = syncService.scheduleDebouncedPush('owner-user', 'owner-token', wsIdB, v2SharedId, 120);
+    const explicitResult = await syncService.pushLocalToCloud('owner-user', 'owner-token', wsIdB, v2SharedId);
+    const debouncedSettled = await pendingDebounced;
+    assert.equal(explicitResult.cloud.revision, revBeforeExplicit + 1, 'Explicit push should bump revision once');
+    assert.equal(debouncedSettled.cloud.revision, explicitResult.cloud.revision, 'Cancelled debounced waiter should receive explicit push result');
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    assert.equal(remotePlans[v2SharedId].revision, revBeforeExplicit + 1, 'No stale redundant second push should fire after explicit push');
+
+    // 16b. Failing debounced push rejects awaiting caller without emitting Node unhandledRejection
+    let unhandledCount = 0;
+    const onUnhandled = () => {
+      unhandledCount += 1;
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      hubOffline = true;
+      const doc5 = store.readDocument(wsIdB, docPath, 'plan.md');
+      store.writeDocument(wsIdB, docPath, { path: 'plan.md', content: '# Offline Debounced Save', expectedRevision: doc5.revision });
+      const failingDebounced = syncService.scheduleDebouncedPush('owner-user', 'owner-token', wsIdB, v2SharedId, 40);
+      await assert.rejects(failingDebounced);
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      assert.equal(unhandledCount, 0, 'Failing debounced push must not emit unhandledRejection');
+    } finally {
+      hubOffline = false;
+      process.off('unhandledRejection', onUnhandled);
+    }
+
+    syncService.dispose();
+
     console.log('Shared plan sync & MCP live tests passed.');
   } finally {
     await server.close();

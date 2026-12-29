@@ -80,12 +80,48 @@ export interface PlanningBoardAuthor {
   agentModel?: string;
 }
 
+export interface PlanningBoardItemUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedTokens?: number;
+  reasoningTokens?: number;
+  totalTokens?: number;
+  costUsd?: number;
+  model?: string;
+  provider?: string;
+}
+
+export type TimelineViewMode = 'detailed' | 'compact' | 'schedule';
+export type TimelineScheduleVariant = 'gantt' | 'swimlane' | 'calendar';
+
 export interface PlanningBoardItemMeta {
   commitRef?: string;
   branch?: string;
   testSummary?: string;
   verdict?: PlanningBoardVerdict;
   tags?: string[];
+  usage?: PlanningBoardItemUsage;
+  durationMs?: number;
+  startedAt?: string;
+  // Rules
+  severity?: 'must' | 'should' | 'info';
+  scope?: string[];
+  enforcement?: string;
+  // Risks
+  impact?: 'low' | 'medium' | 'high' | 'critical';
+  likelihood?: 'low' | 'medium' | 'high';
+  mitigation?: string;
+  killSwitch?: string;
+  // Decisions
+  decisionState?: 'proposed' | 'accepted' | 'superseded' | 'rejected';
+  rationale?: string;
+  alternatives?: string[];
+  // Metrics
+  metric?: { value: string; target?: string; unit?: string; trend?: 'up' | 'down' | 'flat'; progress?: number };
+  // Roadmap
+  phase?: string;
+  targetDate?: string;
+  progress?: number;
 }
 
 export interface PlanningBoardAttachment {
@@ -121,7 +157,7 @@ export interface LinkedSharedPlanSummary {
 export interface DocumentVersion { path: string; content: string; revision: string }
 export interface PlanningDraft { content: string; baseContent: string; baseRevision: string }
 export interface PlanningSource { workspaceId: string; planId: string; executionId: string; snapshotPath: string }
-export type PlanningBoardKind = 'section' | 'gallery' | 'comparison' | 'checklist' | 'research' | 'note' | 'timeline';
+export type PlanningBoardKind = 'section' | 'gallery' | 'comparison' | 'checklist' | 'research' | 'note' | 'timeline' | 'rules' | 'risks' | 'decisions' | 'metrics' | 'roadmap';
 export type PlanningBoardStatus = 'idea' | 'in-progress' | 'review' | 'done' | 'blocked';
 export type PlanningBoardCompareMode = 'slider' | 'side-by-side';
 export interface PlanningBoardMedia { path: string; alt?: string; label?: string }
@@ -173,6 +209,7 @@ export interface PlanningBoard {
   cover?: string;
   coverFit?: PlanningCoverFit;
   navLabel?: string;
+  versionLabel?: string;
   appearance?: PlanningAppearance;
   sections: PlanningBoardSection[];
   boardHealth?: PlanningBoardHealth;
@@ -297,10 +334,16 @@ interface PlanningState {
   handoffIds: Record<string, string>;
   locations: Record<string, PlanningLocation>;
   sharedMediaVersion: Record<string, number>;
+  timelineViewMode: TimelineViewMode;
+  timelineScheduleVariant: TimelineScheduleVariant;
+  lastViewedRevisions: Record<string, number>;
   errors: Record<string, string>;
   loading: Record<string, boolean>;
   creating: boolean;
   setCreating(value: boolean): void;
+  setTimelineViewMode(mode: TimelineViewMode): void;
+  setTimelineScheduleVariant(variant: TimelineScheduleVariant): void;
+  markLinkedPlanViewed(sharedPlanId: string, revision: number): void;
   bumpSharedMediaVersion(planId: string): void;
   select(workspaceId: string, planId: string | null): void;
   selectLinkedPlan(workspaceId: string, sharedPlanId: string | null): void;
@@ -375,8 +418,14 @@ function createDebouncedPlanningStorage(): StateStorage {
 const generations = new Map<string, number>();
 const linkedGenerations = new Map<string, number>();
 export const usePlanningStore = create<PlanningState>()(persist((set, get) => ({
-  plans: {}, linkedPlans: {}, activeByWorkspace: {}, linkedPlanByWorkspace: {}, groups: {}, widths: {}, navWidths: {}, chatHidden: {}, drafts: {}, sources: {}, handoffIds: {}, locations: {}, sharedMediaVersion: {}, errors: {}, loading: {}, creating: false,
+  plans: {}, linkedPlans: {}, activeByWorkspace: {}, linkedPlanByWorkspace: {}, groups: {}, widths: {}, navWidths: {}, chatHidden: {}, drafts: {}, sources: {}, handoffIds: {}, locations: {}, sharedMediaVersion: {}, timelineViewMode: 'detailed', timelineScheduleVariant: 'gantt', lastViewedRevisions: {}, errors: {}, loading: {}, creating: false,
   setCreating: creating => set({ creating }),
+  setTimelineViewMode: timelineViewMode => set({ timelineViewMode }),
+  setTimelineScheduleVariant: timelineScheduleVariant => set({ timelineScheduleVariant }),
+  markLinkedPlanViewed: (sharedPlanId, revision) => set(state => {
+    if (state.lastViewedRevisions[sharedPlanId] === revision) return state;
+    return { lastViewedRevisions: { ...state.lastViewedRevisions, [sharedPlanId]: Math.max(state.lastViewedRevisions[sharedPlanId] ?? 0, revision) } };
+  }),
   bumpSharedMediaVersion: (planId) => set((state) => ({
     sharedMediaVersion: { ...state.sharedMediaVersion, [planId]: (state.sharedMediaVersion[planId] ?? 0) + 1 },
   })),
@@ -492,5 +541,5 @@ export const usePlanningStore = create<PlanningState>()(persist((set, get) => ({
 }), {
   name: 'atris-planning-workspace', version: 1,
   storage: createJSONStorage(() => createDebouncedPlanningStorage()),
-  partialize: ({ activeByWorkspace, linkedPlanByWorkspace, groups, widths, navWidths, chatHidden, drafts, sources, handoffIds, locations }) => ({ activeByWorkspace, linkedPlanByWorkspace, groups, widths, navWidths, chatHidden, drafts, sources, handoffIds, locations }),
+  partialize: ({ activeByWorkspace, linkedPlanByWorkspace, groups, widths, navWidths, chatHidden, drafts, sources, handoffIds, locations, timelineViewMode, timelineScheduleVariant, lastViewedRevisions }) => ({ activeByWorkspace, linkedPlanByWorkspace, groups, widths, navWidths, chatHidden, drafts, sources, handoffIds, locations, timelineViewMode, timelineScheduleVariant, lastViewedRevisions }),
 }));

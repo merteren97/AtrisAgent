@@ -5,7 +5,7 @@ import { LiveWorkspaceCoordination } from './live-workspace-coordination';
 import type { ManualConversationStore } from './manual-conversations';
 import type { ManualIntegrationGateway, ManualIntegrationIdentity } from './manual-integration-gateway';
 import { executePlanningMcpTool, isPlanningMcpTool, PLANNING_MCP_TOOLS } from './planning-mcp-tools';
-import type { PlanningStore } from './planning-store';
+import type { PlanningBoardItemUsage, PlanningStore } from './planning-store';
 import type { SharedPlanSyncService } from './shared-plan-sync';
 import type { ManualSubagentManager, ManualSubagentParent } from './manual-subagents';
 
@@ -60,6 +60,9 @@ export class ManualCoordination {
   private planningStore?: PlanningStore;
   private sharedPlanSync?: SharedPlanSyncService;
   private resolveHandoffPlanIdByAgentId?: (agentId: string) => string | undefined;
+  private resolveUsageHintByAgentId?: (agentId: string) => PlanningBoardItemUsage | undefined;
+  private resolveDurationHintMsByAgentId?: (agentId: string) => number | undefined;
+  private clearUsageHintByAgentId?: (agentId: string) => void;
   private resolveWorkspaceIdByCwd?: (cwd: string) => string | undefined;
   private resolveParentContext?: (agentId: string) => ParentContextSnapshot | undefined;
   private subagents?: ManualSubagentManager;
@@ -87,6 +90,29 @@ export class ManualCoordination {
   }
   handoffPlanIdForAgent(agentId: string): string | undefined {
     return this.resolveHandoffPlanIdByAgentId?.(agentId);
+  }
+  setUsageHintResolver(
+    resolver?: (agentId: string) => PlanningBoardItemUsage | undefined,
+    onClear?: (agentId: string) => void,
+    durationResolver?: (agentId: string) => number | undefined,
+  ): void {
+    this.resolveUsageHintByAgentId = resolver;
+    this.clearUsageHintByAgentId = onClear;
+    this.resolveDurationHintMsByAgentId = durationResolver;
+  }
+  usageHintForAgent(agentId: string): PlanningBoardItemUsage | undefined {
+    try {
+      return this.resolveUsageHintByAgentId?.(agentId);
+    } catch {
+      return undefined;
+    }
+  }
+  durationHintMsForAgent(agentId: string): number | undefined {
+    try {
+      return this.resolveDurationHintMsByAgentId?.(agentId);
+    } catch {
+      return undefined;
+    }
   }
   planningWorkspaceForCwd(cwd: string): { store: PlanningStore; workspaceId: string } | undefined {
     if (!this.planningStore || !this.resolveWorkspaceIdByCwd) return undefined;
@@ -147,6 +173,7 @@ export class ManualCoordination {
   }
 
   revoke(agentId: string): void {
+    this.clearUsageHintByAgentId?.(agentId);
     for (const [key, grant] of this.grants) if (grant.agentId === agentId) {
       if (grant.session) try { this.live.leave(grant.agentId, grant.session); } catch { /* Already expired. */ }
       this.grants.delete(key);
@@ -359,6 +386,8 @@ export function installManualCoordinationCallRoute(app: Express, jsonParser: any
           allowWorkspacePlanSwitch: allowSwitch,
           sharedPlanSync: manualCoordination.sharedPlanSyncService(),
           activeHandoffPlanId,
+          resolveUsageHint: () => manualCoordination.usageHintForAgent(planning.agentId),
+          resolveDurationHintMs: () => manualCoordination.durationHintMsForAgent(planning.agentId),
         });
         return void res.json({ result });
       }
