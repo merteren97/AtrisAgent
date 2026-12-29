@@ -34,11 +34,13 @@ export function PlanningHistoryPanel({
   workspaceId,
   planId,
   filterPath,
+  readOnly = false,
   onRestored,
 }: {
   workspaceId: string;
   planId: string;
   filterPath?: string;
+  readOnly?: boolean;
   onRestored?: (kind: 'board' | 'document', path: string) => void;
 }) {
   const { t, locale } = useI18n();
@@ -211,14 +213,16 @@ export function PlanningHistoryPanel({
                       {detail.source ? ` · ${detail.source}` : ''}
                     </p>
                   </div>
-                  <Button size="sm" disabled={restoring} onClick={() => void handleRestore()}>
-                    {restoring ? (
-                      <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
-                    )}
-                    {t('Restore version')}
-                  </Button>
+                  {!readOnly && (
+                    <Button size="sm" disabled={restoring} onClick={() => void handleRestore()}>
+                      {restoring ? (
+                        <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
+                      )}
+                      {t('Restore version')}
+                    </Button>
+                  )}
                 </div>
                 <div className="min-h-0 flex-1 overflow-y-auto">
                   <PlanningDiffView

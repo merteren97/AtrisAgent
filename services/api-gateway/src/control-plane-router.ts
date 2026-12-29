@@ -101,6 +101,7 @@ export interface ControlPlaneServices {
   grants: ControlPlaneGrantRegistry;
   integrations?: ManualIntegrationGateway;
   planningStore?: PlanningStore;
+  sharedPlanSync?: import('./shared-plan-sync').SharedPlanSyncService;
   runtimeHost?: ControlPlaneRuntimeHost;
   orchestrator?: ControlPlaneOrchestrator;
   db?: AtrisDatabase;
@@ -889,6 +890,7 @@ export async function dispatchControlPlaneTool(
       tool,
       args,
       allowWorkspacePlanSwitch: grant.planningScope.mode === 'workspace_planning',
+      sharedPlanSync: services.sharedPlanSync,
     });
   }
   switch (tool) {

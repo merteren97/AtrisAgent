@@ -260,6 +260,8 @@ export class AtrisAuthService {
   private readonly timeoutMs: number;
   private readonly now: () => number;
   private readonly cache = new Map<string, CachedSession>();
+  /** RAM-only authenticated user tokens for server-side AtrisHub calls (never serialized or logged). */
+  private readonly activeUserTokens = new Map<string, { token: string; tokenHash: string; updatedAt: number; staleUntil: number }>();
 
   constructor(options: AtrisAuthServiceOptions = {}) {
     this.baseUrl = (options.baseUrl || process.env.ATRIS_AUTH_API_URL || DEFAULT_HUB_BASE_URL).replace(/\/+$/, '');
@@ -313,13 +315,62 @@ export class AtrisAuthService {
 
   private prune(now: number): void {
     for (const [key, entry] of this.cache) {
-      if (entry.staleUntil <= now) this.cache.delete(key);
+      if (entry.staleUntil <= now) {
+        this.cache.delete(key);
+        this.forgetTokenHash(key);
+      }
+    }
+    for (const [userId, entry] of this.activeUserTokens) {
+      if (entry.staleUntil <= now || !this.cache.has(entry.tokenHash)) {
+        this.activeUserTokens.delete(userId);
+      }
     }
     while (this.cache.size > AtrisAuthService.MAX_CACHE_ENTRIES) {
       const oldestKey = this.cache.keys().next().value;
       if (oldestKey === undefined) break;
       this.cache.delete(oldestKey);
+      this.forgetTokenHash(oldestKey);
     }
+  }
+
+  private rememberUserToken(userId: string, token: string, tokenHash: string, now: number, staleUntil: number): void {
+    if (!userId || !token) return;
+    this.activeUserTokens.delete(userId);
+    this.activeUserTokens.set(userId, { token, tokenHash, updatedAt: now, staleUntil });
+    while (this.activeUserTokens.size > 64) {
+      const oldestUser = this.activeUserTokens.keys().next().value;
+      if (oldestUser === undefined) break;
+      this.activeUserTokens.delete(oldestUser);
+    }
+  }
+
+  private forgetTokenHash(tokenHash: string): void {
+    for (const [userId, entry] of this.activeUserTokens) {
+      if (entry.tokenHash === tokenHash) {
+        this.activeUserTokens.delete(userId);
+      }
+    }
+  }
+
+  getActiveSessionToken(userId: string): string | null {
+    const now = this.now();
+    this.prune(now);
+    const entry = this.activeUserTokens.get(userId);
+    if (!entry || entry.staleUntil <= now) return null;
+    return entry.token;
+  }
+
+  getLatestActiveSession(): { userId: string; token: string } | null {
+    const now = this.now();
+    this.prune(now);
+    let latest: { userId: string; token: string; updatedAt: number } | null = null;
+    for (const [userId, entry] of this.activeUserTokens) {
+      if (entry.staleUntil <= now) continue;
+      if (!latest || entry.updatedAt >= latest.updatedAt) {
+        latest = { userId, token: entry.token, updatedAt: entry.updatedAt };
+      }
+    }
+    return latest ? { userId: latest.userId, token: latest.token } : null;
   }
 
   private async fetchSession(token: string, tokenHash: string, allowStaleOnFailure: boolean): Promise<{ session: AtrisSession; stale: boolean }> {
@@ -331,25 +382,32 @@ export class AtrisAuthService {
       });
       if (response.status === 401 || response.status === 403 || response.status === 404) {
         this.cache.delete(tokenHash);
+        this.forgetTokenHash(tokenHash);
         throw new HubAuthRejectedError();
       }
       if (!response.ok) throw new HubAuthUnavailableError();
 
       const session = normalizePayloadAvatar(parseSession(payload), this.baseUrl) as AtrisSession;
       const policy = await this.requestHub('/api/apps/agent/access', { method: 'GET', headers: { Authorization: `Bearer ${token}` } });
-      if (policy.response.status === 401 || policy.response.status === 403) { this.cache.delete(tokenHash); throw new HubAuthRejectedError(); }
+      if (policy.response.status === 401 || policy.response.status === 403) {
+        this.cache.delete(tokenHash);
+        this.forgetTokenHash(tokenHash);
+        throw new HubAuthRejectedError();
+      }
       if (!policy.response.ok || !isRecord(policy.payload) || !isRecord(policy.payload.access) ||
           policy.payload.access.appId !== 'agent' || typeof policy.payload.access.allowed !== 'boolean' ||
           !['FREE', 'PREVIEW', 'PREMIUM'].includes(String(policy.payload.access.mode))) throw new HubAuthUnavailableError();
       session.appAccess = policy.payload.access as NonNullable<AtrisSession['appAccess']>;
       const now = this.now();
+      const staleUntil = now + this.cacheTtlMs + this.staleCacheTtlMs;
       this.cache.delete(tokenHash);
       this.cache.set(tokenHash, {
         session,
         validatedAt: now,
         freshUntil: now + this.cacheTtlMs,
-        staleUntil: now + this.cacheTtlMs + this.staleCacheTtlMs,
+        staleUntil,
       });
+      this.rememberUserToken(session.user.id, token, tokenHash, now, staleUntil);
       this.prune(now);
       return { session, stale: false };
     } catch (error) {
@@ -371,6 +429,7 @@ export class AtrisAuthService {
     const cached = this.cache.get(tokenHash);
     const readOnlyRequest = method === 'GET' || method === 'HEAD';
     if (readOnlyRequest && cached && cached.freshUntil > now) {
+      this.rememberUserToken(cached.session.user.id, normalizedToken, tokenHash, now, cached.staleUntil);
       return { session: cached.session, tokenHash, stale: false };
     }
 
@@ -396,6 +455,7 @@ export class AtrisAuthService {
 
     const tokenHash = hashToken(token);
     this.cache.delete(tokenHash);
+    this.forgetTokenHash(tokenHash);
     try {
       const result = await this.requestHub('/api/auth/logout', {
         method: 'POST',
@@ -475,6 +535,11 @@ export class AtrisAuthService {
     const { response, payload: body } = await this.requestHub(`/api/agent/planning?${query}`, {
       method, headers, body: payload, redirect: 'error',
     });
+    if (response.status === 401) {
+      const tokenHash = hashToken(token);
+      this.cache.delete(tokenHash);
+      this.forgetTokenHash(tokenHash);
+    }
     return { status: response.status, body: normalizePlanningSharePayload(body, this.baseUrl) };
   }
 

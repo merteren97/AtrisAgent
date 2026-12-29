@@ -29,6 +29,7 @@ export interface PlanningDocument {
   status: 'draft' | 'ready';
   pinned: boolean;
   archivedAt: string | null;
+  sharedMirror?: boolean;
 }
 export interface PlanningMessage {
   id: string;
@@ -693,7 +694,9 @@ export class PlanningStore {
       if (!metadata || typeof metadata !== 'object' || typeof metadata.id !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/.test(metadata.id)
         || metadata.schemaVersion !== 1 || typeof metadata.title !== 'string' || !metadata.title.trim() || metadata.title.length > 200 || !['draft', 'ready'].includes(metadata.status)
         || typeof metadata.pinned !== 'boolean' || typeof metadata.createdAt !== 'string' || typeof metadata.updatedAt !== 'string'
-        || (metadata.archivedAt !== null && typeof metadata.archivedAt !== 'string') || ids.has(metadata.id)) fail('Invalid or duplicate planning metadata.', 409, 'INVALID_PLANNING_DATA');
+        || (metadata.archivedAt !== null && typeof metadata.archivedAt !== 'string')
+        || (metadata.sharedMirror !== undefined && typeof metadata.sharedMirror !== 'boolean')
+        || ids.has(metadata.id)) fail('Invalid or duplicate planning metadata.', 409, 'INVALID_PLANNING_DATA');
       ids.add(metadata.id);
       // Portable folders belong to the workspace in which they are currently opened.
       records.push({ root: planRoot, metadata: { ...metadata, workspaceId } });
@@ -726,24 +729,39 @@ export class PlanningStore {
     this.planDirCache.set(cacheKey, path.basename(result.root));
     return result;
   }
-  list(workspaceId: string): PlanningDocument[] {
-    return this.records(workspaceId).map((entry) => entry.metadata).sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt));
+  list(workspaceId: string, options?: { includeMirrors?: boolean }): PlanningDocument[] {
+    const includeMirrors = options?.includeMirrors === true;
+    return this.records(workspaceId)
+      .map((entry) => entry.metadata)
+      .filter((entry) => includeMirrors || entry.sharedMirror !== true)
+      .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt));
   }
-  create(workspaceId: string, input: { id: string; title: string; content?: string }): PlanningDocument {
+  create(workspaceId: string, input: { id: string; title: string; content?: string; sharedMirror?: boolean }): PlanningDocument {
     const id = identifier(input.id);
     const title = this.title(input.title);
     if (input.content !== undefined) {
       if (typeof input.content !== 'string' || Buffer.byteLength(input.content) > MAX_PLANNING_DOCUMENT_BYTES) fail('Imported Markdown exceeds 4 MiB or is not text.', 413);
       text(Buffer.from(input.content));
     }
-    if (this.list(workspaceId).some((plan) => plan.id === id)) fail('Plan already exists.', 409, 'PLANNING_EXISTS');
+    if (this.list(workspaceId, { includeMirrors: true }).some((plan) => plan.id === id)) fail('Plan already exists.', 409, 'PLANNING_EXISTS');
     const root = this.root(workspaceId, true)!;
     const slug = title.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60) || 'plan';
     const name = `${slug}--${id}`;
     const destination = contained(root, name);
     if (fs.existsSync(destination)) fail('Plan directory already exists.', 409);
     const staging = directory(root, `.create-${randomUUID()}`);
-    const metadata: PlanningDocument = { schemaVersion: 1, id, workspaceId, title, createdAt: now(), updatedAt: now(), status: 'draft', pinned: false, archivedAt: null };
+    const metadata: PlanningDocument = {
+      schemaVersion: 1,
+      id,
+      workspaceId,
+      title,
+      createdAt: now(),
+      updatedAt: now(),
+      status: 'draft',
+      pinned: false,
+      archivedAt: null,
+      ...(input.sharedMirror ? { sharedMirror: true } : {}),
+    };
     for (const dir of ['research', 'assets', 'chat', '.history', 'runs', 'board', 'board/content']) directory(staging, dir);
     atomic(staging, 'plan.md', input.content ?? `# ${title}\n\n`);
     atomic(staging, 'chat/messages.jsonl', '');
@@ -780,9 +798,28 @@ export class PlanningStore {
     }
     return metadata;
   }
+  resolvePlanFilePath(workspaceId: string, planId: string, relative = 'plan.md'): string | null {
+    try {
+      validatePlanningPath(relative, false);
+      const { root } = this.plan(workspaceId, planId);
+      return assertPathWithin(root, contained(root, relative));
+    } catch {
+      return null;
+    }
+  }
   delete(workspaceId: string, planId: string): { deleted: true; id: string; workspaceId: string } {
+    return this.deleteInternal(workspaceId, planId, false);
+  }
+  deleteMirror(workspaceId: string, planId: string): { deleted: true; id: string; workspaceId: string } {
+    return this.deleteInternal(workspaceId, planId, true);
+  }
+  private deleteInternal(workspaceId: string, planId: string, mirrorOnly: boolean): { deleted: true; id: string; workspaceId: string } {
     const { root: planRoot, metadata } = this.plan(workspaceId, planId);
-    if (!metadata.archivedAt) {
+    if (mirrorOnly) {
+      if (metadata.sharedMirror !== true) {
+        fail('Cannot delete a non-mirror local plan via mirror cleanup.', 409, 'NOT_SHARED_MIRROR');
+      }
+    } else if (!metadata.archivedAt) {
       fail('Archive this plan before deleting it permanently.', 409, 'PLAN_NOT_ARCHIVED');
     }
     const resolvedPlanRoot = path.resolve(planRoot);

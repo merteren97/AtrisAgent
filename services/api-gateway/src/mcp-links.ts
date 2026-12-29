@@ -28,7 +28,7 @@ export function linkAllows(link:Link, tool:string, args?:Record<string,unknown>)
     return link.kind==='planning' && !!link.planId && (tool!=='asset_import' || link.access!=='read');
   }
   if (link.kind==='planning') {
-    const planTool=['plan_read','plan_patch','board_read','board_edit','plan_history_list','plan_repair'].includes(tool);
+    const planTool=['plan_list','plan_read','plan_patch','board_read','board_edit','plan_history_list','plan_repair'].includes(tool);
     const expanded=link.access==='build' || link.access==='delegate';
     if (!planTool && !(expanded && (tool.startsWith('workspace_') || ['mission_start','mission_status','planning_handoff','plan_list','plan_create'].includes(tool)))) return false;
   }

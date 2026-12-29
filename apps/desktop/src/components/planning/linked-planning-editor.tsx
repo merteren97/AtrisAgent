@@ -3,10 +3,12 @@ import { invoke } from '@tauri-apps/api/core';
 import {
   ArrowLeft,
   ArrowRight,
+  History,
   Link2Off,
   Loader2,
   LogOut,
   MoreHorizontal,
+  PanelRightOpen,
   RefreshCw,
   Send,
   TerminalSquare,
@@ -28,26 +30,27 @@ import { useAccountStore } from '@/stores/account-store';
 import { supportsChat, useManualStore, type ManualAgent, type ManualConversation } from '@/stores/manual-store';
 import { useMissionStore } from '@/stores/mission-store';
 import { useOrchestratorPreferencesStore } from '@/stores/orchestrator-preferences-store';
+import { planningChatKey, usePlanningChatStore } from '@/stores/planning-chat-store';
+import { useRightDockStore } from '@/stores/right-dock-store';
 import { useSettingsStore } from '@/stores/settings-store';
 import {
-  boardApi,
   planApi,
   planSyncDotClass,
   planSyncLabel,
   sharedPlanningWorkspace,
   usePlanningStore,
-  type DocumentVersion,
   type PlanExecutionRecord,
   type PlanSyncState,
   type PlanningBoard,
-  type PlanningBoardVersion,
   type PlanningFile,
   type PlanningSource,
 } from '@/stores/planning-store';
 import { PlanningBoardView } from './planning-board';
 import { collectPlanReferencedAssets, matchLocalAssets, selectAssetsWithinSharedQuota } from './planning-asset-refs';
+import { PlanningChat } from './planning-chat';
 import { PlanningDocumentEditor } from './planning-document';
 import { PlanningFilesDialog } from './planning-files-dialog';
+import { PlanningHistoryPanel } from './planning-history-panel';
 import { PlanningMedia } from './planning-media';
 import { ShareTriggerButton } from './planning-sharing';
 import { useI18n } from '@/stores/language-store';
@@ -58,6 +61,8 @@ type LinkedPlan = {
   role: 'owner' | 'editor' | 'viewer';
   revision: number;
   updatedAt?: string;
+  localPlanId?: string | null;
+  planFilePath?: string | null;
   assets?: PlanningFile[];
   research: Array<{ path: string; markdown: string }>;
   markdown: string;
@@ -132,9 +137,16 @@ function Editor({
   const [creatingNote, setCreatingNote] = useState(false);
   const [shareDialogOpen, setShareDialogOpen] = useState(false);
   const [shareConfirmStop, setShareConfirmStop] = useState(false);
+  const [assistantUpdatedPath, setAssistantUpdatedPath] = useState<string | null>(null);
+  const [chatExpanded, setChatExpanded] = useState(false);
+  const [availableWidth, setAvailableWidth] = useState(1200);
+  const host = useRef<HTMLDivElement>(null);
+  const drag = useRef<{ x: number; width: number } | null>(null);
   const lastRevisionRef = useRef<number | null>(null);
   const syncedMissingAssetsKeyRef = useRef('');
   const syncingMissingAssetsRef = useRef(false);
+  const syncingPushRef = useRef(false);
+  const pendingPushPathRef = useRef<string | null>(null);
 
   // Living plan executions & handoff
   const [executions, setExecutions] = useState<PlanExecutionRecord[]>([]);
@@ -143,6 +155,54 @@ function Editor({
   const [model, setModel] = useState('');
   const [reasoning, setReasoning] = useState('');
   const [handoffPending, setHandoffPending] = useState(false);
+
+  const effectiveLocalPlanId = localPlanId || plan?.localPlanId || null;
+
+  const dockOpen = useRightDockStore((state) => state.open);
+  const width = store.widths[rawWorkspaceId] || 440;
+  const narrow = availableWidth < (dockOpen ? 1240 : 1120);
+  const showChat = Boolean(plan && effectiveLocalPlanId) && store.chatHidden[rawWorkspaceId] === false && !(dockOpen && narrow);
+  const overlayChat = narrow || chatExpanded;
+  const maximumChatWidth = Math.max(320, Math.min(640, Math.floor(availableWidth - 466)));
+  const effectiveChatWidth = Math.min(width, maximumChatWidth);
+  const resizeChat = (value: number) =>
+    store.setWidth(rawWorkspaceId, Math.min(maximumChatWidth, Math.max(320, value)));
+
+  useEffect(() => {
+    if (!host.current) return;
+    const observer = new ResizeObserver((entries) => setAvailableWidth(entries[0].contentRect.width));
+    observer.observe(host.current);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (!showChat || !overlayChat) return;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const frame = requestAnimationFrame(() =>
+      host.current?.querySelector<HTMLElement>('[data-planning-assistant-panel] button')?.focus(),
+    );
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key !== 'Escape' ||
+        event.defaultPrevented ||
+        (event.target as HTMLElement)?.closest?.('[role="dialog"], [role="menu"]')
+      ) {
+        return;
+      }
+      event.preventDefault();
+      if (chatExpanded && !narrow) setChatExpanded(false);
+      else {
+        store.setChatHidden(rawWorkspaceId, true);
+        setChatExpanded(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener('keydown', onKeyDown);
+      if (previous?.isConnected) previous.focus({ preventScroll: true });
+    };
+  }, [showChat, overlayChat, chatExpanded, narrow, rawWorkspaceId, store.setChatHidden]);
 
   const models = useAccountStore((state) => state.discoveredModels);
   const availableModels = models.filter(
@@ -162,54 +222,6 @@ function Editor({
     }
   }, [base]);
 
-  const mirrorCloudToLocal = useCallback(
-    async (data: LinkedPlan, kind: 'board' | 'document' | 'all', docPath?: string) => {
-      if (!localPlanId || data.role === 'viewer') return;
-      try {
-        const localBase = planApi(rawWorkspaceId, localPlanId);
-        if ((kind === 'board' || kind === 'all') && data.board) {
-          const localBoardVer = await apiRequest<PlanningBoardVersion | null>(
-            boardApi(rawWorkspaceId, localPlanId),
-          ).catch(() => null);
-          await apiRequest(boardApi(rawWorkspaceId, localPlanId), {
-            method: 'PUT',
-            body: JSON.stringify({
-              board: {
-                ...data.board,
-                planId: localPlanId,
-                updatedAt: data.updatedAt || new Date().toISOString(),
-              },
-              expectedRevision: localBoardVer?.revision ?? null,
-            }),
-          });
-        }
-        if (kind === 'document' || kind === 'all') {
-          const targetPaths =
-            kind === 'all'
-              ? ['plan.md', ...(data.research ?? []).map((note) => note.path)]
-              : [docPath || 'plan.md'];
-          for (const targetPath of targetPaths) {
-            const content =
-              targetPath === 'plan.md'
-                ? data.markdown
-                : data.research.find((note) => note.path === targetPath)?.markdown;
-            if (content === undefined) continue;
-            const query = new URLSearchParams({ path: targetPath }).toString();
-            const localDoc = await apiRequest<DocumentVersion>(`${localBase}/document?${query}`).catch(() => null);
-            if (localDoc?.content === content) continue;
-            await apiRequest(`${localBase}/document?${query}`, {
-              method: 'PUT',
-              body: JSON.stringify({ content, expectedRevision: localDoc?.revision ?? null }),
-            });
-          }
-        }
-      } catch {
-        // Best-effort mirror to local plan so cloud saves never fail on local disk issues
-      }
-    },
-    [localPlanId, rawWorkspaceId],
-  );
-
   const refresh = useCallback(async (options?: { manual?: boolean; suppressNotice?: boolean }): Promise<LinkedPlan | null> => {
     const generation = ++request.current;
     if (options?.manual) setSyncingNow(true);
@@ -221,7 +233,7 @@ function Editor({
       setPlan(data);
       setError('');
       if (previousRev !== null && data.revision !== previousRev) {
-        void mirrorCloudToLocal(data, 'all');
+        if (userId) void usePlanningStore.getState().refreshLinked(userId, rawWorkspaceId);
         if (!options?.suppressNotice) {
           setNotice(t('Synced to latest revision (v{rev}).', { rev: data.revision }));
         }
@@ -242,17 +254,92 @@ function Editor({
     } finally {
       if (options?.manual) setSyncingNow(false);
     }
-  }, [base, workspaceId, planId, mirrorCloudToLocal, t]);
+  }, [base, workspaceId, planId, userId, rawWorkspaceId, t]);
 
   const handleCloudSaved = useCallback(
-    async (kind: 'board' | 'document', docPath?: string) => {
+    async (_kind: 'board' | 'document', _docPath?: string) => {
       const data = await refresh({ suppressNotice: true });
-      if (data) {
-        await mirrorCloudToLocal(data, kind, docPath);
+      if (data && userId) {
+        void usePlanningStore.getState().refreshLinked(userId, rawWorkspaceId);
       }
     },
-    [refresh, mirrorCloudToLocal],
+    [refresh, userId, rawWorkspaceId],
   );
+
+  const pushLocalMirrorToCloud = useCallback(
+    async (changedPath?: string) => {
+      if (syncingPushRef.current) {
+        pendingPushPathRef.current = changedPath || '__pending__';
+        return;
+      }
+      syncingPushRef.current = true;
+      setSyncState('saving');
+      try {
+        const result = await apiRequest<{
+          pushed: boolean;
+          revision: number;
+          plan?: LinkedPlan;
+        }>(`${base}/sync-local`, {
+          method: 'POST',
+          body: JSON.stringify({ direction: 'push' }),
+        });
+        if (result?.plan) {
+          lastRevisionRef.current = result.plan.revision;
+          setPlan(result.plan);
+          setSyncState('synced');
+          if (userId) void usePlanningStore.getState().refreshLinked(userId, rawWorkspaceId);
+          if (result.pushed) {
+            setNotice(t('Synced assistant edits to v{rev}.', { rev: result.plan.revision }));
+          }
+        } else {
+          await refresh({ suppressNotice: true });
+          setSyncState('synced');
+        }
+        if (changedPath) {
+          const alreadyViewing =
+            (changedPath === 'board.json' && path === 'board') ||
+            (changedPath !== 'board.json' && path === changedPath);
+          if (!alreadyViewing) {
+            setAssistantUpdatedPath(changedPath);
+          }
+        }
+      } catch (cause) {
+        setSyncState('error');
+        if (cause instanceof ApiError && cause.status === 409) {
+          await refresh({ suppressNotice: true });
+          setNotice(t('Shared plan changed remotely while syncing. Reloaded latest revision.'));
+        } else {
+          setError(cause instanceof Error ? cause.message : t('Could not sync local changes to the shared plan.'));
+        }
+      } finally {
+        syncingPushRef.current = false;
+        const queuedPath = pendingPushPathRef.current;
+        if (queuedPath) {
+          pendingPushPathRef.current = null;
+          void pushLocalMirrorToCloud(queuedPath === '__pending__' ? undefined : queuedPath);
+        }
+      }
+    },
+    [base, path, rawWorkspaceId, refresh, t, userId],
+  );
+
+  const handleAssistantDocumentChange = useCallback(
+    (changedPath: string) => {
+      if (plan?.role === 'viewer') return;
+      void pushLocalMirrorToCloud(changedPath);
+    },
+    [plan?.role, pushLocalMirrorToCloud],
+  );
+
+  const askBoardAssistant = (instruction = 'Help me shape this plan into a simple, readable project page.\n\n') => {
+    if (!effectiveLocalPlanId) return;
+    const chatStore = usePlanningChatStore.getState();
+    const key = planningChatKey(rawWorkspaceId, effectiveLocalPlanId);
+    const conversationKey = planningChatKey(rawWorkspaceId, effectiveLocalPlanId, chatStore.activeByPlan[key]);
+    chatStore.setEditContext(conversationKey, instruction);
+    store.setChatHidden(rawWorkspaceId, false);
+    if (dockOpen && narrow) useRightDockStore.getState().closeDock();
+  };
 
   useEffect(() => {
     const tick = () => {
@@ -350,7 +437,7 @@ function Editor({
         ...assets,
       ]
     : [];
-  const readOnly = plan?.role === 'viewer';
+  const readOnly = !plan || plan.role === 'viewer';
   const planStatus = plan?.status ?? 'draft';
   const open = (next: string) => {
     setPath(next);
@@ -512,6 +599,20 @@ function Editor({
   const sendUpdate = async (latestRun: PlanExecutionRecord) => {
     if (latestRun.target === 'manual' && latestRun.targetId) {
       try {
+        const synced = await apiRequest<{
+          revision?: number;
+          planFilePath?: string | null;
+          plan?: LinkedPlan;
+        }>(`${base}/sync-local`, {
+          method: 'POST',
+          body: JSON.stringify({ direction: 'pull' }),
+        }).catch(() => null);
+        const latestRev = synced?.revision ?? plan?.revision ?? '';
+        const mirrorPath = synced?.planFilePath ?? plan?.planFilePath ?? null;
+        if (synced?.plan) {
+          lastRevisionRef.current = synced.plan.revision;
+          setPlan(synced.plan);
+        }
         await useManualStore.getState().refresh(rawWorkspaceId);
         const conversation = (useManualStore.getState().conversations[rawWorkspaceId] || []).find(
           (item) => item.id === latestRun.targetId,
@@ -519,11 +620,12 @@ function Editor({
         if (!conversation) throw new Error(t('The linked Manual conversation is unavailable.'));
         const agentId = conversation.agents?.[0]?.id;
         if (agentId) {
+          const fileHint = mirrorPath ? ` (or read the synced file at "${mirrorPath}")` : '';
           useManualStore
             .getState()
             .setDraft(
               agentId,
-              `The shared plan "${plan?.title || 'Plan'}" has been updated to revision ${plan?.revision ?? ''}. Please review the latest plan edits and continue.`,
+              `The shared plan "${plan?.title || 'Plan'}" has been updated to revision v${latestRev}. Use atris_workspace MCP (plan_read with planId "${planId}" and path "plan.md", or board_read with planId "${planId}")${fileHint} to review the latest v${latestRev} edits and continue.`,
             );
         }
         useManualStore.getState().select(conversation);
@@ -547,9 +649,15 @@ function Editor({
 
   return (
     <section
+      ref={host}
       aria-label={t('Linked planning workspace')}
-      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background"
+      className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-transparent"
     >
+      <div className="relative flex min-h-0 min-w-0 flex-1 gap-2 p-2">
+        <section
+          aria-label={t('Plan document panel')}
+          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border bg-background shadow-sm"
+        >
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-3.5 py-2">
         <div className="flex min-w-[min(9rem,100%)] flex-1 items-center gap-2">
           <Tooltip delayDuration={300}>
@@ -584,7 +692,7 @@ function Editor({
               </Button>
               <Button
                 size="sm"
-                variant={path === 'plan.md' ? 'secondary' : 'ghost'}
+                variant={path !== 'board' && path !== 'history' ? 'secondary' : 'ghost'}
                 className="h-7 px-2.5 text-xs"
                 onClick={() => open('plan.md')}
               >
@@ -599,6 +707,17 @@ function Editor({
               >
                 {t('Files')}
               </Button>
+              {effectiveLocalPlanId && (
+                <Button
+                  size="sm"
+                  variant={path === 'history' ? 'secondary' : 'ghost'}
+                  className="h-7 gap-1 px-2.5 text-xs"
+                  onClick={() => open('history')}
+                >
+                  <History className="h-3 w-3" />
+                  <span className="hidden sm:inline">{t('History')}</span>
+                </Button>
+              )}
             </nav>
 
             {/* Manual sync button */}
@@ -654,6 +773,29 @@ function Editor({
               onStoppedSharing={onBack}
               onLeftPlan={onBack}
             />
+
+            {/* Plan Assistant toggle */}
+            {effectiveLocalPlanId && (
+              <Tooltip delayDuration={300}>
+                <TooltipTrigger asChild>
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    aria-label={showChat ? t('Hide plan assistant') : t('Show plan assistant')}
+                    className={`h-7 w-7 ${showChat ? 'bg-accent/70 text-foreground' : ''}`}
+                    onClick={() => {
+                      if (!showChat && dockOpen && narrow) useRightDockStore.getState().closeDock();
+                      store.setChatHidden(rawWorkspaceId, showChat);
+                    }}
+                  >
+                    <PanelRightOpen className="h-3.5 w-3.5" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">
+                  {showChat ? t('Hide plan assistant') : t('Show plan assistant')}
+                </TooltipContent>
+              </Tooltip>
+            )}
 
             {/* More menu */}
             <DropdownMenu>
@@ -773,6 +915,35 @@ function Editor({
         </div>
       )}
 
+      {assistantUpdatedPath && (
+        <div role="status" className="flex shrink-0 items-center justify-between gap-2 border-b border-primary/20 bg-primary/5 px-4 py-1.5 text-xs">
+          <span className="min-w-0 truncate text-foreground">
+            {t('Assistant updated')} <code className="font-mono text-[11px]">{assistantUpdatedPath}</code>
+          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-6 px-2 text-[11px]"
+              onClick={() => {
+                open(assistantUpdatedPath === 'board.json' ? 'board' : assistantUpdatedPath);
+                setAssistantUpdatedPath(null);
+              }}
+            >
+              {t('View')}
+            </Button>
+            <button
+              type="button"
+              aria-label={t('Dismiss update notice')}
+              className="rounded p-0.5 text-muted-foreground hover:text-foreground"
+              onClick={() => setAssistantUpdatedPath(null)}
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {notice && !error && (
         <div role="status" className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-primary/5 px-5 py-1.5 text-xs text-foreground">
           <span className="truncate">{notice}</span>
@@ -803,11 +974,26 @@ function Editor({
               readOnly={readOnly}
               files={files}
               refreshKey={plan.revision}
+              onAskAI={!readOnly && effectiveLocalPlanId ? askBoardAssistant : undefined}
               onOpenFiles={() => setShowFiles(true)}
               onOpenDocument={() => open('plan.md')}
+              onOpenHistory={effectiveLocalPlanId ? () => open('history') : undefined}
               onStatus={setSyncState}
               onSaved={() => void handleCloudSaved('board')}
               onFilesChanged={refresh}
+            />
+          ) : path === 'history' && effectiveLocalPlanId ? (
+            <PlanningHistoryPanel
+              workspaceId={rawWorkspaceId}
+              planId={effectiveLocalPlanId}
+              readOnly={readOnly}
+              onRestored={(kind, restoredPath) => {
+                if (!readOnly) {
+                  void pushLocalMirrorToCloud(kind === 'board' ? 'board.json' : restoredPath);
+                }
+                if (kind === 'board') open('board');
+                else open(restoredPath);
+              }}
             />
           ) : path.startsWith('assets/') ? (
             <div className="min-w-0 flex-1 overflow-auto p-5">
@@ -823,11 +1009,100 @@ function Editor({
               refreshKey={plan.revision}
               onStatus={setSyncState}
               onOpen={open}
+              onOpenHistory={effectiveLocalPlanId ? () => open('history') : undefined}
               onSaved={() => void handleCloudSaved('document', path)}
             />
           )}
         </div>
       )}
+        </section>
+
+        {showChat && effectiveLocalPlanId && (
+          <>
+            {overlayChat && (
+              <button
+                type="button"
+                aria-label={t('Close assistant overlay')}
+                className="absolute inset-0 z-30 rounded-2xl bg-background/60 backdrop-blur-[2px]"
+                onClick={() => {
+                  if (chatExpanded) setChatExpanded(false);
+                  else store.setChatHidden(rawWorkspaceId, true);
+                }}
+              />
+            )}
+            <aside
+              data-planning-assistant-panel
+              aria-label={t('Planning assistant panel')}
+              onKeyDown={(event) => {
+                if (
+                  event.key === 'Escape' &&
+                  overlayChat &&
+                  !event.defaultPrevented &&
+                  !(event.target as HTMLElement).closest('[role="dialog"], [role="menu"], [data-radix-popper-content-wrapper]')
+                ) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  if (chatExpanded && !narrow) setChatExpanded(false);
+                  else store.setChatHidden(rawWorkspaceId, true);
+                }
+              }}
+              className={
+                chatExpanded
+                  ? 'absolute inset-0 z-40 flex min-h-0 w-full flex-col rounded-2xl border border-border bg-background shadow-2xl'
+                  : overlayChat
+                    ? 'absolute inset-y-0 right-0 z-40 flex min-h-0 w-full max-w-[600px] flex-col rounded-2xl border border-border bg-background shadow-2xl'
+                    : 'relative flex min-h-0 shrink-0 flex-col rounded-2xl border border-border bg-background shadow-sm'
+              }
+              style={overlayChat ? undefined : { width: effectiveChatWidth }}
+            >
+              {!overlayChat && (
+                <div
+                  role="separator"
+                  aria-label={t('Resize planning assistant')}
+                  aria-orientation="vertical"
+                  aria-valuemin={320}
+                  aria-valuemax={maximumChatWidth}
+                  aria-valuenow={effectiveChatWidth}
+                  tabIndex={0}
+                  className="absolute inset-y-0 -left-1 z-20 w-2 cursor-col-resize touch-none hover:bg-primary/20 focus-visible:bg-primary/25 focus-visible:outline-none"
+                  onPointerDown={(event) => {
+                    drag.current = { x: event.clientX, width: effectiveChatWidth };
+                    event.currentTarget.setPointerCapture(event.pointerId);
+                  }}
+                  onPointerMove={(event) => {
+                    if (drag.current) resizeChat(drag.current.width + drag.current.x - event.clientX);
+                  }}
+                  onPointerUp={() => {
+                    drag.current = null;
+                  }}
+                  onPointerCancel={() => {
+                    drag.current = null;
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+                      event.preventDefault();
+                      resizeChat(effectiveChatWidth + (event.key === 'ArrowLeft' ? 20 : -20));
+                    }
+                  }}
+                />
+              )}
+              <PlanningChat
+                key={`${rawWorkspaceId}:${effectiveLocalPlanId}`}
+                workspaceId={rawWorkspaceId}
+                planId={effectiveLocalPlanId}
+                readOnly={readOnly}
+                onDocumentChange={handleAssistantDocumentChange}
+                onClose={() => {
+                  store.setChatHidden(rawWorkspaceId, true);
+                  setChatExpanded(false);
+                }}
+                onExpand={() => setChatExpanded((value) => !value)}
+                expanded={chatExpanded}
+              />
+            </aside>
+          </>
+        )}
+      </div>
 
       {plan && (
         <PlanningFilesDialog

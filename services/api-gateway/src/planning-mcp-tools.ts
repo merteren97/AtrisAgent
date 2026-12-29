@@ -3,8 +3,10 @@ import { ActionBroker } from '@atris-agent-code/policy-engine';
 import { boardEditContext } from './planning-board-edits';
 import { applyDocumentPatches, parseDocumentPatches } from './planning-chat';
 import type { PlanningStore } from './planning-store';
+import type { SharedPlanSyncService } from './shared-plan-sync';
 
 export const PLANNING_MCP_TOOL_NAMES = [
+  'plan_list',
   'plan_read',
   'plan_patch',
   'board_read',
@@ -29,13 +31,21 @@ const boardStatus = { type: 'string', enum: ['idea', 'in-progress', 'review', 'd
 
 export const PLANNING_MCP_TOOLS = [
   {
+    name: 'plan_list',
+    description: 'List local and linked shared plans in this workspace with their planId, sharedPlanId, title, revision, role, source, and local planFilePath.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+    },
+  },
+  {
     name: 'plan_read',
-    description: 'Read a planning document (plan.md or research/<file>.md) and its current SHA-256 revision.',
+    description: 'Read a planning document (plan.md or research/<file>.md) and its current SHA-256 revision. Accepts either a local planId or a linked shared plan UUID (omit in workspace mode to use the active handoff or sole plan).',
     inputSchema: {
       type: 'object',
       properties: {
         path: { type: 'string', description: 'Document path: "plan.md" or "research/<file>.md".' },
-        planId: { type: 'string', description: 'Optional plan ID when operating in workspace_planning mode.' },
+        planId: { type: 'string', description: 'Optional local plan ID or linked shared plan UUID when operating in workspace_planning mode.' },
       },
       required: ['path'],
     },
@@ -150,6 +160,8 @@ export interface ExecutePlanningMcpToolInput {
   tool: string;
   args: Record<string, any>;
   allowWorkspacePlanSwitch: boolean;
+  sharedPlanSync?: SharedPlanSyncService;
+  activeHandoffPlanId?: string;
 }
 
 function failPlanningTool(message: string, status = 400): never {
@@ -185,20 +197,72 @@ export async function executePlanningMcpTool(input: ExecutePlanningMcpToolInput)
   }
 
   const workspaceId = input.workspaceId;
-  const planId = input.allowWorkspacePlanSwitch
-    ? (typeof args.planId === 'string' && args.planId.trim() ? args.planId.trim() : input.planId)
-    : input.planId;
-  if (!workspaceId || !planId) {
-    failPlanningTool('Both workspaceId and planId are required for planning tools.', 400);
+  if (!workspaceId) {
+    failPlanningTool('workspaceId is required for planning tools.', 400);
   }
 
   try {
+    if (input.tool === 'plan_list') {
+      if (input.sharedPlanSync) {
+        const plans = input.sharedPlanSync.listWorkspacePlans(workspaceId, {
+          activeHandoffPlanId: input.activeHandoffPlanId,
+          restrictedPlanId: input.allowWorkspacePlanSwitch ? undefined : input.planId,
+        });
+        return { plans };
+      }
+      const localPlans = input.store.list(workspaceId);
+      const filtered = input.allowWorkspacePlanSwitch
+        ? localPlans
+        : localPlans.filter((plan) => plan.id === input.planId);
+      return {
+        plans: filtered.map((plan) => ({
+          id: plan.id,
+          planId: plan.id,
+          localPlanId: plan.id,
+          sharedPlanId: null,
+          title: plan.title,
+          source: 'local' as const,
+          updatedAt: plan.updatedAt,
+          planFilePath: input.store.resolvePlanFilePath(workspaceId, plan.id, 'plan.md'),
+        })),
+      };
+    }
+
+    const requestedPlanId = input.allowWorkspacePlanSwitch
+      ? (typeof args.planId === 'string' && args.planId.trim() ? args.planId.trim() : input.planId)
+      : input.planId;
+    const isWriteTool = input.tool === 'plan_patch' || input.tool === 'board_edit' || input.tool === 'plan_repair';
+
+    const resolvedTarget = input.sharedPlanSync
+      ? await input.sharedPlanSync.resolveForMcp(workspaceId, requestedPlanId, {
+          activeHandoffPlanId: input.activeHandoffPlanId,
+          allowWorkspacePlanSwitch: input.allowWorkspacePlanSwitch,
+          isWrite: isWriteTool,
+        })
+      : null;
+
+    const planId = resolvedTarget ? resolvedTarget.localPlanId : requestedPlanId;
+    if (!planId) {
+      failPlanningTool('Both workspaceId and planId are required for planning tools.', 400);
+    }
+
+    const sharedReadMeta = resolvedTarget && resolvedTarget.kind === 'shared'
+      ? {
+          planId: resolvedTarget.sharedPlanId,
+          sharedPlanId: resolvedTarget.sharedPlanId,
+          sharedRevision: resolvedTarget.sharedRevision,
+          role: resolvedTarget.role,
+          syncedLive: resolvedTarget.syncedLive,
+          ...(resolvedTarget.planFilePath ? { planFilePath: resolvedTarget.planFilePath } : {}),
+        }
+      : {};
+
     switch (input.tool) {
       case 'plan_read': {
         const docPath = typeof args.path === 'string' ? args.path.trim() : '';
         if (!docPath) failPlanningTool('plan_read requires a non-empty "path".');
         const doc = input.store.readDocument(workspaceId, planId, docPath);
-        return { path: doc.path, content: doc.content, revision: doc.revision };
+        return { path: doc.path, content: doc.content, revision: doc.revision, ...sharedReadMeta };
       }
 
       case 'plan_patch': {
@@ -209,7 +273,7 @@ export async function executePlanningMcpTool(input: ExecutePlanningMcpToolInput)
           : (Array.isArray(args.patches) || typeof args.patches === 'string' ? 'patch' : '');
         if (!mode) failPlanningTool('plan_patch requires "mode" ("patch", "append", or "replace").');
 
-        return await input.store.withPlanLock(workspaceId, planId, () => {
+        const written = await input.store.withPlanLock(workspaceId, planId, () => {
           let current: { path: string; content: string; revision: string } | undefined;
           try {
             current = input.store.readDocument(workspaceId, planId, docPath);
@@ -254,13 +318,22 @@ export async function executePlanningMcpTool(input: ExecutePlanningMcpToolInput)
             nextContent = args.content;
           }
 
-          const written = input.store.writeDocument(workspaceId, planId, {
+          const saved = input.store.writeDocument(workspaceId, planId, {
             path: docPath,
             content: nextContent,
             expectedRevision,
           });
-          return { path: written.path, revision: written.revision };
+          return { path: saved.path, revision: saved.revision };
         });
+        if (resolvedTarget?.kind === 'shared' && input.sharedPlanSync) {
+          const pushed = await input.sharedPlanSync.syncAfterMcpWrite(workspaceId, resolvedTarget);
+          return {
+            ...written,
+            sharedPlanId: resolvedTarget.sharedPlanId,
+            sharedRevision: pushed.sharedRevision,
+          };
+        }
+        return written;
       }
 
       case 'board_read': {
@@ -271,6 +344,7 @@ export async function executePlanningMcpTool(input: ExecutePlanningMcpToolInput)
             mode: 'full',
             board: { schemaVersion: 1, planId, updatedAt: '', sections: [] },
             boardHealth: null,
+            ...sharedReadMeta,
           };
         }
         const focusQuery = typeof args.focusQuery === 'string' ? args.focusQuery.trim() : '';
@@ -281,6 +355,7 @@ export async function executePlanningMcpTool(input: ExecutePlanningMcpToolInput)
             mode: 'edits',
             ...compact,
             boardHealth: version.board.boardHealth ?? null,
+            ...sharedReadMeta,
           };
         }
         return {
@@ -288,11 +363,12 @@ export async function executePlanningMcpTool(input: ExecutePlanningMcpToolInput)
           mode: 'full',
           board: version.board,
           boardHealth: version.board.boardHealth ?? null,
+          ...sharedReadMeta,
         };
       }
 
       case 'board_edit': {
-        return await input.store.withPlanLock(workspaceId, planId, () => {
+        const result = await input.store.withPlanLock(workspaceId, planId, () => {
           const current = input.store.readBoard(workspaceId, planId);
           if (args.expectedRevision === undefined && current) {
             failPlanningTool('expectedRevision is required; call board_read first and pass its revision.');
@@ -308,13 +384,22 @@ export async function executePlanningMcpTool(input: ExecutePlanningMcpToolInput)
             boardHealth: updated.board.boardHealth ?? null,
           };
         });
+        if (resolvedTarget?.kind === 'shared' && input.sharedPlanSync) {
+          const pushed = await input.sharedPlanSync.syncAfterMcpWrite(workspaceId, resolvedTarget);
+          return {
+            ...result,
+            sharedPlanId: resolvedTarget.sharedPlanId,
+            sharedRevision: pushed.sharedRevision,
+          };
+        }
+        return result;
       }
 
       case 'plan_history_list': {
         const filter: { kind?: 'board' | 'document'; path?: string } = {};
         if (args.kind === 'board' || args.kind === 'document') filter.kind = args.kind;
         if (typeof args.path === 'string' && args.path.trim()) filter.path = args.path.trim();
-        return { entries: input.store.listHistory(workspaceId, planId, filter) };
+        return { entries: input.store.listHistory(workspaceId, planId, filter), ...sharedReadMeta };
       }
 
       case 'plan_repair': {
@@ -322,13 +407,22 @@ export async function executePlanningMcpTool(input: ExecutePlanningMcpToolInput)
         if (mode !== 'sanitize' && mode !== 'restore_history' && mode !== 'rebuild_from_plan') {
           failPlanningTool('plan_repair requires mode "sanitize", "restore_history", or "rebuild_from_plan".');
         }
-        return await input.store.withPlanLock(workspaceId, planId, () =>
+        const repaired = await input.store.withPlanLock(workspaceId, planId, () =>
           input.store.repairPlan(workspaceId, planId, {
             mode,
             ...(typeof args.path === 'string' && args.path.trim() ? { path: args.path.trim() } : {}),
             ...(typeof args.nodeId === 'string' && args.nodeId.trim() ? { nodeId: args.nodeId.trim() } : {}),
           }),
         );
+        if (resolvedTarget?.kind === 'shared' && input.sharedPlanSync) {
+          const pushed = await input.sharedPlanSync.syncAfterMcpWrite(workspaceId, resolvedTarget);
+          return {
+            ...(repaired as Record<string, unknown>),
+            sharedPlanId: resolvedTarget.sharedPlanId,
+            sharedRevision: pushed.sharedRevision,
+          };
+        }
+        return repaired;
       }
 
       default:
