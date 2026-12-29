@@ -651,4 +651,9 @@ export const planningTr: TranslationDictionary = {
   '{count} missing plan image synced to the shared plan.': '{count} eksik plan görseli paylaşılan plana eşitlendi.',
   '{count} missing plan images synced to the shared plan.': '{count} eksik plan görseli paylaşılan plana eşitlendi.',
   'Could not save folder trust.': 'Klasör güveni kaydedilemedi.',
+  'Synced assistant edits to v{rev}.': 'Asistan düzenlemeleri v{rev} sürümüne eşitlendi.',
+  'Shared plan changed remotely while syncing. Reloaded latest revision.': 'Paylaşılan plan eşitlenirken uzaktan değişti. En son sürüm yeniden yüklendi.',
+  'Could not sync local changes to the shared plan.': 'Yerel değişiklikler paylaşılan plana eşitlenemedi.',
+  'Read-only': 'Salt okunur',
+  'This shared plan is read-only. You can ask questions, but edits are disabled.': 'Bu paylaşılan plan salt okunurdur. Soru sorabilirsiniz ancak düzenleme yapılamaz.',
 };

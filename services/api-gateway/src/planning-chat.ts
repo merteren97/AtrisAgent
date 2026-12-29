@@ -146,6 +146,8 @@ export interface PlanningChatOptions {
   /** Internal scope for an independent conversation engine. */
   conversationId?: string;
   onTurnTelemetry?: (entry: PlanningTurnTelemetry) => void;
+  /** Enforce read-only assistant turns (e.g., viewer-role shared plan mirrors). */
+  isReadOnlyPlan?: (workspaceId: string, planId: string) => boolean;
 }
 
 const MAX_OUTPUT = 256_000;
@@ -1272,7 +1274,7 @@ export class PlanningChatController {
       agentId:planningParentId(w,p,this.options.conversationId),workspaceId:w,
       name:thread.title,runtimeType:thread.runtimeType,model:thread.model,
       cwd:fs.realpathSync(this.options.store.workspace(w).path),policyRevision:this.policyRevision,
-      maxAccessMode:(thread.runtimeType==='codex'?thread.codexPermissionMode==='read-only':thread.permissionMode==='read_only')?'read-only' as const:'workspace-write' as const,
+      maxAccessMode:(this.options.isReadOnlyPlan?.(w, p) || (thread.runtimeType==='codex'?thread.codexPermissionMode==='read-only':thread.permissionMode==='read_only'))?'read-only' as const:'workspace-write' as const,
     };
   }
 
@@ -2175,10 +2177,17 @@ export class PlanningChatController {
           scope: 'planning',
         }),
       );
-      const effectiveCodexMode = rawCodexMode === 'full-access' && !hasValidFullAccess
-        ? 'ask-for-approval'
-        : rawCodexMode;
-      const mode = requested==='full_access' && !hasValidFullAccess ? 'supervised' : requested;
+      const forcedReadOnly = Boolean(this.options.isReadOnlyPlan?.(w, p));
+      const effectiveCodexMode = forcedReadOnly
+        ? 'read-only'
+        : rawCodexMode === 'full-access' && !hasValidFullAccess
+          ? 'ask-for-approval'
+          : rawCodexMode;
+      const mode: UnifiedPermissionMode = forcedReadOnly
+        ? 'read_only'
+        : requested === 'full_access' && !hasValidFullAccess
+          ? 'supervised'
+          : requested;
       active.permissionMode=mode;
       const verifiedWorkspaceTrust = Boolean(
         (profile.runtimeType === 'antigravity' || profile.runtimeType === 'codex')
@@ -2298,6 +2307,7 @@ export class PlanningChatController {
   }
 
   private applyProposal(w: string, p: string, proposal: PlanningChatProposal, expectedRevision: string | null): boolean {
+    if (this.options.isReadOnlyPlan?.(w, p)) return false;
     try {
       if (proposal.path === 'board.json') {
         if (!this.options.store.readBoard || !this.options.store.writeBoard) return fail('AI board updates are unavailable in this storage.');
@@ -2344,6 +2354,9 @@ export class PlanningChatController {
   }
 
   apply(w: string, p: string, proposalId: string, expectedRevision: unknown): PlanningChatState {
+    if (this.options.isReadOnlyPlan?.(w, p)) {
+      return fail('This shared plan is read-only (viewer permission).', 403);
+    }
     const state = this.get(w, p);
     if (this.active.has(this.key(w, p))) return fail('Wait for the current planning turn before applying a proposal.', 409);
     const proposal = state.proposals.find(item => item.id === proposalId);

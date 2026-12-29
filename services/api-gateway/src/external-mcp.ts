@@ -10,6 +10,7 @@ import type Database from 'better-sqlite3';
 import { createHash, randomUUID } from 'node:crypto';
 import { redactSensitiveString, redactSensitiveValue } from '@atris-agent-code/event-bus';
 import type { PlanningStore } from './planning-store';
+import type { SharedPlanSyncService } from './shared-plan-sync';
 import { PLANNING_MCP_TOOLS, executePlanningMcpTool } from './planning-mcp-tools';
 import { stableEndpoint } from './stable-mcp';
 import { openExternalMcp, type GrantStore } from './external-mcp-transport';
@@ -22,6 +23,7 @@ type Dependencies = {
   missionQuestions?: WorkerExchange;
   manager?: ()=>ManualSubagentManager|undefined;
   store: PlanningStore;
+  sharedPlanSync?: SharedPlanSyncService;
   fenced(id:string): boolean;
   handoff(workspaceId:string,planId:string,id:string):Promise<unknown>;
   startOrchestrator(input:{workspaceId:string;request:string;options:Args;idempotencyKey:string}):Promise<{missionId:string}>;
@@ -96,7 +98,7 @@ const str = {type:'string',minLength:1,maxLength:12000};
 const tool = (name:string, description:string, properties:Args={}, required=Object.keys(properties)) =>
   ({name,description,inputSchema:{type:'object',properties,required,additionalProperties:false}});
 const requests = [
-  ...actionTools, ...PLANNING_MCP_TOOLS, ...assetTools, ...agentTools,
+  ...actionTools, ...PLANNING_MCP_TOOLS.filter((item) => item.name !== 'plan_list'), ...assetTools, ...agentTools,
   tool('plan_list','List plans in the connected workspace'),
   tool('plan_create','Create a planning document',{title:str,content:str}),
   tool('planning_handoff','Snapshot a plan and start an orchestrator mission with the default team',{planId:str}),
@@ -457,14 +459,18 @@ export function installExternalMcp(app:Application, db:Database.Database, deps:D
           tasks:db.prepare('SELECT id,title,status,assigned_role FROM tasks WHERE mission_id=? LIMIT 100').all(id),
           agents:db.prepare('SELECT id,role,status,progress FROM agent_instances WHERE mission_id=? LIMIT 50').all(id)};
       }
-      case 'plan_list': return deps.store.list(workspaceId).map(({id,title})=>({id,title}));
+      case 'plan_list': return deps.sharedPlanSync
+        ? deps.sharedPlanSync.listWorkspacePlans(workspaceId, {
+            restrictedPlanId: link.kind === 'planning' ? link.planId : undefined,
+          })
+        : deps.store.list(workspaceId).map(({id,title})=>({id,title}));
       case 'plan_create': {
         const {id,title}=deps.store.create(workspaceId,{id:randomUUID(),title:requireText(args.title),content:requireText(args.content)});
         return {id,title};
       }
       default:
         if(PLANNING_MCP_TOOLS.some(t=>t.name===item.name)) return executePlanningMcpTool({
-          store:deps.store,workspaceId,role:'builder',tool:item.name,args,planId:link.planId,allowWorkspacePlanSwitch:link.kind!=='planning',
+          store:deps.store,workspaceId,role:'builder',tool:item.name,args,planId:link.planId,allowWorkspacePlanSwitch:link.kind!=='planning',sharedPlanSync:deps.sharedPlanSync,
         });
         return executeAction(cwd,item.name,args,signal);
     }

@@ -62,6 +62,7 @@ import { PlanningStore } from './planning-store';
 import { createPlanningMediaAccess, installPlanningRoutes } from './planning-routes';
 import { installPlanningShareRoutes } from './planning-share-routes';
 import { installPlanningShareWorkspaceRoutes } from './planning-share-workspaces';
+import { SharedPlanSyncService } from './shared-plan-sync';
 import { WorkerExchange } from './worker-exchange';
 import { installExternalMcp } from './external-mcp';
 import { installPlanningChatRoutes } from './planning-chat';
@@ -512,6 +513,7 @@ app.use(express.json({ limit: '2mb' }));
 // Local settings/history use the desktop runtime token; execution routes still
 // require the authoritative Hub identity and entitlement.
 const authService = new AtrisAuthService();
+export const sharedPlanSync = new SharedPlanSyncService(sqlite, planningStore, authService);
 const PORT = resolveGatewayPort();
 const server = http.createServer(app);
 server.requestTimeout = 120_000;
@@ -571,12 +573,14 @@ installPlanningRoutes(app, planningStore, {
   mediaAccess: planningMedia,
   sqlite,
   onBeforeDelete: (workspaceId, planId) => cancelPlanningChat?.(workspaceId, planId),
+  isReadOnlyPlan: (workspaceId, planId) => sharedPlanSync.isViewerMirror(workspaceId, planId),
 });
 export const planningChat = installPlanningChatRoutes(app, {
   permissions: executionStore,
   workspaceTrust: workspaceTrustStore,
   store: planningStore,
   runtimeHost,
+  isReadOnlyPlan: (workspaceId, planId) => sharedPlanSync.isViewerMirror(workspaceId, planId),
   onTurnTelemetry: (entry) => {
     let title = entry.planId;
     try {
@@ -764,7 +768,7 @@ shutdownCoordinator.addCleanup(async () => {
   await liveCoordinatorV4.close().catch(() => undefined);
 });
 export const missionQuestions=new WorkerExchange();
-const externalMcp = installExternalMcp(app, sqlite, { ...planningHandoffOptions, missionQuestions,
+const externalMcp = installExternalMcp(app, sqlite, { ...planningHandoffOptions, sharedPlanSync, missionQuestions,
   manager: () => manualCoordination.subagentManager(),
   async handoff(workspaceId, planId, id) {
     const result = await submitHandoff(workspaceId, planId, { id, target: 'orchestrator', options: {} });
@@ -776,7 +780,20 @@ runtimeHost.setExternalWorker(externalMcp.dispatch, missionId => {
   const row = sqlite.prepare("SELECT options FROM conversation_turns WHERE mission_id=? AND json_valid(options) AND json_type(options,'$.externalMcpRoles')='object' AND started_at IS NOT NULL ORDER BY rowid DESC LIMIT 1").get(missionId) as {options:string}|undefined;
   return row ? JSON.parse(row.options).externalMcpRoles : undefined;
 });
-installPlanningShareWorkspaceRoutes(app, sqlite, authService, planningFence, planningHandoffOptions);
+manualCoordination.setSharedPlanSync(sharedPlanSync, (agentId) => {
+  try {
+    const row = sqlite.prepare('SELECT conversation_id FROM manual_agents WHERE id = ?').get(agentId) as { conversation_id?: string } | undefined;
+    const conversationId = row?.conversation_id;
+    if (!conversationId) return undefined;
+    return findPlanningHandoffSource(sqlite, 'manual', conversationId)?.planId;
+  } catch {
+    return undefined;
+  }
+});
+installPlanningShareWorkspaceRoutes(app, sqlite, authService, planningFence, planningHandoffOptions, {
+  syncService: sharedPlanSync,
+  onBeforeDeleteMirror: (workspaceId, planId) => cancelPlanningChat?.(workspaceId, planId),
+});
 app.get('/api/planning-source/:target/:targetId', (req, res) => {
   const target = String(req.params.target);
   if (target !== 'manual' && target !== 'orchestrator') return void res.status(400).json({ error: 'Invalid execution target.' });

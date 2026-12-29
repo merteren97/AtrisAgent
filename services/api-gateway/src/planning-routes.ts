@@ -137,9 +137,15 @@ export function installPlanningRoutes(
     mediaAccess?: PlanningMediaAccess;
     sqlite?: Database.Database;
     onBeforeDelete?: (workspaceId: string, planId: string) => void | Promise<void>;
+    isReadOnlyPlan?: (workspaceId: string, planId: string) => boolean;
   } = {},
 ): PlanningMediaAccess {
   const media = options.mediaAccess || createPlanningMediaAccess(store, { fenced: options.fenced });
+  const assertWritable = (workspaceId: string, planId: string) => {
+    if (options.isReadOnlyPlan?.(workspaceId, planId)) {
+      throw new PlanningError('This shared plan is read-only (viewer permission).', 403, 'SHARED_VIEW_ONLY');
+    }
+  };
   const route = (handler: (req: Request, res: Response, workspaceId: string, planId: string) => unknown): RequestHandler => (req, res) => {
     try {
       const workspaceId = String(req.params.workspaceId);
@@ -155,9 +161,13 @@ export function installPlanningRoutes(
     res.status(201).json(store.create(workspaceId, { id: req.body?.id ?? randomUUID(), title: req.body?.title, content: req.body.content }));
   }));
   app.get(`${BASE}/:planId`, route((_req, res, workspaceId, planId) => res.json(store.get(workspaceId, planId))));
-  app.patch(`${BASE}/:planId`, route((req, res, workspaceId, planId) => res.json(store.update(workspaceId, planId, req.body || {}))));
-  app.delete(`${BASE}/:planId`, route((req, res, workspaceId, planId) =>
-    store.withPlanLock(workspaceId, planId, async () => {
+  app.patch(`${BASE}/:planId`, route((req, res, workspaceId, planId) => {
+    assertWritable(workspaceId, planId);
+    return res.json(store.update(workspaceId, planId, req.body || {}));
+  }));
+  app.delete(`${BASE}/:planId`, route((req, res, workspaceId, planId) => {
+    assertWritable(workspaceId, planId);
+    return store.withPlanLock(workspaceId, planId, async () => {
       const existing = store.get(workspaceId, planId);
       if (!existing.archivedAt) {
         throw new PlanningError('Archive this plan before deleting it permanently.', 409, 'PLAN_NOT_ARCHIVED');
@@ -181,20 +191,29 @@ export function installPlanningRoutes(
         }
       }
       return res.json(result);
-    })));
+    });
+  }));
   app.get(`${BASE}/:planId/board`, route((_req, res, workspaceId, planId) => res.set('Cache-Control', 'no-store').json(store.readBoard(workspaceId, planId))));
-  app.put(`${BASE}/:planId/board`, route((req, res, workspaceId, planId) =>
-    store.withPlanLock(workspaceId, planId, () => res.json(store.writeBoard(workspaceId, planId, { board: req.body?.board, expectedRevision: req.body?.expectedRevision })))));
-  app.patch(`${BASE}/:planId/board`, route((req, res, workspaceId, planId) =>
-    store.withPlanLock(workspaceId, planId, () => res.json(store.patchBoard(workspaceId, planId, { expectedRevision: req.body?.expectedRevision, edits: req.body?.edits })))));
+  app.put(`${BASE}/:planId/board`, route((req, res, workspaceId, planId) => {
+    assertWritable(workspaceId, planId);
+    return store.withPlanLock(workspaceId, planId, () => res.json(store.writeBoard(workspaceId, planId, { board: req.body?.board, expectedRevision: req.body?.expectedRevision })));
+  }));
+  app.patch(`${BASE}/:planId/board`, route((req, res, workspaceId, planId) => {
+    assertWritable(workspaceId, planId);
+    return store.withPlanLock(workspaceId, planId, () => res.json(store.patchBoard(workspaceId, planId, { expectedRevision: req.body?.expectedRevision, edits: req.body?.edits })));
+  }));
   app.get(`${BASE}/:planId/outline`, route((_req, res, workspaceId, planId) => res.set('Cache-Control', 'no-store').json(store.deriveOutline(workspaceId, planId))));
-  app.post(`${BASE}/:planId/board/convert`, route((req, res, workspaceId, planId) =>
-    store.withPlanLock(workspaceId, planId, () => res.status(201).json(store.convertBoard(workspaceId, planId, req.body?.expectedRevision ?? null)))));
+  app.post(`${BASE}/:planId/board/convert`, route((req, res, workspaceId, planId) => {
+    assertWritable(workspaceId, planId);
+    return store.withPlanLock(workspaceId, planId, () => res.status(201).json(store.convertBoard(workspaceId, planId, req.body?.expectedRevision ?? null)));
+  }));
   app.get(`${BASE}/:planId/document`, route((req, res, workspaceId, planId) => {
     res.set('Cache-Control', 'no-store').json(store.readDocument(workspaceId, planId, queryPath(req)));
   }));
-  app.put(`${BASE}/:planId/document`, route((req, res, workspaceId, planId) =>
-    store.withPlanLock(workspaceId, planId, () => res.json(store.writeDocument(workspaceId, planId, { path: queryPath(req), content: req.body?.content, expectedRevision: req.body?.expectedRevision })))));
+  app.put(`${BASE}/:planId/document`, route((req, res, workspaceId, planId) => {
+    assertWritable(workspaceId, planId);
+    return store.withPlanLock(workspaceId, planId, () => res.json(store.writeDocument(workspaceId, planId, { path: queryPath(req), content: req.body?.content, expectedRevision: req.body?.expectedRevision })));
+  }));
   app.get(`${BASE}/:planId/history`, route((req, res, workspaceId, planId) => {
     const kind = req.query.kind === 'board' || req.query.kind === 'document' ? req.query.kind : undefined;
     const relative = typeof req.query.path === 'string' ? req.query.path : undefined;
@@ -206,6 +225,7 @@ export function installPlanningRoutes(
     res.set('Cache-Control', 'no-store').json(store.readHistoryEntry(workspaceId, planId, entryId));
   }));
   app.post(`${BASE}/:planId/history/:entryId/restore`, route((req, res, workspaceId, planId) => {
+    assertWritable(workspaceId, planId);
     const entryId = String(req.params.entryId);
     if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(entryId) || entryId.includes('..')) throw new PlanningError('Invalid history entry ID.');
     return store.withPlanLock(workspaceId, planId, () => res.json(store.restoreHistory(
@@ -217,6 +237,7 @@ export function installPlanningRoutes(
     )));
   }));
   app.post(`${BASE}/:planId/repair`, route((req, res, workspaceId, planId) => {
+    assertWritable(workspaceId, planId);
     const rawPath = typeof req.body?.path === 'string' ? req.body.path : undefined;
     const safePath = rawPath === undefined ? undefined
       : rawPath === 'board.json' || rawPath === 'board/board.json' || rawPath === 'chat/messages.jsonl' ? rawPath
@@ -228,8 +249,9 @@ export function installPlanningRoutes(
     })));
   }));
   app.get(`${BASE}/:planId/files`, route((_req, res, workspaceId, planId) => res.set('Cache-Control', 'no-store').json(store.listFiles(workspaceId, planId))));
-  app.post(`${BASE}/:planId/files/rename`, route((req, res, workspaceId, planId) =>
-    store.withPlanLock(workspaceId, planId, () => {
+  app.post(`${BASE}/:planId/files/rename`, route((req, res, workspaceId, planId) => {
+    assertWritable(workspaceId, planId);
+    return store.withPlanLock(workspaceId, planId, () => {
       if (typeof req.body?.fromPath !== 'string' || typeof req.body?.toPath !== 'string') {
         throw new PlanningError('fromPath and toPath are required.');
       }
@@ -238,21 +260,26 @@ export function installPlanningRoutes(
       const result = store.renameFile(workspaceId, planId, { fromPath, toPath });
       media.revokePath(workspaceId, planId, result.oldPath);
       return res.json(result);
-    })));
-  app.delete(`${BASE}/:planId/files`, route((req, res, workspaceId, planId) =>
-    store.withPlanLock(workspaceId, planId, () => {
+    });
+  }));
+  app.delete(`${BASE}/:planId/files`, route((req, res, workspaceId, planId) => {
+    assertWritable(workspaceId, planId);
+    return store.withPlanLock(workspaceId, planId, () => {
       const relative = queryPath(req);
       const result = store.deleteFile(workspaceId, planId, relative);
       media.revokePath(workspaceId, planId, result.path);
       return res.json(result);
-    })));
+    });
+  }));
   app.post(`${BASE}/:planId/import`, route((req, res, workspaceId, planId) => {
+    assertWritable(workspaceId, planId);
     const filename = req.body?.filename;
     if (typeof filename !== 'string' || filename.includes('/') || filename.includes('\\')) throw new PlanningError('Expected a Markdown filename.');
     const document = store.writeDocument(workspaceId, planId, { path: `research/${filename}`, content: req.body?.content, expectedRevision: null });
     res.status(201).json(document);
   }));
   app.post(`${BASE}/:planId/assets`, route(async (req, res, workspaceId, planId) => {
+    assertWritable(workspaceId, planId);
     if (!req.is('application/octet-stream') || req.readableEnded || Buffer.isBuffer(req.body)) throw new PlanningError('Upload must be an unparsed application/octet-stream request.');
     const filename = req.query.filename ?? req.headers['x-filename'];
     const mimeType = req.query.mimeType ?? req.headers['x-file-mime-type'];

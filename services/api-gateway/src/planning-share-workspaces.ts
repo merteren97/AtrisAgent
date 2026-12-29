@@ -20,6 +20,7 @@ import {
   type PlanningExecution,
   type PlanningFile,
 } from './planning-store';
+import type { SharedPlanSyncService } from './shared-plan-sync';
 
 const root = '/api/planning-share-workspaces/:workspaceId/plans';
 const assetRoot = '/api/planning-shares/asset/:planId';
@@ -289,7 +290,13 @@ export function installPlanningShareWorkspaceRoutes(
   auth: AtrisAuthService,
   fenced?: (id: string) => boolean,
   handoffOptions?: PlanningHandoffOptions,
+  syncOptions?: {
+    syncService?: SharedPlanSyncService;
+    onBeforeDeleteMirror?: (workspaceId: string, planId: string) => void;
+  },
 ) {
+  const syncService = syncOptions?.syncService;
+  const onBeforeDeleteMirror = syncOptions?.onBeforeDeleteMirror;
   const workspace = sqlite.prepare<[string], { id: string; path: string }>('SELECT id, path FROM workspaces WHERE id = ?');
   const links = sqlite.prepare<[string, string], { id: string; localPlanId: string | null }>(
     'SELECT shared_plan_id AS id, local_plan_id AS localPlanId FROM planning_workspace_links WHERE user_id = ? AND workspace_id = ?',
@@ -315,7 +322,7 @@ export function installPlanningShareWorkspaceRoutes(
     const { userId, workspaceId, workspacePath, token } = scope(req);
     const id = planId(req);
     if (!linked.get(userId, workspaceId, id)) return problem(404, 'Link this shared plan to the workspace first.');
-    return { token, workspaceId, workspacePath, plan: await fetchPlan(auth, token, id) };
+    return { userId, token, workspaceId, workspacePath, plan: await fetchPlan(auth, token, id) };
   };
   const save = async (token: string, plan: CloudPlan, patch: Partial<CloudPlan>, expectedRevision: unknown) => {
     if (plan.role === 'viewer') return problem(403, 'This plan is shared with view permission.');
@@ -353,6 +360,7 @@ export function installPlanningShareWorkspaceRoutes(
     for (const link of localLinks) {
       const remote = remotePlans.get(link.id);
       if (!remote) {
+        syncService?.cleanupMirrorOnUnlink(userId, workspaceId, link.id, onBeforeDeleteMirror);
         remove.run(userId, workspaceId, link.id);
         continue;
       }
@@ -368,6 +376,7 @@ export function installPlanningShareWorkspaceRoutes(
         ...(remote.updatedAt !== undefined ? { updatedAt: remote.updatedAt } : {}),
       });
     }
+    syncService?.syncStaleLinksInBackground(userId, token, workspaceId, results);
     return res.json(results);
   }));
   app.post(root + '/:planId/link', route(async (req, res) => {
@@ -383,11 +392,28 @@ export function installPlanningShareWorkspaceRoutes(
     }
     const plan = await fetchPlan(auth, token, id);
     upsertLink.run(userId, workspaceId, id, localPlanId);
-    return res.json(plan);
+    let syncedLocalPlanId: string | null = localPlanId;
+    let planFilePath: string | null = null;
+    if (syncService) {
+      try {
+        const synced = await syncService.mirrorCloudToLocal(userId, workspaceId, plan, { force: true });
+        syncedLocalPlanId = synced.localPlanId;
+        planFilePath = synced.planFilePath;
+      } catch {
+        // Linking still succeeds even if local mirror provisioning hits a filesystem issue
+      }
+    }
+    return res.json({
+      ...plan,
+      ...(syncedLocalPlanId ? { localPlanId: syncedLocalPlanId } : {}),
+      ...(planFilePath ? { planFilePath } : {}),
+    });
   }));
   app.delete(root + '/:planId/link', route((req, res) => {
     const { userId, workspaceId } = scope(req);
-    remove.run(userId, workspaceId, planId(req));
+    const id = planId(req);
+    syncService?.cleanupMirrorOnUnlink(userId, workspaceId, id, onBeforeDeleteMirror);
+    remove.run(userId, workspaceId, id);
     return res.json({ unlinked: true });
   }));
   app.get(root + '/:planId/executions', route((req, res) => {
@@ -419,16 +445,64 @@ export function installPlanningShareWorkspaceRoutes(
     });
     return res.status(result.duplicate ? 200 : input.target === 'manual' ? 201 : 202).json(result);
   }));
-  app.get(root + '/:planId', route(async (req, res) => res.json((await readLinked(req)).plan)));
+  app.post(root + '/:planId/sync-local', route(async (req, res) => {
+    if (!syncService) return problem(503, 'Local mirror sync is not configured.');
+    const { userId, token, workspaceId } = scope(req);
+    const id = planId(req);
+    if (!linked.get(userId, workspaceId, id)) return problem(404, 'Link this shared plan to the workspace first.');
+    const direction = req.body?.direction === 'push' ? 'push' : 'pull';
+    if (direction === 'push') {
+      const result = await syncService.pushLocalToCloud(userId, token, workspaceId, id);
+      return res.json({
+        direction: 'push',
+        pushed: result.pushed,
+        revision: result.cloud.revision,
+        localPlanId: result.localPlanId,
+        planFilePath: result.planFilePath,
+        plan: { ...result.cloud, localPlanId: result.localPlanId, planFilePath: result.planFilePath },
+      });
+    }
+    const plan = await fetchPlan(auth, token, id);
+    const synced = await syncService.mirrorCloudToLocal(userId, workspaceId, plan, { force: true });
+    return res.json({
+      direction: 'pull',
+      revision: synced.revision,
+      localPlanId: synced.localPlanId,
+      planFilePath: synced.planFilePath,
+      plan: { ...plan, localPlanId: synced.localPlanId, planFilePath: synced.planFilePath },
+    });
+  }));
+  app.get(root + '/:planId', route(async (req, res) => {
+    const { userId, workspaceId, plan } = await readLinked(req);
+    let syncedLocalPlanId: string | null = null;
+    let planFilePath: string | null = null;
+    if (syncService) {
+      try {
+        const synced = await syncService.mirrorCloudToLocal(userId, workspaceId, plan);
+        syncedLocalPlanId = synced.localPlanId;
+        planFilePath = synced.planFilePath;
+      } catch {
+        // Keep read working even if local disk mirror is temporarily unavailable
+      }
+    }
+    return res.json({
+      ...plan,
+      ...(syncedLocalPlanId ? { localPlanId: syncedLocalPlanId } : {}),
+      ...(planFilePath ? { planFilePath } : {}),
+    });
+  }));
   app.get(root + '/:planId/board', route(async (req, res) => {
     const { plan } = await readLinked(req);
     return res.json({ board: hydrateBoard(plan), revision: String(plan.revision) });
   }));
   app.put(root + '/:planId/board', route(async (req, res) => {
-    const { token, plan } = await readLinked(req);
+    const { userId, workspaceId, token, plan } = await readLinked(req);
     validatePlanningBoard(req.body?.board, plan.id);
     const { planId: _id, updatedAt: _time, ...board } = req.body.board as PlanningBoard;
     const updated = await save(token, plan, { board, ...(board.title ? { title: board.title } : {}) }, req.body.expectedRevision);
+    if (syncService) {
+      await syncService.mirrorCloudToLocal(userId, workspaceId, updated).catch(() => undefined);
+    }
     return res.json({ board: hydrateBoard(updated), revision: String(updated.revision) });
   }));
   app.get(root + '/:planId/document', route(async (req, res) => {
@@ -439,7 +513,7 @@ export function installPlanningShareWorkspaceRoutes(
     return res.json({ path, content, revision: String(plan.revision) });
   }));
   app.put(root + '/:planId/document', route(async (req, res) => {
-    const { token, plan } = await readLinked(req);
+    const { userId, workspaceId, token, plan } = await readLinked(req);
     const path = documentPath(req);
     const { content, expectedRevision } = req.body ?? {};
     if (typeof content !== 'string' || Buffer.byteLength(content) > 1024 * 1024) {
@@ -452,6 +526,9 @@ export function installPlanningShareWorkspaceRoutes(
         : [...plan.research, { path, markdown: content }],
     };
     const updated = await save(token, plan, patch, expectedRevision === null && path !== 'plan.md' && !note ? String(plan.revision) : expectedRevision);
+    if (syncService) {
+      await syncService.mirrorCloudToLocal(userId, workspaceId, updated).catch(() => undefined);
+    }
     return res.json({ path, content, revision: String(updated.revision) });
   }));
   app.get(root + '/:planId/files', route(async (req, res) => {
@@ -460,7 +537,7 @@ export function installPlanningShareWorkspaceRoutes(
     return res.json([...markdown.map(item => ({ path: item.path, mimeType: 'text/markdown', byteSize: Buffer.byteLength(item.markdown) })), ...(plan.assets ?? [])]);
   }));
   app.post(root + '/:planId/files/rename', route(async (req, res) => {
-    const { token, plan } = await readLinked(req);
+    const { userId, workspaceId, token, plan } = await readLinked(req);
     const rawFrom = typeof req.body?.fromPath === 'string' ? req.body.fromPath : '';
     const rawTo = typeof req.body?.toPath === 'string' ? req.body.toPath : '';
     if (!rawFrom || !rawTo) return problem(400, 'fromPath and toPath are required.');
@@ -492,6 +569,9 @@ export function installPlanningShareWorkspaceRoutes(
     }));
     const expected = req.body?.expectedRevision ?? String(plan.revision);
     const updated = await save(token, plan, { markdown: nextMarkdown, research: nextResearch }, expected);
+    if (syncService) {
+      await syncService.mirrorCloudToLocal(userId, workspaceId, updated).catch(() => undefined);
+    }
     return res.json({
       oldPath: fromPath,
       newPath: toPath,
@@ -500,7 +580,7 @@ export function installPlanningShareWorkspaceRoutes(
     });
   }));
   app.delete(root + '/:planId/files', route(async (req, res) => {
-    const { token, plan } = await readLinked(req);
+    const { userId, workspaceId, token, plan } = await readLinked(req);
     const targetPath = typeof req.query.path === 'string' ? validatePlanningPath(req.query.path) : problem(400, 'path is required.');
     if (targetPath === 'plan.md') return problem(400, 'plan.md cannot be deleted.', 'PLAN_CORE_FILE_PROTECTED');
     if (!targetPath.startsWith('research/')) {
@@ -512,6 +592,9 @@ export function installPlanningShareWorkspaceRoutes(
     const nextResearch = plan.research.filter(item => item.path !== targetPath);
     const expected = typeof req.query.expectedRevision === 'string' ? req.query.expectedRevision : String(plan.revision);
     const updated = await save(token, plan, { research: nextResearch }, expected);
+    if (syncService) {
+      await syncService.mirrorCloudToLocal(userId, workspaceId, updated).catch(() => undefined);
+    }
     return res.json({ deleted: true, path: targetPath, revision: String(updated.revision) });
   }));
 

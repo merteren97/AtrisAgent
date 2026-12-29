@@ -6,6 +6,7 @@ import type { ManualConversationStore } from './manual-conversations';
 import type { ManualIntegrationGateway, ManualIntegrationIdentity } from './manual-integration-gateway';
 import { executePlanningMcpTool, isPlanningMcpTool, PLANNING_MCP_TOOLS } from './planning-mcp-tools';
 import type { PlanningStore } from './planning-store';
+import type { SharedPlanSyncService } from './shared-plan-sync';
 import type { ManualSubagentManager, ManualSubagentParent } from './manual-subagents';
 
 const MANUAL_SUBAGENT_TOOLS = new Set([
@@ -57,6 +58,8 @@ export class ManualCoordination {
   private configuration?: Configuration;
   private integrations?: ManualIntegrationGateway;
   private planningStore?: PlanningStore;
+  private sharedPlanSync?: SharedPlanSyncService;
+  private resolveHandoffPlanIdByAgentId?: (agentId: string) => string | undefined;
   private resolveWorkspaceIdByCwd?: (cwd: string) => string | undefined;
   private resolveParentContext?: (agentId: string) => ParentContextSnapshot | undefined;
   private subagents?: ManualSubagentManager;
@@ -71,6 +74,19 @@ export class ManualCoordination {
   setPlanningStore(store?: PlanningStore, resolveWorkspaceIdByCwd?: (cwd: string) => string | undefined): void {
     this.planningStore = store;
     this.resolveWorkspaceIdByCwd = resolveWorkspaceIdByCwd;
+  }
+  setSharedPlanSync(
+    sync?: SharedPlanSyncService,
+    resolveHandoffPlanIdByAgentId?: (agentId: string) => string | undefined,
+  ): void {
+    this.sharedPlanSync = sync;
+    this.resolveHandoffPlanIdByAgentId = resolveHandoffPlanIdByAgentId;
+  }
+  sharedPlanSyncService(): SharedPlanSyncService | undefined {
+    return this.sharedPlanSync;
+  }
+  handoffPlanIdForAgent(agentId: string): string | undefined {
+    return this.resolveHandoffPlanIdByAgentId?.(agentId);
   }
   planningWorkspaceForCwd(cwd: string): { store: PlanningStore; workspaceId: string } | undefined {
     if (!this.planningStore || !this.resolveWorkspaceIdByCwd) return undefined;
@@ -192,10 +208,20 @@ export class ManualCoordination {
 
   planningForGrant(header: string | undefined) {
     const {grant} = this.authorize(header);
-    if (!grant.planId) return this.planningWorkspaceForCwd(grant.cwd);
+    if (!grant.planId) {
+      const base = this.planningWorkspaceForCwd(grant.cwd);
+      return base ? { ...base, agentId: grant.agentId } : undefined;
+    }
     if (!this.planningStore || !grant.workspaceId) throw Error('Planning context unavailable.');
-    return {store:this.planningStore,workspaceId:grant.workspaceId,planId:grant.planId,
-      readOnly:grant.maxAccessMode==='read-only',operations:grant.operations};
+    const viewerReadOnly = Boolean(this.sharedPlanSync?.isViewerMirror(grant.workspaceId, grant.planId));
+    return {
+      store: this.planningStore,
+      workspaceId: grant.workspaceId,
+      planId: grant.planId,
+      agentId: grant.agentId,
+      readOnly: grant.maxAccessMode === 'read-only' || viewerReadOnly,
+      operations: grant.operations,
+    };
   }
 
   integrationIdentity(header: string | undefined): ManualIntegrationIdentity {
@@ -321,6 +347,8 @@ export function installManualCoordinationCallRoute(app: Express, jsonParser: any
         if (!planning) return void res.status(403).json({ error: 'Planning tools are unavailable for this workspace.' });
         if ('readOnly' in planning && planning.readOnly && ['plan_patch','board_edit','plan_repair'].includes(tool))
           return void res.status(403).json({error:'Read-only planning turn.'});
+        const allowSwitch = !('planId' in planning);
+        const activeHandoffPlanId = allowSwitch ? manualCoordination.handoffPlanIdForAgent(planning.agentId) : undefined;
         const result = await executePlanningMcpTool({
           store: planning.store,
           workspaceId: planning.workspaceId,
@@ -328,7 +356,9 @@ export function installManualCoordinationCallRoute(app: Express, jsonParser: any
           tool,
           args: req.body?.arguments || {},
           planId: 'planId' in planning ? String(planning.planId) : undefined,
-          allowWorkspacePlanSwitch: !('planId' in planning),
+          allowWorkspacePlanSwitch: allowSwitch,
+          sharedPlanSync: manualCoordination.sharedPlanSyncService(),
+          activeHandoffPlanId,
         });
         return void res.json({ result });
       }
