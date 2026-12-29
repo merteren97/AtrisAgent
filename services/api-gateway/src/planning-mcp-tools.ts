@@ -455,7 +455,7 @@ export async function executePlanningMcpTool(input: ExecutePlanningMcpToolInput)
       case 'plan_attach_asset': {
         const rawLocalPath = typeof args.localPath === 'string' ? args.localPath.trim() : '';
         if (!rawLocalPath || rawLocalPath.length > 1024 || /[\x00-\x1f\x7f]/.test(rawLocalPath)) {
-          failPlanningTool('plan_attach_asset requires a valid "localPath".');
+          throw Object.assign(new Error('plan_attach_asset requires a valid "localPath".'), { status: 400 });
         }
         const caption = typeof args.caption === 'string' && args.caption.trim()
           ? args.caption.trim().slice(0, 1000)
@@ -465,24 +465,33 @@ export async function executePlanningMcpTool(input: ExecutePlanningMcpToolInput)
         const candidate = path.isAbsolute(rawLocalPath)
           ? path.resolve(rawLocalPath)
           : path.resolve(wsRoot, rawLocalPath);
-        if (!candidate.startsWith(wsRoot + path.sep) && !candidate.startsWith(tmpRoot + path.sep)) {
-          failPlanningTool('localPath must be inside the workspace or system temp directory.', 403);
+        const safeRoot = candidate.startsWith(wsRoot + path.sep)
+          ? wsRoot
+          : candidate.startsWith(tmpRoot + path.sep)
+            ? tmpRoot
+            : null;
+        if (!safeRoot) {
+          throw Object.assign(new Error('localPath must be inside the workspace or system temp directory.'), { status: 403 });
+        }
+        const normalizedCandidate = path.resolve(safeRoot, path.relative(safeRoot, candidate));
+        if (!normalizedCandidate.startsWith(safeRoot + path.sep)) {
+          throw Object.assign(new Error('localPath must be inside the workspace or system temp directory.'), { status: 403 });
         }
         let stat: fs.Stats;
         try {
-          stat = fs.lstatSync(candidate);
+          stat = fs.lstatSync(normalizedCandidate);
         } catch {
-          failPlanningTool('Asset file not found at localPath.', 404);
+          throw Object.assign(new Error('Asset file not found at localPath.'), { status: 404 });
         }
         if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) {
-          failPlanningTool('localPath must point to a regular non-symlink file.', 400);
+          throw Object.assign(new Error('localPath must point to a regular non-symlink file.'), { status: 400 });
         }
-        const realFile = path.resolve(fs.realpathSync(candidate));
-        if (!realFile.startsWith(wsRoot + path.sep) && !realFile.startsWith(tmpRoot + path.sep)) {
-          failPlanningTool('localPath resolves outside allowed directories.', 403);
+        const realFile = path.resolve(fs.realpathSync(normalizedCandidate));
+        if (!realFile.startsWith(safeRoot + path.sep)) {
+          throw Object.assign(new Error('localPath resolves outside allowed directories.'), { status: 403 });
         }
         if (stat.size <= 0 || stat.size > 8 * 1024 * 1024) {
-          failPlanningTool('Asset file must be between 1 byte and 8 MiB.', 413);
+          throw Object.assign(new Error('Asset file must be between 1 byte and 8 MiB.'), { status: 413 });
         }
         const bytes = fs.readFileSync(realFile);
         const imported = await input.store.withPlanLock(workspaceId, planId, () =>
