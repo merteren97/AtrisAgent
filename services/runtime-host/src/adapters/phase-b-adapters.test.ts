@@ -186,12 +186,15 @@ try {
     spawned[0].child.sendJson({
       id: 'srv-req-7',
       method: 'item/commandExecution/requestApproval',
-      params: { command: 'npm test', reason: 'Run unit tests' },
+      params: { command: ['powershell', '-Command', 'npm test'], cwd: tempRoot },
     });
     await new Promise((r) => setTimeout(r, 20));
     const approvalEvent = events.find((e) => e.type === 'approval_requested');
     assert.ok(approvalEvent, 'approval_requested event emitted');
     assert.equal(approvalEvent.approvalId, 'codex-s1:srv-req-7');
+    assert.equal(approvalEvent.command, 'powershell -Command npm test');
+    assert.equal(approvalEvent.description, 'Run shell command');
+    assert.equal(approvalEvent.path, tempRoot);
 
     await adapter.respondToApproval(approvalEvent.approvalId, 'approved');
     const approvalReply = spawned[0].child.writtenLines.find((m) => m.id === 'srv-req-7' && m.result);

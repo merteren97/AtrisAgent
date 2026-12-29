@@ -1299,6 +1299,72 @@ export function ManualWorkspace() {
               }}
               onOpenSubagent={handleOpenSubagent}
             />
+             {Boolean(live) && (agent.runtimeType === 'antigravity' || agent.runtimeType === 'codex') && promptKinds[agent.id] === 'trust' && (
+               <div className="px-5 pt-1 sm:px-8">
+                 <div className="atris-chat-composer-column">
+                   <WorkspaceTrustCard
+                     runtimeType={agent.runtimeType}
+                     folderPath={trustFolders[agent.id] || agent.cwd}
+                     busy={Boolean(trustBusyByAgent[agent.id])}
+                     error={trustErrorByAgent[agent.id]}
+                     onTrust={async () => {
+                       const targetId = agent.id;
+                       const targetRuntime = agent.runtimeType;
+                       const targetWorkspaceId = conversation.workspaceId;
+                       const targetConversationId = conversation.id;
+                       if (trustBusyByAgent[targetId]) return;
+                       setTrustBusyByAgent(prev => ({ ...prev, [targetId]: true }));
+                       setTrustErrorByAgent(prev => ({ ...prev, [targetId]: undefined }));
+                       try {
+                         const liveSnap = await invoke<TerminalSnapshot>('manual_terminal_snapshot', { id: targetId, after: 0, statusOnly: true });
+                         await apiRequest(`/workspaces/${encodeURIComponent(targetWorkspaceId)}/trust`, {
+                           method: 'POST',
+                           body: JSON.stringify({
+                             runtimeType: targetRuntime,
+                             conversationId: targetConversationId,
+                           }),
+                         });
+                         if (liveSnap.status === 'open' && liveSnap.promptKind === 'trust') {
+                           await invoke('manual_terminal_write', { id: targetId, data: '\r', paste: false });
+                         }
+                         trustSuppressedUntil.current[targetId] = Date.now() + 3000;
+                         setPromptKinds(previous => ({ ...previous, [targetId]: null }));
+                         setError(current => (current && /not ready|still starting/i.test(current) ? null : current));
+                       } catch (cause) {
+                         setTrustErrorByAgent(prev => ({
+                           ...prev,
+                           [targetId]: cause instanceof Error ? cause.message : t('Could not confirm folder trust. Try in Code.'),
+                         }));
+                       } finally {
+                         setTrustBusyByAgent(prev => ({ ...prev, [targetId]: false }));
+                       }
+                     }}
+                     onDecline={async () => {
+                       const targetId = agent.id;
+                       if (trustBusyByAgent[targetId]) return;
+                       setTrustBusyByAgent(prev => ({ ...prev, [targetId]: true }));
+                       setTrustErrorByAgent(prev => ({ ...prev, [targetId]: undefined }));
+                       try {
+                         const liveSnap = await invoke<TerminalSnapshot>('manual_terminal_snapshot', { id: targetId, after: 0, statusOnly: true });
+                         if (liveSnap.status === 'open' && liveSnap.promptKind === 'trust') {
+                           await invoke('manual_terminal_write', { id: targetId, data: '\x1b[B\r', paste: false });
+                         }
+                         trustSuppressedUntil.current[targetId] = Date.now() + 3000;
+                         setPromptKinds(previous => ({ ...previous, [targetId]: null }));
+                       } catch (cause) {
+                         setTrustErrorByAgent(prev => ({
+                           ...prev,
+                           [targetId]: cause instanceof Error ? cause.message : t('Could not decline folder trust. Try in Code.'),
+                         }));
+                       } finally {
+                         setTrustBusyByAgent(prev => ({ ...prev, [targetId]: false }));
+                       }
+                     }}
+                     onViewCode={() => setSurface(conversation.id, 'code')}
+                   />
+                 </div>
+               </div>
+             )}
              {supportsChat(agent.runtimeType) && (
                <ManualQueuePanel
                  maxWidthClass="atris-chat-composer-column"
@@ -1449,72 +1515,6 @@ export function ManualWorkspace() {
                  handoffPending={handoffPending}
                  onApply={applyModel}
                />
-             )}
-             {Boolean(live) && (agent.runtimeType === 'antigravity' || agent.runtimeType === 'codex') && promptKinds[agent.id] === 'trust' && (
-               <div className="px-5 sm:px-8">
-                 <div className="atris-chat-composer-column">
-                   <WorkspaceTrustCard
-                     runtimeType={agent.runtimeType}
-                     folderPath={trustFolders[agent.id] || agent.cwd}
-                     busy={Boolean(trustBusyByAgent[agent.id])}
-                     error={trustErrorByAgent[agent.id]}
-                     onTrust={async () => {
-                       const targetId = agent.id;
-                       const targetRuntime = agent.runtimeType;
-                       const targetWorkspaceId = conversation.workspaceId;
-                       const targetConversationId = conversation.id;
-                       if (trustBusyByAgent[targetId]) return;
-                       setTrustBusyByAgent(prev => ({ ...prev, [targetId]: true }));
-                       setTrustErrorByAgent(prev => ({ ...prev, [targetId]: undefined }));
-                       try {
-                         const liveSnap = await invoke<TerminalSnapshot>('manual_terminal_snapshot', { id: targetId, after: 0, statusOnly: true });
-                         await apiRequest(`/workspaces/${encodeURIComponent(targetWorkspaceId)}/trust`, {
-                           method: 'POST',
-                           body: JSON.stringify({
-                             runtimeType: targetRuntime,
-                             conversationId: targetConversationId,
-                           }),
-                         });
-                         if (liveSnap.status === 'open' && liveSnap.promptKind === 'trust') {
-                           await invoke('manual_terminal_write', { id: targetId, data: '\r', paste: false });
-                         }
-                         trustSuppressedUntil.current[targetId] = Date.now() + 3000;
-                         setPromptKinds(previous => ({ ...previous, [targetId]: null }));
-                         setError(current => (current && /not ready|still starting/i.test(current) ? null : current));
-                       } catch (cause) {
-                         setTrustErrorByAgent(prev => ({
-                           ...prev,
-                           [targetId]: cause instanceof Error ? cause.message : t('Could not confirm folder trust. Try in Code.'),
-                         }));
-                       } finally {
-                         setTrustBusyByAgent(prev => ({ ...prev, [targetId]: false }));
-                       }
-                     }}
-                     onDecline={async () => {
-                       const targetId = agent.id;
-                       if (trustBusyByAgent[targetId]) return;
-                       setTrustBusyByAgent(prev => ({ ...prev, [targetId]: true }));
-                       setTrustErrorByAgent(prev => ({ ...prev, [targetId]: undefined }));
-                       try {
-                         const liveSnap = await invoke<TerminalSnapshot>('manual_terminal_snapshot', { id: targetId, after: 0, statusOnly: true });
-                         if (liveSnap.status === 'open' && liveSnap.promptKind === 'trust') {
-                           await invoke('manual_terminal_write', { id: targetId, data: '\x1b[B\r', paste: false });
-                         }
-                         trustSuppressedUntil.current[targetId] = Date.now() + 3000;
-                         setPromptKinds(previous => ({ ...previous, [targetId]: null }));
-                       } catch (cause) {
-                         setTrustErrorByAgent(prev => ({
-                           ...prev,
-                           [targetId]: cause instanceof Error ? cause.message : t('Could not decline folder trust. Try in Code.'),
-                         }));
-                       } finally {
-                         setTrustBusyByAgent(prev => ({ ...prev, [targetId]: false }));
-                       }
-                     }}
-                     onViewCode={() => setSurface(conversation.id, 'code')}
-                   />
-                 </div>
-               </div>
              )}
              {Boolean(live) && agent.runtimeType === 'antigravity' && inputReady[agent.id] === false && promptKinds[agent.id] !== 'trust' && !questions.length && !unresolvedQuestion && <p role="status" className="mx-auto mb-2 max-w-4xl px-6 text-xs text-muted-foreground xl:max-w-5xl 2xl:max-w-6xl">{t('Antigravity is starting or waiting for input in Code. Your draft is kept until the CLI is ready.')}{' '}<button type="button" className="font-medium text-foreground underline underline-offset-4" onClick={() => setSurface(conversation.id, 'code')}>{t('View CLI setup')}</button></p>}
           </div>
