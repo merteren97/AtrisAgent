@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { executePlanningMcpTool } from './planning-mcp-tools';
+import { executePlanningMcpTool, PLANNING_MCP_DETAILED_DOCS, PLANNING_MCP_TOOLS } from './planning-mcp-tools';
 import { PlanningStore } from './planning-store';
 
 async function run() {
@@ -243,6 +243,42 @@ async function run() {
     assert.deepEqual(updatedItem.meta?.tags, ['sync', 'done']);
     assert.deepEqual(updatedItem.meta?.usage, { totalTokens: 500, costUsd: 0.08 });
     assert.equal(updatedItem.meta?.durationMs, 9000);
+
+    // 7. Compact schema size check & detailed docs export
+    const schemaBytes = Buffer.byteLength(JSON.stringify(PLANNING_MCP_TOOLS), 'utf8');
+    assert.ok(schemaBytes < 6000, `Expected PLANNING_MCP_TOOLS < 6000 bytes, got ${schemaBytes}`);
+    assert.match(PLANNING_MCP_DETAILED_DOCS.board_edit, /durationMs/);
+    assert.match(PLANNING_MCP_DETAILED_DOCS.board_edit, /killSwitch/);
+
+    // 8. board_read({ compact: true }) and board_read({ sectionId })
+    const fullBoard = store.readBoard('ws-1', planId)!;
+    const compactBoard = (await executePlanningMcpTool({
+      store, workspaceId: 'ws-1', planId, role: 'researcher', tool: 'board_read',
+      args: { compact: true }, allowWorkspacePlanSwitch: false,
+    })) as { revision: string; versionLabel?: string; sections: Array<{ id: string; itemCount: number; items: Array<{ id: string; title: string; body?: string; attachments?: unknown }> }> };
+    assert.equal(compactBoard.revision, fullBoard.revision);
+    assert.equal(compactBoard.versionLabel, 'v3.0-mcp');
+    const compactSec1 = compactBoard.sections.find((s) => s.id === 'sec-1')!;
+    assert.equal(compactSec1.itemCount, 1);
+    assert.equal(compactSec1.items[0].id, 'item-1');
+    assert.equal('body' in compactSec1.items[0], false);
+    assert.equal('attachments' in compactSec1.items[0], false);
+
+    const singleSection = (await executePlanningMcpTool({
+      store, workspaceId: 'ws-1', planId, role: 'researcher', tool: 'board_read',
+      args: { sectionId: 'sec-1' }, allowWorkspacePlanSwitch: false,
+    })) as { revision: string; section: { id: string; items: Array<{ id: string; body?: string }> } };
+    assert.equal(singleSection.revision, fullBoard.revision);
+    assert.equal(singleSection.section.id, 'sec-1');
+    assert.equal(singleSection.section.items[0].body, 'Details');
+
+    await assert.rejects(
+      executePlanningMcpTool({
+        store, workspaceId: 'ws-1', planId, role: 'researcher', tool: 'board_read',
+        args: { sectionId: 'does-not-exist' }, allowWorkspacePlanSwitch: false,
+      }),
+      (err: any) => err?.status === 404 && /Board section not found/i.test(err.message),
+    );
 
     console.log('Planning MCP tools unit tests passed.');
   } finally {

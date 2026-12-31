@@ -30,8 +30,9 @@ const server = new Server(
       ? {
           instructions: [
             'Coordinate with other agents in this workspace and follow capability-based hybrid delegation.',
-            'Before editing shared files, read workspace state and messages, join with your task summary, and claim exact workspace-relative paths. Stop on conflicts and message the owner. Release claims when finished. Do not include source code or secrets in coordination messages.',
-            'Capability-Based Hybrid Delegation: Same-CLI informational research that does not require worktree isolation, guaranteed model/account routing, independent approval control, deterministic cancellation, or review/QA gates may use CLI-native subagents. Whenever the task requires cross-CLI execution (for example Codex CLI, Claude Code, Antigravity, OpenCode, or a specific model like "GPT 5.2 medium"), isolated builders, guaranteed model/account selection, independent approval control, deterministic cancellation, or reviewer/QA gates, use this server\'s agent_list_models, agent_spawn, agent_await, agent_send_message, agent_read_messages, agent_list, and agent_stop tools so the worker runs under Atris policy and appears live in AtrisAgent\'s Swarm & Subagents panel.',
+            'Before editing shared files, check workspace state/messages, join, and claim exact workspace-relative paths. Stop on conflicts; release claims when done; never share source/secrets.',
+            'Efficiency: use atris_batch to combine multi-step planning/board/workspace calls into 1 turn, board_read({compact:true}) or focusQuery to avoid reading whole boards, and atris_tools_find({name:"board_edit",describe:true}) for detailed metadata schemas.',
+            'Hybrid delegation: use agent_list_models/agent_spawn/agent_await/agent_send_message/agent_read_messages/agent_list/agent_stop for cross-CLI execution, isolated builders, guaranteed model/account routing, approval control, or review/QA gates.',
           ].join(' '),
         }
       : {
@@ -398,67 +399,67 @@ const tools = [
 
 const manualTools = [
   ...tools.filter(tool => tool.name === 'workspace_get_rules'),
-  ...['agent_status','agent_result'].map(name=>({name,description:'Read state and available output of one managed worker in this chat.',inputSchema:{type:'object',properties:{agentId:{type:'string'}},required:['agentId']}})),
-  {name:'workspace_get_state',description:'List active agents and file claims in your workspace.',inputSchema:{type:'object',properties:{}}},
-  {name:'workspace_join',description:'Announce your task summary to agents in the workspace.',inputSchema:{type:'object',properties:{summary:{type:'string'}},required:['summary']}},
-  {name:'workspace_claim_paths',description:'Claim workspace-relative paths atomically before editing. Stop on conflicts.',inputSchema:{type:'object',properties:{paths:{type:'array',items:{type:'string'}},intent:{type:'string'}},required:['paths','intent']}},
-  {name:'workspace_release_paths',description:'Release your claims by claim ID.',inputSchema:{type:'object',properties:{claimIds:{type:'array',items:{type:'string'}}},required:['claimIds']}},
-  {name:'workspace_send_message',description:'Send a brief message to an agent, or broadcast to the workspace.',inputSchema:{type:'object',properties:{toAgentId:{type:'string'},body:{type:'string'}},required:['body']}},
-  {name:'workspace_read_messages',description:'Read unread coordination messages for your session.',inputSchema:{type:'object',properties:{}}},
+  ...['agent_status','agent_result'].map(name=>({name,description:'Read state/output of a managed worker.',inputSchema:{type:'object',properties:{agentId:{type:'string'}},required:['agentId']}})),
+  {name:'workspace_get_state',description:'List active agents and file claims.',inputSchema:{type:'object',properties:{}}},
+  {name:'workspace_join',description:'Announce your task summary to workspace agents.',inputSchema:{type:'object',properties:{summary:{type:'string'}},required:['summary']}},
+  {name:'workspace_claim_paths',description:'Atomically claim workspace-relative paths before editing.',inputSchema:{type:'object',properties:{paths:{type:'array',items:{type:'string'}},intent:{type:'string'}},required:['paths','intent']}},
+  {name:'workspace_release_paths',description:'Release file claims by ID.',inputSchema:{type:'object',properties:{claimIds:{type:'array',items:{type:'string'}}},required:['claimIds']}},
+  {name:'workspace_send_message',description:'Message an agent or broadcast to workspace.',inputSchema:{type:'object',properties:{toAgentId:{type:'string'},body:{type:'string'}},required:['body']}},
+  {name:'workspace_read_messages',description:'Read unread workspace messages.',inputSchema:{type:'object',properties:{}}},
   {
     name: 'agent_list_models',
-    description: 'List all connected CLIs (Codex, Claude Code, Antigravity, OpenCode, Local/API) and available models with their catalogId and supported reasoning levels.',
+    description: 'List connected CLIs and available models with catalogId and reasoning levels.',
     inputSchema: {
       type: 'object',
       properties: {
-        cli: { type: 'string', description: 'Optional CLI filter such as "codex", "claude_code", "antigravity", or "opencode".' },
+        cli: { type: 'string', description: 'Optional CLI filter (codex, claude_code, antigravity, opencode).' },
       },
     },
   },
   {
     name: 'agent_spawn',
-    description: 'Spawn a cross-CLI subagent/worker running on ANY connected CLI and model (e.g. Codex GPT-5.2 medium, Claude Code Opus, Antigravity Gemini, OpenCode). Live progress, board feed, and transcript appear in the AtrisAgent Swarm & Subagents panel.',
+    description: 'Spawn a cross-CLI subagent on any connected CLI/model (shown live in Swarm & Subagents).',
     inputSchema: {
       type: 'object',
       properties: {
-        instruction: { type: 'string', description: 'Clear task prompt for the subagent.' },
-        role: { type: 'string', description: 'Worker role such as "worker", "builder", "researcher", "reviewer", or "qa". Defaults to "worker".' },
-        name: { type: 'string', description: 'Optional short worker name (e.g. "codex-worker", "reviewer").' },
+        instruction: { type: 'string', description: 'Task prompt.' },
+        role: { type: 'string', description: 'worker, builder, researcher, reviewer, or qa (default worker).' },
+        name: { type: 'string', description: 'Short worker name.' },
         displayName: { type: 'string', description: 'Alias for name.' },
-        model: { type: 'string', description: 'Requested model name, model ID, or natural description (e.g. "GPT 5.2 medium", "gpt-5.2-codex", "claude opus").' },
+        model: { type: 'string', description: 'Model name, ID, or description.' },
         modelCatalogId: { type: 'string', description: 'Exact catalogId from agent_list_models.' },
-        cli: { type: 'string', description: 'Target CLI runtime such as "codex", "claude_code", "antigravity", "opencode", or "openai_compatible".' },
+        cli: { type: 'string', description: 'codex, claude_code, antigravity, opencode, or openai_compatible.' },
         runtimeType: { type: 'string', description: 'Alias for cli.' },
-        reasoningLevel: { type: 'string', description: 'Optional reasoning effort: none, minimal, low, medium, high, xhigh, max.' },
-        accessMode: { type: 'string', enum: ['read-only', 'workspace-write'], description: 'Optional workspace access mode.' },
-        swarmTitle: { type: 'string', description: 'Optional title shown in the Swarm & Subagents bar.' },
+        reasoningLevel: { type: 'string', description: 'none, minimal, low, medium, high, xhigh, max.' },
+        accessMode: { type: 'string', enum: ['read-only', 'workspace-write'], description: 'Workspace access mode.' },
+        swarmTitle: { type: 'string', description: 'Optional Swarm bar title.' },
       },
       required: ['instruction'],
     },
   },
   {
     name: 'agent_list',
-    description: 'List all cross-CLI subagents spawned in this manual chat session along with their CLI, model, live state, and latest output.',
+    description: 'List spawned subagents with CLI, model, state, and latest output.',
     inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'agent_send_message',
-    description: 'Send a follow-up message or instruction to a spawned subagent (by id or worker name). Automatically wakes waiting workers for a new turn and posts to the Swarm Board.',
+    description: 'Message a spawned subagent by ID or name (wakes waiting workers).',
     inputSchema: {
       type: 'object',
       properties: {
-        toAgentId: { type: 'string', description: 'Subagent ID (conversationId) or worker name.' },
-        content: { type: 'string', description: 'Message or follow-up instruction to deliver.' },
+        toAgentId: { type: 'string', description: 'Subagent ID or worker name.' },
+        content: { type: 'string', description: 'Message or instruction.' },
       },
       required: ['toAgentId', 'content'],
     },
   },
-  {name:'agent_escalate',description:'Only if you need a user decision, forward a pending worker question to the desktop.',inputSchema:{type:'object',properties:{questionId:{type:'string'}},required:['questionId']}},
+  {name:'agent_escalate',description:'Forward a pending worker question to desktop when user input is needed.',inputSchema:{type:'object',properties:{questionId:{type:'string'}},required:['questionId']}},
   {name:'agent_questions',description:'List pending questions from active workers.',inputSchema:{type:'object',properties:{}}},
-  {name:'agent_answer',description:'Answer one worker question. Provide one array of selected labels or free text per prompt.',inputSchema:{type:'object',properties:{questionId:{type:'string'},answers:{type:'array',items:{type:'array',items:{type:'string'}}}},required:['questionId','answers']}},
+  {name:'agent_answer',description:'Answer a worker question (one array of answers per prompt).',inputSchema:{type:'object',properties:{questionId:{type:'string'},answers:{type:'array',items:{type:'array',items:{type:'string'}}}},required:['questionId','answers']}},
   {
     name: 'agent_read_messages',
-    description: 'Read replies and status updates sent back from spawned subagents.',
+    description: 'Read replies and updates from spawned subagents.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -469,12 +470,12 @@ const manualTools = [
   },
   {
     name: 'agent_await',
-    description: 'Wait up to 20 seconds per call for one or more spawned subagents to finish their current turn and return their latest output.',
+    description: 'Wait up to 20s for spawned subagent(s) to finish their turn.',
     inputSchema: {
       type: 'object',
       properties: {
-        agentId: { type: 'string', description: 'Single subagent ID or worker name.' },
-        agentIds: { type: 'array', items: { type: 'string' }, maxItems: 8, description: 'Multiple subagent IDs or worker names.' },
+        agentId: { type: 'string', description: 'Subagent ID or name.' },
+        agentIds: { type: 'array', items: { type: 'string' }, maxItems: 8, description: 'Multiple IDs or names.' },
         waitFor: { type: 'string', enum: ['all', 'any'], default: 'all' },
         timeoutMs: { type: 'number', minimum: 50, maximum: 20000 },
       },
@@ -482,25 +483,78 @@ const manualTools = [
   },
   {
     name: 'agent_stop',
-    description: 'Stop a running subagent (by agentId/name), or stop all currently running subagents if omitted.',
+    description: 'Stop one running subagent (or all if agentId omitted).',
     inputSchema: {
       type: 'object',
       properties: {
         agentId: { type: 'string' },
-        reason: { type: 'string', description: 'Optional reason for stopping the subagent.' },
-        cleanupInactive: { type: 'boolean', description: 'When true, remove inactive workers from the active roster.' },
+        reason: { type: 'string', description: 'Optional stop reason.' },
+        cleanupInactive: { type: 'boolean', description: 'Also remove inactive workers.' },
       },
     },
   },
   {
     name: 'agent_cleanup',
-    description: 'Remove inactive/finished subagents from the active roster (and optionally clear archived history).',
+    description: 'Remove inactive subagents from active roster.',
     inputSchema: {
       type: 'object',
       properties: {
-        agentId: { type: 'string', description: 'Optional specific inactive subagent ID or name to remove.' },
-        includeArchived: { type: 'boolean', default: true, description: 'Clear archived inactive worker history when cleaning up.' },
+        agentId: { type: 'string', description: 'Optional inactive subagent ID or name.' },
+        includeArchived: { type: 'boolean', default: true, description: 'Also clear archived history.' },
       },
+    },
+  },
+  {
+    name: 'atris_batch',
+    description: 'Run 1-12 Atris MCP calls in one turn (sequential with $steps.<id>.<path> refs or parallel). Use select/omitResult to filter intermediate data.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        parallel: { type: 'boolean', description: 'Run steps concurrently (no $steps refs).' },
+        steps: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 12,
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string', description: 'Step ID for $steps.<id> refs (default s1..sN).' },
+              tool: { type: 'string', description: 'Atris MCP tool name.' },
+              arguments: { type: 'object', description: 'Tool args; supports "$steps.<id>.<path>" refs.' },
+              select: { type: 'array', items: { type: 'string' }, description: 'Dot-paths to keep in returned result.' },
+              omitResult: { type: 'boolean', description: 'Omit step output from response (still usable via $steps).' },
+              onError: { type: 'string', enum: ['stop', 'continue'] },
+            },
+            required: ['tool'],
+          },
+        },
+      },
+      required: ['steps'],
+    },
+  },
+  {
+    name: 'atris_tools_find',
+    description: 'Search available Atris/integration tools or fetch full schema/examples with describe:true.',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string' },
+        name: { type: 'string' },
+        describe: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    name: 'atris_tool_call',
+    description: 'Call a discovered tool by name with arguments.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string' },
+        arguments: { type: 'object' },
+      },
+      required: ['name'],
     },
   },
 ];
@@ -531,14 +585,17 @@ if (manual && !workerOnly) {
 
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const controller = new AbortController();
-  const requestTimeoutMs = request.params.name === 'agent_await' || (manual && /^(workspace_|asset_|mission_|plan_|planning_|board_)/.test(request.params.name))
+  const toolArgs = request.params.arguments || {};
+  const effectiveToolName = request.params.name === 'atris_tool_call' && typeof toolArgs.name === 'string'
+    ? toolArgs.name.trim()
+    : request.params.name;
+  const requestTimeoutMs = effectiveToolName === 'agent_await' || effectiveToolName === 'atris_batch' || (manual && /^(workspace_|asset_|mission_|plan_|planning_|board_)/.test(effectiveToolName))
     ? 130_000
-    : request.params.name.startsWith('github__')
+    : effectiveToolName.startsWith('github__')
       ? 65_000
       : 30_000;
   const timer = setTimeout(() => controller.abort(), requestTimeoutMs);
   try {
-    const toolArgs = request.params.arguments || {};
     let targetPath = manual ? '/api/internal/manual-coordination/call' : '/api/internal/control-plane/call';
     let requestBody;
     if (!manual && request.params.name === 'register_continuation_barrier') {
@@ -572,7 +629,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
     if (request.params.name.startsWith('github__')) return payload.result;
     return {
-      content: [{ type: 'text', text: JSON.stringify(payload.result ?? null, null, 2) }],
+      content: [{ type: 'text', text: JSON.stringify(payload.result ?? null) }],
     };
   } catch (error) {
     const message = error?.name === 'AbortError'

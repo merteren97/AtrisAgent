@@ -732,7 +732,7 @@ export function ManualWorkspace() {
         const fresh = await apiRequest<{ state?: string; steerTurnId?: string }>(`/manual/agents/${targetAgent.id}/activity`).catch(() => ({ state: undefined, steerTurnId: undefined }));
         const liveAttention = attentionRef.current;
         const cachedBusy = observations[targetAgent.id]?.state === 'working' || (optimisticBusyUntil.current[targetAgent.id] || 0) > Date.now();
-        const busy = fresh.state === 'working' || (fresh.state === undefined && cachedBusy);
+        const busy = fresh.state === 'working' || ((fresh.state === undefined || fresh.state === 'unknown') && cachedBusy);
         const codex = targetAgent.runtimeType === 'codex';
         const codexDecision = codex
           ? decideCodexSendAction({
@@ -872,7 +872,7 @@ export function ManualWorkspace() {
             return;
           }
           const busy = fresh.state === 'working'
-            || (fresh.state === undefined && (observations[targetAgent.id]?.state === 'working' || (optimisticBusyUntil.current[targetAgent.id] || 0) > Date.now()));
+            || ((fresh.state === undefined || fresh.state === 'unknown') && (observations[targetAgent.id]?.state === 'working' || (optimisticBusyUntil.current[targetAgent.id] || 0) > Date.now()));
           if (!busy) {
             delete optimisticBusyUntil.current[targetAgent.id];
           }
@@ -913,7 +913,7 @@ export function ManualWorkspace() {
           return;
         }
         const busy = fresh.state === 'working'
-          || (fresh.state === undefined && (observations[targetAgent.id]?.state === 'working' || (optimisticBusyUntil.current[targetAgent.id] || 0) > Date.now()));
+          || ((fresh.state === undefined || fresh.state === 'unknown') && (observations[targetAgent.id]?.state === 'working' || (optimisticBusyUntil.current[targetAgent.id] || 0) > Date.now()));
         const submitMode = targetAgent.runtimeType === 'antigravity' && busy && snapshot?.steerCapabilities?.queuedMessagesSetting !== 'send-immediately'
           ? 'alt_m'
           : 'enter';

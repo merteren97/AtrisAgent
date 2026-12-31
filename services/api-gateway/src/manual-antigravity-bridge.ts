@@ -2079,14 +2079,17 @@ export class ManualAntigravityBridge {
       if (toolCalls.length === 0) return { state: 'completed', at };
     }
 
-    // Check if the latest turn ended with a completed artifact requesting feedback or a swarm wait/park tool
+    // Check if the latest turn ended with a completed artifact requesting feedback or a turn-ending park tool
     let lastPlannerIsLatestTurn = false;
     let lastPlannerAllDone = false;
     let hasSwarmParkCall = false;
     if (lastPlannerEntry && lastPlannerEntry[1].status === 'DONE' && Array.isArray(lastPlannerEntry[1].tool_calls) && lastPlannerEntry[1].tool_calls.length > 0) {
       const [plannerIdx, plannerStep] = lastPlannerEntry;
       const calls = plannerStep.tool_calls as any[];
-      lastPlannerIsLatestTurn = plannerIdx + calls.length === maxStepIndex;
+      const afterPlanner = parsed.sortedSteps.filter(([idx]) => idx > plannerIdx);
+      const onlyToolOrSystemAfter = afterPlanner.length > 0
+        && afterPlanner.every(([, s]) => s?.type === 'GENERIC' || s?.type === 'SYSTEM_MESSAGE');
+      lastPlannerIsLatestTurn = plannerIdx + calls.length === maxStepIndex || onlyToolOrSystemAfter;
       lastPlannerAllDone = calls.every((_, callIdx) => {
         const res = parsed.steps.get(plannerIdx + 1 + callIdx);
         return res?.type === 'GENERIC' && (res.status === 'DONE' || res.status === 'ERROR' || Boolean(extractBackgroundTaskId(res)));
@@ -2097,7 +2100,7 @@ export class ManualAntigravityBridge {
         const meta = args.ArtifactMetadata && typeof args.ArtifactMetadata === 'object' ? args.ArtifactMetadata as Record<string, any> : undefined;
         return Boolean(meta?.RequestFeedback);
       });
-      hasSwarmParkCall = calls.some((call) => call?.name === 'swarm_wait');
+      hasSwarmParkCall = calls.some((call) => call?.name === 'swarm_wait' || call?.name === 'schedule');
       if (lastPlannerIsLatestTurn && lastPlannerAllDone && hasFeedbackArtifact) {
         return { state: 'completed', at };
       }
@@ -2131,6 +2134,18 @@ export class ManualAntigravityBridge {
     }
 
     if (latestStep?.type === 'USER_INPUT' || latestStep?.type === 'PLANNER_RESPONSE') {
+      return { state: 'working', at };
+    }
+
+    // Between a normal tool result finishing (GENERIC DONE) and the model writing its next
+    // PLANNER_RESPONSE, report 'working' during a bounded 15s grace window so active turns
+    // queue new messages cleanly without permanently trapping turns that stop on a tool step.
+    if (
+      latestStep?.type === 'GENERIC'
+      && !extractBackgroundTaskId(latestStep)
+      && Number.isFinite(latestTranscriptMs)
+      && Date.now() - latestTranscriptMs <= 15_000
+    ) {
       return { state: 'working', at };
     }
 

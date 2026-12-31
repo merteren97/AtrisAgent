@@ -69,6 +69,9 @@ const COORDINATION_TOOLS = new Set([
   'agent_stop',
   'agent_cleanup',
   'agent_list_models',
+  'atris_batch',
+  'atris_tools_find',
+  'atris_tool_call',
 ]);
 
 function str(value: unknown): string {
@@ -373,7 +376,7 @@ export function normalizeManualTool(
           target: tool,
         };
       }
-      if (tool.startsWith('workspace_') || tool.startsWith('plan_') || tool.startsWith('board_') || tool.startsWith('agent_')) {
+      if (tool.startsWith('workspace_') || tool.startsWith('plan_') || tool.startsWith('board_') || tool.startsWith('agent_') || COORDINATION_TOOLS.has(tool.toLowerCase())) {
         return {
           toolKind: 'coordination',
           labelKey: 'tool.coordination',

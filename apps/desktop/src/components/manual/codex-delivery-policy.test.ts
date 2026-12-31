@@ -25,7 +25,16 @@ assert.deepEqual(
 );
 
 // Regression: when RPC activity is 'unknown' (e.g. "Activity unavailable") while the
-// terminal is open and not startup-locked, NEVER silently enqueue into an infinite queue.
+// terminal is open and not startup-locked, queue if cachedBusy is true; otherwise
+// NEVER silently enqueue into an infinite queue.
+assert.deepEqual(
+  decideCodexSendAction({ freshState: 'unknown', liveAttention: false, inputReady: true, cachedBusy: true }),
+  { action: 'enqueue' },
+);
+assert.deepEqual(
+  decideCodexSendAction({ freshState: 'unknown', liveAttention: false, inputReady: true, cachedBusy: false }),
+  { action: 'direct', rpcReady: false },
+);
 assert.deepEqual(
   decideCodexSendAction({ freshState: 'unknown', liveAttention: false, inputReady: true }),
   { action: 'direct', rpcReady: false },
@@ -48,10 +57,11 @@ assert.deepEqual(
   decideCodexSendAction({ freshState: 'completed', liveAttention: false, inputReady: true }),
   { action: 'direct', rpcReady: false },
 );
-// Active working turn steers when steerTurnId is available, otherwise queues cleanly.
+// Active working turn always enqueues so it appears in ManualQueuePanel with the Steer button
+// (clicking Steer calls decideCodexQueuedDispatch with allowSteer: true).
 assert.deepEqual(
   decideCodexSendAction({ freshState: 'working', steerTurnId: 'turn-1', liveAttention: false, inputReady: true }),
-  { action: 'steer', steerTurnId: 'turn-1' },
+  { action: 'enqueue' },
 );
 assert.deepEqual(
   decideCodexSendAction({ freshState: 'working', liveAttention: false, inputReady: true }),
