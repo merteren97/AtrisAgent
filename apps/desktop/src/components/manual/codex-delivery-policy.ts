@@ -21,10 +21,14 @@ export const isCodexRpcLive = (state?: string): boolean =>
  *   Codex is busy; otherwise fail closed with `status_unavailable` so the draft stays intact.
  * - While startup is still locked (`inputReady === false`) and RPC is not live: return
  *   `starting_error` so the draft stays intact.
+ * - When `freshState === 'working'` (with or without `steerTurnId`), always enqueue
+ *   into `ManualQueuePanel` so the user sees the Queued badge and can click Steer
+ *   (`decideCodexQueuedDispatch(..., allowSteer: true)` still steers immediately).
  * - When `freshState === 'unknown'` (activity unavailable on an already-open terminal):
- *   NEVER silently trap the message in an infinite queue; deliver directly via
- *   `manual_terminal_write` (without `rpcReady`), where native PTY readiness, bracketed-paste,
- *   and acknowledgement checks still protect the terminal.
+ *   enqueue if cached state says Codex is busy so a transient unknown reading does not
+ *   bypass the queue; otherwise NEVER silently trap the message in an infinite queue and
+ *   deliver directly via `manual_terminal_write` (without `rpcReady`), where native PTY
+ *   readiness, bracketed-paste, and acknowledgement checks still protect the terminal.
  */
 export function decideCodexSendAction(input: {
   freshState?: string;
@@ -33,16 +37,13 @@ export function decideCodexSendAction(input: {
   inputReady: boolean | null | undefined;
   cachedBusy?: boolean;
 }): CodexSendDecision {
-  const { freshState, steerTurnId, liveAttention, inputReady, cachedBusy = false } = input;
+  const { freshState, liveAttention, inputReady, cachedBusy = false } = input;
   if (freshState === undefined) {
     return cachedBusy ? { action: 'enqueue' } : { action: 'status_unavailable' };
   }
   const rpcLive = isCodexRpcLive(freshState);
   if (inputReady === false && !rpcLive) {
     return { action: 'starting_error' };
-  }
-  if (freshState === 'working' && !liveAttention && steerTurnId) {
-    return { action: 'steer', steerTurnId };
   }
   if (liveAttention || freshState === 'attention' || freshState === 'working') {
     return { action: 'enqueue' };
@@ -51,7 +52,7 @@ export function decideCodexSendAction(input: {
     return { action: 'direct', rpcReady: inputReady === false };
   }
   if (freshState === 'unknown') {
-    return { action: 'direct', rpcReady: false };
+    return cachedBusy ? { action: 'enqueue' } : { action: 'direct', rpcReady: false };
   }
   return { action: 'status_unavailable' };
 }

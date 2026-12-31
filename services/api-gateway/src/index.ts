@@ -450,6 +450,7 @@ eventBus.on('*', (event: AgentEvent) => {
 // 3. Express App & HTTP Server
 const app = express();
 export const planningStore = new PlanningStore((id) => sqlite.prepare('SELECT id, path FROM workspaces WHERE id = ?').get(id) as { id: string; path: string } | undefined);
+manualCoordination.setDatabase(sqlite);
 manualCoordination.setPlanningStore(planningStore, (cwd) => {
   const realNorm = (value: string) => {
     let resolved: string;

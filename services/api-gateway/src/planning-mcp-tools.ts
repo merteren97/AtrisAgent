@@ -49,20 +49,47 @@ const boardSectionKinds = [
   'note',
 ] as const;
 const boardItemMetaDescription =
-  'Optional structured metadata: ' +
-  '{ commitRef?, branch?, testSummary?, verdict?: "pass"|"warn"|"fail"|"info", tags?: string[], ' +
-  'usage?: { inputTokens?, outputTokens?, cachedTokens?, reasoningTokens?, totalTokens?, costUsd?, model?, provider? }, ' +
-  'durationMs?: number (0..2592000000), startedAt?: string (ISO-8601), ' +
-  'severity?: "must"|"should"|"info", scope?: string[] (<=16, <=48B), enforcement?: string (<=240B), ' +
-  'impact?: "low"|"medium"|"high"|"critical", likelihood?: "low"|"medium"|"high", mitigation?: string (<=1200B), killSwitch?: string (<=1200B), ' +
-  'decisionState?: "proposed"|"accepted"|"superseded"|"rejected", rationale?: string (<=1200B), alternatives?: string[] (<=12, <=240B), ' +
-  'metric?: { value: string, target?: string, unit?: string, trend?: "up"|"down"|"flat", progress?: 0..100 }, ' +
-  'phase?: string (<=64B), targetDate?: string (<=64B), progress?: 0..100 }.';
+  'Metadata (commitRef/branch/verdict/tags/usage/durationMs/rules/risks/decisions/metrics/roadmap). Full limits: atris_tools_find({name:"board_edit",describe:true}).';
+
+export const PLANNING_MCP_DETAILED_DOCS: Record<string, string> = {
+  board_edit: [
+    'board_edit detailed schema & limits:',
+    '- meta (optional structured object on section items):',
+    '  {',
+    '    commitRef?: string,',
+    '    branch?: string,',
+    '    testSummary?: string,',
+    '    verdict?: "pass" | "warn" | "fail" | "info",',
+    '    tags?: string[],',
+    '    usage?: { inputTokens?, outputTokens?, cachedTokens?, reasoningTokens?, totalTokens?, costUsd?, model?, provider? },',
+    '    durationMs?: number (0..2592000000),',
+    '    startedAt?: string (ISO-8601),',
+    '    severity?: "must" | "should" | "info",',
+    '    scope?: string[] (<=16 items, <=48B each),',
+    '    enforcement?: string (<=240B),',
+    '    impact?: "low" | "medium" | "high" | "critical",',
+    '    likelihood?: "low" | "medium" | "high",',
+    '    mitigation?: string (<=1200B),',
+    '    killSwitch?: string (<=1200B),',
+    '    decisionState?: "proposed" | "accepted" | "superseded" | "rejected",',
+    '    rationale?: string (<=1200B),',
+    '    alternatives?: string[] (<=12 items, <=240B each),',
+    '    metric?: { value: string, target?: string, unit?: string, trend?: "up" | "down" | "flat", progress?: 0..100 },',
+    '    phase?: string (<=64B),',
+    '    targetDate?: string (<=64B),',
+    '    progress?: 0..100',
+    '  }',
+    '- Section kinds:',
+    '  rules (standing policies/rules, NOT checklist), risks (risks & kill-switches), decisions (ADRs with rationale/alternatives), metrics (KPIs/test targets), roadmap (phases/milestones), timeline (chronological logs; auto-receives meta.usage/durationMs when available), checklist (actionable tasks), research (findings), gallery (images), comparison (before/after), note (freeform), section (generic).',
+    '- Target "board" changes: title, summary, cover, coverFit, navLabel, versionLabel (<=64B), appearance.',
+    '- Use bodyAppend to extend omitted text. Supply unique id & title for add_section/add_item. Use the returned revision for the next batch.',
+  ].join('\n'),
+};
 
 export const PLANNING_MCP_TOOLS = [
   {
     name: 'plan_list',
-    description: 'List local and linked shared plans in this workspace with their planId, sharedPlanId, title, revision, role, source, and local planFilePath.',
+    description: 'List local and linked shared plans in this workspace.',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -70,28 +97,28 @@ export const PLANNING_MCP_TOOLS = [
   },
   {
     name: 'plan_read',
-    description: 'Read a planning document (plan.md or research/<file>.md) and its current SHA-256 revision. Accepts either a local planId or a linked shared plan UUID (omit in workspace mode to use the active handoff or sole plan).',
+    description: 'Read a plan document (plan.md or research/<file>.md) and its SHA-256 revision.',
     inputSchema: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: 'Document path: "plan.md" or "research/<file>.md".' },
-        planId: { type: 'string', description: 'Optional local plan ID or linked shared plan UUID when operating in workspace_planning mode.' },
+        path: { type: 'string', description: '"plan.md" or "research/<file>.md".' },
+        planId: { type: 'string', description: 'Plan ID or shared UUID.' },
       },
       required: ['path'],
     },
   },
   {
     name: 'plan_patch',
-    description: 'Atomically patch, append to, or replace a planning document with UTF-8/NUL validation and .history/ backup.',
+    description: 'Patch, append, or replace a plan document with OCC and backup.',
     inputSchema: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: 'Document path: "plan.md" or "research/<file>.md".' },
-        expectedRevision: { type: ['string', 'null'], description: 'Required SHA-256 revision from plan_read (or null for a new file).' },
-        mode: { type: 'string', enum: ['patch', 'append', 'replace'], description: 'Update mode.' },
+        path: { type: 'string', description: '"plan.md" or "research/<file>.md".' },
+        expectedRevision: { type: ['string', 'null'], description: 'Revision from plan_read (null if new).' },
+        mode: { type: 'string', enum: ['patch', 'append', 'replace'] },
         patches: {
           type: 'array',
-          description: '1-64 targeted {find, replace} patches when mode is "patch".',
+          description: '1-64 {find,replace} patches (mode="patch").',
           items: {
             type: 'object',
             properties: {
@@ -101,134 +128,127 @@ export const PLANNING_MCP_TOOLS = [
             required: ['find', 'replace'],
           },
         },
-        content: { type: 'string', description: 'Markdown content when mode is "append" or "replace".' },
-        planId: { type: 'string', description: 'Optional plan ID when operating in workspace_planning mode.' },
+        content: { type: 'string', description: 'Markdown (append/replace).' },
+        planId: { type: 'string' },
       },
       required: ['path', 'mode', 'expectedRevision'],
     },
   },
   {
     name: 'board_read',
-    description: 'Read the planning board (or a bounded focus context via focusQuery) and its current revision and health.',
+    description: 'Read board (compact, sectionId, focusQuery, or full) with revision and health.',
     inputSchema: {
       type: 'object',
       properties: {
-        focusQuery: { type: 'string', description: 'Optional search query to return a bounded boardEditContext.' },
-        planId: { type: 'string', description: 'Optional plan ID when operating in workspace_planning mode.' },
+        focusQuery: { type: 'string', description: 'Bounded search context.' },
+        sectionId: { type: 'string', description: 'Single section ID.' },
+        compact: { type: 'boolean', description: 'Outline without item bodies.' },
+        planId: { type: 'string' },
       },
     },
   },
   {
     name: 'board_edit',
-    description: 'Atomically apply incremental board edits (update, add_section, add_item, delete, move) with OCC and .history/ backup.',
+    description: 'Apply incremental board edits with OCC.',
     inputSchema: {
       type: 'object',
       properties: {
-        expectedRevision: { type: ['string', 'null'], description: 'Required board revision from board_read (or null for a new board).' },
+        expectedRevision: { type: ['string', 'null'], description: 'Revision from board_read (null if new).' },
         edits: {
           type: 'array',
-          description: '1-64 board edit operations.',
           minItems: 1, maxItems: 64,
           items: {
             type: 'object',
-            description: 'Update each target once per batch. Supply target and id for update/delete/move (omit id for board). Use the returned revision for the next batch.',
             properties: {
               op: { type: 'string', enum: ['update', 'add_section', 'add_item', 'delete', 'move'], default: 'update' },
               target: { type: 'string', enum: ['board', 'section', 'item'] },
-              id: { type: 'string', description: 'Existing section or item ID from board_read.' },
+              id: { type: 'string' },
               changes: {
                 type: 'object',
                 properties: {
-                  versionLabel: { type: ['string', 'null'], description: 'Top-level board version badge (target: "board" only, max 64 bytes, e.g. "v2.4-draft").' },
-                  kind: { type: 'string', enum: boardSectionKinds, description: 'Section kind (target: "section"). Use rules for standing policies/rules instead of checklist, risks for risks & kill-switches, decisions for ADRs, metrics for KPIs/test targets, roadmap for phases/milestones, timeline for chronological work log.' },
+                  versionLabel: { type: ['string', 'null'] },
+                  kind: { type: 'string', enum: boardSectionKinds },
                   status: boardStatus,
                   meta: { type: 'object', description: boardItemMetaDescription },
-                  attachments: { type: 'array', description: 'Optional attachment objects from plan_attach_asset.' },
+                  attachments: { type: 'array' },
                 },
-                description: 'Fields to update. On target: "board" supports title, summary, cover, coverFit, navLabel, versionLabel, appearance. Use bodyAppend to extend omitted text.',
               },
               section: {
                 type: 'object',
                 properties: {
                   id: { type: 'string' },
                   title: { type: 'string' },
-                  kind: {
-                    type: 'string',
-                    enum: boardSectionKinds,
-                    description: 'Pick the semantic kind: rules (standing rules/policies, NOT checklist), risks (risks & kill-switches), decisions (ADRs with rationale/alternatives), metrics (KPIs/test targets), roadmap (phases/milestones), timeline (chronological updates/logs), checklist (actionable tasks), research (findings), gallery (images), comparison (before/after), note (freeform), section (generic).',
-                  },
+                  kind: { type: 'string', enum: boardSectionKinds },
                 },
-                description: 'For add_section, include a unique id, title, and kind (section|timeline|rules|risks|decisions|metrics|roadmap|gallery|comparison|checklist|research|note). Prefer dedicated kinds: rules instead of checklist for standing policies, risks for risks/kill-switches, decisions for ADRs, metrics for KPIs/test targets, roadmap for phases/milestones.',
               },
               item: {
                 type: 'object',
                 properties: {
                   status: boardStatus,
                   meta: { type: 'object', description: boardItemMetaDescription },
-                  attachments: { type: 'array', description: 'Optional attachment objects from plan_attach_asset.' },
+                  attachments: { type: 'array' },
                 },
-                description: 'For add_item, include a unique id and title. Author attribution (createdBy/updatedBy) is stamped automatically from the active authenticated user. Timeline items may also auto-receive meta.usage when runtime usage telemetry is available.',
               },
-              sectionId: { type: 'string', description: 'Destination section for add_item or moving an item.' },
-              parentId: { type: ['string', 'null'], description: 'Destination parent for sections. Omit for root.' },
+              sectionId: { type: 'string' },
+              parentId: { type: ['string', 'null'] },
               index: { type: 'integer', minimum: 0 },
             },
           },
         },
-        planId: { type: 'string', description: 'Optional plan ID when operating in workspace_planning mode.' },
+        planId: { type: 'string' },
       },
       required: ['edits', 'expectedRevision'],
     },
   },
   {
     name: 'plan_history_list',
-    description: 'List .history/ snapshots for the plan board and documents.',
+    description: 'List .history/ snapshots for board and documents.',
     inputSchema: {
       type: 'object',
       properties: {
         kind: { type: 'string', enum: ['board', 'document'] },
         path: { type: 'string' },
-        planId: { type: 'string', description: 'Optional plan ID when operating in workspace_planning mode.' },
+        planId: { type: 'string' },
       },
     },
   },
   {
     name: 'plan_repair',
-    description: 'Repair corrupt board nodes or documents via sanitize, restore_history, or rebuild_from_plan.',
+    description: 'Repair corrupt board nodes or documents.',
     inputSchema: {
       type: 'object',
       properties: {
         mode: { type: 'string', enum: ['sanitize', 'restore_history', 'rebuild_from_plan'] },
         path: { type: 'string' },
         nodeId: { type: 'string' },
-        planId: { type: 'string', description: 'Optional plan ID when operating in workspace_planning mode.' },
+        planId: { type: 'string' },
       },
       required: ['mode'],
     },
   },
   {
     name: 'plan_attach_asset',
-    description: 'Validate and copy a local image/asset file into the plan assets/ folder, compute sha256 + dimensions, auto-sync to shared collaborators, and return a ready-to-use attachment object for board_edit.',
+    description: 'Copy local asset into plan assets/ and return an attachment for board_edit.',
     inputSchema: {
       type: 'object',
       properties: {
-        localPath: { type: 'string', description: 'Workspace-relative or absolute path (inside workspace or system temp dir) to the image/asset file.' },
-        caption: { type: 'string', description: 'Optional short caption describing the attachment.' },
-        planId: { type: 'string', description: 'Optional local plan ID or linked shared plan UUID when operating in workspace_planning mode.' },
+        localPath: { type: 'string', description: 'Path inside workspace or temp dir.' },
+        caption: { type: 'string' },
+        planId: { type: 'string' },
       },
       required: ['localPath'],
     },
   },
   {
     name: 'plan_timeline_list',
-    description: 'List chronological timeline/activity items from the plan board (newest first) with optional author filter and cursor pagination.',
+    description: 'List board timeline items (newest first) with author filter and pagination.',
     inputSchema: {
       type: 'object',
       properties: {
-        authorUserId: { type: 'string', description: 'Optional author userId filter.' },
-        limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum items to return (default 20).' },
-        cursor: { type: 'string', description: 'Opaque pagination cursor from previous plan_timeline_list call.' },
-        planId: { type: 'string', description: 'Optional local plan ID or linked shared plan UUID when operating in workspace_planning mode.' },
+        authorUserId: { type: 'string' },
+        limit: { type: 'integer', minimum: 1, maximum: 100 },
+        cursor: { type: 'string' },
+        planId: { type: 'string' },
       },
     },
   },
@@ -558,6 +578,73 @@ export async function executePlanningMcpTool(input: ExecutePlanningMcpToolInput)
 
       case 'board_read': {
         const version = input.store.readBoard(workspaceId, planId);
+        const sectionId = typeof args.sectionId === 'string' ? args.sectionId.trim() : '';
+        if (sectionId) {
+          if (!version) {
+            failPlanningTool('Board section not found.', 404);
+          }
+          const findSection = (sections: PlanningBoardSection[]): PlanningBoardSection | undefined => {
+            for (const sec of sections) {
+              if (sec.id === sectionId) return sec;
+              if (sec.children?.length) {
+                const nested = findSection(sec.children);
+                if (nested) return nested;
+              }
+            }
+            return undefined;
+          };
+          const section = findSection(version.board.sections);
+          if (!section) {
+            failPlanningTool('Board section not found.', 404);
+          }
+          return {
+            planId,
+            revision: version.revision,
+            boardHealth: version.board.boardHealth ?? null,
+            mode: 'section',
+            section,
+            ...sharedReadMeta,
+          };
+        }
+        if (args.compact === true) {
+          if (!version) {
+            return {
+              planId,
+              revision: null,
+              boardHealth: null,
+              mode: 'compact',
+              sections: [],
+              ...sharedReadMeta,
+            };
+          }
+          const mapCompactSections = (sections: PlanningBoardSection[]): Array<Record<string, unknown>> =>
+            sections.map((sec) => {
+              const items = (sec.items ?? []).map((item) => ({
+                id: item.id,
+                title: item.title,
+                ...(item.status ? { status: item.status } : {}),
+              }));
+              return {
+                id: sec.id,
+                title: sec.title,
+                kind: sec.kind,
+                ...(sec.status ? { status: sec.status } : {}),
+                itemCount: items.length,
+                items,
+                ...(sec.children?.length ? { children: mapCompactSections(sec.children) } : {}),
+              };
+            });
+          return {
+            planId,
+            revision: version.revision,
+            boardHealth: version.board.boardHealth ?? null,
+            mode: 'compact',
+            ...(version.board.title !== undefined ? { title: version.board.title } : {}),
+            ...(version.board.versionLabel !== undefined ? { versionLabel: version.board.versionLabel } : {}),
+            sections: mapCompactSections(version.board.sections),
+            ...sharedReadMeta,
+          };
+        }
         if (!version) {
           return {
             revision: null,

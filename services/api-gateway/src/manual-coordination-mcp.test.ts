@@ -88,7 +88,10 @@ async function run() {
       arguments: { planId: manualPlan.id, path: 'plan.md' },
     });
     assert.equal(planReadRes.isError, undefined);
-    const planReadJson = JSON.parse((planReadRes.content as any)[0].text);
+    const planReadText = (planReadRes.content as any)[0].text as string;
+    // Test 1: Compact JSON output (no pretty-print indentation)
+    assert.equal(planReadText.includes('\n  "'), false);
+    const planReadJson = JSON.parse(planReadText);
     const planPatchRes = await first.callTool({
       name: 'plan_patch',
       arguments: { planId: manualPlan.id, path: 'plan.md', expectedRevision: planReadJson.revision, mode: 'append', content: 'Appended via manual atris_workspace.' },
@@ -125,6 +128,122 @@ async function run() {
     assert.equal(roParent.allowDelegation, true);
     const rwParent = manualCoordination.subagentParent(`Bearer ${a.token}`);
     assert.equal(rwParent.maxAccessMode, 'workspace-write');
+
+    // Test 2: atris_tools_find (search + describe:true)
+    const findRes = await first.callTool({ name: 'atris_tools_find', arguments: { query: 'board' } });
+    assert.equal(findRes.isError, undefined);
+    const findText = (findRes.content as any)[0].text as string;
+    assert.match(findText, /board_read/);
+    assert.match(findText, /board_edit/);
+    const describeRes = await first.callTool({ name: 'atris_tools_find', arguments: { name: 'board_edit', describe: true } });
+    assert.equal(describeRes.isError, undefined);
+    const describeText = (describeRes.content as any)[0].text as string;
+    assert.match(describeText, /durationMs|killSwitch|commitRef/);
+
+    // Test 3: atris_tool_call (plan_list & github__list_issues)
+    const callPlanList = await first.callTool({ name: 'atris_tool_call', arguments: { name: 'plan_list', arguments: {} } });
+    assert.equal(callPlanList.isError, undefined);
+    assert.match((callPlanList.content as any)[0].text, new RegExp(manualPlan.id));
+    const callGh = await first.callTool({ name: 'atris_tool_call', arguments: { name: 'github__list_issues', arguments: {} } });
+    assert.equal(callGh.isError, undefined);
+    assert.match(JSON.stringify(callGh.content), /github__list_issues:a/);
+
+    // Test 4: atris_batch sequential pipeline with $steps piping + omitResult + select
+    const batchSeq = await first.callTool({
+      name: 'atris_batch',
+      arguments: {
+        steps: [
+          {
+            id: 's1',
+            tool: 'board_read',
+            arguments: { planId: manualPlan.id, compact: true },
+            omitResult: true,
+          },
+          {
+            id: 's2',
+            tool: 'board_edit',
+            arguments: {
+              planId: manualPlan.id,
+              expectedRevision: '$steps.s1.revision',
+              edits: [{ op: 'add_section', section: { id: 'batch-sec', title: 'Batch Timeline', kind: 'timeline' } }],
+            },
+            select: ['revision'],
+          },
+          {
+            id: 's3',
+            tool: 'board_edit',
+            arguments: {
+              planId: manualPlan.id,
+              expectedRevision: '$steps.s2.revision',
+              edits: [{ op: 'add_item', sectionId: 'batch-sec', item: { id: 'batch-item-1', title: 'Created in 1 turn' } }],
+            },
+            select: ['revision'],
+          },
+        ],
+      },
+    });
+    assert.equal(batchSeq.isError, undefined, JSON.stringify(batchSeq.content));
+    const batchSeqJson = JSON.parse((batchSeq.content as any)[0].text);
+    const seqResults = batchSeqJson.steps ?? batchSeqJson.results ?? [];
+    assert.equal(seqResults.length, 3);
+    assert.equal(seqResults[0].result, undefined);
+    assert.deepEqual(Object.keys(seqResults[1].result ?? {}), ['revision']);
+    assert.deepEqual(Object.keys(seqResults[2].result ?? {}), ['revision']);
+    const savedBoard = planningStore.readBoard('ws-manual', manualPlan.id)!;
+    const batchSection = savedBoard.board.sections.find((s) => s.id === 'batch-sec');
+    assert.ok(batchSection, 'Expected batch-sec to exist on board');
+    assert.ok(batchSection.items?.some((i) => i.id === 'batch-item-1'), 'Expected batch-item-1 to exist in batch-sec');
+
+    // Test 5: atris_batch parallel mode
+    const batchPar = await first.callTool({
+      name: 'atris_batch',
+      arguments: {
+        parallel: true,
+        steps: [
+          { id: 'p1', tool: 'plan_list', arguments: {} },
+          { id: 'p2', tool: 'workspace_get_state', arguments: {} },
+          { id: 'p3', tool: 'github__list_issues', arguments: {} },
+        ],
+      },
+    });
+    assert.equal(batchPar.isError, undefined, JSON.stringify(batchPar.content));
+    const batchParJson = JSON.parse((batchPar.content as any)[0].text);
+    const parResults = batchParJson.steps ?? batchParJson.results ?? [];
+    assert.equal(parResults.length, 3);
+    assert.ok(parResults.every((r: any) => r.ok !== false && !r.isError));
+
+    // Test 6: atris_batch security (read-only grant rejected on mutating board_edit, nested atris_batch rejected)
+    const roClient = await connect(roGrant.token);
+    const roBatchRes = await roClient.callTool({
+      name: 'atris_batch',
+      arguments: {
+        steps: [
+          {
+            id: 'mut',
+            tool: 'board_edit',
+            arguments: {
+              planId: manualPlan.id,
+              expectedRevision: savedBoard.revision,
+              edits: [{ op: 'add_section', section: { id: 'ro-sec', title: 'Forbidden', kind: 'note' } }],
+            },
+          },
+        ],
+      },
+    });
+    const roBatchText = (roBatchRes.content as any)[0].text as string;
+    const roBatchJson = JSON.parse(roBatchText);
+    assert.ok(roBatchRes.isError || roBatchJson.ok === false || roBatchJson.steps?.[0]?.ok === false || roBatchJson.results?.[0]?.ok === false, 'Expected read-only grant to fail mutating board_edit inside atris_batch');
+    assert.equal(planningStore.readBoard('ws-manual', manualPlan.id)?.board.sections.some((s) => s.id === 'ro-sec'), false);
+
+    const nestedBatchRes = await first.callTool({
+      name: 'atris_batch',
+      arguments: {
+        steps: [{ id: 'n1', tool: 'atris_batch', arguments: { steps: [{ tool: 'plan_list', arguments: {} }] } }],
+      },
+    });
+    const nestedBatchJson = JSON.parse((nestedBatchRes.content as any)[0].text);
+    assert.ok(nestedBatchRes.isError || nestedBatchJson.ok === false || nestedBatchJson.steps?.[0]?.ok === false || nestedBatchJson.results?.[0]?.ok === false, 'Expected nested atris_batch to be rejected');
+
     manualCoordination.revokeToken(roGrant.token);
 
     console.log('Manual coordination MCP transport passed');

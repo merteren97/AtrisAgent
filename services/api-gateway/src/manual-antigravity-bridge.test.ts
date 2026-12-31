@@ -450,6 +450,27 @@ try {
   }));
   assert.equal(bridge.activity(third).state, 'working', 'New USER_INPUT after swarm_wait reports working');
 
+  // 4b. Normal tool result (GENERIC DONE) mid-turn without members.json reports working,
+  // while a final tool-less PLANNER_RESPONSE reports completed.
+  const midTurnRows = [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'Read file' }),
+    JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      source: 'MODEL',
+      status: 'DONE',
+      tool_calls: [{ name: 'read_file', args: { Path: '"README.md"' } }],
+    }),
+    JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', content: '# README' }),
+  ].join('\n');
+  fs.writeFileSync(fullTranscript, midTurnRows);
+  assert.equal(bridge.activity(third).state, 'working', 'GENERIC DONE after normal tool call mid-turn reports working');
+  fs.writeFileSync(fullTranscript, [
+    midTurnRows,
+    JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', content: 'Done reading.' }),
+  ].join('\n'));
+  assert.equal(bridge.activity(third).state, 'completed', 'Final tool-less PLANNER_RESPONSE reports completed');
+
   // 5. Historical backgrounded run_command tasks remain status="RUNNING" forever in Antigravity
   // transcripts even after finishing via SYSTEM_MESSAGE or after the turn completes. They must NOT
   // keep activity stuck in 'working' once a final PLANNER_RESPONSE completes.
