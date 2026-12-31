@@ -696,6 +696,24 @@ try {
   assert.equal(uriPreview.status, 200);
   assert.equal((await uriPreview.json()).mimeType, 'image/jpeg');
 
+  // Percent-encoded local path WITHOUT file:// + .atris-plans fallback + %2e%2e traversal rejection
+  const planAssetDir = path.join(wsDir, 'Idle Bus Terminal', '.atris-plans', 'plan-1', 'assets');
+  fs.mkdirSync(planAssetDir, { recursive: true });
+  const planAssetFile = path.join(planAssetDir, 'ShopPopSurface45.png');
+  fs.writeFileSync(planAssetFile, pngBytes);
+  const encodedNoSchemePath = planAssetFile.replace(/\\/g, '/').replace(/ /g, '%20');
+  const encodedNoSchemeRes = await post('/image-preview', { cwd: '', path: encodedNoSchemePath });
+  assert.equal(encodedNoSchemeRes.status, 200, 'Percent-encoded local image path without file:// should resolve');
+  assert.equal((await encodedNoSchemeRes.json()).mimeType, 'image/png');
+  const missingDotPlanPath = encodedNoSchemePath.replace('/.atris-plans/', '/atris-plans/');
+  const missingDotPlanRes = await post('/image-preview', { cwd: '', path: missingDotPlanPath });
+  assert.equal(missingDotPlanRes.status, 200, 'atris-plans/ without leading dot should fall back to .atris-plans/');
+  assert.equal((await missingDotPlanRes.json()).mimeType, 'image/png');
+  const encodedTraversalRes = await post('/image-preview', { cwd: wsDir, path: '%2e%2e/outside/secret.png' });
+  assert.equal(encodedTraversalRes.status, 403, 'Percent-encoded traversal must still be rejected');
+  const encodedSlashTraversalRes = await post('/image-preview', { cwd: wsDir, path: '..%2foutside/secret.png' });
+  assert.equal(encodedSlashTraversalRes.status, 403, 'Percent-encoded slash traversal must still be rejected');
+
   const parentRepoPreview = await post('/image-preview', { cwd: '', path: path.join(monorepoDir, 'architecture.webp') });
   assert.equal(parentRepoPreview.status, 200);
   assert.equal((await parentRepoPreview.json()).mimeType, 'image/webp');
@@ -962,6 +980,29 @@ try {
     assert.equal(stopJson.stopped, true);
     assert.equal(stopJson.state, 'killed');
     assert.equal((await post(`/agents/${agyAgent.id}/subagents/${randomUUID()}/stop`, {})).status, 404);
+
+    // Cleanup route & background task stop routes
+    const cleanupRes = await post(`/agents/${agyAgent.id}/subagents/cleanup`, { ids: [childWorkerId] });
+    assert.equal(cleanupRes.status, 200);
+    const cleanupJson = await cleanupRes.json();
+    assert.ok(Array.isArray(cleanupJson.dismissedNative));
+    assert.ok(cleanupJson.dismissedNative.includes(childWorkerId));
+    assert.equal(typeof cleanupJson.remainingActive, 'number');
+
+    const bgTaskId = encodeURIComponent(`${rootSession}/task-52`);
+    const bgStopRes = await post(`/agents/${agyAgent.id}/background-tasks/${bgTaskId}/stop`, {});
+    assert.equal(bgStopRes.status, 200);
+    const bgStopJson = await bgStopRes.json();
+    assert.equal(bgStopJson.stopped, true);
+    assert.equal(bgStopJson.taskId, `${rootSession}/task-52`);
+    assert.ok(Array.isArray(bgStopJson.killedPids));
+    assert.ok(installedStore.subagents.getDismissedBackgroundTaskIds(agyAgent.id).has(`${rootSession}/task-52`));
+
+    const bgStopAllRes = await post(`/agents/${agyAgent.id}/background-tasks/stop-all`, {});
+    assert.equal(bgStopAllRes.status, 200);
+    const bgStopAllJson = await bgStopAllRes.json();
+    assert.ok(Array.isArray(bgStopAllJson.stopped));
+    assert.ok(Array.isArray(bgStopAllJson.killedPids));
   } finally {
     if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
     if (prevUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevUserProfile;

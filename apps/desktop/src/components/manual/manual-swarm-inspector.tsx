@@ -17,6 +17,7 @@ import {
   MessageSquareText,
   Send,
   Square,
+  Trash2,
   Users,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -208,6 +209,7 @@ export function ManualSwarmInspector({
   observed,
   cwd,
   swarm,
+  onRefreshSnapshot,
   tab,
   onTabChange,
   transcriptStack,
@@ -223,6 +225,7 @@ export function ManualSwarmInspector({
   observed?: Map<string,ManualChatSnapshot>;
   cwd: string;
   swarm: ManualSwarmSummary;
+  onRefreshSnapshot?: () => void;
   tab: SwarmInspectorTab;
   onTabChange: (tab: SwarmInspectorTab) => void;
   transcriptStack: SwarmInspectorTarget[];
@@ -247,6 +250,8 @@ export function ManualSwarmInspector({
   const [followUpStatus, setFollowUpStatus] = useState<string | null>(null);
   const [stoppingWorker, setStoppingWorker] = useState(false);
   const [stopWorkerError, setStopWorkerError] = useState<string | null>(null);
+  const [cleaningUp, setCleaningUp] = useState(false);
+  const [cleanupError, setCleanupError] = useState<string | null>(null);
   const lastRevisionRef = useRef<string | undefined>(undefined);
   const anchorRef = useRef<string | undefined>(undefined);
 
@@ -469,6 +474,32 @@ export function ManualSwarmInspector({
   const standaloneSubagents = swarm.subagents.filter(
     (s) => !swarm.members.some((m) => m.conversationId === s.conversationId),
   );
+  const inactiveWorkerCount = swarm.members.filter(
+    (m) => m.role !== 'coordinator' && (isComplete(m) || m.failed || m.outcome === 'failed' || (m.state !== 'working' && m.outcome !== 'running')),
+  ).length + standaloneSubagents.filter(
+    (s) => s.outcome !== 'running' && (Boolean(s.outcome) || s.state !== 'alive'),
+  ).length;
+
+  useEffect(() => {
+    setCleanupError(null);
+  }, [agentId, open]);
+
+  const handleCleanupInactive = async () => {
+    if (!agentId || apiBase || cleaningUp || inactiveWorkerCount === 0) return;
+    setCleaningUp(true);
+    setCleanupError(null);
+    try {
+      await apiRequest(
+        `/manual/agents/${encodeURIComponent(agentId)}/subagents/cleanup`,
+        { method: 'POST', body: JSON.stringify({}) },
+      );
+      onRefreshSnapshot?.();
+    } catch (error) {
+      setCleanupError(error instanceof Error ? error.message : t('Could not clean up inactive subagents.'));
+    } finally {
+      setCleaningUp(false);
+    }
+  };
   const showBoardTab = swarm.totalBoardCount > 0 || swarm.members.some(m=>!observed?.has(m.conversationId));
   const effectiveTab: SwarmInspectorTab = !showBoardTab && tab === 'board' ? 'overview' : tab;
 
@@ -491,8 +522,8 @@ export function ManualSwarmInspector({
           onValueChange={(value) => onTabChange(value as SwarmInspectorTab)}
           className="flex min-h-0 min-w-0 flex-1 flex-col gap-0 overflow-hidden"
         >
-          <div className="shrink-0 border-b border-border/70 px-6 py-2">
-            <TabsList className="max-w-full max-sm:flex max-sm:w-full max-sm:[&>button]:flex-1 max-sm:[&>button]:px-1 max-sm:[&>button]:text-xs sm:[&>button]:flex-none">
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/70 px-6 py-2">
+            <TabsList className="max-w-full max-sm:flex max-sm:flex-1 max-sm:[&>button]:flex-1 max-sm:[&>button]:px-1 max-sm:[&>button]:text-xs sm:[&>button]:flex-none">
               <TabsTrigger value="overview"><span className="hidden sm:inline">{t('Overview & Roster')}</span><span className="sm:hidden">{t('Team')}</span></TabsTrigger>
               {showBoardTab && (
                 <TabsTrigger value="board" className="tabular-nums">
@@ -503,10 +534,33 @@ export function ManualSwarmInspector({
                 {activeTarget ? t('Worker: {label}', { label: activeTarget.label }) : t('Worker Transcript')}</span>
               </TabsTrigger>
             </TabsList>
+            {agentId && !apiBase && inactiveWorkerCount > 0 && (
+              <Button
+                type="button"
+                size="icon"
+                variant="ghost"
+                disabled={cleaningUp}
+                title={t('Clear inactive')}
+                aria-label={t('Clear inactive')}
+                onClick={() => void handleCleanupInactive()}
+                className="h-7 w-7 shrink-0 rounded-lg border border-rose-500/20 bg-rose-500/[0.07] text-rose-600 transition-colors hover:border-rose-500/40 hover:bg-rose-500/15 hover:text-rose-700 dark:text-rose-400 dark:hover:text-rose-300"
+              >
+                {cleaningUp ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5" />
+                )}
+              </Button>
+            )}
           </div>
 
           <TabsContent value="overview" className="min-h-0 flex-auto overflow-y-auto overscroll-contain px-6 py-4">
               <div className="space-y-5">
+                {cleanupError && (
+                  <p role="alert" className="text-xs text-destructive">
+                    {cleanupError}
+                  </p>
+                )}
                 {swarm.threads && swarm.threads.length > 0 && (
                   <div className="space-y-3">
                     <h3 className="text-xs font-medium uppercase tracking-wider text-muted-foreground">

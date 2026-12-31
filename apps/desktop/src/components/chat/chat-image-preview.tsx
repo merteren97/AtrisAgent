@@ -15,6 +15,17 @@ export interface ChatImageItem {
   path: string;
 }
 
+export function safeDecodePercentPath(value: string): string {
+  if (!value.includes('%')) return value;
+  return value.replace(/(?:%[0-9a-fA-F]{2})+/g, (run) => {
+    try {
+      return decodeURIComponent(run);
+    } catch {
+      return run;
+    }
+  });
+}
+
 export function normalizeImagePath(raw: string): string {
   let cleaned = raw.trim().replace(/^[`'"]+|[`'"]+$/g, '');
   if (/^file:\/\//i.test(cleaned)) {
@@ -22,18 +33,14 @@ export function normalizeImagePath(raw: string): string {
     if (/^localhost\//i.test(afterScheme)) {
       afterScheme = afterScheme.slice(9);
     }
-    const withoutLeadingSlashOnDrive = /^\/[a-zA-Z]:/.test(afterScheme) ? afterScheme.slice(1) : afterScheme;
-    try {
-      cleaned = decodeURIComponent(withoutLeadingSlashOnDrive);
-    } catch {
-      cleaned = withoutLeadingSlashOnDrive;
-    }
+    cleaned = /^\/[a-zA-Z]:/.test(afterScheme) ? afterScheme.slice(1) : afterScheme;
   }
   // Remove wrapping quotes or backticks if any
   cleaned = cleaned.replace(/^[`'"]+|[`'"]+$/g, '');
-  // Strip URL query/hash suffix on local image paths
+  // Strip URL query/hash suffix and safely percent-decode on local image paths
   if (!/^https?:\/\//i.test(cleaned)) {
     cleaned = cleaned.replace(/(\.(?:png|jpe?g|webp|gif))[?#].*$/i, '$1');
+    cleaned = safeDecodePercentPath(cleaned);
   }
   // Unescape double backslashes in Windows paths (from JSON / logs)
   if (/^[a-zA-Z]:\\\\/.test(cleaned) || cleaned.includes('\\\\')) {

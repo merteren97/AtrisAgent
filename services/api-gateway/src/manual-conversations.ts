@@ -55,6 +55,7 @@ import {
   type ScopedPendingWorkerApproval,
   type WorkerApprovalDecisionBinding,
 } from './manual-subagents';
+import { stopWorkspaceBackgroundProcess } from './background-task-killer';
 
 export interface ManualAgent {
   id: string; conversationId: string; name: string; catalogId: string;
@@ -926,17 +927,9 @@ export class ManualConversationStore {
   readAllowedImagePreview(cwd: string | undefined, rawPath: string): { mimeType: string; dataBase64: string } {
     const stripped = normalizeAllowedImageInput(rawPath);
     const realCwd = resolveExistingDirectory(cwd);
-    let candidateInput: string;
-    if (path.isAbsolute(stripped)) {
-      candidateInput = path.resolve(stripped);
-    } else {
-      if (!realCwd) return fail('Project is unavailable.', 404);
-      candidateInput = path.resolve(realCwd, stripped);
-    }
-    let candidate: string;
-    try {
-      candidate = fs.realpathSync(candidateInput);
-    } catch {
+    if (!path.isAbsolute(stripped) && !realCwd) return fail('Project is unavailable.', 404);
+    const candidate = resolveExistingPreviewRealPath(realCwd, stripped);
+    if (!candidate) {
       return fail('Image is unavailable.', 404);
     }
 
@@ -1070,18 +1063,9 @@ export class ManualConversationStore {
       }
     }
 
-    let candidateInput: string;
-    if (path.isAbsolute(stripped)) {
-      candidateInput = path.resolve(stripped);
-    } else {
-      if (!trustedBaseDir) return fail('Project is unavailable.', 404);
-      candidateInput = path.resolve(trustedBaseDir, stripped);
-    }
-
-    let candidate: string;
-    try {
-      candidate = fs.realpathSync(candidateInput);
-    } catch {
+    if (!path.isAbsolute(stripped) && !trustedBaseDir) return fail('Project is unavailable.', 404);
+    const candidate = resolveExistingPreviewRealPath(trustedBaseDir, stripped);
+    if (!candidate) {
       return fail('Markdown file is unavailable.', 404);
     }
 
@@ -1181,8 +1165,56 @@ function resolveExistingDirectory(dirPath?: string): string | undefined {
   }
 }
 
+function safeDecodePercentPath(value: string): string {
+  if (!value.includes('%')) return value;
+  return value.replace(/(?:%[0-9a-fA-F]{2})+/g, (run) => {
+    try {
+      return decodeURIComponent(run);
+    } catch {
+      return run;
+    }
+  });
+}
+
+function replaceAtrisPlansSegment(value: string): string | undefined {
+  let next = value.replace(/([/\\])atris-plans([/\\])/gi, '$1.atris-plans$2');
+  next = next.replace(/^atris-plans([/\\])/i, '.atris-plans$1');
+  return next !== value ? next : undefined;
+}
+
+function resolveExistingPreviewRealPath(baseDir: string | undefined, stripped: string): string | undefined {
+  const candidates: string[] = [stripped];
+  if (/%[0-9a-fA-F]{2}/.test(stripped)) {
+    const decoded = safeDecodePercentPath(stripped);
+    if (decoded && decoded !== stripped && !/[\u0000-\u001f\u007f]/.test(decoded)) {
+      candidates.push(decoded);
+    }
+  }
+  const expanded = [...candidates];
+  for (const item of candidates) {
+    const fixed = replaceAtrisPlansSegment(item);
+    if (fixed && !expanded.includes(fixed)) {
+      expanded.push(fixed);
+    }
+  }
+  for (const attempt of expanded) {
+    const candidateInput = path.isAbsolute(attempt)
+      ? path.resolve(attempt)
+      : (baseDir ? path.resolve(baseDir, attempt) : undefined);
+    if (!candidateInput) continue;
+    try {
+      return fs.realpathSync(candidateInput);
+    } catch {
+      // Try next fallback candidate
+    }
+  }
+  return undefined;
+}
+
 function isInsideAllowedRoot(rootDir: string, candidate: string): boolean {
-  const rel = path.relative(rootDir, candidate);
+  const normalizedRoot = process.platform === 'win32' ? rootDir.toLowerCase() : rootDir;
+  const normalizedCandidate = process.platform === 'win32' ? candidate.toLowerCase() : candidate;
+  const rel = path.relative(normalizedRoot, normalizedCandidate);
   return rel !== '' && !/^\.\.(?:[\\/]|$)/.test(rel) && !path.isAbsolute(rel);
 }
 
@@ -2222,7 +2254,64 @@ export function installManualConversations(app: Application, sqlite: Database.Da
       ? new ManualAntigravityBridge(dataDir).readSwarmState(agent)
       : undefined;
     const managedSwarm = store.subagents.readSwarmState(agent);
-    const swarm = mergeSwarmSummaries(nativeSwarm, managedSwarm);
+    const rawSwarm = mergeSwarmSummaries(nativeSwarm, managedSwarm);
+    let swarm: ManualSwarmSummary | undefined = rawSwarm;
+    if (rawSwarm) {
+      const dismissedIds = store.subagents.getDismissedSubagentIds(agent.id);
+      const reactivatedIds: string[] = [];
+      const isMemberActive = (m: ManualSwarmSummary['members'][number]) =>
+        m.state === 'working' || m.outcome === 'running';
+      const isSubagentActive = (s: ManualSwarmSummary['subagents'][number]) =>
+        s.outcome === 'running' || (!s.outcome && s.state === 'alive');
+      const dismissedMemberNames = new Set<string>();
+      const members = (rawSwarm.members || []).filter((member) => {
+        if (member.role === 'coordinator') return true;
+        const memberId = (member.conversationId || member.name || '').trim().toLowerCase();
+        if (isMemberActive(member)) {
+          if (memberId && dismissedIds.has(memberId)) reactivatedIds.push(memberId);
+          return true;
+        }
+        const keep = !memberId || !dismissedIds.has(memberId);
+        if (!keep && member.name) dismissedMemberNames.add(member.name);
+        return keep;
+      });
+      const subagents = (rawSwarm.subagents || []).filter((sub) => {
+        const subId = (sub.conversationId || sub.role || '').trim().toLowerCase();
+        if (isSubagentActive(sub)) {
+          if (subId && dismissedIds.has(subId)) reactivatedIds.push(subId);
+          return true;
+        }
+        return !subId || !dismissedIds.has(subId);
+      });
+      if (reactivatedIds.length) {
+        store.subagents.unDismissSubagentIds(agent.id, reactivatedIds);
+      }
+      const threads = dismissedMemberNames.size > 0
+        ? rawSwarm.threads
+            ?.map((thread) => ({
+              ...thread,
+              tasks: thread.tasks.filter((taskName) => !dismissedMemberNames.has(taskName)),
+            }))
+            .filter((thread) => thread.tasks.length > 0)
+        : rawSwarm.threads;
+      const hasWorkers = members.some((m) => m.role !== 'coordinator');
+      const hasSubagents = subagents.length > 0;
+      const hasBoard = (rawSwarm.totalBoardCount ?? 0) > 0;
+      if (!hasWorkers && !hasSubagents && !hasBoard) {
+        swarm = undefined;
+      } else {
+        swarm = {
+          ...rawSwarm,
+          ...(threads && threads.length ? { threads } : { threads: undefined }),
+          members,
+          subagents,
+        };
+      }
+    }
+    const dismissedBgIds = store.subagents.getDismissedBackgroundTaskIds(agent.id);
+    const backgroundTasks = agent.runtimeType === 'antigravity'
+      ? new ManualAntigravityBridge(dataDir).readBackgroundTasks(agent).filter(t => !dismissedBgIds.has(t.id.trim().toLowerCase()))
+      : [];
     // Attach inline subagent cards for any managed cross-CLI subagents not already
     // represented by a parsed tool call in the transcript (e.g. Codex/Claude/OpenCode).
     const messages = attachManagedWorkers(rawMessages, store.subagents.buildSubagentToolItems(agent.id));
@@ -2233,7 +2322,13 @@ export function installManualConversations(app: Application, sqlite: Database.Da
         : { mode: 'none' as const };
     return sendPaginatedChatSnapshot(
       res,
-      { ...metadata, ...(inbox ? { inbox } : {}), steerCapabilities, ...(swarm ? { swarm } : {}) },
+      {
+        ...metadata,
+        ...(inbox ? { inbox } : {}),
+        steerCapabilities,
+        ...(swarm ? { swarm } : {}),
+        ...(backgroundTasks.length ? { backgroundTasks } : {}),
+      },
       messages,
       {
         anchor: anchor as string | undefined,
@@ -2364,6 +2459,77 @@ export function installManualConversations(app: Application, sqlite: Database.Da
       content,
     );
     res.json(result);
+  }));
+  app.post('/api/manual/agents/:id/subagents/cleanup', route((req, res) => {
+    const agent = store.agent(idParam(req, 'id'));
+    let dismissNativeIds: string[] = [];
+    if (Array.isArray(req.body?.ids)) {
+      dismissNativeIds = req.body.ids
+        .filter((value: unknown): value is string => typeof value === 'string' && value.trim().length > 0 && value.length <= 256)
+        .map((value: string) => value.trim());
+    } else if (agent.runtimeType === 'antigravity') {
+      const nativeSwarm = new ManualAntigravityBridge(dataDir).readSwarmState(agent);
+      if (nativeSwarm) {
+        const collected = new Set<string>();
+        for (const m of nativeSwarm.members || []) {
+          if (m.role === 'coordinator') continue;
+          if (m.state === 'working' || m.outcome === 'running') continue;
+          const mid = m.conversationId || m.name;
+          if (mid) collected.add(mid);
+        }
+        for (const s of nativeSwarm.subagents || []) {
+          if (s.outcome === 'running' || (!s.outcome && s.state === 'alive')) continue;
+          const sid = s.conversationId || s.role;
+          if (sid) collected.add(sid);
+        }
+        dismissNativeIds = Array.from(collected);
+      }
+    }
+    const result = store.subagents.cleanup(agent.id, { includeArchived: true, dismissNativeIds });
+    res.json(result);
+  }));
+  app.post('/api/manual/agents/:id/background-tasks/stop-all', route(async (req, res) => {
+    const agent = store.agent(idParam(req, 'id'));
+    const tasks = agent.runtimeType === 'antigravity'
+      ? new ManualAntigravityBridge(dataDir).readBackgroundTasks(agent)
+      : [];
+    const stopped: string[] = [];
+    const killedPids = new Set<number>();
+    const bridge = agent.runtimeType === 'antigravity' ? new ManualAntigravityBridge(dataDir) : undefined;
+    for (const task of tasks) {
+      const resolved = bridge?.resolveBackgroundTaskCommand(agent, task.id);
+      const killResult = await stopWorkspaceBackgroundProcess({
+        cwd: agent.cwd,
+        commandLine: resolved?.commandLine ?? task.command,
+        summary: resolved?.summary ?? task.summary,
+      });
+      for (const pid of killResult.killedPids) killedPids.add(pid);
+      store.subagents.dismissBackgroundTask(agent.id, task.id);
+      stopped.push(task.id);
+    }
+    res.json({ stopped, killedPids: Array.from(killedPids) });
+  }));
+  const stopSingleBackgroundTask = async (agent: ManualAgent, taskId: string) => {
+    const resolved = agent.runtimeType === 'antigravity'
+      ? new ManualAntigravityBridge(dataDir).resolveBackgroundTaskCommand(agent, taskId)
+      : undefined;
+    const { killedPids } = await stopWorkspaceBackgroundProcess({
+      cwd: agent.cwd,
+      commandLine: resolved?.commandLine,
+      summary: resolved?.summary,
+    });
+    store.subagents.dismissBackgroundTask(agent.id, taskId);
+    return { stopped: true, taskId, killedPids };
+  };
+  app.post('/api/manual/agents/:id/background-tasks/stop', route(async (req, res) => {
+    const agent = store.agent(idParam(req, 'id'));
+    const taskId = required(req.body?.taskId, 'taskId', 256);
+    res.json(await stopSingleBackgroundTask(agent, taskId));
+  }));
+  app.post('/api/manual/agents/:id/background-tasks/:taskId/stop', route(async (req, res) => {
+    const agent = store.agent(idParam(req, 'id'));
+    const taskId = required(req.params.taskId, 'taskId', 256);
+    res.json(await stopSingleBackgroundTask(agent, taskId));
   }));
   app.post('/api/manual/agents/:id/subagents/:subagentId/stop', route(async (req, res) => {
     const agent = store.agent(idParam(req, 'id'));

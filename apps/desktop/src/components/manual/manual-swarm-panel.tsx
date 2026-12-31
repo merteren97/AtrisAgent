@@ -4,7 +4,7 @@ import {
   formatRuntimeCliLabel,
   type RuntimeType,
 } from '@atris-agent-code/domain';
-import { ChevronDown, ChevronUp, Loader2, MessageSquareText, Network, Square, Users } from 'lucide-react';
+import { ChevronDown, ChevronUp, Loader2, MessageSquareText, Network, Square, Trash2, Users } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { RuntimeBrandIcon } from '@/components/runtime/runtime-brand-icon';
 import { apiRequest } from '@/lib/api-client';
@@ -56,22 +56,45 @@ function memberStatusLabel(member: ManualSwarmMember): string {
   return 'Waiting';
 }
 
+function isMemberWorking(member: ManualSwarmMember): boolean {
+  return !isMemberDone(member) && !member.failed && member.outcome !== 'failed' && (member.state === 'working' || member.outcome === 'running');
+}
+
+function isSubagentWorking(sub: ManualSwarmSubagent): boolean {
+  return sub.outcome === 'running' || (!sub.outcome && sub.state === 'alive');
+}
+
+function memberChipSortRank(member: ManualSwarmMember): number {
+  if (member.role === 'coordinator') return 0;
+  if (isMemberWorking(member)) return 1;
+  if (member.failed || member.outcome === 'failed') return 2;
+  return 3;
+}
+
+function subagentChipSortRank(sub: ManualSwarmSubagent): number {
+  if (isSubagentWorking(sub)) return 1;
+  if (sub.outcome === 'failed') return 2;
+  return 3;
+}
+
 function subagentDotClass(sub: ManualSwarmSubagent): string {
   if (sub.outcome === 'failed') return 'bg-destructive';
-  if (sub.outcome === 'running' || sub.state === 'alive') return 'bg-primary animate-pulse motion-reduce:animate-none';
   if (sub.outcome === 'completed') return 'bg-success';
+  if (sub.outcome === 'running' || (!sub.outcome && sub.state === 'alive')) return 'bg-primary animate-pulse motion-reduce:animate-none';
   return 'bg-muted-foreground/50';
 }
 
 function subagentStatusLabel(sub: ManualSwarmSubagent): string {
   if (sub.outcome === 'failed') return 'Failed';
-  if (sub.outcome === 'running' || sub.state === 'alive') return 'Working';
   if (sub.outcome === 'completed') return 'Done';
+  if (sub.outcome === 'running' || (!sub.outcome && sub.state === 'alive')) return 'Working';
   if (sub.outcome === 'ended') return 'Ended';
   if (sub.outcome === 'killed') return 'Killed';
   if (sub.outcome === 'stopped' || sub.state === 'stopped') return 'Stopped';
   return 'Unknown';
 }
+
+const MAX_VISIBLE_INACTIVE_CHIPS = 6;
 
 export function ManualSwarmPanel({
   agentId,
@@ -85,6 +108,7 @@ export function ManualSwarmPanel({
   open: controlledOpen,
   onOpenChange,
   panelId: explicitPanelId,
+  onRefreshSnapshot,
   onOpenOverview,
   onOpenBoard,
   onInspectWorker,
@@ -100,6 +124,7 @@ export function ManualSwarmPanel({
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
   panelId?: string;
+  onRefreshSnapshot?: () => void;
   onOpenOverview: () => void;
   onOpenBoard: () => void;
   onInspectWorker: (conversationId: string, label: string) => void;
@@ -118,6 +143,9 @@ export function ManualSwarmPanel({
   const panelId = explicitPanelId ?? generatedPanelId;
   const [stoppingId, setStoppingId] = useState<string | null>(null);
   const [stopError, setStopError] = useState<string | null>(null);
+  const [cleaningUp, setCleaningUp] = useState(false);
+  const [cleanupError, setCleanupError] = useState<string | null>(null);
+  const [showAllInactive, setShowAllInactive] = useState(false);
 
   useEffect(() => {
     if (!menuOpen || dockMode) return;
@@ -142,8 +170,10 @@ export function ManualSwarmPanel({
   const totalWorkerCount = workers.length + standaloneSubagents.length;
   const totalCrossCliCount = crossCliWorkers.length + crossCliStandalone.length;
   const hasBothNativeAndCrossCli = nativeWorkers.length > 0 && crossCliWorkers.length > 0;
-  const workingCount = workers.filter((m) => m.state === 'working' || m.outcome === 'running').length
-    + standaloneSubagents.filter((s) => s.outcome === 'running' || s.state === 'alive').length;
+  const workingCount = workers.filter(isMemberWorking).length
+    + standaloneSubagents.filter(isSubagentWorking).length;
+  const inactiveCount = workers.filter((m) => !isMemberWorking(m)).length
+    + standaloneSubagents.filter((s) => !isSubagentWorking(s)).length;
   const failedCount = workers.filter((m) => Boolean(m.failed) || m.outcome === 'failed').length;
   const doneCount = workers.filter((m) => isMemberDone(m)).length;
   const waitingCount = workers.filter(
@@ -186,10 +216,29 @@ export function ManualSwarmPanel({
         `/manual/agents/${encodeURIComponent(agentId)}/subagents/${encodeURIComponent(member.conversationId)}/stop`,
         { method: 'POST', body: JSON.stringify({}) },
       );
+      onRefreshSnapshot?.();
     } catch (error) {
       setStopError(error instanceof Error ? error.message : String(error));
     } finally {
       setStoppingId((current) => (current === member.conversationId ? null : current));
+    }
+  };
+
+  const handleCleanupInactive = async () => {
+    if (!agentId || cleaningUp || inactiveCount === 0) return;
+    setCleaningUp(true);
+    setCleanupError(null);
+    try {
+      await apiRequest(
+        `/manual/agents/${encodeURIComponent(agentId)}/subagents/cleanup`,
+        { method: 'POST', body: JSON.stringify({}) },
+      );
+      setShowAllInactive(false);
+      onRefreshSnapshot?.();
+    } catch (error) {
+      setCleanupError(error instanceof Error ? error.message : t('Could not clean up inactive subagents.'));
+    } finally {
+      setCleaningUp(false);
     }
   };
 
@@ -445,6 +494,24 @@ export function ManualSwarmPanel({
             )}
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
+            {agentId && inactiveCount > 0 && (
+              <Button
+                type="button"
+                size="icon"
+                variant="ghost"
+                disabled={cleaningUp}
+                title={t('Clear inactive')}
+                aria-label={t('Clear inactive')}
+                className="h-6 w-6 rounded-md border border-rose-500/20 bg-rose-500/[0.07] text-rose-600 transition-colors hover:border-rose-500/40 hover:bg-rose-500/15 hover:text-rose-700 dark:text-rose-400 dark:hover:text-rose-300"
+                onClick={() => void handleCleanupInactive()}
+              >
+                {cleaningUp ? (
+                  <Loader2 className="h-3 w-3 animate-spin motion-reduce:animate-none" />
+                ) : (
+                  <Trash2 className="h-3 w-3" />
+                )}
+              </Button>
+            )}
             <Button
               type="button"
               size="sm"
@@ -475,45 +542,104 @@ export function ManualSwarmPanel({
           </div>
         </div>
 
-        {stopError && (
+        {(stopError || cleanupError) && (
           <p role="alert" className="mt-1.5 truncate text-[11px] text-destructive">
-            {stopError}
+            {cleanupError || stopError}
           </p>
         )}
 
-        {totalItems > 0 && (
-          hasBothNativeAndCrossCli ? (
-            <div className="mt-2 space-y-2.5">
-              <div className="space-y-1">
-                <div className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
-                  {t('Cross-CLI')} ({crossCliWorkers.length})
+        {totalItems > 0 && (() => {
+          let inactiveRemaining = showAllInactive ? Infinity : MAX_VISIBLE_INACTIVE_CHIPS;
+          let hiddenInactiveCount = 0;
+
+          const sliceMembers = (list: ManualSwarmMember[]) => {
+            const sorted = [...list].sort((a, b) => memberChipSortRank(a) - memberChipSortRank(b));
+            const out: ManualSwarmMember[] = [];
+            for (const member of sorted) {
+              const isInactive = memberChipSortRank(member) === 3;
+              if (!isInactive || inactiveRemaining > 0) {
+                if (isInactive && Number.isFinite(inactiveRemaining)) inactiveRemaining -= 1;
+                out.push(member);
+              } else {
+                hiddenInactiveCount += 1;
+              }
+            }
+            return out;
+          };
+
+          const sliceSubagents = (list: ManualSwarmSubagent[]) => {
+            const sorted = [...list].sort((a, b) => subagentChipSortRank(a) - subagentChipSortRank(b));
+            const out: ManualSwarmSubagent[] = [];
+            for (const sub of sorted) {
+              const isInactive = subagentChipSortRank(sub) === 3;
+              if (!isInactive || inactiveRemaining > 0) {
+                if (isInactive && Number.isFinite(inactiveRemaining)) inactiveRemaining -= 1;
+                out.push(sub);
+              } else {
+                hiddenInactiveCount += 1;
+              }
+            }
+            return out;
+          };
+
+          const renderTogglePill = () => (hiddenInactiveCount > 0 || (showAllInactive && inactiveCount > MAX_VISIBLE_INACTIVE_CHIPS)) ? (
+            <button
+              type="button"
+              onClick={() => setShowAllInactive((v) => !v)}
+              className="inline-flex shrink-0 items-center rounded-lg border border-border/70 bg-muted/20 px-2 py-1 text-[11px] font-medium tabular-nums text-muted-foreground transition-colors hover:border-primary/40 hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              {showAllInactive ? t('Show less') : t('+{count} inactive', { count: hiddenInactiveCount })}
+            </button>
+          ) : null;
+
+          if (hasBothNativeAndCrossCli) {
+            const shownCrossCli = sliceMembers(crossCliWorkers);
+            const shownNative = sliceMembers(nativeWorkers);
+            const shownStandalone = sliceSubagents(standaloneSubagents);
+            const togglePill = renderTogglePill();
+            return (
+              <div className="mt-2 space-y-2.5">
+                {shownCrossCli.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                      {t('Cross-CLI')} ({crossCliWorkers.length})
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {shownCrossCli.map((member) => renderMemberChip(member, closeMenu))}
+                    </div>
+                  </div>
+                )}
+                <div className="space-y-1">
+                  <div className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                    {t('Native')} ({nativeWorkers.length})
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {coordinatorMembers.map((member) => renderMemberChip(member, closeMenu))}
+                    {shownNative.map((member) => renderMemberChip(member, closeMenu))}
+                    {shownStandalone.length === 0 && togglePill}
+                  </div>
                 </div>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {crossCliWorkers.map((member) => renderMemberChip(member, closeMenu))}
-                </div>
+                {shownStandalone.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {shownStandalone.map((sub) => renderSubagentChip(sub, closeMenu))}
+                    {togglePill}
+                  </div>
+                )}
               </div>
-              <div className="space-y-1">
-                <div className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
-                  {t('Native')} ({nativeWorkers.length})
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {coordinatorMembers.map((member) => renderMemberChip(member, closeMenu))}
-                  {nativeWorkers.map((member) => renderMemberChip(member, closeMenu))}
-                </div>
-              </div>
-              {standaloneSubagents.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {standaloneSubagents.map((sub) => renderSubagentChip(sub, closeMenu))}
-                </div>
-              )}
-            </div>
-          ) : (
+            );
+          }
+
+          const shownMembers = sliceMembers(swarm.members);
+          const shownStandalone = sliceSubagents(standaloneSubagents);
+          const togglePill = renderTogglePill();
+          return (
             <div className="mt-2 flex flex-wrap items-center gap-1.5">
-              {swarm.members.map((member) => renderMemberChip(member, closeMenu))}
-              {standaloneSubagents.map((sub) => renderSubagentChip(sub, closeMenu))}
+              {shownMembers.map((member) => renderMemberChip(member, closeMenu))}
+              {shownStandalone.map((sub) => renderSubagentChip(sub, closeMenu))}
+              {togglePill}
             </div>
-          )
-        )}
+          );
+        })()}
       </div>
     ) : null;
 
