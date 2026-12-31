@@ -170,6 +170,8 @@ interface PersistedParentState {
   nextBoardSeq: number;
   subagents: ManualManagedSubagentRecord[];
   archived?: ManualManagedSubagentRecord[];
+  dismissedSubagentIds?: string[];
+  dismissedBackgroundTaskIds?: string[];
   board: ManualSwarmBoardMessage[];
   mailbox: ManualSubagentMail[];
 }
@@ -2187,6 +2189,7 @@ export class ManualSubagentManager {
     const state = this.loadParentState(parentAgentId);
     if (!state) return { stopped: [] };
     const ref = cleanText(args.agentId ?? args.name, 256);
+    const cleanupInactive = args.cleanupInactive === true;
     const targets = ref
       ? (() => {
           const found = this.findSubagent(state, ref);
@@ -2198,8 +2201,18 @@ export class ManualSubagentManager {
     const reason = cleanText(args.reason, 500) || 'Stopped by parent session.';
     const stopped: string[] = [];
     for (const target of targets) {
-      if (target.state!=='working' && !this.activeRuns.has(target.id) && !this.pendingFollowUps.has(target.id)) {
-        this.retire(state,target);
+      if (target.state !== 'working' && !this.activeRuns.has(target.id) && !this.pendingFollowUps.has(target.id)) {
+        if (cleanupInactive) {
+          const idx = state.subagents.indexOf(target);
+          if (idx >= 0) state.subagents.splice(idx, 1);
+          this.appendBoard(state, {
+            agent: state.parentName || 'coordinator',
+            kind: 'status',
+            text: `Cleaned up @${target.name}`,
+          });
+        } else {
+          this.retire(state, target);
+        }
         stopped.push(target.id);
         continue;
       }
@@ -2224,8 +2237,176 @@ export class ManualSubagentManager {
       });
       stopped.push(target.id);
     }
+    if (!ref && cleanupInactive) {
+      state.subagents = state.subagents.filter(
+        (sub) => sub.state === 'working' || this.activeRuns.has(sub.id) || this.pendingFollowUps.has(sub.id),
+      );
+    }
     this.persistNow(parentAgentId);
     return { stopped };
+  }
+
+  cleanup(
+    parentAgentId: string,
+    args: { agentId?: string; includeArchived?: boolean; dismissNativeIds?: string[] } = {},
+  ): { cleanedManaged: string[]; clearedArchived: number; dismissedNative: string[]; remainingActive: number } {
+    const includeArchived = args.includeArchived !== false;
+    const rawAgentId = cleanText(args.agentId, 256);
+    const nativeIds = Array.isArray(args.dismissNativeIds)
+      ? args.dismissNativeIds
+          .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+          .map((id) => id.trim().toLowerCase())
+      : [];
+
+    let state = this.loadParentState(parentAgentId);
+    if (rawAgentId) {
+      if (!state) {
+        throw Object.assign(new Error(`Subagent '${rawAgentId}' was not found in this manual session.`), { status: 404 });
+      }
+      const target = this.findSubagent(state, rawAgentId);
+      if (!target) {
+        if (includeArchived && Array.isArray(state.archived)) {
+          const archIdx = state.archived.findIndex(
+            (item) => item.id === rawAgentId || item.name.toLowerCase() === rawAgentId.toLowerCase(),
+          );
+          if (archIdx >= 0) {
+            const [removed] = state.archived.splice(archIdx, 1);
+            this.persistNow(parentAgentId);
+            return {
+              cleanedManaged: [removed.id],
+              clearedArchived: 1,
+              dismissedNative: [],
+              remainingActive: state.subagents.length,
+            };
+          }
+        }
+        throw Object.assign(new Error(`Subagent '${rawAgentId}' was not found in this manual session.`), { status: 404 });
+      }
+      if (target.state === 'working' || this.activeRuns.has(target.id) || this.pendingFollowUps.has(target.id)) {
+        throw Object.assign(new Error('Worker is still active. Stop it first.'), { status: 409 });
+      }
+      const idx = state.subagents.indexOf(target);
+      if (idx >= 0) state.subagents.splice(idx, 1);
+      let clearedArchived = 0;
+      if (includeArchived && Array.isArray(state.archived)) {
+        const before = state.archived.length;
+        state.archived = state.archived.filter((item) => item.id !== target.id);
+        clearedArchived = before - state.archived.length;
+      }
+      this.appendBoard(state, {
+        agent: state.parentName || 'coordinator',
+        kind: 'status',
+        text: `Cleaned up @${target.name}`,
+      });
+      this.persistNow(parentAgentId);
+      return {
+        cleanedManaged: [target.id],
+        clearedArchived,
+        dismissedNative: [],
+        remainingActive: state.subagents.length,
+      };
+    }
+
+    if (!state && nativeIds.length > 0 && SAFE_ID_RE.test(parentAgentId)) {
+      state = this.ensureParentState({
+        agentId: parentAgentId,
+        cwd: '',
+        name: 'Coordinator',
+        runtimeType: 'manual',
+      });
+    }
+    if (!state) {
+      return { cleanedManaged: [], clearedArchived: 0, dismissedNative: [], remainingActive: 0 };
+    }
+
+    const cleanedManaged: string[] = [];
+    const remaining: ManualManagedSubagentRecord[] = [];
+    for (const sub of state.subagents) {
+      if (sub.state === 'working' || this.activeRuns.has(sub.id) || this.pendingFollowUps.has(sub.id)) {
+        remaining.push(sub);
+      } else {
+        cleanedManaged.push(sub.id);
+      }
+    }
+    state.subagents = remaining;
+
+    let clearedArchived = 0;
+    if (includeArchived && Array.isArray(state.archived) && state.archived.length > 0) {
+      clearedArchived = state.archived.length;
+      state.archived = [];
+    }
+
+    const dismissedNative: string[] = [];
+    if (nativeIds.length > 0) {
+      const existing = new Set(
+        (state.dismissedSubagentIds ?? []).map((id) => id.toLowerCase()),
+      );
+      const next = [...(state.dismissedSubagentIds ?? [])];
+      for (const id of nativeIds) {
+        if (!existing.has(id)) {
+          existing.add(id);
+          next.push(id);
+          dismissedNative.push(id);
+        }
+      }
+      state.dismissedSubagentIds = next.length > 500 ? next.slice(next.length - 500) : next;
+    }
+
+    if (cleanedManaged.length > 0 || clearedArchived > 0 || dismissedNative.length > 0) {
+      this.persistNow(parentAgentId);
+    }
+
+    return {
+      cleanedManaged,
+      clearedArchived,
+      dismissedNative,
+      remainingActive: state.subagents.length,
+    };
+  }
+
+  getDismissedSubagentIds(parentAgentId: string): Set<string> {
+    const state = this.loadParentState(parentAgentId);
+    if (!state?.dismissedSubagentIds?.length) return new Set();
+    return new Set(state.dismissedSubagentIds.map((id) => id.toLowerCase()));
+  }
+
+  unDismissSubagentIds(parentAgentId: string, ids: string[]): void {
+    if (!ids.length) return;
+    const state = this.loadParentState(parentAgentId);
+    if (!state?.dismissedSubagentIds?.length) return;
+    const removeSet = new Set(ids.map((id) => id.trim().toLowerCase()).filter(Boolean));
+    if (!removeSet.size) return;
+    const next = state.dismissedSubagentIds.filter((id) => !removeSet.has(id.toLowerCase()));
+    if (next.length !== state.dismissedSubagentIds.length) {
+      state.dismissedSubagentIds = next;
+      this.persistNow(parentAgentId);
+    }
+  }
+
+  dismissBackgroundTask(parentAgentId: string, taskId: string): void {
+    const cleanId = cleanText(taskId, 256)?.toLowerCase();
+    if (!cleanId) return;
+    let state = this.loadParentState(parentAgentId);
+    if (!state && SAFE_ID_RE.test(parentAgentId)) {
+      state = this.ensureParentState({
+        agentId: parentAgentId,
+        cwd: '',
+        name: 'Coordinator',
+        runtimeType: 'manual',
+      });
+    }
+    if (!state) return;
+    const current = state.dismissedBackgroundTaskIds ?? [];
+    if (current.some((id) => id.toLowerCase() === cleanId)) return;
+    const next = [...current, cleanId];
+    state.dismissedBackgroundTaskIds = next.length > 200 ? next.slice(next.length - 200) : next;
+    this.persistNow(parentAgentId);
+  }
+
+  getDismissedBackgroundTaskIds(parentAgentId: string): Set<string> {
+    const state = this.loadParentState(parentAgentId);
+    if (!state?.dismissedBackgroundTaskIds?.length) return new Set();
+    return new Set(state.dismissedBackgroundTaskIds.map((id) => id.toLowerCase()));
   }
 
   private retire(state: PersistedParentState, worker: ManualManagedSubagentRecord) {

@@ -288,7 +288,7 @@ export function ManualWorkspace() {
   const queuedForAgent = useManualStore(state => (agentId ? state.queuedPrompts[agentId] || EMPTY_QUEUED : EMPTY_QUEUED));
   const agentIds = conversation?.agents.map(a => a.id).join(',') || '';
   const scroll = useChatHistoryScroll(`${agentId}:${surface}`);
-  const { snapshot, messages, recentTools, questions, status, loadOlder, dismissConnectionError } = useManualChatHistory(
+  const { snapshot, messages, recentTools, questions, status, loadOlder, refresh: handleRefreshSnapshot, dismissConnectionError } = useManualChatHistory(
     supportsChat(agent?.runtimeType) ? agentId : undefined, agent?.conversationId, scroll.following, scroll.preservePosition,
   );
   const { bound, truncated, loading: historyLoading, autoApprove, routeStatus, hasOlder } = snapshot ?? {};
@@ -1278,6 +1278,8 @@ export function ManualWorkspace() {
               steps={pinnedTurn?.processSteps}
               settled={Boolean(pinnedTurn?.failed || !live || observation?.state === 'completed' || observation?.state === 'ready')}
               swarm={snapshot?.swarm}
+              backgroundTasks={live ? snapshot?.backgroundTasks : undefined}
+              onRefreshSnapshot={handleRefreshSnapshot}
               changesEndpoint={`/manual/conversations/${encodeURIComponent(conversation.id)}/changes?summary=1`}
               contextControl={messages.length > 0 ? (
                 <ChatContextControl
@@ -1530,6 +1532,7 @@ export function ManualWorkspace() {
         agentId={agent.id}
         cwd={agent.cwd}
         swarm={snapshot.swarm}
+        onRefreshSnapshot={handleRefreshSnapshot}
         tab={swarmInspectorTab}
         onTabChange={setSwarmInspectorTab}
         transcriptStack={swarmTranscriptStack}

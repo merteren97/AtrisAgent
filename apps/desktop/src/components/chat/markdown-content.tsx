@@ -22,7 +22,7 @@ import { useWorkspaceStore } from '@/stores/workspace-store';
 import { isSharedPlanningWorkspace, usePlanningStore } from '@/stores/planning-store';
 import { sharedPlanningMedia } from '@/lib/planning-share-media';
 import { getPlanningMediaGrant, invalidatePlanningMediaGrant } from '@/lib/planning-media-cache';
-import { extractPlanningAssetPath, loadLocalImagePreviewBlob, normalizeImagePath } from './chat-image-preview';
+import { extractPlanningAssetPath, loadLocalImagePreviewBlob, normalizeImagePath, safeDecodePercentPath } from './chat-image-preview';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
 import { MermaidBlock } from './mermaid-block';
@@ -66,12 +66,10 @@ export function normalizeFileUri(raw: string): string {
   let cleaned = raw.trim().replace(/^[`'"]+|[`'"]+$/g, '');
   if (/^file:\/\//i.test(cleaned)) {
     const afterScheme = cleaned.slice(7);
-    const stripped = /^\/[a-zA-Z]:/.test(afterScheme) ? afterScheme.slice(1) : afterScheme;
-    try {
-      cleaned = decodeURIComponent(stripped);
-    } catch {
-      cleaned = stripped;
-    }
+    cleaned = /^\/[a-zA-Z]:/.test(afterScheme) ? afterScheme.slice(1) : afterScheme;
+  }
+  if (!/^https?:\/\//i.test(cleaned)) {
+    cleaned = safeDecodePercentPath(cleaned);
   }
   if (/^[a-zA-Z]:\\\\/.test(cleaned) || cleaned.includes('\\\\')) {
     cleaned = cleaned.replace(/\\\\/g, '\\');

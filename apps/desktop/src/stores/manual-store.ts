@@ -177,6 +177,18 @@ export interface ManualQueuedPrompt {
   status: 'queued' | 'sending' | 'error';
   error?: string;
 }
+export interface ManualBackgroundTask {
+  id: string;
+  command: string;
+  summary?: string;
+  status: 'running';
+  startedAt?: string;
+  isDaemon?: boolean;
+  urls?: string[];
+  logTail?: string;
+  source: 'antigravity' | 'pty';
+  pid?: number;
+}
 export interface ManualChatSnapshot {
   revision: string;
   messages: ManualMessage[];
@@ -193,6 +205,7 @@ export interface ManualChatSnapshot {
   hasOlder: boolean;
   memoryRevision?: string;
   swarm?: ManualSwarmSummary;
+  backgroundTasks?: ManualBackgroundTask[];
 }
 export type ManualMode = 'choose' | 'manual' | 'orchestrator' | 'planning';
 interface ManualState {

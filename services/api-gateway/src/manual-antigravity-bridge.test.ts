@@ -1165,5 +1165,142 @@ try {
     assert.equal(regRead.messages.at(-1)?.text, 'Rate limit exceeded');
   }
 
+  // Test: subagent ending cleanly with send_message is not stuck in running even if SUBAGENT_STATE_ALIVE
+  {
+    const parentSess = randomUUID();
+    const imgChildId = randomUUID();
+    const wakeChildId = randomUUID();
+    const saAgent: ManualAgent = {
+      id: randomUUID(),
+      conversationId: randomUUID(),
+      providerSessionId: randomUUID(),
+      name: 'ImgParent',
+      catalogId: 'test',
+      runtimeType: 'antigravity',
+      model: 'gemini-test',
+      accountProfileId: 'test',
+      cwd: root,
+      configDir: root,
+      sharedProfile: false,
+      createdAt: new Date().toISOString(),
+    };
+    const saDir = path.join(root, 'app', 'manual-sessions', saAgent.id);
+    fs.mkdirSync(saDir, { recursive: true });
+    fs.writeFileSync(path.join(saDir, 'antigravity-binding.json'), JSON.stringify({ launchId: randomUUID(), sessionId: parentSess }));
+
+    const parentLogs = path.join(provider, 'brain', parentSess, '.system_generated', 'logs');
+    const parentSubs = path.join(provider, 'brain', parentSess, '.system_generated', 'subagents');
+    fs.mkdirSync(parentLogs, { recursive: true });
+    fs.mkdirSync(parentSubs, { recursive: true });
+    fs.writeFileSync(path.join(parentLogs, 'transcript_full.jsonl'), [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: '<USER_REQUEST>\nMake icon\n</USER_REQUEST>' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        tool_calls: [
+          { id: 'c-img', name: 'invoke_subagent', args: { TypeName: 'image-generator', Role: 'Icon Artist', Prompt: 'Draw icon' } },
+          { id: 'c-wake', name: 'invoke_subagent', args: { TypeName: 'research', Role: 'Followup', Prompt: 'Check docs' } },
+        ],
+      }),
+      JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', tool_call_id: 'c-img', content: `conversation_id: ${imgChildId}` }),
+      JSON.stringify({ step_index: 3, type: 'GENERIC', status: 'DONE', tool_call_id: 'c-wake', content: `conversation_id: ${wakeChildId}` }),
+    ].join('\n') + '\n');
+
+    fs.writeFileSync(path.join(parentSubs, `${imgChildId}.json`), JSON.stringify({
+      conversationId: imgChildId,
+      state: 'SUBAGENT_STATE_ALIVE',
+      subagentDescriptor: { role: 'Icon Artist', typeName: 'image-generator' },
+    }));
+    fs.writeFileSync(path.join(parentSubs, `${wakeChildId}.json`), JSON.stringify({
+      conversationId: wakeChildId,
+      state: 'SUBAGENT_STATE_ALIVE',
+      subagentDescriptor: { role: 'Followup', typeName: 'research' },
+    }));
+
+    const imgLogs = path.join(provider, 'brain', imgChildId, '.system_generated', 'logs');
+    fs.mkdirSync(imgLogs, { recursive: true });
+    fs.writeFileSync(path.join(imgLogs, 'transcript_full.jsonl'), [
+      JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', tool_calls: [{ name: 'send_message', args: { Recipient: parentSess, Message: 'Saved icon.png' } }] }),
+      JSON.stringify({ step_index: 1, type: 'GENERIC', status: 'DONE', content: 'Message sent.' }),
+    ].join('\n') + '\n');
+
+    const wakeLogs = path.join(provider, 'brain', wakeChildId, '.system_generated', 'logs');
+    fs.mkdirSync(wakeLogs, { recursive: true });
+    fs.writeFileSync(path.join(wakeLogs, 'transcript_full.jsonl'), [
+      JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', tool_calls: [{ name: 'send_message', args: { Recipient: parentSess, Message: 'First pass' } }] }),
+      JSON.stringify({ step_index: 1, type: 'GENERIC', status: 'DONE', content: 'Message sent.' }),
+      JSON.stringify({ step_index: 2, type: 'SYSTEM_MESSAGE', status: 'DONE', content: `[Message] sender=${parentSess} content=One more check please` }),
+    ].join('\n') + '\n');
+
+    const swarm = bridge.readSwarmState(saAgent);
+    const imgSub = swarm?.subagents.find((s) => s.conversationId === imgChildId);
+    const wakeSub = swarm?.subagents.find((s) => s.conversationId === wakeChildId);
+    assert.equal(imgSub?.outcome, 'completed', 'Subagent finishing with send_message must resolve to completed');
+    assert.equal(imgSub?.state, 'stopped', 'Subagent finishing with send_message must resolve to stopped');
+    assert.equal(wakeSub?.outcome, 'running', 'Subagent woken by non-system SYSTEM_MESSAGE must stay running');
+    assert.equal(wakeSub?.state, 'alive', 'Subagent woken by non-system SYSTEM_MESSAGE must stay alive');
+  }
+
+  // Test: readBackgroundTasks & resolveBackgroundTaskCommand
+  {
+    const bgSess = randomUUID();
+    const bgAgent: ManualAgent = {
+      id: randomUUID(),
+      conversationId: randomUUID(),
+      providerSessionId: randomUUID(),
+      name: 'BgParent',
+      catalogId: 'test',
+      runtimeType: 'antigravity',
+      model: 'gemini-test',
+      accountProfileId: 'test',
+      cwd: root,
+      configDir: root,
+      sharedProfile: false,
+      createdAt: new Date().toISOString(),
+    };
+    const bgDir = path.join(root, 'app', 'manual-sessions', bgAgent.id);
+    fs.mkdirSync(bgDir, { recursive: true });
+    fs.writeFileSync(path.join(bgDir, 'antigravity-binding.json'), JSON.stringify({ launchId: randomUUID(), sessionId: bgSess }));
+
+    const bgLogs = path.join(provider, 'brain', bgSess, '.system_generated', 'logs');
+    const bgTasksDir = path.join(provider, 'brain', bgSess, '.system_generated', 'tasks');
+    fs.mkdirSync(bgLogs, { recursive: true });
+    fs.mkdirSync(bgTasksDir, { recursive: true });
+    fs.writeFileSync(path.join(bgTasksDir, 'dev-1.log'), 'Starting server...\nLocal: http://localhost:5173/\nNetwork: http://127.0.0.1:5173/app\nReady.\n');
+    const activeId = `${bgSess}/dev-1`;
+    const doneId = `${bgSess}/done-1`;
+    const killedId = `${bgSess}/killed-1`;
+    fs.writeFileSync(path.join(bgLogs, 'transcript_full.jsonl'), [
+      JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', tool_calls: [
+        { id: 'bg-0', name: 'run_command', args: { CommandLine: 'npm run dev', toolSummary: 'Dev server', IsDaemon: true } },
+        { id: 'bg-1', name: 'run_command', args: { CommandLine: 'npm test', toolSummary: 'Unit tests' } },
+        { id: 'bg-2', name: 'run_command', args: { CommandLine: 'python -m http.server 8000', toolSummary: 'Static server' } },
+      ] }),
+      JSON.stringify({ step_index: 1, type: 'GENERIC', status: 'RUNNING', tool_call_id: 'bg-0', created_at: '2026-12-31T00:00:00Z', content: `Tool is running as a background task with task id: ${activeId}\nTask logs are available at: ${path.join(bgTasksDir, 'dev-1.log')}` }),
+      JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'RUNNING', tool_call_id: 'bg-1', content: `Tool is running as a background task with task id: ${doneId}` }),
+      JSON.stringify({ step_index: 3, type: 'GENERIC', status: 'RUNNING', tool_call_id: 'bg-2', content: `Tool is running as a background task with task id: ${killedId}` }),
+      JSON.stringify({ step_index: 4, type: 'SYSTEM_MESSAGE', status: 'DONE', content: `Task id "${doneId}" finished with exit code 0` }),
+      JSON.stringify({ step_index: 5, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', tool_calls: [
+        { id: 'kill-1', name: 'manage_task', args: { Action: 'kill', TaskId: killedId } },
+      ] }),
+      JSON.stringify({ step_index: 6, type: 'GENERIC', status: 'DONE', tool_call_id: 'kill-1', content: 'Task killed.' }),
+    ].join('\n') + '\n');
+
+    const activeTasks = bridge.readBackgroundTasks(bgAgent);
+    assert.equal(activeTasks.length, 1, 'Only active background task must be returned');
+    assert.equal(activeTasks[0].id, activeId.toLowerCase());
+    assert.equal(activeTasks[0].summary, 'Dev server');
+    assert.equal(activeTasks[0].isDaemon, true);
+    assert.equal(activeTasks[0].source, 'antigravity');
+    assert.deepEqual(activeTasks[0].urls, ['http://localhost:5173/', 'http://127.0.0.1:5173/app']);
+    assert.ok(activeTasks[0].logTail?.includes('Ready.'));
+
+    const resolved = bridge.resolveBackgroundTaskCommand(bgAgent, activeId);
+    assert.equal(resolved?.commandLine, 'npm run dev');
+    assert.equal(resolved?.summary, 'Dev server');
+  }
+
   console.log('Antigravity transcript parsing, isolated log binding, resume and ambiguity tests passed.');
 } finally { fs.rmSync(root,{recursive:true,force:true}); }

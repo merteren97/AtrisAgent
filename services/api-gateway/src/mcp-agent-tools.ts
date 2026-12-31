@@ -22,6 +22,7 @@ export const agentTools=[
   tool('agent_escalate','Only when a user decision is necessary, forward a pending question to the desktop user.',{questionId:str}),
   tool('agent_answer','Reply with one array of answers per prompt. Cannot grant permissions.',{questionId:str,answers:{type:'array',items:{type:'array',items:body}}}),
   tool('agent_stop','Stop one worker.',target),
+  tool('agent_cleanup','Remove inactive/finished workers from the session roster.',{agentId:str,includeArchived:{type:'boolean'}},[]),
 ];
 type Args=Record<string,unknown>;
 function text(value:unknown,max=512) {
@@ -117,6 +118,10 @@ export class McpTeams {
         if(!Array.isArray(a.answers)) throw Error('Answers required.');
         return manager.exchange.answer(id,text(a.questionId),a.answers);
       case 'agent_stop': return manager.stop(id,{agentId:text(a.agentId)});
+      case 'agent_cleanup': return manager.cleanup(id,{
+        ...(a.agentId !== undefined ? {agentId:text(a.agentId)} : {}),
+        ...(typeof a.includeArchived === 'boolean' ? {includeArchived:a.includeArchived} : {}),
+      });
       default: throw Error('Unknown worker tool.');
     }
   }

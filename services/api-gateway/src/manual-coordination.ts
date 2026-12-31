@@ -22,6 +22,7 @@ const MANUAL_SUBAGENT_TOOLS = new Set([
   'agent_read_messages',
   'agent_await',
   'agent_stop',
+  'agent_cleanup',
 ]);
 
 type PlanningOperations = ReturnType<typeof import('./external-mcp').installExternalMcp>['planningOperations'];
@@ -359,6 +360,7 @@ export function installManualCoordinationCallRoute(app: Express, jsonParser: any
           case 'agent_read_messages': result = manager.readMessages(parent.agentId, args); break;
           case 'agent_await': result = await manager.awaitSubagents(parent.agentId, args); break;
           case 'agent_stop': result = manager.stop(parent.agentId, args); break;
+          case 'agent_cleanup': result = manager.cleanup(parent.agentId, args); break;
         }
         return void res.json({ result });
       }

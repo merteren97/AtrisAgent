@@ -1386,10 +1386,48 @@ fn percent_decode_path(input: &str) -> Result<String, String> {
 fn read_project_image(root: &Path, reference: &str) -> Result<Vec<u8>, String> {
     read_project_image_with_home(root, reference, user_home_dir().as_deref())
 }
+fn replace_atris_plans_dot_prefix(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let needle = b"atris-plans";
+    let mut out = String::with_capacity(input.len() + 2);
+    let mut i = 0;
+    let mut changed = false;
+    while i < bytes.len() {
+        let at_segment_start = i == 0 || bytes[i - 1] == b'/' || bytes[i - 1] == b'\\';
+        if at_segment_start
+            && i + needle.len() < bytes.len()
+            && bytes[i..i + needle.len()].eq_ignore_ascii_case(needle)
+            && (bytes[i + needle.len()] == b'/' || bytes[i + needle.len()] == b'\\')
+        {
+            out.push('.');
+            out.push_str(&input[i..i + needle.len()]);
+            i += needle.len();
+            changed = true;
+            continue;
+        }
+        let ch = input[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    if changed && out != input { Some(out) } else { None }
+}
+fn resolve_canonical_image_path(canonical_root: Option<&Path>, raw_path: &str) -> Option<(PathBuf, bool)> {
+    let supplied = Path::new(raw_path);
+    let candidate_input = if supplied.is_absolute() {
+        supplied.to_path_buf()
+    } else {
+        let base = canonical_root?;
+        base.join(supplied)
+    };
+    std::fs::canonicalize(candidate_input)
+        .ok()
+        .map(|resolved| (resolved, supplied.is_absolute()))
+}
 fn read_project_image_with_home(root: &Path, reference: &str, home_dir: Option<&Path>) -> Result<Vec<u8>, String> {
     if reference.is_empty() || reference.len() > 2048 || reference.chars().any(char::is_control) { return Err("Invalid image path".into()); }
     let clean = reference.trim();
-    let stripped = if clean.to_ascii_lowercase().starts_with("file://") {
+    let is_file_uri = clean.to_ascii_lowercase().starts_with("file://");
+    let stripped = if is_file_uri {
         let after_scheme = &clean[7..];
         #[cfg(windows)]
         let normalized = {
@@ -1407,25 +1445,40 @@ fn read_project_image_with_home(root: &Path, reference: &str, home_dir: Option<&
         clean.to_string()
     };
     if stripped.is_empty() || stripped.chars().any(char::is_control) { return Err("Invalid image path".into()); }
-    let supplied = Path::new(&stripped);
     let canonical_root = if !root.as_os_str().is_empty() {
         std::fs::canonicalize(root).ok().filter(|p| p.is_dir())
     } else {
         None
     };
-    let candidate_input = if supplied.is_absolute() {
-        supplied.to_path_buf()
-    } else {
-        let base = canonical_root.as_ref().ok_or("Project is unavailable")?;
-        base.join(supplied)
-    };
-    let candidate = std::fs::canonicalize(candidate_input).map_err(|_| "Image is unavailable")?;
+    if !Path::new(&stripped).is_absolute() && canonical_root.is_none() {
+        return Err("Project is unavailable".into());
+    }
+    let mut attempts = vec![stripped.clone()];
+    if !is_file_uri && stripped.contains('%') {
+        if let Ok(decoded) = percent_decode_path(&stripped) {
+            if !decoded.is_empty() && !decoded.chars().any(char::is_control) && decoded != stripped {
+                attempts.push(decoded);
+            }
+        }
+    }
+    let mut with_plans_fallback = attempts.clone();
+    for item in &attempts {
+        if let Some(fixed) = replace_atris_plans_dot_prefix(item) {
+            if !with_plans_fallback.contains(&fixed) {
+                with_plans_fallback.push(fixed);
+            }
+        }
+    }
+    let (candidate, is_abs_supplied) = with_plans_fallback
+        .iter()
+        .find_map(|attempt| resolve_canonical_image_path(canonical_root.as_deref(), attempt))
+        .ok_or("Image is unavailable")?;
     let in_project = canonical_root.as_ref().map(|r| candidate.starts_with(r)).unwrap_or(false);
-    let in_attachments = supplied.is_absolute() && {
+    let in_attachments = is_abs_supplied && {
         let attachments = std::env::temp_dir().join("atris-agent-attachments");
         std::fs::canonicalize(&attachments).map(|t| candidate.starts_with(t)).unwrap_or(false)
     };
-    let in_antigravity_brain = supplied.is_absolute() && home_dir.map(|h| {
+    let in_antigravity_brain = is_abs_supplied && home_dir.map(|h| {
         [
             h.join(".gemini").join("antigravity-cli").join("brain"),
             h.join(".gemini").join("antigravity").join("brain"),
@@ -1992,6 +2045,16 @@ mod tests {
         assert_eq!(read_project_image_with_home(&project, agy_brain_img.to_str().unwrap(), Some(&fake_home)).unwrap(), image.to_vec());
         assert_eq!(read_project_image_with_home(Path::new(""), agy_brain_img.to_str().unwrap(), Some(&fake_home)).unwrap(), image.to_vec());
         assert!(read_project_image_with_home(&project, agy_brain_session.join("../../../../private.png").to_str().unwrap(), Some(&fake_home)).is_err());
+        let encoded_dir = project.join("Idle Bus Terminal").join(".atris-plans").join("plan-1").join("assets");
+        std::fs::create_dir_all(&encoded_dir).unwrap();
+        let encoded_img = encoded_dir.join("ShopPopSurface45.png");
+        std::fs::write(&encoded_img, image).unwrap();
+        let raw_encoded_path = encoded_img.to_str().unwrap().replace(' ', "%20");
+        assert_eq!(read_project_image(&project, &raw_encoded_path).unwrap(), image.to_vec());
+        let missing_dot_encoded_path = raw_encoded_path.replace(".atris-plans", "atris-plans");
+        assert_eq!(read_project_image(&project, &missing_dot_encoded_path).unwrap(), image.to_vec());
+        assert!(read_project_image(&project, "%2e%2e/private.png").is_err());
+        assert!(read_project_image(&project, "..%2fprivate.png").is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]

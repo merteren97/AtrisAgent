@@ -257,7 +257,7 @@ export function ItemReading({ item, workspaceId, planId, workspacePath, collabor
     ) : Boolean(item.media?.length) && (
       <div className="grid gap-4 @min-[700px]/board:grid-cols-2">{item.media!.map(media => <PlanningMedia key={media.path} workspaceId={workspaceId} planId={planId} path={media.path} label={media.label} alt={media.alt} />)}</div>
     )}
-    {item.body ? <MarkdownContent content={item.body} workspaceId={workspaceId} planId={planId} cwd={workspacePath} className="text-[13px] leading-7" /> : <p className="text-sm text-muted-foreground">{t('No description yet. Edit this item to add context.')}</p>}
+    {item.body ? <div className="min-w-0 overflow-x-auto"><MarkdownContent content={item.body} workspaceId={workspaceId} planId={planId} cwd={workspacePath} className="text-[13px] leading-7" /></div> : <p className="text-sm text-muted-foreground">{t('No description yet. Edit this item to add context.')}</p>}
     {item.source && <a href={item.source} target="_blank" rel="noreferrer" className="inline-flex max-w-full items-center gap-2 break-all text-xs text-primary underline-offset-4 hover:underline"><BookOpen className="h-3.5 w-3.5 shrink-0" />{item.source}</a>}
     {item.prompt && <details className="rounded-lg border border-border/70 px-4 py-3"><summary className="cursor-pointer text-xs font-medium">{t('Prompt / next iteration')}</summary><p className="mt-3 whitespace-pre-wrap text-xs leading-6 text-muted-foreground">{item.prompt}</p></details>}
     {item.status === 'done' && <p className="flex items-center gap-2 border-t border-border/60 pt-4 text-[11px] text-muted-foreground"><CheckCheck className="h-3.5 w-3.5" />{t('Marked done in this plan. Execution verification is tracked separately.')}</p>}
@@ -320,13 +320,20 @@ export function SectionItems({ section, workspaceId, planId, workspacePath, coll
           {!disabled && prose && <span aria-hidden="true" className="mt-1.5 shrink-0 cursor-grab text-muted-foreground/40 opacity-0 transition-opacity group-hover:opacity-100"><GripVertical className="h-3.5 w-3.5" /></span>}
           {checklist && <input type="checkbox" aria-label={t('Mark {title} done', { title: item.title })} checked={item.status === 'done'} disabled={disabled} onChange={event => onToggle(item, event.target.checked)} className="mt-1 h-4 w-4 shrink-0 accent-primary" />}
           {!checklist && !prose && preview && <button onClick={() => onOpen(item)} aria-label={t('Open {title}', { title: item.title })} className="block w-full border-b border-border/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"><BoardThumbnail workspaceId={workspaceId} planId={planId} path={preview} /></button>}
-          <div className={`min-w-0 flex-1 ${prose ? '' : 'p-4'}`}><div className="flex items-start justify-between gap-2"><button onClick={() => onOpen(item)} className="min-w-0 flex-1 rounded text-left focus-visible:ring-2 focus-visible:ring-ring"><h3 className={`break-words text-sm font-medium leading-6 ${item.status === 'done' && checklist ? 'text-muted-foreground line-through' : 'group-hover:text-primary'}`}><InlineCodeText text={item.title} /></h3>{item.body && <InlineSnippet text={item.body} className={`mt-1 text-[13px] leading-6 text-muted-foreground ${prose ? 'line-clamp-4' : 'line-clamp-2'}`} />}</button><div className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"><BoardActions title={item.title} {...actions(item, index)} /></div></div>
+          <div className={`min-w-0 flex-1 ${prose ? '' : 'p-4'}`}>
+            <div className="flex min-w-0 items-start justify-between gap-2">
+              <button onClick={() => onOpen(item)} className="min-w-0 flex-1 rounded text-left focus-visible:ring-2 focus-visible:ring-ring">
+                <h3 className={`text-sm font-medium leading-6 [overflow-wrap:anywhere] ${item.status === 'done' && checklist ? 'text-muted-foreground line-through' : 'group-hover:text-primary'}`}><InlineCodeText text={item.title} /></h3>
+                {item.body && <div className="min-w-0 overflow-x-auto"><InlineSnippet text={item.body} className={`mt-1 text-[13px] leading-6 text-muted-foreground [overflow-wrap:anywhere] ${prose ? 'line-clamp-4' : 'line-clamp-2'}`} /></div>}
+              </button>
+              <div className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"><BoardActions title={item.title} {...actions(item, index)} /></div>
+            </div>
             {item.corrupt && onRepaired && (
               <div className="mt-2">
                 <CorruptNodeNotice workspaceId={workspaceId} planId={planId} nodeId={item.id} title={item.title} error={item.bodyError} onRepaired={onRepaired} onOpenHistory={onOpenHistory} />
               </div>
             )}
-            {item.status && !(checklist && item.status === 'done') && <div className="mt-2"><BoardStatus status={item.status} /></div>}
+            {item.status && !(checklist && item.status === 'done') && <div className="mt-2 flex flex-wrap items-center gap-1.5"><BoardStatus status={item.status} /></div>}
           </div>
         </article>
       </PlanningCardErrorBoundary>

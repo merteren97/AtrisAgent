@@ -42,7 +42,7 @@ export function InlineCodeText({ text, className }: { text: string; className?: 
         part.code ? (
           <code
             key={idx}
-            className="mx-0.5 rounded bg-muted/80 px-1.5 py-0.5 font-mono text-[0.88em] font-medium text-foreground"
+            className="rounded-md border border-border/50 bg-muted/70 px-1.5 py-0.5 font-mono text-[0.84em] font-medium text-foreground/90 [overflow-wrap:anywhere]"
           >
             {part.value}
           </code>
@@ -124,60 +124,66 @@ export function RulesSectionView({
                   actions(item, index).onReorder(source);
                 }
               }}
-              className={`group rounded-xl border border-l-[3px] bg-card p-4 transition-colors ${borderClass} ${
+              className={`group rounded-xl border border-l-[3px] bg-card/90 px-4 py-3.5 transition-colors ${borderClass} ${
                 item.corrupt ? 'border-amber-500/40' : 'border-border/70 hover:border-border'
               }`}
             >
-              <div className="flex items-start gap-3">
-                <span
-                  aria-hidden="true"
-                  className="mt-0.5 shrink-0 font-mono text-xs font-semibold tabular-nums text-muted-foreground/80"
-                >
-                  {indexLabel}
-                </span>
-                <div className="min-w-0 flex-1 space-y-2">
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <button
-                      type="button"
-                      onClick={() => onOpen(item)}
-                      className="min-w-0 flex-1 rounded text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              <div className="min-w-0 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                    <span
+                      aria-hidden="true"
+                      className="rounded-md border border-border/50 bg-muted/40 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums text-muted-foreground/90"
                     >
-                      <h3 className="break-words text-sm font-semibold leading-6 text-foreground group-hover:text-primary">
-                        <InlineCodeText text={item.title} />
-                      </h3>
-                    </button>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      {style && (
-                        <span
-                          className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${style.badge}`}
-                        >
-                          <ShieldCheck className="h-3 w-3 shrink-0" />
-                          {t(style.label)}
-                        </span>
-                      )}
-                      {item.meta?.enforcement && (
-                        <span className="inline-flex items-center rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
-                          {item.meta.enforcement}
-                        </span>
-                      )}
-                      <div className="opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100">
-                        <BoardActions title={item.title} {...actions(item, index)} />
-                      </div>
-                    </div>
+                      {indexLabel}
+                    </span>
+                    {style && (
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${style.badge}`}
+                      >
+                        <ShieldCheck className="h-3 w-3 shrink-0" />
+                        {t(style.label)}
+                      </span>
+                    )}
+                    {item.status && <BoardStatus status={item.status} />}
                   </div>
-                  {item.meta?.scope && item.meta.scope.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {item.meta.scope.map(chip => (
-                        <span
-                          key={chip}
-                          className="rounded-md border border-border/60 bg-muted/35 px-2 py-0.5 font-mono text-[10px] font-medium text-foreground/80"
-                        >
-                          {chip}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                  {item.body && (
+                  <div className="ml-auto shrink-0 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100">
+                    <BoardActions title={item.title} {...actions(item, index)} />
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => onOpen(item)}
+                  className="block w-full min-w-0 rounded text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <h3 className="text-[15px] font-semibold leading-snug tracking-[-0.01em] text-foreground [overflow-wrap:anywhere] group-hover:text-primary">
+                    <InlineCodeText text={item.title} />
+                  </h3>
+                </button>
+
+                {item.meta?.enforcement && (
+                  <div className="flex items-start gap-2 rounded-lg border border-border/60 bg-muted/30 px-3 py-2 text-xs leading-5 text-foreground/85">
+                    <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                    <span className="min-w-0 [overflow-wrap:anywhere]">{item.meta.enforcement}</span>
+                  </div>
+                )}
+
+                {item.meta?.scope && item.meta.scope.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {item.meta.scope.map(chip => (
+                      <span
+                        key={chip}
+                        className="rounded-md border border-border/60 bg-background/60 px-2 py-0.5 font-mono text-[10.5px] font-medium text-muted-foreground"
+                      >
+                        {chip}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {item.body && (
+                  <div className="min-w-0 overflow-x-auto pt-1">
                     <MarkdownContent
                       content={item.body}
                       workspaceId={workspaceId}
@@ -185,19 +191,20 @@ export function RulesSectionView({
                       cwd={workspacePath}
                       className="text-[13px] leading-6 text-muted-foreground"
                     />
-                  )}
-                  {item.corrupt && onRepaired && (
-                    <CorruptNodeNotice
-                      workspaceId={workspaceId}
-                      planId={planId}
-                      nodeId={item.id}
-                      title={item.title}
-                      error={item.bodyError}
-                      onRepaired={onRepaired}
-                      onOpenHistory={onOpenHistory}
-                    />
-                  )}
-                </div>
+                  </div>
+                )}
+
+                {item.corrupt && onRepaired && (
+                  <CorruptNodeNotice
+                    workspaceId={workspaceId}
+                    planId={planId}
+                    nodeId={item.id}
+                    title={item.title}
+                    error={item.bodyError}
+                    onRepaired={onRepaired}
+                    onOpenHistory={onOpenHistory}
+                  />
+                )}
               </div>
             </article>
           </PlanningCardErrorBoundary>
@@ -245,7 +252,9 @@ export function RisksSectionView({
       {items.map((item, index) => {
         const impact = item.meta?.impact;
         const likelihood = item.meta?.likelihood;
-        const hasCallout = Boolean(item.meta?.killSwitch || item.meta?.mitigation);
+        const hasMitigation = Boolean(item.meta?.mitigation);
+        const hasKillSwitch = Boolean(item.meta?.killSwitch);
+        const hasCallout = hasMitigation || hasKillSwitch;
         return (
           <PlanningCardErrorBoundary key={item.id} title={item.title}>
             <article
@@ -266,7 +275,7 @@ export function RisksSectionView({
                   actions(item, index).onReorder(source);
                 }
               }}
-              className={`group rounded-xl border bg-card p-4 transition-colors ${
+              className={`group rounded-xl border bg-card/90 px-4 py-3.5 transition-colors ${
                 item.corrupt
                   ? 'border-amber-500/40'
                   : impact === 'critical'
@@ -274,15 +283,11 @@ export function RisksSectionView({
                     : 'border-border/70 hover:border-border'
               }`}
             >
-              <div className="flex items-start justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={() => onOpen(item)}
-                  className="min-w-0 flex-1 rounded text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  <h3 className="flex items-start gap-2 break-words text-sm font-semibold leading-6 text-foreground group-hover:text-primary">
+              <div className="min-w-0 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                     <AlertTriangle
-                      className={`mt-1 h-4 w-4 shrink-0 ${
+                      className={`h-3.5 w-3.5 shrink-0 ${
                         impact === 'critical'
                           ? 'text-rose-500'
                           : impact === 'high'
@@ -290,65 +295,77 @@ export function RisksSectionView({
                             : 'text-amber-500'
                       }`}
                     />
-                    <InlineCodeText text={item.title} />
-                  </h3>
-                </button>
-                <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
-                  {impact && (
-                    <span
-                      className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${IMPACT_STYLES[impact]}`}
-                    >
-                      {t('Impact')}: {t(LEVEL_LABELS[impact])}
-                    </span>
-                  )}
-                  {likelihood && (
-                    <span
-                      className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium ${LIKELIHOOD_STYLES[likelihood]}`}
-                    >
-                      {t('Likelihood')}: {t(LEVEL_LABELS[likelihood])}
-                    </span>
-                  )}
-                  <BoardStatus status={item.status} />
-                  <div className="opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100">
+                    {impact && (
+                      <span
+                        className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${IMPACT_STYLES[impact]}`}
+                      >
+                        {t('Impact')}: {t(LEVEL_LABELS[impact])}
+                      </span>
+                    )}
+                    {likelihood && (
+                      <span
+                        className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium ${LIKELIHOOD_STYLES[likelihood]}`}
+                      >
+                        {t('Likelihood')}: {t(LEVEL_LABELS[likelihood])}
+                      </span>
+                    )}
+                    {item.status && <BoardStatus status={item.status} />}
+                  </div>
+                  <div className="ml-auto shrink-0 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100">
                     <BoardActions title={item.title} {...actions(item, index)} />
                   </div>
                 </div>
-              </div>
-              {item.body && (
-                <div className="mt-2.5">
-                  <MarkdownContent
-                    content={item.body}
-                    workspaceId={workspaceId}
-                    planId={planId}
-                    cwd={workspacePath}
-                    className="text-[13px] leading-6 text-muted-foreground"
-                  />
-                </div>
-              )}
-              {hasCallout && (
-                <div className="mt-3 space-y-2 rounded-lg border border-amber-500/25 bg-amber-500/[0.06] px-3.5 py-2.5 text-xs">
-                  {item.meta?.mitigation && (
-                    <div className="flex items-start gap-2">
-                      <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
-                      <div className="min-w-0">
-                        <span className="font-semibold text-foreground">{t('Mitigation')}: </span>
-                        <span className="text-foreground/85">{item.meta.mitigation}</span>
+
+                <button
+                  type="button"
+                  onClick={() => onOpen(item)}
+                  className="block w-full min-w-0 rounded text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <h3 className="text-[15px] font-semibold leading-snug tracking-[-0.01em] text-foreground [overflow-wrap:anywhere] group-hover:text-primary">
+                    <InlineCodeText text={item.title} />
+                  </h3>
+                </button>
+
+                {item.body && (
+                  <div className="min-w-0 overflow-x-auto pt-0.5">
+                    <MarkdownContent
+                      content={item.body}
+                      workspaceId={workspaceId}
+                      planId={planId}
+                      cwd={workspacePath}
+                      className="text-[13px] leading-6 text-muted-foreground"
+                    />
+                  </div>
+                )}
+
+                {hasCallout && (
+                  <div
+                    className={`grid gap-2.5 ${
+                      hasMitigation && hasKillSwitch ? '@min-[560px]/board:grid-cols-2' : ''
+                    }`}
+                  >
+                    {item.meta?.mitigation && (
+                      <div className="flex items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/[0.06] px-3 py-2 text-xs leading-5">
+                        <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                        <div className="min-w-0 [overflow-wrap:anywhere]">
+                          <span className="font-semibold text-foreground">{t('Mitigation')}: </span>
+                          <span className="text-foreground/85">{item.meta.mitigation}</span>
+                        </div>
                       </div>
-                    </div>
-                  )}
-                  {item.meta?.killSwitch && (
-                    <div className="flex items-start gap-2">
-                      <Zap className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600 dark:text-rose-400" />
-                      <div className="min-w-0">
-                        <span className="font-semibold text-foreground">{t('Kill-switch')}: </span>
-                        <span className="text-foreground/85">{item.meta.killSwitch}</span>
+                    )}
+                    {item.meta?.killSwitch && (
+                      <div className="flex items-start gap-2 rounded-lg border border-rose-500/25 bg-rose-500/[0.06] px-3 py-2 text-xs leading-5">
+                        <Zap className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600 dark:text-rose-400" />
+                        <div className="min-w-0 [overflow-wrap:anywhere]">
+                          <span className="font-semibold text-foreground">{t('Kill-switch')}: </span>
+                          <span className="text-foreground/85">{item.meta.killSwitch}</span>
+                        </div>
                       </div>
-                    </div>
-                  )}
-                </div>
-              )}
-              {item.corrupt && onRepaired && (
-                <div className="mt-3">
+                    )}
+                  </div>
+                )}
+
+                {item.corrupt && onRepaired && (
                   <CorruptNodeNotice
                     workspaceId={workspaceId}
                     planId={planId}
@@ -358,8 +375,8 @@ export function RisksSectionView({
                     onRepaired={onRepaired}
                     onOpenHistory={onOpenHistory}
                   />
-                </div>
-              )}
+                )}
+              </div>
             </article>
           </PlanningCardErrorBoundary>
         );
@@ -430,73 +447,72 @@ export function DecisionsSectionView({
                   actions(item, index).onReorder(source);
                 }
               }}
-              className={`group rounded-xl border bg-card p-4 transition-colors ${
+              className={`group rounded-xl border bg-card/90 px-4 py-3.5 transition-colors ${
                 item.corrupt ? 'border-amber-500/40' : 'border-border/70 hover:border-border'
               }`}
             >
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <div className="flex min-w-0 flex-1 items-start gap-2.5">
-                  <span
-                    className={`mt-0.5 inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${style.className}`}
-                  >
-                    <StateIcon className="h-3 w-3 shrink-0" />
-                    {t(style.label)}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => onOpen(item)}
-                    className="min-w-0 flex-1 rounded text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  >
-                    <h3 className="break-words text-sm font-semibold leading-6 text-foreground group-hover:text-primary">
-                      <InlineCodeText text={item.title} />
-                    </h3>
-                  </button>
-                </div>
-                <div className="flex shrink-0 items-center gap-1.5">
-                  <BoardStatus status={item.status} />
-                  <div className="opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100">
+              <div className="min-w-0 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                    <span
+                      className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${style.className}`}
+                    >
+                      <StateIcon className="h-3 w-3 shrink-0" />
+                      {t(style.label)}
+                    </span>
+                    {item.status && <BoardStatus status={item.status} />}
+                  </div>
+                  <div className="ml-auto shrink-0 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100">
                     <BoardActions title={item.title} {...actions(item, index)} />
                   </div>
                 </div>
-              </div>
 
-              {item.meta?.rationale && (
-                <div className="mt-3 rounded-lg border border-border/70 bg-muted/25 px-3.5 py-2.5 text-xs leading-5">
-                  <p className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-                    {t('Rationale')}
-                  </p>
-                  <p className="text-foreground/90">{item.meta.rationale}</p>
-                </div>
-              )}
+                <button
+                  type="button"
+                  onClick={() => onOpen(item)}
+                  className="block w-full min-w-0 rounded text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <h3 className="text-[15px] font-semibold leading-snug tracking-[-0.01em] text-foreground [overflow-wrap:anywhere] group-hover:text-primary">
+                    <InlineCodeText text={item.title} />
+                  </h3>
+                </button>
 
-              {item.meta?.alternatives && item.meta.alternatives.length > 0 && (
-                <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[11px]">
-                  <span className="font-medium text-muted-foreground">{t('Alternatives considered')}:</span>
-                  {item.meta.alternatives.map(alt => (
-                    <span
-                      key={alt}
-                      className="rounded-full border border-border/70 bg-background px-2.5 py-0.5 text-muted-foreground"
-                    >
-                      {alt}
-                    </span>
-                  ))}
-                </div>
-              )}
+                {item.meta?.rationale && (
+                  <div className="rounded-r-lg border-l-2 border-primary/40 bg-muted/25 px-3.5 py-2.5 text-xs leading-5">
+                    <p className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                      {t('Rationale')}
+                    </p>
+                    <p className="text-foreground/90 [overflow-wrap:anywhere]">{item.meta.rationale}</p>
+                  </div>
+                )}
 
-              {item.body && (
-                <div className="mt-2.5">
-                  <MarkdownContent
-                    content={item.body}
-                    workspaceId={workspaceId}
-                    planId={planId}
-                    cwd={workspacePath}
-                    className="text-[13px] leading-6 text-muted-foreground"
-                  />
-                </div>
-              )}
+                {item.meta?.alternatives && item.meta.alternatives.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span className="font-medium text-muted-foreground">{t('Alternatives considered')}:</span>
+                    {item.meta.alternatives.map(alt => (
+                      <span
+                        key={alt}
+                        className="rounded-full border border-border/70 bg-background/60 px-2.5 py-0.5 text-muted-foreground [overflow-wrap:anywhere]"
+                      >
+                        {alt}
+                      </span>
+                    ))}
+                  </div>
+                )}
 
-              {item.corrupt && onRepaired && (
-                <div className="mt-3">
+                {item.body && (
+                  <div className="min-w-0 overflow-x-auto pt-0.5">
+                    <MarkdownContent
+                      content={item.body}
+                      workspaceId={workspaceId}
+                      planId={planId}
+                      cwd={workspacePath}
+                      className="text-[13px] leading-6 text-muted-foreground"
+                    />
+                  </div>
+                )}
+
+                {item.corrupt && onRepaired && (
                   <CorruptNodeNotice
                     workspaceId={workspaceId}
                     planId={planId}
@@ -506,8 +522,8 @@ export function DecisionsSectionView({
                     onRepaired={onRepaired}
                     onOpenHistory={onOpenHistory}
                   />
-                </div>
-              )}
+                )}
+              </div>
             </article>
           </PlanningCardErrorBoundary>
         );
@@ -536,7 +552,7 @@ export function MetricsSectionView({
   const { t } = useI18n();
   if (!items.length) return null;
   return (
-    <div className="grid gap-4 @min-[560px]/board:grid-cols-2 @min-[1020px]/board:grid-cols-3">
+    <div className="grid gap-3.5 @min-[480px]/board:grid-cols-2 @min-[920px]/board:grid-cols-3">
       {items.map((item, index) => {
         const metric = item.meta?.metric;
         const verdict = item.meta?.verdict;
@@ -598,19 +614,19 @@ export function MetricsSectionView({
                 </div>
 
                 {metric ? (
-                  <div className="mt-2.5 flex items-baseline gap-1.5">
-                    <span className="text-2xl font-bold tracking-tight tabular-nums text-foreground">
+                  <div className="mt-2.5 flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                    <span className="text-2xl font-bold tracking-tight tabular-nums text-foreground [overflow-wrap:anywhere]">
                       {metric.value}
                     </span>
                     {metric.unit && (
-                      <span className="text-xs font-medium text-muted-foreground">{metric.unit}</span>
+                      <span className="text-xs font-medium text-muted-foreground [overflow-wrap:anywhere]">{metric.unit}</span>
                     )}
                     {metric.trend && (
                       <TrendIcon className={`ml-auto h-4 w-4 shrink-0 ${trendColor}`} aria-label={t('Trend')} />
                     )}
                   </div>
                 ) : (
-                  <p className="mt-2.5 text-sm font-medium text-muted-foreground">â€”</p>
+                  <p className="mt-2.5 text-sm font-medium text-muted-foreground">—</p>
                 )}
 
                 {metric?.target && (
@@ -730,72 +746,71 @@ export function RoadmapSectionView({
                   actions(item, index).onReorder(source);
                 }
               }}
-              className={`group rounded-xl border bg-card p-4 transition-colors ${
+              className={`group rounded-xl border bg-card/90 px-4 py-3.5 transition-colors ${
                 item.corrupt ? 'border-amber-500/40' : 'border-border/70 hover:border-primary/40'
               }`}
             >
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-                  {item.meta?.phase && (
-                    <span className="inline-flex shrink-0 items-center rounded-md border border-primary/25 bg-primary/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-primary">
-                      {item.meta.phase}
-                    </span>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => onOpen(item)}
-                    className="min-w-0 flex-1 rounded text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  >
-                    <h3 className="break-words text-sm font-semibold leading-6 text-foreground group-hover:text-primary">
-                      <InlineCodeText text={item.title} />
-                    </h3>
-                  </button>
-                </div>
-                <div className="flex shrink-0 items-center gap-1.5">
-                  {item.meta?.targetDate && (
-                    <span
-                      title={t('Target date')}
-                      className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-muted/35 px-2 py-0.5 text-[10px] font-medium tabular-nums text-muted-foreground"
-                    >
-                      <Calendar className="h-3 w-3 shrink-0" />
-                      {item.meta.targetDate}
-                    </span>
-                  )}
-                  <BoardStatus status={item.status} />
-                  <div className="opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100">
+              <div className="min-w-0 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                    {item.meta?.phase && (
+                      <span className="inline-flex shrink-0 items-center rounded-md border border-primary/25 bg-primary/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-primary">
+                        {item.meta.phase}
+                      </span>
+                    )}
+                    {item.meta?.targetDate && (
+                      <span
+                        title={t('Target date')}
+                        className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-muted/35 px-2 py-0.5 text-[10px] font-medium tabular-nums text-muted-foreground"
+                      >
+                        <Calendar className="h-3 w-3 shrink-0" />
+                        {item.meta.targetDate}
+                      </span>
+                    )}
+                    {item.status && <BoardStatus status={item.status} />}
+                  </div>
+                  <div className="ml-auto shrink-0 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100">
                     <BoardActions title={item.title} {...actions(item, index)} />
                   </div>
                 </div>
-              </div>
 
-              {(typeof item.meta?.progress === 'number' || item.status) && (
-                <div className="mt-3 flex items-center gap-3">
-                  <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
-                    <div
-                      className={`h-full rounded-full transition-all ${barColor}`}
-                      style={{ width: `${progress}%` }}
+                <button
+                  type="button"
+                  onClick={() => onOpen(item)}
+                  className="block w-full min-w-0 rounded text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <h3 className="text-[15px] font-semibold leading-snug tracking-[-0.01em] text-foreground [overflow-wrap:anywhere] group-hover:text-primary">
+                    <InlineCodeText text={item.title} />
+                  </h3>
+                </button>
+
+                {(typeof item.meta?.progress === 'number' || item.status) && (
+                  <div className="flex items-center gap-3">
+                    <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
+                      <div
+                        className={`h-full rounded-full transition-all ${barColor}`}
+                        style={{ width: `${progress}%` }}
+                      />
+                    </div>
+                    <span className="w-9 shrink-0 text-right text-[11px] font-medium tabular-nums text-muted-foreground">
+                      {progress}%
+                    </span>
+                  </div>
+                )}
+
+                {item.body && (
+                  <div className="min-w-0 overflow-x-auto pt-0.5">
+                    <MarkdownContent
+                      content={item.body}
+                      workspaceId={workspaceId}
+                      planId={planId}
+                      cwd={workspacePath}
+                      className="text-[13px] leading-6 text-muted-foreground"
                     />
                   </div>
-                  <span className="w-9 shrink-0 text-right text-[11px] font-medium tabular-nums text-muted-foreground">
-                    {progress}%
-                  </span>
-                </div>
-              )}
+                )}
 
-              {item.body && (
-                <div className="mt-3">
-                  <MarkdownContent
-                    content={item.body}
-                    workspaceId={workspaceId}
-                    planId={planId}
-                    cwd={workspacePath}
-                    className="text-[13px] leading-6 text-muted-foreground"
-                  />
-                </div>
-              )}
-
-              {item.corrupt && onRepaired && (
-                <div className="mt-3">
+                {item.corrupt && onRepaired && (
                   <CorruptNodeNotice
                     workspaceId={workspaceId}
                     planId={planId}
@@ -805,8 +820,8 @@ export function RoadmapSectionView({
                     onRepaired={onRepaired}
                     onOpenHistory={onOpenHistory}
                   />
-                </div>
-              )}
+                )}
+              </div>
             </article>
           </PlanningCardErrorBoundary>
         );
@@ -860,30 +875,33 @@ export function ItemKindMetaSummary({ meta }: { meta?: PlanningBoardItem['meta']
   return (
     <div className="space-y-3">
       {hasRules && (
-        <div className="space-y-2 rounded-xl border border-border/70 bg-muted/15 p-3.5 text-xs">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {sevStyle && (
+        <div className="space-y-2.5 rounded-xl border border-border/70 bg-muted/15 p-3.5 text-xs">
+          {sevStyle && (
+            <div className="flex flex-wrap items-center gap-1.5">
               <span
                 className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${sevStyle.badge}`}
               >
                 <ShieldCheck className="h-3 w-3 shrink-0" />
                 {t(sevStyle.label)}
               </span>
-            )}
-            {meta.enforcement && (
-              <span className="inline-flex items-center rounded-md border border-border/70 bg-background px-2 py-0.5 text-[11px] text-foreground/85">
+            </div>
+          )}
+          {meta.enforcement && (
+            <div className="flex items-start gap-2 rounded-lg border border-border/60 bg-background/70 px-3 py-2 text-[12px] leading-5 text-foreground/85">
+              <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+              <div className="min-w-0 [overflow-wrap:anywhere]">
                 <span className="mr-1 font-medium text-muted-foreground">{t('Enforcement')}:</span>
                 {meta.enforcement}
-              </span>
-            )}
-          </div>
+              </div>
+            </div>
+          )}
           {meta.scope && meta.scope.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="text-[11px] font-medium text-muted-foreground">{t('Scope')}:</span>
               {meta.scope.map(chip => (
                 <span
                   key={chip}
-                  className="rounded-md border border-border/60 bg-background px-2 py-0.5 font-mono text-[10px] font-medium text-foreground/80"
+                  className="rounded-md border border-border/60 bg-background/70 px-2 py-0.5 font-mono text-[10.5px] font-medium text-muted-foreground"
                 >
                   {chip}
                 </span>
@@ -914,18 +932,18 @@ export function ItemKindMetaSummary({ meta }: { meta?: PlanningBoardItem['meta']
             </div>
           )}
           {meta.mitigation && (
-            <div className="flex items-start gap-2">
+            <div className="flex items-start gap-2 leading-5">
               <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
-              <div className="min-w-0">
+              <div className="min-w-0 [overflow-wrap:anywhere]">
                 <span className="font-semibold text-foreground">{t('Mitigation')}: </span>
                 <span className="text-foreground/85">{meta.mitigation}</span>
               </div>
             </div>
           )}
           {meta.killSwitch && (
-            <div className="flex items-start gap-2">
+            <div className="flex items-start gap-2 leading-5">
               <Zap className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600 dark:text-rose-400" />
-              <div className="min-w-0">
+              <div className="min-w-0 [overflow-wrap:anywhere]">
                 <span className="font-semibold text-foreground">{t('Kill-switch')}: </span>
                 <span className="text-foreground/85">{meta.killSwitch}</span>
               </div>
@@ -947,11 +965,11 @@ export function ItemKindMetaSummary({ meta }: { meta?: PlanningBoardItem['meta']
             </div>
           )}
           {meta.rationale && (
-            <div className="rounded-lg border border-border/70 bg-background/60 px-3 py-2 leading-5">
+            <div className="rounded-r-lg border-l-2 border-primary/40 bg-background/60 px-3.5 py-2.5 leading-5">
               <p className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
                 {t('Rationale')}
               </p>
-              <p className="text-foreground/90">{meta.rationale}</p>
+              <p className="text-foreground/90 [overflow-wrap:anywhere]">{meta.rationale}</p>
             </div>
           )}
           {meta.alternatives && meta.alternatives.length > 0 && (
@@ -974,12 +992,12 @@ export function ItemKindMetaSummary({ meta }: { meta?: PlanningBoardItem['meta']
         <div className="overflow-hidden rounded-xl border border-border/70 bg-card">
           <div className={`h-1 w-full ${accentBar}`} aria-hidden="true" />
           <div className="space-y-2 p-4">
-            <div className="flex items-baseline gap-1.5">
-              <span className="text-2xl font-bold tracking-tight tabular-nums text-foreground">
+            <div className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+              <span className="text-2xl font-bold tracking-tight tabular-nums text-foreground [overflow-wrap:anywhere]">
                 {metric.value}
               </span>
               {metric.unit && (
-                <span className="text-xs font-medium text-muted-foreground">{metric.unit}</span>
+                <span className="text-xs font-medium text-muted-foreground [overflow-wrap:anywhere]">{metric.unit}</span>
               )}
               {metric.trend && (
                 <TrendIcon className={`ml-auto h-4 w-4 shrink-0 ${trendColor}`} aria-label={t('Trend')} />

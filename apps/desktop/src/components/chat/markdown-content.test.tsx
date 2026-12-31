@@ -108,6 +108,22 @@ assert.equal(
   normalizeImagePath('`C:\\\\Users\\\\mert\\\\shot.png?cache=1`'),
   'C:\\Users\\mert\\shot.png',
 );
+assert.equal(
+  normalizeImagePath('D:/Unity%20Projeler/Projeler/Idle%20Bus%20Terminal/atris-plans/plan-1/assets/ShopPopSurface45.png'),
+  'D:/Unity Projeler/Projeler/Idle Bus Terminal/atris-plans/plan-1/assets/ShopPopSurface45.png',
+);
+assert.equal(
+  normalizeImagePath('D:/Proj/100%valid%20name.png'),
+  'D:/Proj/100%valid name.png',
+);
+assert.equal(
+  normalizeFileUri('D:/Unity%20Projeler/Projeler/Idle%20Bus%20Terminal/docs/Plan%20TR.md'),
+  'D:/Unity Projeler/Projeler/Idle Bus Terminal/docs/Plan TR.md',
+);
+assert.equal(
+  normalizeFileUri('D:/Proj/100%valid%20notes.md'),
+  'D:/Proj/100%valid notes.md',
+);
 assert.equal(detectImageMime(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])), 'image/png');
 assert.equal(detectImageMime(new Uint8Array([0xff, 0xd8, 0xff, 0xe0])), 'image/jpeg');
 assert.equal(detectImageMime(new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61])), 'image/gif');

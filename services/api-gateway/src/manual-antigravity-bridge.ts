@@ -103,6 +103,19 @@ export interface ManualSwarmSummary {
   latestBoardSeq: number;
 }
 
+export interface ManualBackgroundTask {
+  id: string;
+  command: string;
+  summary?: string;
+  status: 'running';
+  startedAt?: string;
+  isDaemon?: boolean;
+  urls?: string[];
+  logTail?: string;
+  source: 'antigravity' | 'pty';
+  pid?: number;
+}
+
 export interface ManualSwarmBoardMessage {
   id?: string;
   source?: 'native' | 'managed';
@@ -272,7 +285,7 @@ interface CachedFileValue { mtimeMs: number; size: number; value: unknown }
 const SWARM_FILE_CACHE = new Map<string, CachedFileValue>();
 const SWARM_FILE_CACHE_LIMIT = 64;
 const CHILD_HEAD_MODEL_CACHE = new Map<string, { mtimeMs: number; size: number; model?: string }>();
-const CHILD_STATUS_CACHE = new Map<string, { mtimeMs: number; size: number; cleanCompleted: boolean; hasError: boolean }>();
+const CHILD_STATUS_CACHE = new Map<string, { mtimeMs: number; size: number; cleanCompleted: boolean; hasError: boolean; hasActiveWork: boolean }>();
 const CHILD_CACHE_LIMIT = 128;
 
 function setBoundedCache<K, V>(cache: Map<K, V>, key: K, value: V, limit: number): void {
@@ -333,26 +346,27 @@ function readChildTranscriptHeadModel(filename: string): string | undefined {
   }
 }
 
-function readChildTranscriptCompletion(filename: string): { cleanCompleted: boolean; hasError: boolean } {
+function readChildTranscriptCompletion(filename: string): { cleanCompleted: boolean; hasError: boolean; hasActiveWork: boolean } {
   let fd: number;
   try {
     fd = fs.openSync(filename, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
   } catch {
-    return { cleanCompleted: false, hasError: false };
+    return { cleanCompleted: false, hasError: false, hasActiveWork: false };
   }
   try {
     const stat = fs.fstatSync(fd);
-    if (!stat.isFile()) return { cleanCompleted: false, hasError: false };
+    if (!stat.isFile()) return { cleanCompleted: false, hasError: false, hasActiveWork: false };
     const canonical = fs.realpathSync(filename);
     const cached = CHILD_STATUS_CACHE.get(canonical);
     if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
       CHILD_STATUS_CACHE.delete(canonical);
       CHILD_STATUS_CACHE.set(canonical, cached);
-      return { cleanCompleted: cached.cleanCompleted, hasError: cached.hasError };
+      return { cleanCompleted: cached.cleanCompleted, hasError: cached.hasError, hasActiveWork: cached.hasActiveWork };
     }
     const maxBytes = Math.min(stat.size, 256 * 1024);
     let cleanCompleted = false;
     let hasError = false;
+    let hasActiveWork = false;
     if (maxBytes > 0) {
       const offset = stat.size - maxBytes;
       const buf = Buffer.allocUnsafe(maxBytes);
@@ -394,15 +408,23 @@ function readChildTranscriptCompletion(filename: string): { cleanCompleted: bool
                 const st = String(s?.status || '').toUpperCase();
                 return (st === 'RUNNING' || st === 'PENDING' || st === 'WAITING') && !extractBackgroundTaskId(s);
               });
+              const anyWakeupMessageAfter = afterPlanner.some(([, s]) =>
+                s?.type === 'SYSTEM_MESSAGE'
+                && typeof s?.content === 'string'
+                && !/\bsender=system\b/i.test(s.content),
+              );
               if (anyErrorAfter) {
                 hasError = true;
-              } else if (!anyUserAfter && !anyRunningAfter) {
-                if (calls.length === 0 && plannerIdx === latestIdx) {
+              } else if (anyUserAfter || anyRunningAfter || anyWakeupMessageAfter) {
+                hasActiveWork = true;
+              } else {
+                const onlySystemAfter = afterPlanner.every(([, s]) => s?.type === 'SYSTEM_MESSAGE');
+                if (calls.length === 0 && (plannerIdx === latestIdx || onlySystemAfter)) {
                   cleanCompleted = true;
                 } else if (
                   calls.length > 0
                   && afterPlanner.length > 0
-                  && calls.every((c: any) => c?.name === 'swarm_wait' || c?.name === 'post_message')
+                  && calls.every((c: any) => c?.name === 'swarm_wait' || c?.name === 'post_message' || c?.name === 'send_message')
                   && calls.every((_: unknown, callIdx: number) => {
                     const resultStep = steps.get(plannerIdx + 1 + callIdx);
                     return resultStep?.type === 'GENERIC' && String(resultStep?.status || '').toUpperCase() === 'DONE';
@@ -412,15 +434,22 @@ function readChildTranscriptCompletion(filename: string): { cleanCompleted: bool
                   cleanCompleted = true;
                 }
               }
+            } else {
+              hasActiveWork = true;
             }
+          } else {
+            hasActiveWork = sorted.some(([, s]) => {
+              const st = String(s?.status || '').toUpperCase();
+              return st === 'RUNNING' || st === 'PENDING' || st === 'WAITING' || s?.type === 'USER_INPUT';
+            });
           }
         }
       }
     }
-    setBoundedCache(CHILD_STATUS_CACHE, canonical, { mtimeMs: stat.mtimeMs, size: stat.size, cleanCompleted, hasError }, CHILD_CACHE_LIMIT);
-    return { cleanCompleted, hasError };
+    setBoundedCache(CHILD_STATUS_CACHE, canonical, { mtimeMs: stat.mtimeMs, size: stat.size, cleanCompleted, hasError, hasActiveWork }, CHILD_CACHE_LIMIT);
+    return { cleanCompleted, hasError, hasActiveWork };
   } catch {
-    return { cleanCompleted: false, hasError: false };
+    return { cleanCompleted: false, hasError: false, hasActiveWork: false };
   } finally {
     try { fs.closeSync(fd); } catch {}
   }
@@ -972,6 +1001,7 @@ export function buildAntigravityToolItem(
         || tool === 'agent_list'
         || tool === 'agent_list_models'
         || tool === 'agent_stop'
+        || tool === 'agent_cleanup'
       ) {
         toolCategory = 'subagent';
       } else if (tool.startsWith('workspace_') || tool.startsWith('plan_') || tool.startsWith('board_')) {
@@ -1005,6 +1035,8 @@ export function buildAntigravityToolItem(
         customSummary = mcpArgs?.cli ? `List models (${String(mcpArgs.cli)})` : 'List available models';
       } else if (tool === 'agent_stop') {
         customSummary = mcpArgs?.agentId ? `Stop ${String(mcpArgs.agentId)}` : 'Stop subagents';
+      } else if (tool === 'agent_cleanup') {
+        customSummary = mcpArgs?.agentId ? `Clean up ${String(mcpArgs.agentId)}` : 'Clean up inactive subagents';
       }
     }
   } else if (toolName === 'read_board') {
@@ -2162,13 +2194,31 @@ export class ManualAntigravityBridge {
               : /done|complet|finish/i.test(rawRecordState)
                 ? 'completed'
                 : undefined;
+      const normalizedState = normalizeSubagentState(record.state);
+      let resolvedState = normalizedState;
+      let resolvedOutcome: WorkerOutcome | undefined = explicitOutcome;
+      if (normalizedState === 'alive') {
+        const childFile = this.resolveTranscriptFile(conversationId);
+        const childCompletion = childFile
+          ? readChildTranscriptCompletion(childFile)
+          : { cleanCompleted: false, hasError: false };
+        if (childCompletion.hasError) {
+          resolvedState = 'stopped';
+          resolvedOutcome = 'failed';
+        } else if (childCompletion.cleanCompleted) {
+          resolvedState = 'stopped';
+          resolvedOutcome = 'completed';
+        } else {
+          resolvedOutcome = explicitOutcome || 'running';
+        }
+      }
       result.push(this.enrichSwarmSubagent({
         conversationId,
         role,
         ...(typeName ? { typeName } : {}),
         ...(model ? { model } : {}),
-        state: normalizeSubagentState(record.state),
-        ...(explicitOutcome ? { outcome: explicitOutcome } : {}),
+        state: resolvedState,
+        ...(resolvedOutcome ? { outcome: resolvedOutcome } : {}),
       }));
     }
     return result;
@@ -2186,11 +2236,23 @@ export class ManualAntigravityBridge {
         const isManaged = tool.subagent?.origin === 'managed';
         const isExtCli = EXT_CLI_ID_RE.test(convId);
         if (!UUID.test(convId) && !isManaged && !isExtCli) continue;
-        const explicitOutcome: WorkerOutcome = tool.status === 'failed'
+        let resolvedStatus = tool.status;
+        if (resolvedStatus === 'running' && UUID.test(convId) && !isManaged && !isExtCli) {
+          const childFile = this.resolveTranscriptFile(convId);
+          if (childFile) {
+            const childCompletion = readChildTranscriptCompletion(childFile);
+            if (childCompletion.hasError) {
+              resolvedStatus = 'failed';
+            } else if (childCompletion.cleanCompleted) {
+              resolvedStatus = 'completed';
+            }
+          }
+        }
+        const explicitOutcome: WorkerOutcome = resolvedStatus === 'failed'
           ? 'failed'
-          : tool.status === 'completed'
+          : resolvedStatus === 'completed'
             ? 'completed'
-            : tool.status === 'running'
+            : resolvedStatus === 'running'
               ? 'running'
               : (tool.subagent?.outcome || 'unknown');
         const safeTask = tool.detail ? sanitizePublicText(tool.detail, 240) : undefined;
@@ -2207,7 +2269,7 @@ export class ManualAntigravityBridge {
           ...(tool.subagent?.modelSource ? { modelSource: tool.subagent.modelSource } : {}),
           ...(tool.subagent?.origin ? { origin: tool.subagent.origin } : {}),
           ...(tool.subagent?.authority ? { authority: tool.subagent.authority } : {}),
-          state: tool.status === 'running' ? 'alive' : tool.status === 'completed' || tool.status === 'failed' ? 'stopped' : 'unknown',
+          state: resolvedStatus === 'running' ? 'alive' : resolvedStatus === 'completed' || resolvedStatus === 'failed' ? 'stopped' : 'unknown',
           outcome: explicitOutcome,
         }));
       }
@@ -2412,15 +2474,30 @@ export class ManualAntigravityBridge {
     for (const item of this.readSubagentRecords(sessionId)) {
       const existing = subagentMap.get(item.conversationId);
       if (existing) {
-        const mergedOutcome: WorkerOutcome | undefined =
-          item.state === 'alive'
-            ? 'running'
-            : (item.outcome && item.outcome !== 'stopped' && item.outcome !== 'unknown')
-              ? item.outcome
-              : (existing.outcome || item.outcome);
+        let mergedState = item.state;
+        let mergedOutcome: WorkerOutcome | undefined;
+        if (item.outcome === 'completed' || item.outcome === 'failed') {
+          mergedOutcome = item.outcome;
+        } else if (item.state === 'alive' && existing.outcome === 'completed') {
+          const childFile = UUID.test(item.conversationId) ? this.resolveTranscriptFile(item.conversationId) : undefined;
+          const childCompletion = childFile ? readChildTranscriptCompletion(childFile) : undefined;
+          if (!childCompletion || !childCompletion.hasActiveWork) {
+            mergedOutcome = 'completed';
+            mergedState = 'stopped';
+          } else {
+            mergedOutcome = 'running';
+          }
+        } else if (item.state === 'alive') {
+          mergedOutcome = 'running';
+        } else if (item.outcome && item.outcome !== 'stopped' && item.outcome !== 'unknown') {
+          mergedOutcome = item.outcome;
+        } else {
+          mergedOutcome = existing.outcome || item.outcome;
+        }
         const merged = {
           ...existing,
           ...item,
+          state: mergedState,
           ...(existing.origin === 'managed' ? { origin: 'managed' as const } : {}),
           ...(existing.runtimeType && existing.runtimeType !== 'antigravity' ? { runtimeType: existing.runtimeType } : {}),
           ...(mergedOutcome ? { outcome: mergedOutcome } : {}),
@@ -2673,5 +2750,260 @@ export class ManualAntigravityBridge {
     }
     const { parsed, truncated } = readParsedTranscript(filename, trustedTargetId);
     return { messages: parsed.messages, questions: parsed.questions, truncated, bound: true };
+  }
+
+  private scanBackgroundTasks(sessionId: string): Array<{
+    id: string;
+    commandLine: string;
+    command: string;
+    summary?: string;
+    startedAt?: string;
+    isDaemon?: boolean;
+    stepIndex: number;
+    logName?: string;
+    active: boolean;
+  }> {
+    const filename = this.resolveTranscriptFile(sessionId);
+    if (!filename) return [];
+    const { parsed } = readParsedTranscript(filename, sessionId);
+    const sortedSteps = parsed.sortedSteps;
+    const usedResults = new Set<number>();
+    const candidateCallId = (candidate: any): string | undefined => {
+      if (typeof candidate?.tool_call_id === 'string' && candidate.tool_call_id.trim()) return candidate.tool_call_id.trim();
+      if (typeof candidate?.call_id === 'string' && candidate.call_id.trim()) return candidate.call_id.trim();
+      if (typeof candidate?.id === 'string' && candidate.id.trim()) return candidate.id.trim();
+      return undefined;
+    };
+    const findResultStep = (stepIdx: number, call: any, callIdx: number): any => {
+      const callId = typeof call?.id === 'string' && call.id.trim()
+        ? call.id.trim()
+        : typeof call?.tool_call_id === 'string' && call.tool_call_id.trim()
+          ? call.tool_call_id.trim()
+          : undefined;
+      const compatible = (candidate: any): boolean => {
+        if (!callId) return true;
+        const cid = candidateCallId(candidate);
+        return !cid || cid === callId;
+      };
+      if (callId) {
+        for (const [idx, candidate] of sortedSteps) {
+          if (idx <= stepIdx || candidate?.type !== 'GENERIC' || usedResults.has(idx)) continue;
+          if (candidateCallId(candidate) === callId) {
+            usedResults.add(idx);
+            return candidate;
+          }
+        }
+      }
+      for (const [idx, candidate] of sortedSteps) {
+        if (idx <= stepIdx || candidate?.type !== 'GENERIC' || usedResults.has(idx)) continue;
+        if (candidate.parent_step_index === stepIdx && compatible(candidate)) {
+          usedResults.add(idx);
+          return candidate;
+        }
+      }
+      const direct = parsed.steps.get(stepIdx + 1 + callIdx);
+      if (direct?.type === 'GENERIC' && !usedResults.has(stepIdx + 1 + callIdx) && compatible(direct)) {
+        usedResults.add(stepIdx + 1 + callIdx);
+        return direct;
+      }
+      for (const [idx, candidate] of sortedSteps) {
+        if (idx <= stepIdx || usedResults.has(idx)) continue;
+        if (candidate?.type === 'PLANNER_RESPONSE' || candidate?.type === 'USER_INPUT') break;
+        if (candidate?.type === 'GENERIC' && compatible(candidate)) {
+          usedResults.add(idx);
+          return candidate;
+        }
+      }
+      return undefined;
+    };
+
+    const tasks = new Map<string, {
+      id: string;
+      commandLine: string;
+      command: string;
+      summary?: string;
+      startedAt?: string;
+      isDaemon?: boolean;
+      stepIndex: number;
+      logName?: string;
+      active: boolean;
+    }>();
+
+    for (const [stepIdx, step] of sortedSteps) {
+      if (step?.type === 'SYSTEM_MESSAGE' && typeof step.content === 'string') {
+        const content = step.content;
+        if (/All your subagents and background tasks have been stopped due to server restart/i.test(content)) {
+          for (const task of tasks.values()) {
+            if (stepIdx > task.stepIndex) task.active = false;
+          }
+        }
+        for (const match of content.matchAll(/Task id "([^"]+)" (?:finished|was cance(?:l|ll)ed)/gi)) {
+          const idKey = match[1].trim().toLowerCase();
+          const task = tasks.get(idKey);
+          if (task && stepIdx > task.stepIndex) {
+            task.active = false;
+          }
+        }
+        continue;
+      }
+
+      if (step?.type !== 'PLANNER_RESPONSE' || step?.source !== 'MODEL' || !Array.isArray(step.tool_calls)) {
+        continue;
+      }
+
+      step.tool_calls.forEach((call: any, callIdx: number) => {
+        const toolName = typeof call?.name === 'string' ? call.name.trim() : '';
+        const rawArgs = call?.args && typeof call.args === 'object' && !Array.isArray(call.args) ? call.args : {};
+        const args = unwrapAntigravityArgsRecord(rawArgs);
+        const resultStep = findResultStep(stepIdx, call, callIdx);
+
+        if (toolName === 'manage_task') {
+          const action = typeof args.Action === 'string' ? args.Action.trim().toLowerCase() : '';
+          const targetId = typeof args.TaskId === 'string' ? args.TaskId.trim().toLowerCase() : '';
+          if (action === 'kill' && targetId && String(resultStep?.status || '').toUpperCase() === 'DONE') {
+            const task = tasks.get(targetId);
+            if (task && stepIdx > task.stepIndex) {
+              task.active = false;
+            }
+          }
+          return;
+        }
+
+        if (toolName !== 'run_command') return;
+        const taskId = extractBackgroundTaskId(resultStep);
+        if (!taskId) return;
+
+        const rawCmd = typeof args.CommandLine === 'string'
+          ? args.CommandLine
+          : typeof args.command === 'string'
+            ? args.command
+            : '';
+        const singleLineCmd = rawCmd.replace(/\s+/g, ' ').trim();
+        const safeCommand = sanitizePublicText(singleLineCmd, 240) || singleLineCmd.slice(0, 240) || 'run_command';
+        const rawSummary = typeof args.toolSummary === 'string'
+          ? args.toolSummary.trim()
+          : typeof args.ToolSummary === 'string'
+            ? args.ToolSummary.trim()
+            : '';
+        const safeSummary = rawSummary ? sanitizePublicText(rawSummary, 160) : undefined;
+        const rawStarted = resultStep?.created_at ?? resultStep?.timestamp ?? step?.created_at ?? step?.timestamp;
+        const startedAt = typeof rawStarted === 'string' && rawStarted.trim() ? rawStarted.trim() : undefined;
+        const isDaemon = typeof args.IsDaemon === 'boolean' ? args.IsDaemon : undefined;
+
+        const resultContent = typeof resultStep?.content === 'string' ? resultStep.content : '';
+        const logPathMatch = /Task logs are available at:\s*([^\r\n]+)/i.exec(resultContent);
+        let logName: string | undefined;
+        if (logPathMatch?.[1]) {
+          const parsedBase = path.basename(logPathMatch[1].trim().replace(/\\/g, '/'));
+          if (parsedBase && /^[a-zA-Z0-9._-]+$/.test(parsedBase)) {
+            logName = parsedBase;
+          }
+        }
+        if (!logName) {
+          const taskPart = taskId.includes('/') ? taskId.slice(taskId.lastIndexOf('/') + 1) : taskId;
+          if (taskPart && /^[a-zA-Z0-9._-]+$/.test(taskPart)) {
+            logName = `${taskPart}.log`;
+          }
+        }
+
+        tasks.set(taskId, {
+          id: taskId,
+          commandLine: rawCmd,
+          command: safeCommand,
+          ...(safeSummary ? { summary: safeSummary } : {}),
+          ...(startedAt ? { startedAt } : {}),
+          ...(isDaemon !== undefined ? { isDaemon } : {}),
+          stepIndex: stepIdx,
+          ...(logName ? { logName } : {}),
+          active: true,
+        });
+      });
+    }
+
+    return [...tasks.values()];
+  }
+
+  private readBackgroundTaskLogTail(sessionId: string, logName: string): { urls?: string[]; logTail?: string } {
+    if (!logName || !/^[a-zA-Z0-9._-]+$/.test(logName)) return {};
+    const logFile = this.resolveBrainSubpath(sessionId, 'tasks', logName);
+    if (!logFile) return {};
+    let fd: number;
+    try {
+      fd = fs.openSync(logFile, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    } catch {
+      return {};
+    }
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.size === 0) return {};
+      const maxBytes = Math.min(stat.size, 4096);
+      const offset = stat.size - maxBytes;
+      const buf = Buffer.allocUnsafe(maxBytes);
+      const read = fs.readSync(fd, buf, 0, maxBytes, offset);
+      const raw = buf.subarray(0, read).toString('utf8');
+      const urlRe = /https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):\d{2,5}(?:\/[^\s"'<>)\]]*)?/gi;
+      const seenUrls = new Set<string>();
+      const urls: string[] = [];
+      for (const m of raw.matchAll(urlRe)) {
+        const u = m[0];
+        if (!seenUrls.has(u)) {
+          seenUrls.add(u);
+          urls.push(u);
+          if (urls.length >= 4) break;
+        }
+      }
+      const nonEmptyLines = raw.split(/\r?\n/).map((l) => l.trimEnd()).filter((l) => l.trim().length > 0);
+      const tailText = nonEmptyLines.slice(-6).join('\n');
+      const logTail = tailText ? sanitizePublicText(tailText, 600) : undefined;
+      return {
+        ...(urls.length ? { urls } : {}),
+        ...(logTail ? { logTail } : {}),
+      };
+    } catch {
+      return {};
+    } finally {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+
+  readBackgroundTasks(agent: ManualAgent): ManualBackgroundTask[] {
+    const sessionId = this.session(agent);
+    if (!sessionId) return [];
+    const scanned = this.scanBackgroundTasks(sessionId);
+    const result: ManualBackgroundTask[] = [];
+    for (const task of scanned) {
+      if (!task.active) continue;
+      const logInfo = task.logName ? this.readBackgroundTaskLogTail(sessionId, task.logName) : {};
+      result.push({
+        id: task.id,
+        command: task.command,
+        ...(task.summary ? { summary: task.summary } : {}),
+        status: 'running',
+        ...(task.startedAt ? { startedAt: task.startedAt } : {}),
+        ...(task.isDaemon !== undefined ? { isDaemon: task.isDaemon } : {}),
+        ...(logInfo.urls ? { urls: logInfo.urls } : {}),
+        ...(logInfo.logTail ? { logTail: logInfo.logTail } : {}),
+        source: 'antigravity',
+      });
+    }
+    return result;
+  }
+
+  resolveBackgroundTaskCommand(
+    agent: ManualAgent,
+    taskId: string,
+  ): { id: string; commandLine: string; summary?: string } | undefined {
+    const sessionId = this.session(agent);
+    if (!sessionId) return undefined;
+    const target = taskId.trim().toLowerCase();
+    if (!target) return undefined;
+    const scanned = this.scanBackgroundTasks(sessionId);
+    const found = scanned.find((task) => task.id.toLowerCase() === target);
+    if (!found) return undefined;
+    return {
+      id: found.id,
+      commandLine: found.commandLine,
+      ...(found.summary ? { summary: found.summary } : {}),
+    };
   }
 }

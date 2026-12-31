@@ -29,6 +29,7 @@ export function useManualChatHistory(agentId: string | undefined, conversationId
   });
   const [status, setStatus] = useState<HistoryStatus & { agentId: string }>();
   const load = useRef<() => void>(undefined);
+  const refreshRef = useRef<() => void>(undefined);
   const snapshot = state?.agentId === agentId
     ? state?.snapshot
     : (agentId ? manualHistoryCache.get(agentId) : undefined);
@@ -47,6 +48,7 @@ export function useManualChatHistory(agentId: string | undefined, conversationId
     let current: ChatSnapshot | undefined = cached;
     let polling = false;
     let queuedOlder = false;
+    let queuedRefresh = false;
     let loadingOlder = false;
     let memoryRevision: string | undefined;
     let syncingMemory = false;
@@ -56,11 +58,12 @@ export function useManualChatHistory(agentId: string | undefined, conversationId
     };
     const poll = async () => {
       if (polling || signal.aborted) return;
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden' && !queuedOlder) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden' && !queuedOlder && !queuedRefresh) return;
       clearTimeout(timer);
       polling = true;
       const older = queuedOlder;
       queuedOlder = false;
+      queuedRefresh = false;
       try {
         const query = new URLSearchParams({ view: 'chat' });
         const anchor = current?.messages[0]?.id;
@@ -99,7 +102,7 @@ export function useManualChatHistory(agentId: string | undefined, conversationId
       } finally {
         if (older) loadingOlder = false;
         polling = false;
-        if (!signal.aborted) timer = setTimeout(poll, queuedOlder ? 0 : 1500);
+        if (!signal.aborted) timer = setTimeout(poll, queuedOlder || queuedRefresh ? 0 : 1500);
       }
     };
     load.current = () => {
@@ -108,6 +111,11 @@ export function useManualChatHistory(agentId: string | undefined, conversationId
       queuedOlder = true;
       updateStatus({ loading: true, pageError: false });
       void poll();
+    };
+    refreshRef.current = () => {
+      if (signal.aborted) return;
+      queuedRefresh = true;
+      if (!polling) void poll();
     };
     const onVisibility = () => {
       if (document.visibilityState === 'visible' && !signal.aborted) void poll();
@@ -119,6 +127,7 @@ export function useManualChatHistory(agentId: string | undefined, conversationId
       abort.abort();
       clearTimeout(timer);
       load.current = undefined;
+      refreshRef.current = undefined;
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [agentId, conversationId, following, preservePosition]);
@@ -126,6 +135,7 @@ export function useManualChatHistory(agentId: string | undefined, conversationId
   return {
     snapshot, messages: snapshot?.messages ?? EMPTY_MESSAGES, recentTools: snapshot?.recentTools ?? EMPTY_MESSAGES,
     questions: snapshot?.questions ?? EMPTY_QUESTIONS, status: currentStatus, loadOlder: () => load.current?.(),
+    refresh: () => refreshRef.current?.(),
     dismissConnectionError: () => setStatus(previous => previous && { ...previous, connectionError: undefined }),
   };
 }

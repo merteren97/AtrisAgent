@@ -1824,6 +1824,35 @@ async function run() {
     assert(manager.readSubagentTranscript(rotation.agentId,finished.id)?.messages.length);
     assert.equal(manager.list(rotation.agentId).archivedCount,2);
 
+    // cleanup(), dismissal persistence, and stop(cleanupInactive)
+    const cleanupResult = manager.cleanup(rotation.agentId, {
+      includeArchived: true,
+      dismissNativeIds: ['AAAA-1111', 'aaaa-1111', 'bbbb-2222'],
+    });
+    assert.equal(cleanupResult.cleanedManaged.length, 15);
+    assert.equal(cleanupResult.clearedArchived, 2);
+    assert.deepEqual(cleanupResult.dismissedNative, ['aaaa-1111', 'bbbb-2222']);
+    assert.equal(cleanupResult.remainingActive, 0);
+    assert.deepEqual([...manager.getDismissedSubagentIds(rotation.agentId)].sort(), ['aaaa-1111', 'bbbb-2222']);
+    manager.unDismissSubagentIds(rotation.agentId, ['AAAA-1111']);
+    assert.deepEqual([...manager.getDismissedSubagentIds(rotation.agentId)], ['bbbb-2222']);
+
+    // Minimal persisted state created when dismissing native IDs / bg tasks for native-only parent
+    const nativeOnlyParentId = 'native-only-parent-1';
+    const nativeCleanup = manager.cleanup(nativeOnlyParentId, { dismissNativeIds: ['cccc-3333'] });
+    assert.deepEqual(nativeCleanup.dismissedNative, ['cccc-3333']);
+    manager.dismissBackgroundTask(nativeOnlyParentId, 'sess/DEV-9');
+    const reloadedCleanup = new ManualSubagentManager({ dataDir });
+    assert.equal(reloadedCleanup.getDismissedSubagentIds(nativeOnlyParentId).has('cccc-3333'), true);
+    assert.equal(reloadedCleanup.getDismissedBackgroundTaskIds(nativeOnlyParentId).has('sess/dev-9'), true);
+
+    // stop() with cleanupInactive removes inactive worker without archiving
+    const stopTarget = await manager.spawn(rotation, { name: 'cleanup-stop', instruction: 'Check', cli: 'Codex CLI' });
+    await manager.awaitSubagents(rotation.agentId, { agentId: stopTarget.id, timeoutMs: 3000 });
+    manager.stop(rotation.agentId, { agentId: stopTarget.id, cleanupInactive: true });
+    assert.equal((manager.list(rotation.agentId).subagents as unknown[]).length, 0);
+    assert.equal(manager.list(rotation.agentId).archivedCount, 0);
+
     // Regression: generic placeholder task_completed result does not overwrite streamedText
     {
       const phDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atris-subagent-ph-'));

@@ -487,6 +487,19 @@ const manualTools = [
       type: 'object',
       properties: {
         agentId: { type: 'string' },
+        reason: { type: 'string', description: 'Optional reason for stopping the subagent.' },
+        cleanupInactive: { type: 'boolean', description: 'When true, remove inactive workers from the active roster.' },
+      },
+    },
+  },
+  {
+    name: 'agent_cleanup',
+    description: 'Remove inactive/finished subagents from the active roster (and optionally clear archived history).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agentId: { type: 'string', description: 'Optional specific inactive subagent ID or name to remove.' },
+        includeArchived: { type: 'boolean', default: true, description: 'Clear archived inactive worker history when cleaning up.' },
       },
     },
   },

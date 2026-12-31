@@ -67,6 +67,7 @@ const COORDINATION_TOOLS = new Set([
   'agent_await',
   'agent_list',
   'agent_stop',
+  'agent_cleanup',
   'agent_list_models',
 ]);
 
