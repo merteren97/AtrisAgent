@@ -106,11 +106,26 @@ function isArrayIndexSegment(segment: string): boolean {
   return /^\d+$/.test(segment) && Number(segment) <= 1024;
 }
 
+function defineOwnProp(obj: Record<string, unknown>, key: string, value: unknown): void {
+  if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+    throw new Error(`Forbidden property key "${key}".`);
+  }
+  Object.defineProperty(obj, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
 function setDotPath(target: Record<string, unknown>, rawPath: string, value: unknown): void {
   const segments = validatePathSegments(rawPath);
   let cursor: Record<string, unknown> | unknown[] = target;
   for (let i = 0; i < segments.length - 1; i++) {
     const seg = segments[i];
+    if (seg === '__proto__' || seg === 'constructor' || seg === 'prototype') {
+      throw new Error(`Forbidden path segment "${seg}" in "${rawPath}".`);
+    }
     const nextIsIndex = isArrayIndexSegment(segments[i + 1]);
     if (Array.isArray(cursor)) {
       const idx = Number(seg);
@@ -122,20 +137,23 @@ function setDotPath(target: Record<string, unknown>, rawPath: string, value: unk
       }
       cursor = cursor[idx] as Record<string, unknown> | unknown[];
     } else {
-      const existing = cursor[seg];
+      const existing = Object.prototype.hasOwnProperty.call(cursor, seg) ? cursor[seg] : undefined;
       if (nextIsIndex) {
-        if (!Array.isArray(existing)) cursor[seg] = [];
+        if (!Array.isArray(existing)) defineOwnProp(cursor, seg, []);
       } else if (!isPlainObject(existing)) {
-        cursor[seg] = {};
+        defineOwnProp(cursor, seg, {});
       }
       cursor = cursor[seg] as Record<string, unknown> | unknown[];
     }
   }
   const last = segments[segments.length - 1];
+  if (last === '__proto__' || last === 'constructor' || last === 'prototype') {
+    throw new Error(`Forbidden path segment "${last}" in "${rawPath}".`);
+  }
   if (Array.isArray(cursor)) {
     cursor[Number(last)] = value;
   } else {
-    cursor[last] = value;
+    defineOwnProp(cursor, last, value);
   }
 }
 
