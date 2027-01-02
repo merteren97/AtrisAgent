@@ -15,6 +15,11 @@ type Json = Record<string, any>;
 const unavailable = (message: string, status = 409) => Object.assign(new Error(message), {status});
 const MAX_RPC_BYTES = 64 * 1024 * 1024;
 const MAX_HELPER_THREADS = 2048;
+const MAX_PENDING_USER_INPUTS = 32;
+const MAX_PENDING_ASYNC_QUESTIONS = 16;
+const MAX_LOCALLY_RESOLVED_RPC_KEYS = 64;
+const MAX_QUESTIONS_PER_REQUEST = 20;
+const MAX_OPTIONS_PER_QUESTION = 50;
 const profileIds = {'ask-for-approval':':workspace', 'approve-for-me':':workspace', 'full-access':':danger-full-access', 'read-only':':read-only'};
 const HELPER_SOURCE_NAMES = new Set([
   'thread_title', 'helper', 'subagent', 'background', 'title',
@@ -72,6 +77,41 @@ export interface CodexLivePermissions {
   mode?: CodexPermissionMode; applying?: boolean; reason?: string;
   policy?: {sandbox: string; approval: string; reviewer: string; cwd: string};
 }
+export interface CodexPendingQuestionItem {
+  id: string;
+  header: string;
+  question: string;
+  options: Array<{ label: string; description?: string }>;
+  multiple?: boolean;
+  custom?: boolean;
+  secret?: boolean;
+}
+export interface CodexPendingQuestion {
+  id: string;
+  questions: Array<{
+    header: string;
+    question: string;
+    options: Array<{ label: string; description?: string }>;
+    multiple?: boolean;
+    custom?: boolean;
+    secret?: boolean;
+  }>;
+  nonBlocking?: boolean;
+  source?: 'rpc' | 'async_followup';
+}
+interface StoredCodexRpcQuestion {
+  id: string;
+  rpcId: string | number;
+  rpcKey: string;
+  turnId?: string;
+  isBlocking: boolean;
+  questions: CodexPendingQuestionItem[];
+}
+interface StoredCodexAsyncQuestion {
+  id: string;
+  turnId?: string;
+  questions: CodexPendingQuestionItem[];
+}
 interface Pending {resolve: (value: any) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>}
 interface Options {
   executable: string; cwd: string; env: Record<string, string>; mode: CodexPermissionMode;
@@ -112,6 +152,9 @@ export class ManualCodexSession {
   private diagnostics: string[] = [];
   private lastStderr?: string;
   private approvals = new Set<string>();
+  private pendingUserInputs = new Map<string, StoredCodexRpcQuestion>();
+  private pendingAsyncQuestions = new Map<string, StoredCodexAsyncQuestion>();
+  private locallyResolvedRpcKeys = new Set<string>();
   private requests = new Map<string, {method: string; user: boolean; helper?: boolean}>();
   private helperThreads = new Set<string>();
   private pending = new Map<string, Pending>();
@@ -256,9 +299,19 @@ export class ManualCodexSession {
           ? message.params
           : {};
         if (!method && message.id !== undefined) {
-          if (this.approvals.delete(JSON.stringify(message.id)) && !this.approvals.size) {
+          const rpcKey = JSON.stringify(message.id);
+          if (this.locallyResolvedRpcKeys.delete(rpcKey)) {
+            // Already answered from Chat UI; drop duplicate late response from the TUI.
+            return;
+          }
+          const clearedApproval = this.approvals.delete(rpcKey);
+          const clearedQuestion = this.deleteUserInputByRpcKey(rpcKey);
+          if ((clearedApproval || clearedQuestion) && !this.approvals.size) {
             this.activityAt = new Date().toISOString();
           }
+        }
+        if (method === 'turn/steer' || method === 'turn/start') {
+          this.pendingAsyncQuestions.clear();
         }
         const target = typeof params.threadId === 'string'
           ? params.threadId
@@ -408,8 +461,13 @@ export class ManualCodexSession {
     const eventThreadId = params?.threadId ?? params?.thread_id ?? params?.turn?.threadId;
     if (message.method === 'serverRequest/resolved' && (!eventThreadId || eventThreadId === this.threadId)) {
       const requestId = params?.requestId ?? params?.id;
-      if (requestId !== undefined && this.approvals.delete(JSON.stringify(requestId)) && !this.approvals.size) {
-        this.activityAt = new Date().toISOString();
+      if (requestId !== undefined) {
+        const rpcKey = JSON.stringify(requestId);
+        const clearedApproval = this.approvals.delete(rpcKey);
+        const clearedQuestion = this.deleteUserInputByRpcKey(rpcKey);
+        if ((clearedApproval || clearedQuestion) && !this.approvals.size) {
+          this.activityAt = new Date().toISOString();
+        }
       }
     }
     if (this.threadId && eventThreadId === this.threadId) {
@@ -422,8 +480,36 @@ export class ManualCodexSession {
           else verification.reject(unavailable('Codex reported a different effective policy. The preference was not changed.'));
         }
       }
-      if (message.method === 'turn/started') { this.activeTurnId = params.turn?.id ?? params.turnId ?? params.turn_id; this.active = true; this.providerRetry = false; this.clearApprovals(); this.activityAt = new Date().toISOString(); this.bindHistory(); }
-      if (message.method === 'turn/completed') { this.activeTurnId = undefined; this.active = false; this.hasCompletedTurn = true; this.providerRetry = false; this.clearApprovals(); this.activityAt = new Date().toISOString(); this.bindHistory(); }
+      if (message.method === 'turn/started') {
+        this.activeTurnId = params.turn?.id ?? params.turnId ?? params.turn_id;
+        this.active = true;
+        this.providerRetry = false;
+        this.clearApprovals();
+        this.pendingUserInputs.clear();
+        this.pendingAsyncQuestions.clear();
+        this.locallyResolvedRpcKeys.clear();
+        this.activityAt = new Date().toISOString();
+        this.bindHistory();
+      }
+      if (message.method === 'turn/completed') {
+        const completedTurnId = params.turn?.id ?? params.turnId ?? params.turn_id;
+        this.activeTurnId = undefined;
+        this.active = false;
+        this.hasCompletedTurn = true;
+        this.providerRetry = false;
+        this.clearApprovals();
+        this.clearRpcQuestionsForTurn(completedTurnId);
+        this.activityAt = new Date().toISOString();
+        this.bindHistory();
+      }
+      if (message.method === 'item/completed' && params?.item && typeof params.item === 'object') {
+        const item = params.item;
+        if (item.type === 'userMessage') {
+          this.pendingAsyncQuestions.clear();
+        } else if (item.type === 'agentMessage' && Array.isArray(item.questions) && item.questions.length > 0) {
+          this.recordAsyncFollowUpQuestions(item, params.turnId ?? params.turn_id);
+        }
+      }
       if (message.method === 'error') {
         if (params?.willRetry) {
           this.providerRetry = true;
@@ -432,6 +518,8 @@ export class ManualCodexSession {
           this.activeTurnId = undefined;
           this.providerRetry = false;
           this.clearApprovals();
+          this.pendingUserInputs.clear();
+          this.pendingAsyncQuestions.clear();
           this.activityAt = new Date().toISOString();
         }
       }
@@ -442,21 +530,43 @@ export class ManualCodexSession {
           this.activeTurnId = undefined;
           this.providerRetry = false;
           this.clearApprovals();
+          this.clearBlockingUserInputs();
         } else if (Array.isArray(params.status?.activeFlags) && !params.status.activeFlags.some((flag: unknown) => typeof flag === 'string' && flag.startsWith('waitingOn'))) {
+          // Only clear blocking approvals/prompts when waitingOn* clears; non-blocking
+          // mid-flow questions intentionally stay open while the turn continues.
           this.clearApprovals();
+          this.clearBlockingUserInputs();
         }
         if (this.active !== wasActive) {
           this.activityAt = new Date().toISOString();
         }
       }
-      if (message.method === 'thread/closed') { this.activeTurnId = undefined; this.settings = undefined; this.active = false; this.providerRetry = false; this.clearApprovals(); this.threadClosed = true; this.generation++; }
-      if (message.id !== undefined && typeof message.method === 'string' && (
-        message.method.includes('requestApproval')
-        || message.method.includes('requestUserInput')
-        || message.method.includes('elicitation')
-      )) {
-        this.approvals.add(JSON.stringify(message.id));
-        this.activityAt = new Date().toISOString();
+      if (message.method === 'thread/closed') {
+        this.activeTurnId = undefined;
+        this.settings = undefined;
+        this.active = false;
+        this.providerRetry = false;
+        this.clearApprovals();
+        this.pendingUserInputs.clear();
+        this.pendingAsyncQuestions.clear();
+        this.threadClosed = true;
+        this.generation++;
+      }
+      if (message.id !== undefined && typeof message.method === 'string') {
+        const rpcKey = JSON.stringify(message.id);
+        if (message.method.includes('requestUserInput')) {
+          const isBlocking = params?.isBlocking !== false;
+          this.locallyResolvedRpcKeys.delete(rpcKey);
+          if (isBlocking) {
+            this.approvals.add(rpcKey);
+          }
+          this.recordRpcUserInput(message.id, rpcKey, params, isBlocking);
+          this.activityAt = new Date().toISOString();
+        } else if (message.method.includes('requestApproval') || message.method.includes('elicitation')) {
+          this.locallyResolvedRpcKeys.delete(rpcKey);
+          this.approvals.add(rpcKey);
+          this.activityAt = new Date().toISOString();
+        }
       }
     }
     this.sendClient(message, frame);
@@ -494,6 +604,232 @@ export class ManualCodexSession {
   private clearApprovals(): void {
     if (!this.approvals.size) return;
     this.approvals.clear();
+    this.activityAt = new Date().toISOString();
+  }
+  private deleteUserInputByRpcKey(rpcKey: string): boolean {
+    let removed = false;
+    for (const [id, entry] of this.pendingUserInputs.entries()) {
+      if (entry.rpcKey === rpcKey) {
+        this.pendingUserInputs.delete(id);
+        removed = true;
+      }
+    }
+    return removed;
+  }
+  private clearBlockingUserInputs(): void {
+    for (const [id, entry] of this.pendingUserInputs.entries()) {
+      if (entry.isBlocking) this.pendingUserInputs.delete(id);
+    }
+  }
+  private clearRpcQuestionsForTurn(turnId?: string): void {
+    for (const [id, entry] of this.pendingUserInputs.entries()) {
+      if (!turnId || !entry.turnId || entry.turnId === turnId) {
+        this.pendingUserInputs.delete(id);
+      }
+    }
+  }
+  private rememberLocallyResolvedRpcKey(rpcKey: string): void {
+    if (this.locallyResolvedRpcKeys.size >= MAX_LOCALLY_RESOLVED_RPC_KEYS && !this.locallyResolvedRpcKeys.has(rpcKey)) {
+      const oldest = this.locallyResolvedRpcKeys.values().next().value;
+      if (oldest !== undefined) this.locallyResolvedRpcKeys.delete(oldest);
+    }
+    this.locallyResolvedRpcKeys.add(rpcKey);
+  }
+  private recordRpcUserInput(rpcId: unknown, rpcKey: string, params: Json | undefined, isBlocking: boolean): void {
+    if ((typeof rpcId !== 'string' && typeof rpcId !== 'number') || !params || !Array.isArray(params.questions)) return;
+    const questions: CodexPendingQuestionItem[] = [];
+    for (let i = 0; i < params.questions.length && questions.length < MAX_QUESTIONS_PER_REQUEST; i += 1) {
+      const raw = params.questions[i];
+      if (!raw || typeof raw !== 'object' || typeof raw.question !== 'string' || !raw.question.trim()) continue;
+      const qId = typeof raw.id === 'string' && raw.id.trim() ? raw.id : `q-${i + 1}`;
+      const rawOptions = Array.isArray(raw.options) ? raw.options : [];
+      const options = rawOptions
+        .filter((opt: any) => opt && typeof opt === 'object' && typeof opt.label === 'string' && opt.label.trim().length > 0)
+        .slice(0, MAX_OPTIONS_PER_QUESTION)
+        .map((opt: any) => ({
+          label: opt.label as string,
+          ...(typeof opt.description === 'string' && opt.description.trim() ? { description: opt.description } : {}),
+        }));
+      const custom = raw.isOther !== false || options.length === 0;
+      questions.push({
+        id: qId,
+        header: typeof raw.header === 'string' ? raw.header : '',
+        question: raw.question,
+        options,
+        custom,
+        secret: Boolean(raw.isSecret),
+      });
+    }
+    if (!questions.length) return;
+    const id = `codex-input:${typeof rpcId}:${String(rpcId)}`;
+    this.locallyResolvedRpcKeys.delete(rpcKey);
+    if (this.pendingUserInputs.size >= MAX_PENDING_USER_INPUTS && !this.pendingUserInputs.has(id)) {
+      const oldest = this.pendingUserInputs.keys().next().value;
+      if (oldest !== undefined) this.pendingUserInputs.delete(oldest);
+    }
+    this.pendingUserInputs.set(id, {
+      id,
+      rpcId,
+      rpcKey,
+      turnId: typeof params.turnId === 'string' ? params.turnId : typeof params.turn_id === 'string' ? params.turn_id : undefined,
+      isBlocking,
+      questions,
+    });
+  }
+  private recordAsyncFollowUpQuestions(item: Json, turnId?: string): void {
+    const rawList = Array.isArray(item.questions) ? item.questions : [];
+    const questions: CodexPendingQuestionItem[] = [];
+    for (let i = 0; i < rawList.length && questions.length < MAX_QUESTIONS_PER_REQUEST; i += 1) {
+      const raw = rawList[i];
+      if (!raw || typeof raw !== 'object' || typeof raw.title !== 'string' || !raw.title.trim()) continue;
+      const options = Array.isArray(raw.options)
+        ? raw.options
+            .filter((opt: unknown): opt is string => typeof opt === 'string' && opt.trim().length > 0)
+            .slice(0, MAX_OPTIONS_PER_QUESTION)
+            .map((label: string) => ({ label }))
+        : [];
+      questions.push({
+        id: `async-${i + 1}`,
+        header: '',
+        question: raw.title.trim(),
+        options,
+        custom: true,
+        secret: false,
+      });
+    }
+    if (!questions.length) return;
+    // Skip duplicating if an identical live RPC requestUserInput is already open.
+    const sig = questions.map(q => q.question).join('\0');
+    for (const existing of this.pendingUserInputs.values()) {
+      if (existing.questions.map(q => q.question).join('\0') === sig) return;
+    }
+    const id = `codex-async:${typeof item.id === 'string' && item.id.trim() ? item.id : randomUUID()}`;
+    if (this.pendingAsyncQuestions.size >= MAX_PENDING_ASYNC_QUESTIONS && !this.pendingAsyncQuestions.has(id)) {
+      const oldest = this.pendingAsyncQuestions.keys().next().value;
+      if (oldest !== undefined) this.pendingAsyncQuestions.delete(oldest);
+    }
+    this.pendingAsyncQuestions.set(id, {
+      id,
+      turnId: typeof turnId === 'string' ? turnId : undefined,
+      questions,
+    });
+    this.activityAt = new Date().toISOString();
+  }
+  pendingQuestions(): CodexPendingQuestion[] {
+    const out: CodexPendingQuestion[] = [];
+    for (const entry of this.pendingUserInputs.values()) {
+      out.push({
+        id: entry.id,
+        nonBlocking: !entry.isBlocking,
+        source: 'rpc',
+        questions: entry.questions.map(q => ({
+          header: q.header,
+          question: q.question,
+          options: q.options.map(o => ({ ...o })),
+          ...(q.multiple !== undefined ? { multiple: q.multiple } : {}),
+          custom: q.custom,
+          ...(q.secret ? { secret: true } : {}),
+        })),
+      });
+    }
+    for (const entry of this.pendingAsyncQuestions.values()) {
+      out.push({
+        id: entry.id,
+        nonBlocking: true,
+        source: 'async_followup',
+        questions: entry.questions.map(q => ({
+          header: q.header,
+          question: q.question,
+          options: q.options.map(o => ({ ...o })),
+          custom: true,
+        })),
+      });
+    }
+    return out;
+  }
+  private validateAnswers(questions: CodexPendingQuestionItem[], answers: unknown): string[][] {
+    if (!Array.isArray(answers) || answers.length !== questions.length) {
+      throw unavailable('Select an answer for each question.', 400);
+    }
+    return questions.map((q, idx) => {
+      const group = answers[idx];
+      if (!Array.isArray(group) || !group.length) {
+        throw unavailable('Select an answer for each question.', 400);
+      }
+      if (!q.multiple && group.length !== 1) {
+        throw unavailable('Select a single answer for this question.', 400);
+      }
+      const cleaned: string[] = [];
+      for (const rawValue of group) {
+        if (typeof rawValue !== 'string' || !rawValue.trim() || rawValue.length > 2000) {
+          throw unavailable('Select an answer for each question.', 400);
+        }
+        const trimmed = rawValue.trim();
+        if (q.custom === false && !q.options.some(opt => opt.label === trimmed)) {
+          throw unavailable('Select one of the listed options.', 400);
+        }
+        cleaned.push(trimmed);
+      }
+      return cleaned;
+    });
+  }
+  async replyQuestion(questionId: string, answers: unknown): Promise<void> {
+    if (this.closed || !this.connected) {
+      throw unavailable('Codex control connection is closed.', 409);
+    }
+    const rpcEntry = this.pendingUserInputs.get(questionId);
+    if (rpcEntry) {
+      const cleaned = this.validateAnswers(rpcEntry.questions, answers);
+      const mapped: Record<string, { answers: string[] }> = Object.create(null);
+      for (let i = 0; i < rpcEntry.questions.length; i += 1) {
+        Object.defineProperty(mapped, rpcEntry.questions[i].id, {
+          value: { answers: cleaned[i] },
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+      }
+      this.write({ id: rpcEntry.rpcId, result: { answers: mapped } });
+      this.pendingUserInputs.delete(questionId);
+      this.approvals.delete(rpcEntry.rpcKey);
+      this.rememberLocallyResolvedRpcKey(rpcEntry.rpcKey);
+      this.activityAt = new Date().toISOString();
+      return;
+    }
+    const asyncEntry = this.pendingAsyncQuestions.get(questionId);
+    if (asyncEntry) {
+      const cleaned = this.validateAnswers(asyncEntry.questions, answers);
+      const formatted = asyncEntry.questions
+        .map((q, idx) => `${idx + 1}. ${q.question}\n${cleaned[idx].join(', ')}`)
+        .join('\n\n');
+      // Remove optimistically before awaiting RPC so concurrent requests cannot double-send.
+      this.pendingAsyncQuestions.delete(questionId);
+      try {
+        if (this.active && this.activeTurnId && !this.approvals.size && !this.ambiguous && !this.applying) {
+          await this.steer(formatted, this.activeTurnId);
+        } else if (this.threadId && !this.threadClosed && !this.ambiguous && !this.applying && !this.approvals.size) {
+          await this.rpc('turn/start', {
+            threadId: this.threadId,
+            input: [{ type: 'text', text: formatted, text_elements: [] }],
+          });
+        } else {
+          throw unavailable('Codex is not ready to receive follow-up answers right now. Check Code and retry.', 409);
+        }
+      } catch (error) {
+        if (!this.closed && !this.pendingAsyncQuestions.has(questionId)) {
+          this.pendingAsyncQuestions.set(questionId, asyncEntry);
+        }
+        throw error;
+      }
+      this.activityAt = new Date().toISOString();
+      return;
+    }
+    throw unavailable('This question is no longer pending.', 409);
+  }
+  dismissQuestion(questionId: string): void {
+    if (!this.pendingAsyncQuestions.delete(questionId)) {
+      throw unavailable('This question cannot be dismissed or is no longer pending.', 409);
+    }
     this.activityAt = new Date().toISOString();
   }
   private bindHistory(): void {
@@ -613,6 +949,7 @@ export class ManualCodexSession {
   private async stop(reason: string): Promise<void> {
     this.closed = true; clearTimeout(this.expiry); this.generation++; this.settings = undefined;
     this.active = false; this.providerRetry = false; this.approvals.clear();
+    this.pendingUserInputs.clear(); this.pendingAsyncQuestions.clear(); this.locallyResolvedRpcKeys.clear();
     const error = unavailable('Codex disconnected. Effective permissions are unknown.');
     this.verification?.reject(error); this.verification = undefined;
     for (const p of this.pending.values()) {clearTimeout(p.timer); p.reject(error);} this.pending.clear();

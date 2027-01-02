@@ -18,6 +18,7 @@ import { isTauriRuntime } from '@/lib/secure-storage';
 import { TerminalCanvas } from './terminal-canvas';
 import { ensureManualTerminal, disposeManualTerminal, type TerminalSnapshot } from './manual-terminal';
 import { ContextTransfer } from './context-transfer';
+import { ManualHandoffDialog, type HandoffExecutionPayload, type HandoffOriginBanner } from './manual-handoff-dialog';
 import { markManualLaunch, markManualClosed, forgetManualActivity, useManualActivity } from './manual-activity';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Trash2 } from 'lucide-react';
@@ -33,7 +34,7 @@ import { ChatContextControl } from '@/components/shared/ChatContextControl';
 import { ManualStatusDock } from './manual-status-dock';
 import { WorkspaceTrustCard } from '@/components/shared/workspace-trust-card';
 import { useManualChatHistory } from './use-manual-chat-history';
-import { ManualQuestionCard, buildAntigravityQuestionKeystrokes } from './manual-question';
+import { ManualLiveQuestionsDock, ManualQuestionCard, buildAntigravityQuestionKeystrokes } from './manual-question';
 import { type CodexLivePermissions } from './codex-permissions';
 import { PermissionModeSelector } from '@/components/shared/PermissionModeSelector';
 import { ManualSwarmPanel } from './manual-swarm-panel';
@@ -186,6 +187,12 @@ function ManualAgentSetup({ conversationId, onClose, onCreated }: { conversation
   </section>;
 }
 
+function sameQuestionPrompts(a: ManualQuestion, b: ManualQuestion): boolean {
+  if (a.id === b.id) return true;
+  if (a.questions.length !== b.questions.length || !a.questions.length) return false;
+  return a.questions.every((entry, idx) => entry.question.trim() === b.questions[idx]?.question.trim());
+}
+
 function ConnectedManualComposer(
   props: Omit<ComponentProps<typeof ManualComposer>, 'draft' | 'files' | 'onDraft' | 'onRemoveFile'> & { manualWorkspace: string },
 ) {
@@ -243,6 +250,8 @@ export function ManualWorkspace() {
   const conversation = (workspaceId ? conversations[workspaceId] || [] : []).find(c => c.id === activeByWorkspace[workspaceId!]);
   const surface = conversation ? surfaceByConversation[conversation.id] || 'chat' : 'chat';
   const [adding, setAdding] = useState(false); const [handoff, setHandoff] = useState<ManualAgent | null>(null);
+  const [contextHandoffTarget, setContextHandoffTarget] = useState<{ model?: DiscoveredModel; reasoning?: string } | null>(null);
+  const [handoffOriginByAgent, setHandoffOriginByAgent] = useState<Record<string, HandoffOriginBanner>>({});
   const [handoffPending, setHandoffPending] = useState(false);
   const handoffIdempotencyRef = useRef<{ sourceKey: string; key: string } | null>(null);
   const hidden = useManualStore(state => state.hiddenAgents);
@@ -332,7 +341,7 @@ export function ManualWorkspace() {
     return () => { document.removeEventListener('visibilitychange', acknowledgeVisible); window.removeEventListener('focus', acknowledgeVisible); };
   }, [agentId, surface]);
 
-  useEffect(() => { setError(null); setAdding(false); setHandoff(null); setMemory(null); setDeleteTarget(null); }, [conversation?.id]);
+  useEffect(() => { setError(null); setAdding(false); setHandoff(null); setContextHandoffTarget(null); setMemory(null); setDeleteTarget(null); }, [conversation?.id]);
   useEffect(() => { setSwarmInspectorOpen(false); setSwarmInspectorTab('overview'); setSwarmTranscriptStack([]); }, [agentId, conversation?.id]);
   useEffect(() => {
     if (!native || !agentIds) return;
@@ -528,6 +537,48 @@ export function ManualWorkspace() {
       }
     });
   };
+  const executeContextHandoff = async (
+    payload: HandoffExecutionPayload,
+    onStage: (stage: 'preparing' | 'launching' | 'delivering' | 'done') => void,
+  ) => {
+    if (!agent || !conversation) throw new Error(t('No active conversation to hand off.'));
+    onStage('launching');
+    const created = await useManualStore.getState().addAgent(
+      conversation.id,
+      undefined,
+      payload.model.catalogId,
+      crypto.randomUUID(),
+      payload.reasoning,
+    );
+    if (native) {
+      await launch(created, !supportsChat(created.runtimeType));
+    }
+    onStage('delivering');
+    setHandoffOriginByAgent(prev => ({
+      ...prev,
+      [created.id]: {
+        fromName: agent.name,
+        fromRuntime: agent.runtimeType,
+        fromModel: agent.model,
+        changedFileCount: payload.pack.stats.changedFileCount,
+        estimatedTokens: payload.pack.stats.estimatedTokens,
+        deliveryMode: payload.deliveryMode,
+        createdAt: Date.now(),
+      },
+    }));
+    if (payload.deliveryMode === 'draft' || !native || !supportsChat(created.runtimeType)) {
+      useManualStore.getState().setDraft(created.id, payload.brief);
+    } else {
+      useManualStore.getState().enqueuePrompt(created.id, {
+        id: crypto.randomUUID(),
+        text: payload.brief,
+        files: [],
+        createdAt: Date.now(),
+        status: 'queued',
+      });
+    }
+    onStage('done');
+  };
   const applyPermissions = (mode: CodexPermissionMode, now: boolean, confirmed: boolean, confirmation?: FullAccessConfirmationScope, target?: CodexLivePermissions): Promise<boolean> => {
     if (!agent || !native) return Promise.resolve(false);
     return action('permissions', async () => {
@@ -590,9 +641,16 @@ export function ManualWorkspace() {
         await invoke('manual_terminal_write', { id: agent.id, data: step, paste: false });
         await new Promise(r => setTimeout(r, 65));
       }
+      handleRefreshSnapshot();
       return;
     }
     await apiRequest(`/manual/agents/${agentId}/questions/${encodeURIComponent(question.id)}/reply`, { method: 'POST', body: JSON.stringify({ answers }) });
+    handleRefreshSnapshot();
+  };
+  const dismissQuestion = async (question: ManualQuestion) => {
+    if (!agentId) return;
+    await apiRequest(`/manual/agents/${agentId}/questions/${encodeURIComponent(question.id)}`, { method: 'DELETE' });
+    handleRefreshSnapshot();
   };
   const addFiles = (incoming: File[]) => {
     if (!agent || !incoming.length) return;
@@ -610,7 +668,8 @@ export function ManualWorkspace() {
   useEffect(() => {
     refreshCodexLive();
   }, [codexInputReady, observation?.state, refreshCodexLive]);
-  const attention = Boolean(live && (observation?.state === 'attention' || questions.length > 0 || Boolean(unresolvedQuestion)));
+  const blockingQuestions = questions.filter(q => !q.nonBlocking);
+  const attention = Boolean(live && (observation?.state === 'attention' || blockingQuestions.length > 0 || Boolean(unresolvedQuestion && !unresolvedQuestion.nonBlocking)));
   attentionRef.current = attention;
   const canUrgentSteer = steerMode === 'opencode_v2_inbox'
     || steerMode === 'antigravity_alt_m'
@@ -959,7 +1018,7 @@ export function ManualWorkspace() {
   };
 
   useEffect(() => {
-    if (!agent || !live || !native || attention) return;
+    if (!agent || !live || !native || attention || promptKinds[agent.id] === 'trust') return;
     const head = queuedForAgent[0];
     if (!head) return;
     if (queuedForAgent.some(item => item.status === 'sending' || item.status === 'error')) return;
@@ -1007,7 +1066,7 @@ export function ManualWorkspace() {
         useManualStore.getState().updateQueuedPrompt(targetAgent.id, head.id, { status: 'error', error: errorText(e) });
       }
     });
-  }, [agent, live, native, attention, queuedForAgent, observations, inputReady, busyTick, stageAttachment, serializeDelivery, markOptimisticBusy, t]);
+  }, [agent, live, native, attention, promptKinds, queuedForAgent, observations, inputReady, busyTick, stageAttachment, serializeDelivery, markOptimisticBusy, t]);
 
   const handleHandOffToOrchestrator = async () => {
     if (!conversation || !agent || handoffPending) return;
@@ -1160,6 +1219,35 @@ export function ManualWorkspace() {
               <div className="px-5 py-5 sm:px-8">
               <div ref={scroll.content} className="atris-chat-column space-y-5">
                 {!supportsChat(agent.runtimeType) ? <div className="rounded-lg border border-border p-5"><h3 className="text-sm font-medium">{t('Continue in Code')}</h3><p className="mt-2 text-sm leading-6 text-muted-foreground">{t('This provider’s structured Chat history is not connected yet. Use its interactive terminal to continue this agent.')}</p><Button className="mt-3" variant="outline" onClick={() => setSurface(conversation.id, 'code')}>{t('Open Code')}</Button></div> : <>
+                  {handoffOriginByAgent[agent.id] && (
+                    <div
+                      role="status"
+                      data-handoff-origin-banner
+                      className="flex items-center justify-between gap-2 rounded-xl border border-primary/25 bg-primary/[0.06] px-3.5 py-2 text-xs text-foreground"
+                    >
+                      <span className="min-w-0 truncate">
+                        {t('Continued from {name} ({model}) · ~{tokens} tok brief', {
+                          name: handoffOriginByAgent[agent.id].fromName,
+                          model: handoffOriginByAgent[agent.id].fromModel,
+                          tokens: handoffOriginByAgent[agent.id].estimatedTokens.toLocaleString(),
+                        })}
+                        {handoffOriginByAgent[agent.id].changedFileCount > 0 && (
+                          <span className="text-muted-foreground">
+                            {' · '}
+                            {t('{count} changed files', { count: handoffOriginByAgent[agent.id].changedFileCount })}
+                          </span>
+                        )}
+                      </span>
+                      <button
+                        type="button"
+                        aria-label={t('Dismiss')}
+                        onClick={() => setHandoffOriginByAgent(prev => { const next = { ...prev }; delete next[agent.id]; return next; })}
+                        className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
                   {!bound && <div role="status" className="flex items-start gap-3 rounded-xl bg-muted/40 px-4 py-3"><Code2 className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" /><p className="text-xs leading-5 text-muted-foreground">{t('Connect this CLI’s history to see its replies here.')}{' '}{agent.runtimeType === 'codex' ? t('Waiting for Codex startup. If an older CLI is waiting for hook review, reopen the agent to load the managed bridge.') : agent.runtimeType === 'antigravity' ? t('Reopen older agents once to enable their dedicated session link, then send a message.') : t('Complete CLI setup in Code and send your first message.')}<button className="ml-2 font-medium text-foreground underline underline-offset-4" onClick={() => setSurface(conversation.id, 'code')}>{t('Open terminal')}</button></p></div>}
                   {hasOlder ? <LoadOlderMessages onLoad={loadOlder} loading={status?.loading} error={status?.pageError} />
                     : truncated && <p className="text-xs text-muted-foreground">{t('Showing recent messages from this long session.')}</p>}
@@ -1178,8 +1266,8 @@ export function ManualWorkspace() {
                         const message = turn.message;
                         const messageQuestionAlreadyRendered = Boolean(
                           message.question && (
-                            questions.some(q => q.id === message.question!.id)
-                            || unresolvedQuestion?.id === message.question.id
+                            questions.some(q => sameQuestionPrompts(q, message.question!))
+                            || (unresolvedQuestion && sameQuestionPrompts(unresolvedQuestion, message.question))
                           ),
                         );
                         return (
@@ -1218,8 +1306,8 @@ export function ManualWorkspace() {
 
                       const inlineQuestionAlreadyRendered = Boolean(
                         turn.question && (
-                          questions.some(q => q.id === turn.question!.id)
-                          || unresolvedQuestion?.id === turn.question.id
+                          questions.some(q => sameQuestionPrompts(q, turn.question!))
+                          || (unresolvedQuestion && sameQuestionPrompts(unresolvedQuestion, turn.question))
                         ),
                       );
 
@@ -1263,8 +1351,7 @@ export function ManualWorkspace() {
                       );
                     })}
                      {unresolvedQuestion && !questions.length && <ManualQuestionCard key={`${agent.id}:${unresolvedQuestion.id}`} draftScope={`manual:${agent.id}`} request={unresolvedQuestion} onReply={agent.runtimeType === 'antigravity' && live ? answers => replyQuestion(unresolvedQuestion, answers) : undefined} onOpenCode={() => setSurface(conversation.id, 'code')} />}
-                     {questions.map(question => <ManualQuestionCard key={`${agent.id}:${question.id}`} draftScope={`manual:${agent.id}`} request={question} onReply={live ? answers => replyQuestion(question, answers) : undefined} onOpenCode={() => setSurface(conversation.id, 'code')} />)}
-                   {live && (observation?.state === 'working' || (optimisticBusyUntil.current[agent.id] || 0) > Date.now()) && !questions.length && !unresolvedQuestion && !pinnedTurn?.allTools.some(tool => !tool.artifact && tool.status === 'running') && (activity || lastVisible?.role === 'user') && <div role="status" className="flex items-center gap-2 text-xs text-muted-foreground"><Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-primary" /><span className="truncate">{activity ? (activity.failed ? t('{tool} failed', { tool: activity.toolName || t('Tool') }) : t('{tool} · working…', { tool: activity.toolName || t('Tool') })) : t('Thinking…')}</span></div>}
+                   {live && (observation?.state === 'working' || (optimisticBusyUntil.current[agent.id] || 0) > Date.now()) && !blockingQuestions.length && !(unresolvedQuestion && !unresolvedQuestion.nonBlocking) && !pinnedTurn?.allTools.some(tool => !tool.artifact && tool.status === 'running') && (activity || lastVisible?.role === 'user') && <div role="status" className="flex items-center gap-2 text-xs text-muted-foreground"><Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-primary" /><span className="truncate">{activity ? (activity.failed ? t('{tool} failed', { tool: activity.toolName || t('Tool') }) : t('{tool} · working…', { tool: activity.toolName || t('Tool') })) : t('Thinking…')}</span></div>}
                 </>}
               </div>
               </div>
@@ -1285,6 +1372,7 @@ export function ManualWorkspace() {
                 <ChatContextControl
                   entries={messages}
                   disabled={Boolean(pending)}
+                  onHandoff={conversation.agents.length < 30 ? () => setContextHandoffTarget({}) : undefined}
                   prepare={(text) => {
                     const prior = useManualStore.getState().drafts[agent.id];
                     setDraft(agent.id, prior ? prior + '\n\n' + text : text);
@@ -1367,6 +1455,19 @@ export function ManualWorkspace() {
                  </div>
                </div>
              )}
+             {supportsChat(agent.runtimeType) && questions.length > 0 && (
+               <div className="px-5 pt-1 sm:px-8">
+                 <div className="atris-chat-composer-column">
+                   <ManualLiveQuestionsDock
+                     draftScope={`manual:${agent.id}`}
+                     questions={questions}
+                     onReply={live ? replyQuestion : undefined}
+                     onDismiss={live ? dismissQuestion : undefined}
+                     onOpenCode={() => setSurface(conversation.id, 'code')}
+                   />
+                 </div>
+               </div>
+             )}
              {supportsChat(agent.runtimeType) && (
                <ManualQueuePanel
                  maxWidthClass="atris-chat-composer-column"
@@ -1393,7 +1494,8 @@ export function ManualWorkspace() {
                  pending={Boolean(pending)}
                  autoApprove={autoApprove}
                  routeStatus={routeStatus}
-                 setupPending={codexSetupPending}
+                 setupPending={codexSetupPending && promptKinds[agent.id] !== 'trust'}
+                 sendDisabled={promptKinds[agent.id] === 'trust'}
                  onOpenCode={() => setSurface(conversation.id, 'code')}
                  onOpenAgent={() => void action('open', () => launch(agent))}
                  onInterrupt={() => interrupt(agent)}
@@ -1515,6 +1617,8 @@ export function ManualWorkspace() {
                  onMemory={() => setMemory({})}
                  onHandOffToOrchestrator={() => void handleHandOffToOrchestrator()}
                  handoffPending={handoffPending}
+                 hasContext={messages.length > 0}
+                 onHandoffToAgent={(model, reasoning) => setContextHandoffTarget({ model, reasoning })}
                  onApply={applyModel}
                />
              )}
@@ -1524,6 +1628,17 @@ export function ManualWorkspace() {
       )}
     </>}
     {handoff && conversation && <ContextTransfer source={handoff} agents={conversation.agents} onClose={() => setHandoff(null)} />}
+    {contextHandoffTarget && agent && conversation && (
+      <ManualHandoffDialog
+        open
+        source={agent}
+        initialModel={contextHandoffTarget.model}
+        initialReasoning={contextHandoffTarget.reasoning}
+        canCreateAgent={conversation.agents.length < 30}
+        onClose={() => setContextHandoffTarget(null)}
+        onExecute={executeContextHandoff}
+      />
+    )}
     {memory && conversation && <ManualMemory key={conversation.id+':'+(memory.message?.id||'notes')} conversation={conversation} agent={agent} message={memory.message} onClose={()=>setMemory(null)}/>}
     {snapshot?.swarm && agent && (
       <ManualSwarmInspector

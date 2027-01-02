@@ -13,12 +13,14 @@ assert.equal(isolatedEnv.CODEX_HOME,'selected-home');assert.equal(isolatedEnv.OP
 // A real stdio child exercises framing, identity correlation, WS authentication,
 // notification/ack order and process ownership. It is not a real Codex acceptance.
 fs.writeFileSync(path.join(root, 'app-server'), `
-const readline=require('node:readline');let fault,thread='root',mode=':workspace';
+const readline=require('node:readline');let fault,thread='root',mode=':workspace';const receivedResponses=[];const steeredTexts=[];const startedTexts=[];
 const send=m=>process.stdout.write(JSON.stringify(m)+'\\n');
 const settings=()=>({cwd:process.cwd(),approvalPolicy:mode===':danger-full-access'?'never':'on-request',approvalsReviewer:mode==='auto'?'auto_review':'user',sandboxPolicy:{type:mode===':danger-full-access'?'dangerFullAccess':mode===':read-only'?'readOnly':'workspaceWrite'}});
 readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line);const p=m.params||{};
+if(!m.method && m.id!==undefined){receivedResponses.push(m);return;}
 if(m.method==='initialize')return send({id:m.id,result:{}});
 if(m.method==='fixture/startup')return send({id:m.id,result:{args:process.argv.slice(2),url:process.env.ATRIS_CONTROL_PLANE_URL,token:process.env.ATRIS_CONTROL_PLANE_TOKEN,manual:process.env.ATRIS_MANUAL_COORDINATION,runtimeToken:process.env.ATRIS_RUNTIME_TOKEN}});
+if(m.method==='fixture/recorded')return send({id:m.id,result:{receivedResponses,steeredTexts,startedTexts}});
 if(m.method==='thread/start'||m.method==='thread/resume') {
   if(p.threadId==='sub-1'||p.threadId==='sub-old')return send({id:m.id,result:{thread:{id:p.threadId,source:{subAgent:{thread_spawn:{parent_thread_id:thread,depth:1,agent_nickname:'scout',agent_role:'explorer'}}},agentNickname:'scout',agentRole:'explorer',path:'/tmp/subagent.jsonl',status:{type:'idle'}},cwd:process.cwd(),approvalPolicy:'on-request',approvalsReviewer:'user',sandbox:{type:'workspaceWrite'}}});
   if(p.threadId==='sub-error')return send({id:m.id,error:{message:'no rollout found',code:-32000}});
@@ -27,7 +29,8 @@ if(m.method==='thread/start'||m.method==='thread/resume') {
 }
 if(m.method==='thread/read')return send({id:m.id,result:{thread:{id:p.threadId||'root',source:p.threadId==='sub-read'?{subAgent:'review'}:'cli',status:{type:'idle'}}}});
 if(m.method==='thread/items/list'||m.method==='thread/turns/list'||m.method==='thread/unsubscribe')return send({id:m.id,result:{data:[]}});
-if(m.method==='turn/steer')return send({id:m.id,result:{turnId:p.threadId==='root'&&p.input[0].text==='follow up'?p.expectedTurnId:null}});
+if(m.method==='turn/steer'){const t=p.input?.[0]?.text;if(t)steeredTexts.push(t);return send({id:m.id,result:{turnId:p.threadId==='root'&&(t==='follow up'||String(t).includes('1.'))?p.expectedTurnId:null}});}
+if(m.method==='turn/start'){const t=p.input?.[0]?.text;if(t)startedTexts.push(t);return send({id:m.id,result:{turn:{id:'turn-followup'}}});}
 if(m.method==='fixture/event'){send(p.event);return send({id:m.id,result:{}});}
 if(m.method==='fixture/raw'){process.stdout.write(p.raw);return send({id:m.id,result:{}});}
 if(m.method==='fixture/fault'){fault=p.value;return send({id:m.id,result:{}});}
@@ -348,5 +351,197 @@ try {
   assert.equal(sessions.get('no-params')?.status().available, true, 'Missing params on initialize/thread/start succeeds safely');
   assert.equal(sessions.get('no-params')?.activity().state, 'ready', 'Verified thread/start reports ready');
 
-  console.log('Live permission protocol: authentication, four modes, notification confirmation, stale identity/revision, isolation, active turn/approval, helpers, ambiguity, refusal, timeout and disconnect passed.');
+  // Mid-flow non-blocking & blocking Codex questions (`item/tool/requestUserInput` & `agentMessage.questions`).
+  const qClient = await open('midflow-questions');
+  await qClient.rpc('fixture/event', { event: { method: 'turn/started', params: { threadId: 'root', turn: { id: 'turn-live' } } } });
+  // 1) Non-blocking `item/tool/requestUserInput` (`isBlocking: false`) must NOT stop/block the turn!
+  await qClient.rpc('fixture/event', {
+    event: {
+      id: 42,
+      method: 'item/tool/requestUserInput',
+      params: {
+        threadId: 'root',
+        turnId: 'turn-live',
+        itemId: 'item-rui-1',
+        isBlocking: false,
+        autoResolutionMs: null,
+        questions: [
+          {
+            id: 'q-release',
+            header: 'Release',
+            question: 'Publish GitHub release automatically?',
+            isOther: true,
+            isSecret: false,
+            options: [
+              { label: 'Yes, publish now', description: 'Tag and upload artifacts' },
+              { label: 'Keep local only', description: 'Skip remote push' },
+            ],
+          },
+          {
+            id: 'q-token',
+            header: 'Signing',
+            question: 'Optional release passphrase',
+            isOther: true,
+            isSecret: true,
+            options: null,
+          },
+        ],
+      },
+    },
+  });
+  assert.equal(qClient.session.activity().state, 'working', 'Non-blocking requestUserInput keeps turn working');
+  assert.equal(qClient.session.activity().steerTurnId, 'turn-live', 'Non-blocking requestUserInput preserves steerTurnId');
+  // thread/status/changed with activeFlags: [] must NOT clear non-blocking questions.
+  await qClient.rpc('fixture/event', {
+    event: { method: 'thread/status/changed', params: { threadId: 'root', status: { type: 'active', activeFlags: [] } } },
+  });
+  const pendingNonBlocking = qClient.session.pendingQuestions();
+  assert.equal(pendingNonBlocking.length, 1);
+  assert.equal(pendingNonBlocking[0].id, 'codex-input:number:42');
+  assert.equal(pendingNonBlocking[0].nonBlocking, true);
+  assert.equal(pendingNonBlocking[0].source, 'rpc');
+  assert.equal(pendingNonBlocking[0].questions[1].secret, true);
+  assert.equal(pendingNonBlocking[0].questions[1].custom, true);
+  assert.deepEqual(pendingNonBlocking[0].questions[1].options, []);
+  // Answering from Chat UI sends JSON-RPC response directly to app-server without stopping the turn.
+  await qClient.session.replyQuestion('codex-input:number:42', [['Yes, publish now'], ['my-pass']]);
+  assert.equal(qClient.session.pendingQuestions().length, 0);
+  // Late duplicate response from TUI for rpcId 42 must be dropped cleanly.
+  qClient.socket.send(JSON.stringify({ id: 42, result: { answers: { 'q-release': { answers: ['Keep local only'] } } } }));
+  const recAfterRpc = await qClient.rpc('fixture/recorded');
+  assert.equal(recAfterRpc.receivedResponses.length, 1, 'Duplicate TUI response must be dropped after Chat reply');
+  assert.deepEqual(recAfterRpc.receivedResponses[0], {
+    id: 42,
+    result: {
+      answers: {
+        'q-release': { answers: ['Yes, publish now'] },
+        'q-token': { answers: ['my-pass'] },
+      },
+    },
+  });
+
+  // Reused numeric rpcId 42 on a subsequent approval must NOT be dropped by stale locallyResolvedRpcKeys!
+  await qClient.rpc('fixture/event', { event: { id: 42, method: 'item/commandExecution/requestApproval', params: { threadId: 'root' } } });
+  assert.equal(qClient.session.activity().state, 'attention');
+  qClient.socket.send(JSON.stringify({ id: 42, result: { decision: 'accept' } }));
+  const recAfterReusedApproval = await qClient.rpc('fixture/recorded');
+  assert.equal(recAfterReusedApproval.receivedResponses.length, 2, 'Reused approval rpcId must forward TUI response');
+  assert.equal(qClient.session.activity().state, 'working');
+
+  // Numeric id 7 and string id "7" must never collide in pendingUserInputs.
+  await qClient.rpc('fixture/event', {
+    event: { id: 7, method: 'item/tool/requestUserInput', params: { threadId: 'root', turnId: 'turn-live', itemId: 'i-num', isBlocking: false, questions: [{ id: 'a', header: 'Num', question: 'Numeric ID?', isOther: true, isSecret: false, options: null }] } },
+  });
+  await qClient.rpc('fixture/event', {
+    event: { id: '7', method: 'item/tool/requestUserInput', params: { threadId: 'root', turnId: 'turn-live', itemId: 'i-str', isBlocking: false, questions: [{ id: 'b', header: 'Str', question: 'String ID?', isOther: true, isSecret: false, options: null }] } },
+  });
+  assert.equal(qClient.session.pendingQuestions().length, 2, 'Numeric 7 and string "7" coexist without colliding');
+  await qClient.session.replyQuestion('codex-input:number:7', [['num-ok']]);
+  await qClient.session.replyQuestion('codex-input:string:7', [['str-ok']]);
+  assert.equal(qClient.session.pendingQuestions().length, 0);
+
+  // 2) Blocking `item/tool/requestUserInput` (`isBlocking: true`) enters attention and restores working on Chat reply.
+  await qClient.rpc('fixture/event', {
+    event: {
+      id: 'rpc-block-1',
+      method: 'item/tool/requestUserInput',
+      params: {
+        threadId: 'root',
+        turnId: 'turn-live',
+        itemId: 'item-rui-2',
+        isBlocking: true,
+        autoResolutionMs: null,
+        questions: [
+          {
+            id: 'q-mode',
+            header: 'Mode',
+            question: 'Choose target mode',
+            isOther: false,
+            isSecret: false,
+            options: [{ label: 'Safe', description: 'Recommended' }, { label: 'Fast', description: 'Skip extra check' }],
+          },
+        ],
+      },
+    },
+  });
+  assert.equal(qClient.session.activity().state, 'attention');
+  assert.equal(qClient.session.activity().steerTurnId, undefined);
+  await assert.rejects(qClient.session.replyQuestion('codex-input:string:rpc-block-1', [['Invalid']]), /listed options/);
+  assert.throws(() => qClient.session.dismissQuestion('codex-input:string:rpc-block-1'), /cannot be dismissed/);
+  await qClient.session.replyQuestion('codex-input:string:rpc-block-1', [['Safe']]);
+  assert.equal(qClient.session.activity().state, 'working');
+  assert.equal(qClient.session.activity().steerTurnId, 'turn-live');
+
+  // 3) Async follow-up questions attached to `item/completed` `agentMessage.questions` steer mid-turn without interrupting.
+  await qClient.rpc('fixture/event', {
+    event: {
+      method: 'item/completed',
+      params: {
+        threadId: 'root',
+        turnId: 'turn-live',
+        item: {
+          type: 'agentMessage',
+          id: 'msg-async-1',
+          text: 'Senden beklediğim iki onay var.',
+          delivery: 'async',
+          questions: [
+            { title: 'Push main branch?', options: ['Yes', 'No'] },
+            { title: 'Create GitHub release?', options: ['Yes', 'Wait'] },
+          ],
+        },
+      },
+    },
+  });
+  assert.equal(qClient.session.activity().state, 'working');
+  const pendingAsync = qClient.session.pendingQuestions();
+  assert.equal(pendingAsync.length, 1);
+  assert.equal(pendingAsync[0].id, 'codex-async:msg-async-1');
+  assert.equal(pendingAsync[0].nonBlocking, true);
+  assert.equal(pendingAsync[0].source, 'async_followup');
+  await qClient.session.replyQuestion('codex-async:msg-async-1', [['Yes'], ['Wait']]);
+  assert.equal(qClient.session.pendingQuestions().length, 0);
+  const recAfterSteer = await qClient.rpc('fixture/recorded');
+  assert.equal(recAfterSteer.steeredTexts.length, 1, 'Active-turn async follow-up delivers via turn/steer without stopping');
+  assert.match(recAfterSteer.steeredTexts[0], /Push main branch\?/);
+  assert.match(recAfterSteer.steeredTexts[0], /Wait/);
+
+  // 4) Async follow-up questions emitted right before turn/completed survive turn end and start a follow-up turn on reply.
+  await qClient.rpc('fixture/event', {
+    event: {
+      method: 'item/completed',
+      params: {
+        threadId: 'root',
+        turnId: 'turn-live',
+        item: {
+          type: 'agentMessage',
+          id: 'msg-async-2',
+          text: 'Final summary with follow-up',
+          questions: [{ title: 'Deploy to staging?', options: ['Deploy', 'Skip'] }],
+        },
+      },
+    },
+  });
+  await qClient.rpc('fixture/event', { event: { method: 'turn/completed', params: { threadId: 'root', turn: { id: 'turn-live' } } } });
+  assert.equal(qClient.session.pendingQuestions().length, 1, 'Async follow-up questions survive turn/completed');
+  await qClient.session.replyQuestion('codex-async:msg-async-2', [['Deploy']]);
+  const recAfterStart = await qClient.rpc('fixture/recorded');
+  assert.equal(recAfterStart.startedTexts.length, 1, 'Post-turn async follow-up delivers via turn/start');
+  assert.match(recAfterStart.startedTexts[0], /Deploy to staging\?/);
+
+  // 5) Dismissing an async follow-up clears it cleanly.
+  await qClient.rpc('fixture/event', {
+    event: {
+      method: 'item/completed',
+      params: {
+        threadId: 'root',
+        turnId: 'turn-live',
+        item: { type: 'agentMessage', id: 'msg-async-3', text: 'Optional', questions: [{ title: 'Skip me?', options: null }] },
+      },
+    },
+  });
+  assert.equal(qClient.session.pendingQuestions().length, 1);
+  qClient.session.dismissQuestion('codex-async:msg-async-3');
+  assert.equal(qClient.session.pendingQuestions().length, 0);
+
+  console.log('Live permission protocol + Codex mid-flow questions tests passed.');
 } finally {for(const socket of sockets)socket.terminate();await sessions.closeAll();fs.rmSync(root,{recursive:true,force:true});}

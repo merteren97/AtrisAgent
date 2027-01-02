@@ -68,8 +68,11 @@ export interface ManualQuestion {
     options: Array<{ label: string; description?: string }>;
     multiple?: boolean;
     custom?: boolean;
+    secret?: boolean;
   }>;
   deliveryError?: string;
+  nonBlocking?: boolean;
+  source?: 'rpc' | 'async_followup' | 'transcript';
 }
 export interface ManualMessage {
   id: string;

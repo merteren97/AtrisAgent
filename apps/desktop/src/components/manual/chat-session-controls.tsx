@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ChevronDown, Search } from 'lucide-react';
+import { ArrowRightLeft, ChevronDown, Search, Sparkles } from 'lucide-react';
 import { Popover } from 'radix-ui';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -18,7 +18,23 @@ const pickDefaultModel = (items: DiscoveredModel[], preferredCatalogId?: string)
 
 export type ChatControlAgent = Pick<ManualAgent, 'id' | 'catalogId' | 'runtimeType' | 'accountProfileId' | 'model' | 'reasoning'>;
 
-export function ChatSessionControls({ agent, agents, pending, onApply, compact: _compact = false }: { compact?: boolean; agent: ChatControlAgent; agents: readonly unknown[]; pending: boolean; onApply: (model: DiscoveredModel, independent: boolean, reasoning?: string) => Promise<boolean> }) {
+export function ChatSessionControls({
+  agent,
+  agents,
+  pending,
+  onApply,
+  hasContext = false,
+  onHandoff,
+  compact: _compact = false,
+}: {
+  compact?: boolean;
+  agent: ChatControlAgent;
+  agents: readonly unknown[];
+  pending: boolean;
+  hasContext?: boolean;
+  onHandoff?: (model: DiscoveredModel, reasoning?: string) => void;
+  onApply: (model: DiscoveredModel, independent: boolean, reasoning?: string) => Promise<boolean>;
+}) {
   const { t } = useI18n();
   const models = useAccountStore(state => state.discoveredModels);
   const current = models.find(model => model.catalogId === agent.catalogId);
@@ -27,6 +43,7 @@ export function ChatSessionControls({ agent, agents, pending, onApply, compact: 
   const [chosen, setChosen] = useState(agent.catalogId);
   const [query, setQuery] = useState('');
   const [reasoning, setReasoning] = useState(agent.reasoning || defaultEffort(current));
+  const [carryContext, setCarryContext] = useState(true);
   const [applying, setApplying] = useState(false);
   const currentCatalogId = current?.catalogId;
   const currentDefaultEffort = defaultEffort(current);
@@ -106,11 +123,56 @@ export function ChatSessionControls({ agent, agents, pending, onApply, compact: 
             ) : selected ? (
               <p className="text-[11px] text-muted-foreground">{t('{model} manages its own reasoning level. Choose a model family with effort levels (e.g. Gemini 4 Neon or Hydrogen) to pick reasoning.', { model: selected.name })}</p>
             ) : null}
-            <div className="mt-3 flex items-center justify-between gap-2">
-              <span className="truncate text-[11px] text-muted-foreground">{independent ? t('Opens a new {provider} agent tab', { provider: t(providerLabel(runtime)) }) : selected && !unchanged ? (agent.runtimeType === 'opencode' ? t('Applies live without restarting') : t('Restarts this CLI session with the selected model')) : t('Select a model or reasoning level')}</span>
-              <div className="flex shrink-0 items-center gap-1.5">
-                <Button type="button" size="sm" variant="ghost" className="h-7 px-2.5 text-xs" disabled={busy} onClick={() => setExpanded(false)}>{t('Cancel')}</Button>
-                <Button type="button" size="sm" className="h-7 px-3 text-xs" disabled={!canApplySelected} onClick={() => selected && void apply(selected, effort)}>{applying ? t('Applying…') : independent ? t('Open new agent') : t('Apply')}</Button>
+            <div className="mt-3 space-y-2.5">
+              {independent && hasContext && onHandoff && selected && (
+                <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-primary/25 bg-primary/[0.05] px-3 py-2 text-xs transition-colors hover:bg-primary/[0.08]">
+                  <input
+                    type="checkbox"
+                    checked={carryContext}
+                    disabled={busy}
+                    onChange={event => setCarryContext(event.target.checked)}
+                    className="mt-0.5 accent-primary"
+                  />
+                  <span className="min-w-0 flex-1">
+                    <span className="flex items-center gap-1.5 font-medium text-foreground">
+                      <Sparkles className="h-3.5 w-3.5 shrink-0 text-primary" />
+                      {t('Carry over conversation context')}
+                    </span>
+                    <span className="mt-0.5 block text-[11px] leading-4 text-muted-foreground">
+                      {t('Transfers a compact brief, changed files & git state to the new agent.')}
+                    </span>
+                  </span>
+                </label>
+              )}
+              <div className="flex items-center justify-between gap-2">
+                <span className="truncate text-[11px] text-muted-foreground">{independent ? t('Opens a new {provider} agent tab', { provider: t(providerLabel(runtime)) }) : selected && !unchanged ? (agent.runtimeType === 'opencode' ? t('Applies live without restarting') : t('Restarts this CLI session with the selected model')) : t('Select a model or reasoning level')}</span>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <Button type="button" size="sm" variant="ghost" className="h-7 px-2.5 text-xs" disabled={busy} onClick={() => setExpanded(false)}>{t('Cancel')}</Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="h-7 gap-1.5 px-3 text-xs"
+                    disabled={!canApplySelected}
+                    onClick={() => {
+                      if (!selected) return;
+                      if (independent && hasContext && onHandoff && carryContext) {
+                        setExpanded(false);
+                        onHandoff(selected, effort);
+                        return;
+                      }
+                      void apply(selected, effort);
+                    }}
+                  >
+                    {independent && hasContext && onHandoff && carryContext && <ArrowRightLeft className="h-3 w-3" />}
+                    {applying
+                      ? t('Applying…')
+                      : independent && hasContext && onHandoff && carryContext
+                        ? t('Continue with context')
+                        : independent
+                          ? t('Open new agent')
+                          : t('Apply')}
+                  </Button>
+                </div>
               </div>
             </div>
           </div>

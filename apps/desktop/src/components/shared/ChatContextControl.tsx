@@ -1,15 +1,16 @@
 import { useMemo, useState } from 'react';
 import { Popover } from 'radix-ui';
-import { Check, Copy, Gauge, RotateCcw, X } from 'lucide-react';
+import { ArrowRightLeft, Check, Copy, Gauge, RotateCcw, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { useI18n } from '@/stores/language-store';
 import { chatCheckpoint, recoveryDraft, type ContextEntry } from './chat-context';
 
-export function ChatContextControl({entries,error,prepare,disabled,scopeId}:{
+export function ChatContextControl({entries,error,prepare,onHandoff,disabled,scopeId}:{
   scopeId?:string;
   entries:readonly ContextEntry[];
   error?:string;
   prepare:(draft:string)=>void;
+  onHandoff?:()=>void;
   disabled?:boolean;
 }) {
   const {t,locale}=useI18n();
@@ -49,10 +50,22 @@ export function ChatContextControl({entries,error,prepare,disabled,scopeId}:{
         </details>
         <p className="text-muted-foreground">{t('Review before sending. Copy to continue in a new chat.')}</p>
         <div className="sticky -bottom-3 flex flex-wrap gap-2 bg-popover py-1">
+          {onHandoff && (
+            <Button
+              type="button"
+              size="sm"
+              className="w-full gap-1.5"
+              disabled={disabled}
+              onClick={() => { setOpen(false); onHandoff(); }}
+            >
+              <ArrowRightLeft className="h-3.5 w-3.5" />
+              {t('Hand off to another CLI / account')}
+            </Button>
+          )}
           <Button type="button" size="sm" variant="outline" onClick={()=>void Promise.resolve().then(()=>navigator.clipboard.writeText(draft)).then(()=>setCopy('ok'),()=>setCopy('error'))}>
             {copy==='ok'?<Check/>:<Copy/>}{t('Copy')}
           </Button>
-          <Button type="button" size="sm" disabled={disabled} onClick={()=>{prepare(draft);setOpen(false);}}>{t('Insert recovery draft')}</Button>
+          <Button type="button" size="sm" variant={onHandoff ? 'secondary' : 'default'} disabled={disabled} onClick={()=>{prepare(draft);setOpen(false);}}>{t('Insert recovery draft')}</Button>
         </div>
         {copy==='error' && <p role="alert">{t('Copy failed')}</p>}
       </Popover.Content>
