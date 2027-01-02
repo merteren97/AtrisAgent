@@ -65,16 +65,20 @@ function publicQuestion(args: unknown, id: string): ManualQuestion | undefined {
   if (!object(args) || !Array.isArray(args.questions)) return undefined;
   const questions: ManualQuestion['questions'] = [];
   for (const entry of args.questions) {
-    if (!object(entry) || typeof entry.question !== 'string' || !Array.isArray(entry.options)) continue;
+    if (!object(entry) || typeof entry.question !== 'string' || !entry.question.trim()) continue;
+    const rawOptions = Array.isArray(entry.options) ? entry.options : [];
+    const options = rawOptions
+      .filter(option => object(option) && typeof option.label === 'string' && option.label.trim().length > 0)
+      .map(option => ({label: option.label as string, ...(typeof option.description === 'string' ? {description: option.description} : {})}));
     questions.push({
       header: typeof entry.header === 'string' ? entry.header : '',
       question: entry.question,
-      options: entry.options.filter(option => object(option) && typeof option.label === 'string')
-        .map(option => ({label: option.label as string, ...(typeof option.description === 'string' ? {description: option.description} : {})})),
-      custom: true,
+      options,
+      custom: entry.isOther !== false || options.length === 0,
+      ...(entry.isSecret === true ? {secret: true} : {}),
     });
   }
-  return questions.length ? {id, questions} : undefined;
+  return questions.length ? {id, questions, ...(args.isBlocking === false ? {nonBlocking: true} : {}), source: 'transcript'} : undefined;
 }
 
 /** Only allowlisted public shapes cross this boundary; never stringify provider payloads. */

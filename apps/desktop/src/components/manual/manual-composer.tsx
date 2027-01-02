@@ -55,7 +55,7 @@ function FilePreview({ file, onOpen, onRemove }: { file: File; onOpen: () => voi
   </div>;
 }
 
-export function ManualComposer({ agent, agents, live, native, pending, draft, files, autoApprove, routeStatus, permissionControl, webAgentControl: _webAgentControl, manualWorkspace, setupPending, onOpenCode, onOpenAgent, onInterrupt, onCloseAgent, openAgentDisabled, interruptDisabled, closeAgentDisabled, onAutoApprove, onDraft, onAddFiles, onRemoveFile, onSend, onMemory, onHandOffToOrchestrator, handoffPending = false, onApply, surface = 'manual', sendDisabled = false, statusText: _statusText }: {
+export function ManualComposer({ agent, agents, live, native, pending, draft, files, autoApprove, routeStatus, permissionControl, webAgentControl: _webAgentControl, manualWorkspace, setupPending, onOpenCode, onOpenAgent, onInterrupt, onCloseAgent, openAgentDisabled, interruptDisabled, closeAgentDisabled, onAutoApprove, onDraft, onAddFiles, onRemoveFile, onSend, onMemory, onHandOffToOrchestrator, handoffPending = false, onApply, hasContext = false, onHandoffToAgent, surface = 'manual', sendDisabled = false, statusText: _statusText }: {
   agent: ChatControlAgent & { name: string }; agents: readonly unknown[]; live: boolean; native: boolean; pending: boolean;
   autoApprove?: OpenCodeAutoApprove; onAutoApprove?: (enabled: boolean) => Promise<void>;
   routeStatus?: {pending: boolean; error?: string};
@@ -63,6 +63,7 @@ export function ManualComposer({ agent, agents, live, native, pending, draft, fi
   onOpenAgent?: () => void; onInterrupt?: () => void; onCloseAgent?: () => void; openAgentDisabled?: boolean; interruptDisabled?: boolean; closeAgentDisabled?: boolean;
   draft: string; files: File[]; onDraft: (value: string) => void; onAddFiles: (files: File[]) => void; onRemoveFile: (file: File) => void;
   onSend: () => void; onMemory?: () => void; onHandOffToOrchestrator?: () => void; handoffPending?: boolean; onApply: (model: DiscoveredModel, independent: boolean, reasoning?: string) => Promise<boolean>;
+  hasContext?: boolean; onHandoffToAgent?: (model: DiscoveredModel, reasoning?: string) => void;
   surface?: 'manual' | 'planning'; sendDisabled?: boolean; statusText?: string;
 }) {
   const { t } = useI18n();
@@ -136,7 +137,7 @@ export function ManualComposer({ agent, agents, live, native, pending, draft, fi
           <div className="flex min-w-0 flex-wrap items-center gap-1">
             {openCodePermissionControl}
             {permissionControl}
-            <ChatSessionControls key={agent.id} agent={agent} agents={agents} pending={pending || !native} onApply={onApply} />
+            <ChatSessionControls key={agent.id} agent={agent} agents={agents} pending={pending || !native} hasContext={hasContext} onHandoff={onHandoffToAgent} onApply={onApply} />
           </div>
           <div className="ml-auto flex shrink-0 items-center gap-1">
             <input ref={input} type="file" multiple className="sr-only" aria-label={t('Choose files to attach')} onChange={(event: ChangeEvent<HTMLInputElement>) => { onAddFiles(Array.from(event.target.files || [])); event.target.value = ''; }} />

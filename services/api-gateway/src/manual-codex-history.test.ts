@@ -88,11 +88,15 @@ try {
     line('response_item', {type: 'function_call_output', call_id: 'call-1', output: 'PRIVATE'}),
     line('response_item', {type: 'custom_tool_call', call_id: 'call-2', name: 'patch', input: 'PRIVATE'}),
     line('response_item', {type: 'custom_tool_call_output', call_id: 'call-2', output: {secret: 'PRIVATE'}}),
+    line('response_item', {type: 'function_call', name: 'request_user_input', call_id: 'call-open', arguments: JSON.stringify({isBlocking: false, questions: [{header: 'Notes', question: 'Provide release notes', isOther: false, isSecret: true, options: null}]})}),
   ].join('\n');
   const summaries = parseCodexManualTranscript(tools, session);
-  assert.equal(summaries.length, 4, 'Request and result sharing a call ID remain distinct summaries');
+  assert.equal(summaries.length, 5, 'Request and result sharing a call ID remain distinct summaries');
   assert.equal(summaries[0].question?.id, 'call-1');
   assert.deepEqual(summaries[0].question?.questions, [{header: 'Publish', question: 'Proceed?', options: [{label: 'Yes', description: 'Continue'}], custom: true}]);
+  assert.equal(summaries[4].question?.id, 'call-open');
+  assert.equal(summaries[4].question?.nonBlocking, true);
+  assert.deepEqual(summaries[4].question?.questions, [{header: 'Notes', question: 'Provide release notes', options: [], custom: true, secret: true}]);
   assert.ok(!JSON.stringify(summaries).includes('PRIVATE'), 'Tool payloads never enter public history');
 
   const parallel = parseCodexManualTranscript([

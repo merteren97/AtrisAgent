@@ -56,6 +56,7 @@ import {
   type WorkerApprovalDecisionBinding,
 } from './manual-subagents';
 import { stopWorkspaceBackgroundProcess } from './background-task-killer';
+import { buildManualHandoffPack, normalizeHandoffDensity } from './manual-handoff';
 
 export interface ManualAgent {
   id: string; conversationId: string; name: string; catalogId: string;
@@ -68,7 +69,20 @@ export interface ManualAgent {
   nameSourceId?: string;
 }
 export interface ManualConversation { id: string; workspaceId: string; title: string; createdAt: string; agents: ManualAgent[]; mcpMode?: 'local' | 'remote' }
-export interface ManualQuestion { id: string; questions: Array<{ header: string; question: string; options: Array<{ label: string; description?: string }>; multiple?: boolean; custom?: boolean }>; deliveryError?: string }
+export interface ManualQuestion {
+  id: string;
+  questions: Array<{
+    header: string;
+    question: string;
+    options: Array<{ label: string; description?: string }>;
+    multiple?: boolean;
+    custom?: boolean;
+    secret?: boolean;
+  }>;
+  deliveryError?: string;
+  nonBlocking?: boolean;
+  source?: 'rpc' | 'async_followup' | 'transcript';
+}
 export interface ManualMessage {
   id: string;
   role: 'user' | 'assistant' | 'tool';
@@ -771,11 +785,14 @@ export class ManualConversationStore {
     const result = openCodeSession
       ? { supported: true, ...openCodeSession.messages() }
       : (antigravityResult ?? readAgentMessages(agent, bridge));
+    const codexSession = this.codexSessions.get(agent.id);
     const questions = openCodeSession
       ? openCodeSession.pendingQuestions()
-      : antigravityResult
-        ? antigravityResult.questions
-        : bridge.pendingQuestions(agent);
+      : codexSession
+        ? codexSession.pendingQuestions()
+        : antigravityResult
+          ? antigravityResult.questions
+          : bridge.pendingQuestions(agent);
     const workerApprovals = this.subagents.listPendingApprovals(agent.id).map(sanitizeWorkerApproval);
     return {
       ...result,
@@ -1398,8 +1415,11 @@ function sanitizeSnapshotQuestion(q: ManualQuestion): ManualQuestion {
       }),
       ...(entry.multiple !== undefined ? { multiple: Boolean(entry.multiple) } : {}),
       ...(entry.custom !== undefined ? { custom: Boolean(entry.custom) } : {}),
+      ...(entry.secret === true ? { secret: true } : {}),
     })),
     ...(deliveryError !== undefined ? { deliveryError } : {}),
+    ...(q.nonBlocking === true ? { nonBlocking: true } : {}),
+    ...(q.source ? { source: q.source } : {}),
   };
 }
 
@@ -2079,6 +2099,9 @@ export function installManualConversations(app: Application, sqlite: Database.Da
         } as Parameters<typeof store.codexSessions.create>[1]);
       } catch (error) { if (coordination) manualCoordination.revokeToken(coordination.token); throw error; }
       args.push('--remote', endpoint.url, '--remote-auth-token-env', 'ATRIS_CODEX_REMOTE_TOKEN', '--cd', agent.cwd);
+      if (workspaceTrust?.isTrusted(workspace.id, 'codex', agent.cwd).trusted) {
+        args.push('-c', `projects.${JSON.stringify(canonicalizeTrustPath(agent.cwd))}.trust_level="trusted"`);
+      }
       env.ATRIS_CODEX_REMOTE_TOKEN = endpoint.token;
       codexRuntimeId = endpoint.runtimeId;
     }
@@ -2675,9 +2698,68 @@ export function installManualConversations(app: Application, sqlite: Database.Da
     const agent = store.agent(idParam(req, 'id'));
     const questionId = required(req.params.questionId, 'question ID');
     const openCodeSession = store.openCodeSessions.get(agent.id);
+    const codexSession = store.codexSessions.get(agent.id);
     if (openCodeSession) await openCodeSession.replyQuestion(questionId, req.body?.answers);
-    else bridge.replyQuestion(agent, questionId, req.body?.answers);
+    else if (codexSession) {
+      await codexSession.replyQuestion(questionId, req.body?.answers);
+      store.markTurnStarted(agent.id);
+    } else bridge.replyQuestion(agent, questionId, req.body?.answers);
     res.status(202).json({accepted:true});
+  }));
+  app.delete('/api/manual/agents/:id/questions/:questionId', route((req, res) => {
+    const agent = store.agent(idParam(req, 'id'));
+    const questionId = required(req.params.questionId, 'question ID');
+    const codexSession = store.codexSessions.get(agent.id);
+    if (!codexSession) return fail('This question cannot be dismissed.', 409);
+    codexSession.dismissQuestion(questionId);
+    res.status(204).end();
+  }));
+  app.post('/api/manual/agents/:id/handoff-pack', route(async (req, res) => {
+    const agent = store.agent(idParam(req, 'id'));
+    const conversation = store.conversation(agent.conversationId);
+    const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body))
+      ? (req.body as Record<string, unknown>)
+      : {};
+    const { messages, questions } = store.readMessages(agent.id);
+    const nativeSwarm = agent.runtimeType === 'antigravity'
+      ? new ManualAntigravityBridge(dataDir).readSwarmState(agent)
+      : undefined;
+    const managedSwarm = store.subagents.readSwarmState(agent);
+    const swarm = mergeSwarmSummaries(nativeSwarm, managedSwarm);
+    let changedFiles: Array<{ path: string; status: string }> = [];
+    if (body.includeChangedFiles !== false) {
+      try {
+        const project = store.workspace(conversation.workspaceId).path;
+        const changes = live?.list(`manual:${conversation.id}`)
+          ?? (store.hasChangeReview(conversation.id)
+            ? await store.changeReview.listAsync(conversation.id, project, true)
+            : await store.projectReview.listForConversation(conversation.workspaceId, conversation.id, false));
+        const rawFiles = Array.isArray((changes as any)?.files) ? (changes as any).files : [];
+        changedFiles = rawFiles
+          .filter((f: any) => f && typeof f.path === 'string')
+          .map((f: any) => ({ path: String(f.path), status: String(f.status || f.kind || 'modified') }));
+      } catch {
+        changedFiles = [];
+      }
+    }
+    const pack = await buildManualHandoffPack({
+      agent,
+      dataDir,
+      messages,
+      questions,
+      changedFiles,
+      swarm,
+      density: normalizeHandoffDensity(body.density),
+      targetRuntimeType: typeof body.targetRuntimeType === 'string' ? body.targetRuntimeType.slice(0, 64) : undefined,
+      targetModelName: typeof body.targetModelName === 'string' ? body.targetModelName.slice(0, 120) : undefined,
+      extraInstructions: typeof body.extraInstructions === 'string' ? body.extraInstructions.slice(0, 2000) : undefined,
+      includeChangedFiles: body.includeChangedFiles !== false,
+      includeSwarm: body.includeSwarm !== false,
+      includeGit: body.includeGit !== false,
+      locale: body.locale === 'tr' ? 'tr' : 'en',
+    });
+    res.set('Cache-Control', 'no-store');
+    res.json(pack);
   }));
   app.post('/api/manual/agents/:id/prompt', route(async (req, res) => {
     const agent = store.agent(idParam(req, 'id'));

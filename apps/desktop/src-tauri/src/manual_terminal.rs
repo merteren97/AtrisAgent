@@ -10,9 +10,9 @@ struct Geometry { columns: u16, rows: u16 }
 const INITIAL_GEOMETRY: Geometry = Geometry { columns: 120, rows: 30 };
 #[derive(Serialize, Debug, PartialEq)]
 struct ReplayResize { offset: usize, columns: u16, rows: u16 }
-struct Replay { chunks: VecDeque<(u64, String, Geometry)>, sequence: u64, last_output: Option<(u64, std::time::Instant)>, bytes: usize, ended: bool, geometry: Geometry, input_ready: Option<bool>, signal_tail: String, codex: bool, codex_tail: String, explicit_modal: bool, prompt_kind: Option<String>, trust_folder: Option<String>, bracketed_paste: Option<bool>, paste_mode_tail: String, agy_input: Option<AntigravityInput> }
+struct Replay { chunks: VecDeque<(u64, String, Geometry)>, sequence: u64, last_output: Option<(u64, std::time::Instant)>, bytes: usize, ended: bool, geometry: Geometry, input_ready: Option<bool>, signal_tail: String, codex: bool, codex_ever_ready: bool, codex_tail: String, explicit_modal: bool, prompt_kind: Option<String>, trust_folder: Option<String>, bracketed_paste: Option<bool>, paste_mode_tail: String, agy_input: Option<AntigravityInput> }
 impl Replay {
-    fn new() -> Self { Self { chunks: VecDeque::new(), sequence: 0, last_output: None, bytes: 0, ended: false, geometry: INITIAL_GEOMETRY, input_ready: None, signal_tail: String::new(), codex: false, codex_tail: String::new(), explicit_modal: false, prompt_kind: None, trust_folder: None, bracketed_paste: None, paste_mode_tail: String::new(), agy_input: None } }
+    fn new() -> Self { Self { chunks: VecDeque::new(), sequence: 0, last_output: None, bytes: 0, ended: false, geometry: INITIAL_GEOMETRY, input_ready: None, signal_tail: String::new(), codex: false, codex_ever_ready: false, codex_tail: String::new(), explicit_modal: false, prompt_kind: None, trust_folder: None, bracketed_paste: None, paste_mode_tail: String::new(), agy_input: None } }
     fn push(&mut self, text: String) {
         if !text.is_empty() {
             self.paste_mode_tail.push_str(&text);
@@ -54,6 +54,7 @@ impl Replay {
                     self.input_ready = Some(ready);
                     self.explicit_modal = !ready;
                     if ready {
+                        self.codex_ever_ready = true;
                         self.prompt_kind = None;
                         self.trust_folder = None;
                         self.codex_tail.clear();
@@ -77,36 +78,69 @@ impl Replay {
                 self.signal_tail.drain(..start);
             }
             self.codex_tail.push_str(&text);
-            if self.codex_tail.len() > 4096 {
-                let mut start = self.codex_tail.len() - 4096;
+            if self.codex_tail.len() > 8192 {
+                let mut start = self.codex_tail.len() - 8192;
                 while !self.codex_tail.is_char_boundary(start) { start += 1; }
                 self.codex_tail.drain(..start);
             }
             if self.input_ready == Some(true) {
+                self.codex_ever_ready = true;
                 self.prompt_kind = None;
                 self.trust_folder = None;
                 self.codex_tail.clear();
-            } else if !self.explicit_modal || self.prompt_kind.as_deref() == Some("trust") {
+            } else if !self.codex_ever_ready || self.prompt_kind.as_deref() == Some("trust") {
                 let plain = terminal_text(&self.codex_tail);
                 let lower = plain.to_ascii_lowercase();
-                let has_trust_question = [
+                let trust_q_pos = [
                     "do you trust the contents of this directory",
                     "do you trust the contents of this project",
                     "trust the contents of this project",
+                    "trust this folder?",
                 ]
                     .iter()
-                    .any(|needle| lower.contains(needle));
-                let has_trust_option = [
+                    .filter_map(|needle| lower.rfind(needle))
+                    .max();
+                let trust_opt_pos = [
                     "yes, continue",
                     "yes, i trust this folder",
                     "trust this directory",
+                    "trust and continue",
                 ]
                     .iter()
-                    .any(|needle| lower.contains(needle));
-                if has_trust_question && has_trust_option {
+                    .filter_map(|needle| lower.rfind(needle))
+                    .max();
+                let composer_pos = [
+                    "ask codex to do anything",
+                    "? for shortcuts",
+                    "esc to interrupt",
+                    "tab to queue",
+                ]
+                    .iter()
+                    .filter_map(|needle| lower.rfind(needle))
+                    .max();
+                let trust_pos = match (trust_q_pos, trust_opt_pos) {
+                    (Some(q), Some(o)) => Some(q.max(o)),
+                    _ => None,
+                };
+                if let Some(c_pos) = composer_pos {
+                    if trust_pos.is_none_or(|t_pos| c_pos > t_pos) && self.prompt_kind.as_deref() == Some("trust") {
+                        self.prompt_kind = None;
+                        self.trust_folder = None;
+                        self.explicit_modal = false;
+                        self.input_ready = Some(true);
+                        self.codex_ever_ready = true;
+                        self.codex_tail.clear();
+                    } else if let Some(t_pos) = trust_pos {
+                        if t_pos > c_pos {
+                            self.prompt_kind = Some("trust".into());
+                            self.explicit_modal = true;
+                            self.trust_folder = extract_trust_folder(&plain).or_else(|| self.trust_folder.clone());
+                        }
+                    }
+                } else if trust_pos.is_some() {
                     self.prompt_kind = Some("trust".into());
                     self.explicit_modal = true;
-                    self.trust_folder = extract_trust_folder(&plain);
+                    self.trust_folder = extract_trust_folder(&plain).or_else(|| self.trust_folder.clone());
                 }
             }
         }
@@ -218,7 +252,12 @@ fn extract_trust_folder(plain: &str) -> Option<String> {
     let lines: Vec<&str> = plain.lines().map(|l| l.trim()).collect();
     for (idx, line) in lines.iter().enumerate() {
         let lower = line.to_ascii_lowercase();
-        if lower.starts_with("accessing workspace:") || lower.starts_with("you are in") {
+        let is_header = lower == "folder access"
+            || lower.starts_with("folder access:")
+            || lower.starts_with("accessing workspace:")
+            || lower.starts_with("you are in")
+            || lower.contains("trusting will apply to the repository root:");
+        if is_header {
             for next in lines.iter().skip(idx + 1).take(3) {
                 let cleaned = next.trim_matches(|ch: char| {
                     ch.is_ascii_whitespace() || matches!(ch, '│' | '┃' | '║' | '╭' | '╰' | '╮' | '╯' | '─' | '━' | '>')
@@ -2531,5 +2570,43 @@ mod tests {
         assert_eq!(codex_text.trust_folder.as_deref(), Some("E:\\SideProjects\\Games\\Grill Issue"));
         // Non-path prose after "You are in" is never misparsed as a folder path.
         assert_eq!(extract_trust_folder("You are in\r\nbranch feat/trust-fix\r\n"), None);
+
+        // Codex 0.180+ "Folder access" / "Trust this folder?" / "1. Trust and continue" screen
+        // must be detected even if OSC 7501 emitted state=setup first, and must clear once ready.
+        let mut codex_v180 = Replay::new();
+        codex_v180.codex = true;
+        codex_v180.input_ready = Some(false);
+        codex_v180.push("\x1b]7501;app=codex;state=setup\x07".into());
+        codex_v180.push(
+            "Folder access\r\nD:\\Mert\\Mert\\Projects\\MCorp\\AtrisUniverse\r\n\r\nNote: You're in a subdirectory of a Git project. Trusting will apply to the repository root:\r\nd:\\mert\\mert\\projects\\mcorp\\atrisuniverse\r\n\r\nTrust this folder? Codex can read, edit, and run files here, subject to your permission settings.\r\n\r\n> 1. Trust and continue\r\n  2. Back to Agent Command Center\r\n\r\nenter continue · esc back · ctrl+c quit\r\n".into()
+        );
+        assert_eq!(codex_v180.input_ready, Some(false));
+        assert_eq!(codex_v180.prompt_kind.as_deref(), Some("trust"));
+        assert_eq!(codex_v180.trust_folder.as_deref(), Some("D:\\Mert\\Mert\\Projects\\MCorp\\AtrisUniverse"));
+        assert_eq!(codex_v180.explicit_modal, true);
+        // Once Codex reaches ready, trust clears and later assistant prose mentioning trust phrases
+        // during a modal must NOT falsely re-trigger prompt_kind="trust".
+        codex_v180.push("\x1b]7501;app=codex;state=ready\x07".into());
+        assert_eq!(codex_v180.input_ready, Some(true));
+        assert_eq!(codex_v180.prompt_kind, None);
+        assert_eq!(codex_v180.trust_folder, None);
+        codex_v180.push("\x1b]7501;app=codex;state=approval\x07".into());
+        codex_v180.push("Quoted text: Trust this folder? 1. Trust and continue".into());
+        assert_eq!(codex_v180.prompt_kind, None);
+
+        // Codex 0.180+ without OSC 7501 must also clear trust & unlock input when composer paints.
+        let mut codex_no_osc = Replay::new();
+        codex_no_osc.codex = true;
+        codex_no_osc.input_ready = Some(false);
+        codex_no_osc.push(
+            "Folder access\r\nD:\\Mert\\Mert\\Projects\\MCorp\\AtrisUniverse\r\nTrust this folder?\r\n> 1. Trust and continue\r\n  2. Back to Agent Command Center\r\n".into()
+        );
+        assert_eq!(codex_no_osc.prompt_kind.as_deref(), Some("trust"));
+        assert_eq!(codex_no_osc.explicit_modal, true);
+        codex_no_osc.push("\x1b[2J\x1b[?2004h> Ask Codex to do anything\r\n".into());
+        assert_eq!(codex_no_osc.prompt_kind, None);
+        assert_eq!(codex_no_osc.trust_folder, None);
+        assert_eq!(codex_no_osc.explicit_modal, false);
+        assert_eq!(codex_no_osc.input_ready, Some(true));
     }
 }
