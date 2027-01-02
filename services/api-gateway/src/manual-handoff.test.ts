@@ -38,17 +38,6 @@ try {
     { id: 'm4', role: 'assistant', text: 'Blueprint Atölyesi ve Pro editör tamamlandı. Sırada Shorts adayları var.' },
   ];
 
-  // Preview mode (default persistArchive: false) must NOT write orphan archive files.
-  const previewPack = await buildManualHandoffPack({
-    agent,
-    dataDir: tmpDir,
-    messages,
-    density: 'balanced',
-    includeGit: false,
-    locale: 'tr',
-  });
-  assert.equal(previewPack.archivePath, undefined, 'Preview handoff pack must not write archive file');
-
   const pack = await buildManualHandoffPack({
     agent,
     dataDir: tmpDir,
@@ -78,7 +67,6 @@ try {
     targetModelName: 'Gemini Neon (Medium)',
     extraInstructions: 'Sadece eksik Shorts testlerini bitir.',
     includeGit: false,
-    persistArchive: true,
     locale: 'tr',
   });
 
@@ -98,7 +86,7 @@ try {
   assert.equal(pack.stats.changedFileCount, 2);
   assert.equal(pack.stats.swarmWorkerCount, 1);
   assert.equal(pack.stats.linkedPlanPath, '.atris-plans/plan-1/plan.md');
-  assert.ok(pack.archivePath && fs.existsSync(pack.archivePath), 'Archive markdown is persisted inside dataDir, not project repo');
+  assert.equal(fs.readdirSync(tmpDir).length, 0, 'Handoff pack stays pure in-memory with zero disk writes');
 
   // Compact density produces a tighter brief than detailed density.
   const compact = await buildManualHandoffPack({ agent, dataDir: tmpDir, messages, density: 'compact', includeGit: false, locale: 'en' });

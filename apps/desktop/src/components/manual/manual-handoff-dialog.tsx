@@ -182,7 +182,6 @@ export function ManualHandoffDialog({
           includeChangedFiles,
           includeGit,
           includeSwarm,
-          persistArchive: false,
           locale: isTurkish ? 'tr' : 'en',
         }),
       })
@@ -225,36 +224,13 @@ export function ManualHandoffDialog({
     setSubmitError(undefined);
     setStage('preparing');
     try {
-      let finalPack = pack;
-      let finalBrief = activeBrief;
-      if (editedBrief === null) {
-        try {
-          finalPack = await apiRequest<ManualHandoffPackResponse>(`/manual/agents/${encodeURIComponent(source.id)}/handoff-pack`, {
-            method: 'POST',
-            body: JSON.stringify({
-              density,
-              targetRuntimeType: selectedModel.runtimeType,
-              targetModelName: `${selectedModel.name}${effectiveReasoning ? ` (${effectiveReasoning})` : ''}`,
-              extraInstructions: extraNote.trim() || undefined,
-              includeChangedFiles,
-              includeGit,
-              includeSwarm,
-              persistArchive: true,
-              locale: isTurkish ? 'tr' : 'en',
-            }),
-          });
-          finalBrief = finalPack.brief;
-        } catch {
-          // Fall back to the already-loaded preview brief if archive persistence fails.
-        }
-      }
       await onExecute(
         {
           model: selectedModel,
           reasoning: effectiveReasoning,
-          brief: finalBrief,
+          brief: activeBrief,
           deliveryMode,
-          pack: finalPack,
+          pack,
         },
         nextStage => setStage(nextStage),
       );

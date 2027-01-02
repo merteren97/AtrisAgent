@@ -2,14 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import fs from 'node:fs';
-import path from 'node:path';
 import type { ManualAgent, ManualMessage, ManualQuestion } from './manual-conversations';
 import type { ManualSwarmSummary } from './manual-antigravity-bridge';
 import { sanitizePublicText } from './manual-tool-normalizer';
 import { redactSecrets } from './usage-limits-service';
 
 const execFileAsync = promisify(execFile);
-const MAX_ARCHIVED_HANDOFFS_PER_AGENT = 10;
 
 export type HandoffDensity = 'compact' | 'balanced' | 'detailed';
 
@@ -32,7 +30,6 @@ export interface ManualHandoffPackInput {
   includeChangedFiles?: boolean;
   includeSwarm?: boolean;
   includeGit?: boolean;
-  persistArchive?: boolean;
   locale?: 'tr' | 'en';
 }
 
@@ -45,7 +42,6 @@ export interface ManualHandoffPack {
   generatedAt: string;
   density: HandoffDensity;
   brief: string;
-  archivePath?: string;
   stats: {
     messageCount: number;
     userTurns: number;
@@ -175,31 +171,6 @@ async function inspectGitState(cwd: string): Promise<{ branch?: string; recentCo
     recentCommits = [];
   }
   return { branch, recentCommits };
-}
-
-function writeHandoffArchive(dataDir: string, agentId: string, handoffId: string, markdown: string): string | undefined {
-  try {
-    if (!dataDir) return undefined;
-    const safeAgentId = agentId.replace(/[^a-zA-Z0-9_-]/g, '');
-    if (!safeAgentId) return undefined;
-    const dir = path.join(dataDir, 'manual-sessions', safeAgentId, 'handoffs');
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const filePath = path.join(dir, `${handoffId}.md`);
-    fs.writeFileSync(filePath, markdown, { encoding: 'utf8', mode: 0o600 });
-    // Prune oldest archives to keep per-agent disk footprint bounded.
-    try {
-      const files = fs.readdirSync(dir)
-        .filter(name => name.startsWith('handoff-') && name.endsWith('.md'))
-        .map(name => ({ name, mtimeMs: fs.statSync(path.join(dir, name)).mtimeMs }))
-        .sort((a, b) => b.mtimeMs - a.mtimeMs);
-      for (const stale of files.slice(MAX_ARCHIVED_HANDOFFS_PER_AGENT)) {
-        fs.rmSync(path.join(dir, stale.name), { force: true });
-      }
-    } catch { /* ignore pruning errors */ }
-    return filePath;
-  } catch {
-    return undefined;
-  }
 }
 
 export async function buildManualHandoffPack(input: ManualHandoffPackInput): Promise<ManualHandoffPack> {
@@ -362,15 +333,10 @@ export async function buildManualHandoffPack(input: ManualHandoffPackInput): Pro
   }
 
   let brief = lines.join('\n').trim();
-  const archivePath = input.persistArchive === true
-    ? writeHandoffArchive(input.dataDir, input.agent.id, handoffId, brief + '\n')
-    : undefined;
   if (brief.length > budget.maxBriefChars) {
-    const suffix = archivePath
-      ? (tr
-          ? `\n\n… (Özet kısaltıldı. Tam devir kaydı: \`${archivePath}\`)`
-          : `\n\n… (Truncated to fit budget. Full handoff record: \`${archivePath}\`)`)
-      : '\n\n…';
+    const suffix = tr
+      ? '\n\n… (Özet token bütçesi için kısaltıldı.)'
+      : '\n\n… (Truncated to fit token budget.)';
     brief = brief.slice(0, Math.max(200, budget.maxBriefChars - suffix.length)).trimEnd() + suffix;
   }
 
@@ -385,7 +351,6 @@ export async function buildManualHandoffPack(input: ManualHandoffPackInput): Pro
     generatedAt,
     density,
     brief,
-    ...(archivePath ? { archivePath } : {}),
     stats: {
       messageCount: input.messages.length,
       userTurns: userMessages.length,

@@ -2756,7 +2756,6 @@ export function installManualConversations(app: Application, sqlite: Database.Da
       includeChangedFiles: body.includeChangedFiles !== false,
       includeSwarm: body.includeSwarm !== false,
       includeGit: body.includeGit !== false,
-      persistArchive: body.persistArchive === true,
       locale: body.locale === 'tr' ? 'tr' : 'en',
     });
     res.set('Cache-Control', 'no-store');
